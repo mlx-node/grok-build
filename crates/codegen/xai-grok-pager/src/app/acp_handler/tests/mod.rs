@@ -1105,6 +1105,7 @@ pub(super) fn xai_turn_completed_notif(
             error_kind: None,
             usage: None,
             elapsed_ms: None,
+                    perf: None,
         },
         meta: Some(serde_json::json!({ "isReplay": is_replay })),
     };
@@ -1134,6 +1135,7 @@ pub(super) fn xai_turn_completed_replay(
             error_kind: None,
             usage: None,
             elapsed_ms,
+                    perf: None,
         },
         meta: Some(meta),
     };
@@ -1158,6 +1160,7 @@ pub(super) fn xai_turn_completed_failed_with_error_kind(
             error_kind: Some(error_kind.to_string()),
             usage: None,
             elapsed_ms: None,
+                    perf: None,
         },
         meta: Some(serde_json::json!({ "isReplay": is_replay })),
     };
@@ -1179,6 +1182,7 @@ pub(super) fn xai_turn_completed_notif_with_cancel_trigger(
             error_kind: None,
             usage: None,
             elapsed_ms: None,
+                    perf: None,
         },
         meta: Some(
             serde_json::json!({
@@ -1208,6 +1212,7 @@ pub(super) fn xai_wake_turn_completed_notif(
             error_kind: None,
             usage: None,
             elapsed_ms: None,
+                    perf: None,
         },
         meta: Some(meta),
     };
@@ -1460,6 +1465,7 @@ pub(super) fn test_subagent_spawned_for_workflow(
         context_normalized: false,
         capability_mode: None,
         workflow_run_id,
+        retry_of: None,
         persona: None,
         role: None,
         model: None,
@@ -1484,6 +1490,7 @@ pub(super) fn test_subagent_finished_for_attempt(
         turns: 1,
         duration_ms: 500,
         tokens_used: 0,
+        total_tokens_used: 0,
         output: None,
         will_wake: false,
     }
@@ -1505,6 +1512,7 @@ pub(super) fn test_subagent_progress(
         context_usage_pct: 0,
         tools_used: vec![],
         error_count: 0,
+        tool_failure_count: 0,
     }
 }
 /// Snapshot of subagent state after SubagentSpawned for method-parity tests.

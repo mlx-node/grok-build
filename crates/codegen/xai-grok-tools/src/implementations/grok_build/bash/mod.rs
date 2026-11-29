@@ -1517,6 +1517,8 @@ ${%- if shell_uses_semicolon %}
 ${%- endif %}
 ${%- if not has_unix_utilities %}
   - The Unix utilities `grep`, `head`, `tail`, `sed`, `awk`, and `find` are NOT available in this shell. Use the dedicated tools instead.
+${%- elif tools.by_kind.search %}
+  - Content search: Prefer the ${{ tools.by_kind.search }} tool. When it cannot cover the search, use `rg` in the shell, or `grep` only if `rg` is not installed. A pipe that filters another command's output is fine.
 ${%- endif %}"#
     }
 
@@ -1534,6 +1536,8 @@ ${%- if shell_uses_semicolon %}
 ${%- endif %}
 ${%- if not has_unix_utilities %}
   - The Unix utilities `grep`, `head`, `tail`, `sed`, `awk`, and `find` are NOT available in this shell. Use the dedicated tools instead.
+${%- elif tools.by_kind.search %}
+  - Content search: Prefer the ${{ tools.by_kind.search }} tool. When it cannot cover the search, use `rg` in the shell, or `grep` only if `rg` is not installed. A pipe that filters another command's output is fine.
 ${%- endif %}"#
     }
 
@@ -1549,6 +1553,8 @@ ${%- if shell_uses_semicolon %}
 ${%- endif %}
 ${%- if not has_unix_utilities %}
   - The Unix utilities `grep`, `head`, `tail`, `sed`, `awk`, and `find` are NOT available in this shell. Use the dedicated tools instead.
+${%- elif tools.by_kind.search %}
+  - Content search: Prefer the ${{ tools.by_kind.search }} tool. When it cannot cover the search, use `rg` in the shell, or `grep` only if `rg` is not installed. A pipe that filters another command's output is fine.
 ${%- endif %}"#
     }
 
@@ -6119,6 +6125,44 @@ mod tests {
             let unix = render(BashTool::two_knob_description_template_disabled(), true);
             let pwsh = render(BashTool::two_knob_description_template_disabled(), false);
             assert_ne!(unix, pwsh);
+        }
+
+        #[test]
+        fn unix_shell_points_content_search_at_the_search_tool() {
+            const LINE: &str = "\n  - Content search: Prefer the grep tool. When it cannot cover the search, use `rg` in the shell, or `grep` only if `rg` is not installed. A pipe that filters another command's output is fine.";
+            let no_search = TemplateRenderer::new(
+                HashMap::from([(
+                    ToolKind::BackgroundTaskAction,
+                    "get_task_output".to_string(),
+                )]),
+                HashMap::from([(
+                    ToolKind::Execute,
+                    HashMap::from([("is_background".to_string(), "is_background".to_string())]),
+                )]),
+            );
+            let unix_extras = serde_json::json!({
+                "auto_background_on_timeout": true,
+                "fg_budget_disabled": false,
+                "fg_budget_secs": 15,
+                "background_cap_hours": background_cap_hours(),
+                "is_windows": false,
+                "shell_uses_semicolon": false,
+                "has_unix_utilities": true,
+            });
+            for template in [
+                BashTool::single_knob_description_template_enabled(),
+                BashTool::two_knob_description_template_enabled(),
+                BashTool::two_knob_description_template_disabled(),
+            ] {
+                let unix = render_flags(template, false, true);
+                assert!(unix.ends_with(LINE), "{unix}");
+                let git_bash = render_flags(template, true, true);
+                assert!(git_bash.ends_with(LINE), "{git_bash}");
+                let pwsh = render_flags(template, true, false);
+                assert!(!pwsh.contains("Content search"), "{pwsh}");
+                let without_tool = no_search.render_with_extra(template, &unix_extras).unwrap();
+                assert!(!without_tool.contains("Content search"), "{without_tool}");
+            }
         }
     }
 }

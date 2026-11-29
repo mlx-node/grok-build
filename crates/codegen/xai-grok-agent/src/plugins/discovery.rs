@@ -2,7 +2,7 @@
 //!
 //! Discovers plugins from multiple sources in priority order:
 //! 1. CLI `--plugin-dir` paths (scope: `CliOverride`)
-//! 2. `.grok/plugins/*/` (scope: `Project`, walked from cwd to worktree root)
+//! 2. `.mlx-agent/plugins/*/` (scope: `Project`, walked from cwd to worktree root)
 //! 3. `.claude/plugins/*/` (scope: `Project`, compat)
 //! 4. `~/.grok/plugins/*/` (scope: `User`)
 //! 5. `~/.claude/plugins/*/` (scope: `User`, compat)
@@ -27,7 +27,7 @@ use super::trust::TrustStore;
 pub enum PluginScope {
     /// `--plugin-dir` (highest priority, always trusted)
     CliOverride = 0,
-    /// `.grok/plugins/` or `.claude/plugins/` in project (requires trust)
+    /// `.mlx-agent/plugins/` or `.claude/plugins/` in project (requires trust)
     Project = 1,
     /// `~/.grok/plugins/` or `~/.claude/plugins/` (always trusted)
     User = 2,
@@ -76,7 +76,7 @@ impl std::fmt::Display for PluginScope {
 pub enum PluginOrigin {
     /// CLI `--plugin-dir`.
     CliOverride,
-    /// Project `.grok/plugins/`.
+    /// Project `.mlx-agent/plugins/`.
     ProjectGrok,
     /// Project `.claude/plugins/`.
     ProjectClaude,
@@ -168,7 +168,7 @@ impl DiscoveredPlugin {
 }
 
 /// Configuration for plugin discovery.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct DiscoveryConfig {
     /// CLI `--plugin-dir` paths.
     pub cli_plugin_dirs: Vec<PathBuf>,
@@ -178,6 +178,21 @@ pub struct DiscoveryConfig {
     pub disabled: Vec<String>,
     /// `[plugins].enabled` plugin IDs or names (overrides default-disabled for project plugins).
     pub enabled: Vec<String>,
+    /// The `claude.plugins` compat cell: scan `.claude/plugins`, `~/.claude/plugins`,
+    /// `installed_plugins.json`, and Claude compat marketplaces.
+    pub claude_plugins: bool,
+}
+
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            cli_plugin_dirs: Vec::new(),
+            config_paths: Vec::new(),
+            disabled: Vec::new(),
+            enabled: Vec::new(),
+            claude_plugins: true,
+        }
+    }
 }
 
 impl DiscoveryConfig {
@@ -220,7 +235,7 @@ fn user_plugin_dirs(home: Option<&Path>, grok: Option<&Path>) -> Vec<(PathBuf, P
     dirs
 }
 
-/// Origin for a project plugins parent dir: `.claude/plugins` vs `.grok/plugins`.
+/// Origin for a project plugins parent dir: `.claude/plugins` vs `.mlx-agent/plugins`.
 fn project_plugins_dir_origin(plugins_dir: &Path) -> PluginOrigin {
     let is_claude = plugins_dir
         .parent()
@@ -244,10 +259,10 @@ pub fn project_plugin_dirs(cwd: Option<&Path>) -> (Vec<PathBuf>, Option<PathBuf>
     (project_plugin_dirs_in(&chain.dirs), chain.git_root)
 }
 
-/// Existing project plugin parent dirs (`.grok/plugins`, `.claude/plugins`) under each dir of a precomputed [`crate::repo::RepoDirChain`].
+/// Existing project plugin parent dirs (`.mlx-agent/plugins`, `.claude/plugins`) under each dir of a precomputed [`crate::repo::RepoDirChain`].
 /// The folder-trust gate reuses its one shared chain here so detection and discovery can never drift.
 pub fn project_plugin_dirs_in(chain_dirs: &[PathBuf]) -> Vec<PathBuf> {
-    crate::repo::existing_subdirs_along(chain_dirs, &[".grok/plugins", ".claude/plugins"])
+    crate::repo::existing_subdirs_along(chain_dirs, "plugins", &[".claude/plugins"])
 }
 
 /// `cwd` is used to find the git worktree root for project-scope plugins.
@@ -258,6 +273,25 @@ pub fn discover_plugins(
     config: &DiscoveryConfig,
     trust_store: &TrustStore,
     project_trusted: bool,
+) -> Vec<DiscoveredPlugin> {
+    let grok = xai_grok_config::user_grok_home();
+    discover_plugins_with_home(
+        cwd,
+        config,
+        trust_store,
+        project_trusted,
+        xai_dirs::home_dir().as_deref(),
+        grok.as_deref(),
+    )
+}
+
+fn discover_plugins_with_home(
+    cwd: Option<&Path>,
+    config: &DiscoveryConfig,
+    trust_store: &TrustStore,
+    project_trusted: bool,
+    home: Option<&Path>,
+    grok_home: Option<&Path>,
 ) -> Vec<DiscoveredPlugin> {
     let _plugin_discovery_timer = crate::timing::timer("plugin_discovery");
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
@@ -280,12 +314,15 @@ pub fn discover_plugins(
         }
     }
 
-    // 2-3. Project plugins (.grok/plugins/, .claude/plugins/).
+    // 2-3. Project plugins (.mlx-agent/plugins/, .claude/plugins/).
     // Scan the same dirs the folder-trust gate detects, via the shared `project_plugin_dirs` walk, so discovery and gating can never drift
     if let Some(cwd) = cwd {
         let (project_dirs, git_root) = project_plugin_dirs(Some(cwd));
         for plugins_dir in project_dirs {
             let origin = project_plugins_dir_origin(&plugins_dir);
+            if !config.claude_plugins && origin == PluginOrigin::ProjectClaude {
+                continue;
+            }
             scan_plugin_dir(
                 &plugins_dir,
                 PluginScope::Project,
@@ -299,7 +336,7 @@ pub fn discover_plugins(
 
         // 3b. Marketplace plugins (extraKnownMarketplaces in .claude/settings.json).
         // Reuse the git root resolved above instead of walking the repo again
-        if let Some(ref root) = git_root {
+        if let Some(ref root) = git_root.filter(|_| config.claude_plugins) {
             for marketplace in &super::marketplace::resolve(root) {
                 for dir in &marketplace.plugin_dirs {
                     collect_plugin(
@@ -319,10 +356,11 @@ pub fn discover_plugins(
     }
 
     // 4-5. User plugins: $GROK_HOME/plugins, legacy ~/.grok/plugins, ~/.claude/plugins.
-    // Gate the grok plugins dir on user_grok_home() so a project's .grok/plugins is never scanned as user-global when no home resolves
-    let grok = xai_grok_config::user_grok_home();
-    let plugin_dirs = user_plugin_dirs(xai_dirs::home_dir().as_deref(), grok.as_deref());
-    for (plugins_dir, origin) in plugin_dirs {
+    // Gate the grok plugins dir on user_grok_home() so a project's .mlx-agent/plugins is never scanned as user-global when no home resolves
+    for (plugins_dir, origin) in user_plugin_dirs(home, grok_home) {
+        if !config.claude_plugins && origin == PluginOrigin::UserClaude {
+            continue;
+        }
         if plugins_dir.is_dir() {
             scan_plugin_dir(
                 &plugins_dir,
@@ -339,7 +377,11 @@ pub fn discover_plugins(
     // 5a. Known marketplaces (~/.claude/plugins/known_marketplaces.json).
     // Marketplace repos are cloned locally and registered here.
     // Each marketplace has a plugins/ (and optionally external_plugins/) subdirectory.
-    for marketplace in &super::marketplace::resolve_known_marketplaces() {
+    let known_marketplaces = home
+        .filter(|_| config.claude_plugins)
+        .map(|home| super::marketplace::resolve_known_marketplaces_in(&home.join(".claude")))
+        .unwrap_or_default();
+    for marketplace in &known_marketplaces {
         for dir in &marketplace.plugin_dirs {
             collect_plugin(
                 dir,
@@ -373,7 +415,7 @@ pub fn discover_plugins(
     // 5c. Installed plugins (~/.claude/plugins/installed_plugins.json).
     // Entries carry explicit installPath dirs (nested under cache/<marketplace>/<plugin>/<version>/)
     // The plugin name is extracted from the JSON key ("name@marketplace").
-    if let Some(home) = xai_dirs::home_dir() {
+    if let Some(home) = home.filter(|_| config.claude_plugins) {
         let installed_json = home
             .join(".claude")
             .join("plugins")
@@ -698,7 +740,8 @@ fn collect_plugin(
 }
 
 /// Within each name group, keep only the highest-priority candidate (lowest scope ordinal).
-/// Log warnings for dropped duplicates.
+/// The winner's `conflict` names the dropped duplicate. The log line is DEBUG: every plugin enabled in Claude Code collides
+/// with itself on each discovery (marketplace clone vs `installed_plugins.json` cache copy).
 fn resolve_name_conflicts(candidates: &mut Vec<DiscoveredPlugin>) {
     let mut name_map: HashMap<String, usize> = HashMap::new();
     let mut to_remove: Vec<usize> = Vec::new();
@@ -715,7 +758,7 @@ fn resolve_name_conflicts(candidates: &mut Vec<DiscoveredPlugin>) {
                 // A lower scope ordinal means higher priority
                 if (candidate.scope as u8) < (existing.scope as u8) {
                     // New candidate wins
-                    tracing::warn!(
+                    tracing::debug!(
                         plugin_name = %name,
                         winner = %candidate.root.display(),
                         loser = %existing.root.display(),
@@ -731,7 +774,7 @@ fn resolve_name_conflicts(candidates: &mut Vec<DiscoveredPlugin>) {
                     name_map.insert(name, idx);
                 } else {
                     // Existing wins
-                    tracing::warn!(
+                    tracing::debug!(
                         plugin_name = %name,
                         winner = %existing.root.display(),
                         loser = %candidate.root.display(),
@@ -1389,6 +1432,206 @@ mod tests {
         );
     }
 
+    const COLLISION_LOG: &str = "plugin name collision resolved by scope precedence";
+
+    #[derive(Default)]
+    struct EventFields {
+        message: String,
+        plugin_name: String,
+    }
+
+    impl tracing::field::Visit for EventFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            match field.name() {
+                "message" => self.message = format!("{value:?}"),
+                "plugin_name" => self.plugin_name = format!("{value:?}"),
+                _ => {}
+            }
+        }
+    }
+
+    // Discovery also loads the real install registry (step 5b), so count only the fixture plugin's collisions.
+    #[derive(Clone, Default)]
+    struct EventLog(std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, EventFields)>>>);
+
+    impl EventLog {
+        fn collisions(&self, level: tracing::Level, plugin_name: &str) -> usize {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(l, f)| {
+                    *l == level && f.message == COLLISION_LOG && f.plugin_name == plugin_name
+                })
+                .count()
+        }
+
+        /// Run `f` with this log as the thread's subscriber.
+        fn capture<R>(&self, f: impl FnOnce() -> R) -> R {
+            // tracing-core caches a callsite's interest when it is first hit. With one dispatcher it asks only the
+            // hitting thread's default, so a parallel test thread with none caches `never` and this log misses the
+            // event. A second live dispatcher makes every registration ask each live dispatcher.
+            static SECOND_DISPATCHER: std::sync::LazyLock<tracing::Dispatch> =
+                std::sync::LazyLock::new(|| {
+                    tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+                });
+            std::sync::LazyLock::force(&SECOND_DISPATCHER);
+            tracing::subscriber::with_default(self.clone(), f)
+        }
+    }
+
+    impl tracing::Subscriber for EventLog {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = EventFields::default();
+            event.record(&mut fields);
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), fields));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A user plugin and a CLI-override plugin, both named `my-plugin`, collected from `root`.
+    fn colliding_user_and_cli_plugins(root: &Path) -> Vec<DiscoveredPlugin> {
+        let user_plugin = make_manifest_plugin(&root.join("user-plugins"), "my-plugin");
+        let cli_dir = root.join("cli");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        std::fs::write(cli_dir.join("plugin.json"), r#"{"name": "my-plugin"}"#).unwrap();
+
+        let trust = TrustStore::load_from(root.join("trust"));
+        let mut seen = HashSet::new();
+        let mut candidates = Vec::new();
+        collect_plugin(
+            &user_plugin,
+            PluginScope::User,
+            PluginOrigin::UserGrok,
+            &trust,
+            false,
+            &mut seen,
+            &mut candidates,
+        );
+        collect_plugin(
+            &cli_dir,
+            PluginScope::CliOverride,
+            PluginOrigin::CliOverride,
+            &trust,
+            false,
+            &mut seen,
+            &mut candidates,
+        );
+        candidates
+    }
+
+    /// Fails without `capture`'s second dispatcher when run alone (`--exact`), while the callsite is unregistered.
+    #[test]
+    fn collision_log_reaches_the_capture_when_another_thread_hits_the_callsite_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut candidates = colliding_user_and_cli_plugins(&tmp.path().join("captured"));
+        let elsewhere = tmp.path().join("elsewhere");
+        let log = EventLog::default();
+        log.capture(|| {
+            std::thread::spawn(move || {
+                resolve_name_conflicts(&mut colliding_user_and_cli_plugins(&elsewhere));
+            })
+            .join()
+            .unwrap();
+            resolve_name_conflicts(&mut candidates);
+        });
+        assert_eq!(log.collisions(tracing::Level::DEBUG, "my-plugin"), 1);
+    }
+
+    #[test]
+    fn name_conflict_won_by_a_later_higher_priority_plugin_is_not_a_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut candidates = colliding_user_and_cli_plugins(tmp.path());
+
+        let log = EventLog::default();
+        log.capture(|| resolve_name_conflicts(&mut candidates));
+
+        let [winner] = candidates.as_slice() else {
+            panic!("expected one candidate: {candidates:?}");
+        };
+        assert_eq!(winner.scope, PluginScope::CliOverride);
+        assert!(winner.conflict.is_some());
+        assert_eq!(log.collisions(tracing::Level::WARN, "my-plugin"), 0);
+        assert_eq!(log.collisions(tracing::Level::DEBUG, "my-plugin"), 1);
+    }
+
+    /// Claude Code keeps each enabled plugin twice, both User scope: the marketplace clone (step 5a) and the
+    /// `installed_plugins.json` cache copy (step 5c). Every discovery resolves that collision.
+    #[test]
+    fn claude_marketplace_clone_and_installed_copy_collision_is_not_a_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let claude_plugins = home.join(".claude/plugins");
+        let name = format!("collide{}", std::process::id());
+        let write_manifest = |root: &Path| {
+            std::fs::create_dir_all(root.join(".claude-plugin")).unwrap();
+            std::fs::write(
+                root.join(".claude-plugin/plugin.json"),
+                serde_json::json!({ "name": name }).to_string(),
+            )
+            .unwrap();
+        };
+        let clone = claude_plugins.join("marketplaces/mkt");
+        write_manifest(&clone.join("plugins").join(&name));
+        let installed = claude_plugins.join("cache/mkt").join(&name).join("1.0.0");
+        write_manifest(&installed);
+        std::fs::write(
+            claude_plugins.join("known_marketplaces.json"),
+            serde_json::json!({ "mkt": { "installLocation": clone } }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            serde_json::json!({ "enabledPlugins": { format!("{name}@mkt"): true } }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            claude_plugins.join("installed_plugins.json"),
+            serde_json::json!({
+                "version": 2,
+                "plugins": {
+                    format!("{name}@mkt"): [{ "scope": "user", "installPath": installed }],
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let trust = TrustStore::load_from(tmp.path().join("trust"));
+        let log = EventLog::default();
+        let found = log.capture(|| {
+            discover_plugins_with_home(
+                None,
+                &DiscoveryConfig::default(),
+                &trust,
+                false,
+                Some(&home),
+                Some(&tmp.path().join("grok-home")),
+            )
+        });
+
+        let ours: Vec<_> = found.iter().filter(|p| p.manifest.name == name).collect();
+        let [winner] = ours.as_slice() else {
+            panic!("expected one {name} plugin: {found:?}");
+        };
+        assert_eq!(winner.scope, PluginScope::User);
+        assert!(winner.conflict.is_some());
+        assert_eq!(log.collisions(tracing::Level::WARN, &name), 0);
+        assert_eq!(log.collisions(tracing::Level::DEBUG, &name), 1);
+    }
+
     #[test]
     fn plugin_id_format() {
         let id = PluginId::new(
@@ -1537,11 +1780,15 @@ mod tests {
 
     #[test]
     fn discover_real_project_plugin_gated_on_project_trusted() {
-        // Drives discover_plugins end to end with a repo-local `.grok/plugins/<x>/` plugin that has an MCP component
+        // Drives discover_plugins end to end with a repo-local `.mlx-agent/plugins/<x>/` plugin that has an MCP component
         // The plugin is trusted iff the folder-trust verdict (project_trusted) allows it
         // The plugin is found by name so any user-scoped plugins on the test host are irrelevant
         let tmp = tempfile::tempdir().unwrap();
-        let plugin_dir = tmp.path().join(".grok").join("plugins").join("proj-mcp");
+        let plugin_dir = tmp
+            .path()
+            .join(".mlx-agent")
+            .join("plugins")
+            .join("proj-mcp");
         std::fs::create_dir_all(&plugin_dir).unwrap();
         std::fs::write(plugin_dir.join("plugin.json"), r#"{"name": "proj-mcp"}"#).unwrap();
         std::fs::write(plugin_dir.join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
@@ -1590,6 +1837,109 @@ mod tests {
             .expect("project claude plugin discovered");
         assert_eq!(p.scope, PluginScope::Project);
         assert_eq!(p.origin, PluginOrigin::ProjectClaude);
+    }
+
+    /// One plugin per discovery source, Claude compat and native, under an injected home and Grok home.
+    /// Returns the names discovered among them.
+    fn discover_one_plugin_per_source(claude_plugins: bool) -> Vec<String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = |source: &str| format!("ccp{}-{source}", std::process::id());
+        let project = tmp.path().join("project");
+        let home = tmp.path().join("home");
+        let grok_home = tmp.path().join("grok-home");
+        std::fs::create_dir_all(&project).unwrap();
+        git2::Repository::init(&project).unwrap();
+
+        make_manifest_plugin(&project.join(".mlx-agent/plugins"), &name("project-grok"));
+        make_manifest_plugin(&project.join(".claude/plugins"), &name("project-claude"));
+        make_manifest_plugin(&project.join("mp/plugins"), &name("project-marketplace"));
+        std::fs::write(
+            project.join(".claude/settings.json"),
+            serde_json::json!({
+                "extraKnownMarketplaces": {"local": {"source": {"path": "mp"}}},
+                "enabledPlugins": {format!("{}@local", name("project-marketplace")): true},
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let claude_plugins_dir = home.join(".claude/plugins");
+        make_manifest_plugin(&claude_plugins_dir, &name("user-claude"));
+        let installed = make_manifest_plugin(&tmp.path().join("cache"), &name("user-installed"));
+        std::fs::write(
+            claude_plugins_dir.join("installed_plugins.json"),
+            serde_json::json!({
+                "version": 2,
+                "plugins": {
+                    format!("{}@mp", name("user-installed")): [
+                        {"scope": "user", "installPath": installed},
+                    ],
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let known = tmp.path().join("known");
+        make_manifest_plugin(&known.join("plugins"), &name("user-known"));
+        std::fs::write(
+            claude_plugins_dir.join("known_marketplaces.json"),
+            serde_json::json!({"known": {"installLocation": known}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            serde_json::json!({
+                "enabledPlugins": {format!("{}@known", name("user-known")): true},
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        make_manifest_plugin(&grok_home.join("plugins"), &name("user-grok"));
+        let config = DiscoveryConfig {
+            cli_plugin_dirs: vec![make_manifest_plugin(tmp.path(), &name("cli-dir"))],
+            config_paths: vec![make_manifest_plugin(tmp.path(), &name("config-path"))],
+            claude_plugins,
+            ..DiscoveryConfig::default()
+        };
+
+        let trust = TrustStore::load_from(tmp.path().join("trust"));
+        let prefix = name("");
+        let mut found: Vec<String> = discover_plugins_with_home(
+            Some(&project),
+            &config,
+            &trust,
+            true,
+            Some(&home),
+            Some(&grok_home),
+        )
+        .into_iter()
+        .filter_map(|p| p.manifest.name.strip_prefix(&prefix).map(str::to_owned))
+        .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn claude_plugins_off_skips_every_claude_source_and_keeps_the_rest() {
+        assert_eq!(
+            vec![
+                "cli-dir",
+                "config-path",
+                "project-claude",
+                "project-grok",
+                "project-marketplace",
+                "user-claude",
+                "user-grok",
+                "user-installed",
+                "user-known",
+            ],
+            discover_one_plugin_per_source(true)
+        );
+        assert_eq!(
+            vec!["cli-dir", "config-path", "project-grok", "user-grok"],
+            discover_one_plugin_per_source(false)
+        );
     }
 
     #[test]

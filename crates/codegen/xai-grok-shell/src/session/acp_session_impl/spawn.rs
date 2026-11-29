@@ -246,6 +246,7 @@ pub(crate) async fn spawn_session_actor(
     compaction_verbatim_input: bool,
     long_reasoning_reminder: crate::session::long_reasoning_reminder::LongReasoningReminder,
     compaction_tool_choice: crate::util::config::CompactionToolChoice,
+    compaction_thinking_budget_tokens: u32,
     two_pass_enabled: bool,
     buffering_settings: Option<BufferingSettings>,
     origin_client: Option<crate::http::OriginClientInfo>,
@@ -1398,7 +1399,12 @@ pub(crate) async fn spawn_session_actor(
     drop(tool_setup_span);
     crate::waterfall::mark(&wf_sid, crate::waterfall::stage::SB_AGENT_BUILT);
     let prefix_build = spawn_step!("prefix_build");
-    let system_prompt = agent.system_prompt().to_string();
+    let system_prompt = match startup_hints.human_rules.as_deref() {
+        Some(rules) => {
+            crate::agent::mvp_agent::system_prompt::append_human_rules(agent.system_prompt(), rules)
+        }
+        None => agent.system_prompt().to_string(),
+    };
     let mut prompt_context = agent.prompt_context().clone();
     prompt_context.normalize_for_persistence();
     save_prompt_context(&session_info, &prompt_context);
@@ -1862,6 +1868,7 @@ pub(crate) async fn spawn_session_actor(
             compaction_mode,
             verbatim_input: compaction_verbatim_input,
             tool_choice: compaction_tool_choice,
+            thinking_budget_tokens: compaction_thinking_budget_tokens,
             prefire: crate::session::compaction_config::PrefireState::default(),
             prefix_released: std::sync::atomic::AtomicBool::new(false),
             cancel: Default::default(),
@@ -1949,6 +1956,7 @@ pub(crate) async fn spawn_session_actor(
         rate_limit_waits: RateLimitWaitConfig::with_max_attempts(subagent_rate_limit_max_attempts),
         pending_interjections: InterjectionBuffer::new(),
         pending_skill_reminders: Mutex::new(Vec::new()),
+        project_agent_dirs: std::sync::OnceLock::new(),
         idle_flush_timeout: memory_config
             .as_ref()
             .filter(|mc| mc.mode.is_legacy())
@@ -2111,6 +2119,9 @@ pub(crate) async fn spawn_session_actor(
             );
         }
         session.emit_resolved_tool_overrides();
+        if session.startup_hints.workflow_session_start {
+            session.start_workflow_child().await;
+        }
         {
             let drainer_session = session.clone();
             let mut sampler_event_rx = sampler_event_rx;
@@ -2413,8 +2424,11 @@ pub(crate) async fn spawn_session_actor(
         });
     }
     let hosting = SESSIONS_ACTIVE.enter();
+    let active_session =
+        xai_grok_active_sessions::hold(session_info.id.clone(), session_info.cwd.clone());
     tokio::task::spawn_local(async move {
         let _hosting = hosting;
+        let _active_session = active_session;
         xai_grok_telemetry::session_ctx::with_session_ctx(
             telemetry_ctx,
             run_session(
@@ -2475,6 +2489,9 @@ pub(crate) async fn spawn_session_actor(
         session_default_agent_profile,
         allowed_subagent_types: allowed_subagent_types_for_handle,
         hook_registry: hook_registry_for_handle,
+        plugin_registry,
+        human_rules: None,
+        workflow_launch_tx,
         workspace_ops: workspace_ops_for_handle,
         terminal_backend: Some(terminal_backend.clone()),
         tools_notification_handle: Some(tools_notification_handle.clone()),
@@ -2542,6 +2559,7 @@ pub(crate) fn bind_installed_toolset(
         }
     }
 }
+pub(crate) const SESSION_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
 /// The entire `spawn_session_actor` body runs on the session thread: the `!Send` `SessionActor` never crosses a
 /// thread boundary, and the `Send` results come back to the caller over a oneshot.
 #[allow(clippy::too_many_arguments)]
@@ -2576,6 +2594,7 @@ pub(crate) async fn spawn_session_on_thread(
     compaction_verbatim_input: bool,
     long_reasoning_reminder: crate::session::long_reasoning_reminder::LongReasoningReminder,
     compaction_tool_choice: crate::util::config::CompactionToolChoice,
+    compaction_thinking_budget_tokens: u32,
     two_pass_enabled: bool,
     buffering_settings: Option<BufferingSettings>,
     origin_client: Option<crate::http::OriginClientInfo>,
@@ -2680,7 +2699,6 @@ pub(crate) async fn spawn_session_on_thread(
         None => sid.as_str(),
     };
     let thread_name = format!("ses-{sid_prefix}");
-    const SESSION_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
     let history_load_span = match spawn_trace.as_ref() {
         Some(ctx) => tracing::info_span!(parent: &ctx.parent, "spawn.history_load"),
         None => tracing::info_span!("spawn.history_load"),
@@ -2792,6 +2810,7 @@ pub(crate) async fn spawn_session_on_thread(
                     compaction_verbatim_input,
                     long_reasoning_reminder,
                     compaction_tool_choice,
+                    compaction_thinking_budget_tokens,
                     two_pass_enabled,
                     buffering_settings,
                     origin_client,

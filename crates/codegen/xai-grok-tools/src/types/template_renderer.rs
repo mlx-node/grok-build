@@ -65,10 +65,10 @@ struct TemplateContext {
     /// the model. Descriptions that promise "you are notified on completion" branch on this so the promise is only made
     /// when it can be kept. Defaults to `true` (prod CLI behavior).
     system_reminders_enabled: bool,
-    /// Absolute path to this session's drafts file, when known.
-    feedback_drafts_path: String,
     /// Which file classes `read_file` returns whole; read descriptions only promise it for classes that are on.
     whole_read: WholeReadPolicy,
+    /// The agent home as an absolute path, for texts that name files in it.
+    grok_home: String,
 }
 
 /// Shared render implementation: fast-path check + MiniJinja render.
@@ -261,8 +261,8 @@ impl TemplateRenderer {
                 shell_uses_semicolon: xai_grok_config::shell::chain_separator() == ";",
                 has_unix_utilities: xai_grok_config::shell::has_unix_utilities(),
                 system_reminders_enabled: true,
-                feedback_drafts_path: String::new(),
                 whole_read: WholeReadPolicy::default(),
+                grok_home: crate::util::grok_home().display().to_string(),
             },
         }
     }
@@ -271,14 +271,6 @@ impl TemplateRenderer {
     #[must_use]
     pub fn with_whole_read(mut self, policy: WholeReadPolicy) -> Self {
         self.ctx.whole_read = policy;
-        self
-    }
-
-    /// Absolute drafts file for this session. Session id and cwd are already
-    /// fixed when the tool server starts.
-    #[must_use]
-    pub fn with_feedback_drafts_path(mut self, path: impl Into<String>) -> Self {
-        self.ctx.feedback_drafts_path = path.into();
         self
     }
 
@@ -911,6 +903,22 @@ After.";
             .render_with_extra(template, &serde_json::json!({"flag": false}))
             .unwrap();
         assert_eq!(off, "before FLAG_OFF after");
+    }
+
+    #[test]
+    fn grok_home_renders_as_the_absolute_agent_home() {
+        let r = make_renderer(&[], &[]);
+        let expected = format!("{}/docs/user-guide/", crate::util::grok_home().display());
+        assert!(std::path::Path::new(&expected).is_absolute(), "{expected}");
+        assert_eq!(
+            r.render("${{ grok_home }}/docs/user-guide/").unwrap(),
+            expected
+        );
+        assert_eq!(
+            r.render_with_extra("${{ grok_home }}/docs/user-guide/", &serde_json::json!({}))
+                .unwrap(),
+            expected
+        );
     }
 
     #[test]

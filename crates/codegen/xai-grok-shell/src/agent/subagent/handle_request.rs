@@ -249,10 +249,7 @@ pub(super) async fn reparent_surviving_child_tasks(
 }
 const INITIAL_PROMPT_ADMISSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const CHILD_COMPLETION_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-#[cfg(not(test))]
 const WAKE_START_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-#[cfg(test)]
-const WAKE_START_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
 #[derive(Clone)]
 enum WakePersistenceContext {
     Ordinary,
@@ -343,6 +340,30 @@ pub(super) fn admit_explicit_tool_model(
                 Err(TaskModelAdmissionError::Unavailable(message))
             })
         }
+    }
+}
+/// A workflow child lists skills from the parent session's registry: the process snapshot in
+/// `ctx.plugin_registry` never holds the parent's `_meta.pluginDirs` plugins.
+pub(super) async fn inherit_parent_skills(
+    ctx: &mut SubagentSpawnContext,
+    request: &SubagentRequest,
+    inherit_skills: bool,
+) {
+    if request.owner.is_workflow() {
+        ctx.plugin_registry = ctx.parent_plugin_registry.clone();
+    }
+    if inherit_skills && ctx.parent_skills.is_none() {
+        let parent_cwd_str = ctx.parent_cwd.to_string_lossy().to_string();
+        ctx.parent_skills = Some(
+            xai_grok_agent::prompt::skills::list_skills_with_plugins(
+                Some(&parent_cwd_str),
+                &ctx.parent_skills_config,
+                ctx.plugin_registry.as_deref(),
+                ctx.parent_compat,
+                crate::agent::folder_trust::project_scope_allowed(&ctx.parent_cwd),
+            )
+            .await,
+        );
     }
 }
 #[tracing::instrument(
@@ -1062,6 +1083,7 @@ pub(crate) async fn run_shell_child(
         model: Some(effective_model_id.0.to_string()),
         resumed_from: request.resume_from.clone(),
         workflow_run_id: request.owner.workflow_run_id().map(str::to_string),
+        retry_of: request.owner.retry_of().map(str::to_string),
         agent_address: advertised_address.clone(),
     };
     let publication_boundary = if is_wake {
@@ -1180,6 +1202,7 @@ pub(crate) async fn run_shell_child(
                 next_trace_turn: Some(turn_number.saturating_add(1)),
             }
         },
+        Some(request.description.as_str()),
     )
     .await
     {
@@ -1400,19 +1423,7 @@ pub(crate) async fn run_shell_child(
     }
     let inherit_skills = definition.inherit_skills;
     let definition_background = definition.background.unwrap_or(false);
-    if inherit_skills && ctx.parent_skills.is_none() {
-        let parent_cwd_str = ctx.parent_cwd.to_string_lossy().to_string();
-        ctx.parent_skills = Some(
-            xai_grok_agent::prompt::skills::list_skills_with_plugins(
-                Some(&parent_cwd_str),
-                &ctx.parent_skills_config,
-                ctx.plugin_registry.as_deref(),
-                ctx.parent_compat,
-                crate::agent::folder_trust::project_scope_allowed(&ctx.parent_cwd),
-            )
-            .await,
-        );
-    }
+    inherit_parent_skills(&mut ctx, &request, inherit_skills).await;
     let skills_inherited_count = if inherit_skills {
         ctx.parent_skills
             .as_ref()
@@ -1506,8 +1517,17 @@ pub(crate) async fn run_shell_child(
             non_interactive: ctx.parent_non_interactive,
             parent_session_id: Some(ctx.parent_session_id.clone()),
             subagent_type: Some(request.subagent_type.clone()),
+            subagent_label: Some(request.description.clone()),
+            workflow_run_id: request.owner.workflow_run_id().map(str::to_owned),
             preserve_inherited_system: verbatim_mirror_fork,
             parent_cwd: Some(ctx.parent_cwd.clone()),
+            human_rules: if request.owner.is_workflow() {
+                ctx.parent_human_rules.clone()
+            } else {
+                None
+            },
+            workflow_session_start: request.owner.is_workflow()
+                && context_source == InitialContextSource::New,
             ..Default::default()
         },
         xai_grok_workspace::permission::ClientType::Generic,
@@ -1517,6 +1537,7 @@ pub(crate) async fn run_shell_child(
         ctx.resolve_compaction_verbatim_input(),
         ctx.resolve_long_reasoning_reminder(),
         ctx.resolve_compaction_tool_choice(),
+        ctx.resolve_compaction_thinking_budget_tokens(),
         pins.two_pass,
         None,
         None,
@@ -1562,7 +1583,7 @@ pub(crate) async fn run_shell_child(
         } else if let Some(scope) = agent_memory_scope {
             ctx.memory_config.as_ref().map(|mc| {
                 let mut c = mc.clone();
-                let resolved = scope.resolve_dir(&agent_name_for_memory, &ctx.parent_cwd);
+                let resolved = scope.prepare_dir(&agent_name_for_memory, &ctx.parent_cwd);
                 c.enabled = true;
                 c.root_dir_override = Some(resolved.path);
                 c.flat_memory_root = resolved.is_project_scoped;
@@ -1689,6 +1710,10 @@ pub(crate) async fn run_shell_child(
         &child_handle.hunk_tracker_handle,
         &child_toolset,
     );
+    // Before the first prompt: a resume or wake seeds the signals from the inherited history, and this attempt reports only what it adds.
+    let counts_at_start = signals_snapshot_counts(&child_handle)
+        .await
+        .unwrap_or((0, 0));
     let ready_to_first_turn_span = phase_region(SubagentSpawnPhase::ReadyToFirstTurn);
     let (receipt_sink, receipt_stream) = mpsc::channel(ACTIVE_MESSAGE_RECEIPT_CAPACITY);
     let receipt_drain = PromptTurnReceiptDrain::start(
@@ -1929,6 +1954,7 @@ pub(crate) async fn run_shell_child(
         start,
         cancel_token.clone(),
         goal_tick_cmd_tx(ctx.goal_enabled, ctx.parent_cmd_tx.as_ref()),
+        counts_at_start,
     );
     spawn_timer.record(
         SubagentSpawnPhase::ReadyToFirstTurn,
@@ -2032,11 +2058,11 @@ pub(crate) async fn run_shell_child(
         .as_ref()
         .map(xai_chat_state::UsageTotals::total_tokens)
         .unwrap_or(0);
-    let (tool_calls, turns) = signals_snapshot_counts(&child_handle)
+    let (raw_tool_calls, raw_turns) = signals_snapshot_counts(&child_handle)
         .await
         .unwrap_or((0, 0));
-    result.tool_calls = tool_calls;
-    result.turns = turns;
+    result.tool_calls = raw_tool_calls.saturating_sub(counts_at_start.0);
+    result.turns = raw_turns.saturating_sub(counts_at_start.1);
     result.duration_ms = start.elapsed().as_millis() as u64;
     if let Some(trace_gcs_config) = gcs_upload_ctx.upload_method.as_ref().map(|method| {
         crate::session::repo_changes::TraceExportConfig {
@@ -2214,7 +2240,8 @@ pub(crate) async fn run_shell_child(
     let final_status = result.status().to_string();
     let snapshot_dispose_enabled =
         terminal_persistence_allowed && ctx.resolve_subagent_worktree_snapshot_enabled();
-    let telemetry_tokens = if result.tool_calls > 0 || result.success {
+    // Lifetime count: a failed resumed attempt with no tool calls of its own still reports its context size.
+    let telemetry_tokens = if raw_tool_calls > 0 || result.success {
         child_actor_query(
             "total_tokens",
             child_handle.chat_state_handle.get_total_tokens(),

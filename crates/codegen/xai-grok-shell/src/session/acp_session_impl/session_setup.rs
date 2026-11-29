@@ -15,9 +15,9 @@ impl SessionActor {
             let method_guard = self.auth_method_id.load();
             let method = method_guard.as_deref();
             let msg = if method.is_some_and(crate::agent::auth_method::is_session_based_method) {
-                crate::agent::auth_method::AUTH_ERROR_SESSION_EXPIRED
+                crate::agent::auth_method::AUTH_ERROR_SESSION_EXPIRED.to_owned()
             } else {
-                crate::agent::auth_method::AUTH_ERROR_API_KEY
+                crate::agent::auth_method::auth_error_api_key()
             };
             xai_grok_telemetry::unified_log::error(
                 "sampling auth error",
@@ -48,6 +48,20 @@ impl SessionActor {
         self.chat_state_handle
             .replace_conversation(messages.clone());
         persist_chat_history_jsonl_sync(&self.session_info, &messages);
+    }
+    /// A fresh workflow child gets the skills listing `initialize` gives a main session.
+    /// The clear is required: the tool registry's finalize already took the seed's pending listing.
+    pub(super) async fn start_workflow_child(&self) {
+        let bridge = self.agent.borrow().tool_bridge().clone();
+        bridge.on_skill_discovery_clear().await;
+        if let Some(item) = bridge
+            .apply_pending_skill_update()
+            .await
+            .and_then(|effects| self.wrap_skill_reminder(&effects))
+        {
+            self.chat_state_handle.push_user_message(item);
+            self.persist_announcement_state().await;
+        }
     }
     /// Idempotent: strips any existing baseline skill reminder before injecting.
     /// `rewrite_zero_turn_prefix` keeps the inherited reminder unless the target renders inline.
