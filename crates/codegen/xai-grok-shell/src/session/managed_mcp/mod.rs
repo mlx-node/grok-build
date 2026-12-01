@@ -1,6 +1,7 @@
 //! Managed connectors exist only via the gateway catalog (`GET /v1/mcp/tools/list`), not as injected `grok_com_*` HTTP servers.
 
-pub use xai_grok_shell_session_support::managed_mcp::*;
+mod gateway;
+pub use gateway::*;
 
 use std::collections::HashMap;
 

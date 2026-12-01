@@ -51,11 +51,6 @@ pub(crate) async fn cleanup_worktree_on_failure(source_cwd: &str, worktree_path:
         }
     }
 
-    // `remove_stale_worktree_registration` stats the dest
-    // Only run it when the mount table says dest is unmounted (safe to stat)
-    if !xai_fast_worktree::dest_is_known_unmounted(wt) {
-        return;
-    }
     let Ok(root) = find_git_root_from_path(Path::new(source_cwd)) else {
         return;
     };

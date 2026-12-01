@@ -46,7 +46,6 @@ pub(crate) use spawn::{
 pub(crate) use xai_grok_tools::implementations::grok_build::task::coordinator::{
     ChildRunOutput, StartedChild,
 };
-mod attempt_store;
 mod child_runtime;
 mod handle_request;
 mod prompt_turn_receipt;

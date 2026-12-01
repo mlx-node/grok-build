@@ -100,19 +100,6 @@ pub fn estimate_conversation_tokens(items: &[ConversationItem]) -> u64 {
     items.iter().map(estimate_item_tokens).sum()
 }
 
-/// grok-build's token counter for the shared compaction engine.
-/// Exposes the same bytes/4 estimate the triggers already use, so budgeting stays consistent.
-/// Other hosts may plug a real BPE tokenizer into the same seam.
-pub struct EstimatedItemTokenCounter;
-
-impl xai_grok_compaction::ItemTokenCounter<ConversationItem> for EstimatedItemTokenCounter {
-    fn count_item_tokens(&self, item: &ConversationItem) -> u32 {
-        // The estimate is a `u64`; a single item never approaches `u32::MAX`
-        // tokens, but saturate rather than wrap if one somehow does.
-        estimate_item_tokens(item).try_into().unwrap_or(u32::MAX)
-    }
-}
-
 /// Bytes/4 estimate of every non-system item in `items`.
 pub fn estimate_messages_tokens(items: &[ConversationItem]) -> u64 {
     items
@@ -256,26 +243,6 @@ mod tests {
             model: "test-model".to_string(),
             context_window: std::num::NonZeroU64::new(128_000).unwrap(),
             ..Default::default()
-        }
-    }
-
-    #[test]
-    fn estimated_item_token_counter_matches_estimate_item_tokens() {
-        use xai_grok_compaction::ItemTokenCounter;
-
-        let counter = EstimatedItemTokenCounter;
-        let items = vec![
-            ConversationItem::system("you are a helpful assistant"),
-            ConversationItem::user("fix the login bug in auth.rs"),
-            ConversationItem::assistant("let me look at the file"),
-            ConversationItem::tool_result("tc1", "fn login() {}"),
-        ];
-        for item in &items {
-            assert_eq!(
-                u64::from(counter.count_item_tokens(item)),
-                estimate_item_tokens(item),
-                "counter must report the same trusted count as estimate_item_tokens"
-            );
         }
     }
 

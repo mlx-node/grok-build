@@ -240,17 +240,6 @@ pub fn grove_worktree_enabled(remote: Option<&RemoteSettings>) -> bool {
     grove_worktree_gate(remote).0
 }
 
-/// Same `NfsWorktreeOpts` as session create (`enabled_grove_opts` in xai-grok-workspace).
-/// `None` leaves the Grove arm off (`WorktreeBuilder` default).
-pub(crate) fn grove_worktree_opts_if_enabled(
-    enabled: bool,
-) -> Option<xai_fast_worktree::NfsWorktreeOpts> {
-    enabled.then(|| xai_fast_worktree::NfsWorktreeOpts {
-        enabled: true,
-        ..xai_fast_worktree::NfsWorktreeOpts::default()
-    })
-}
-
 pub(crate) fn restore_code_from_toml(root: &TomlValue) -> Option<bool> {
     root.get("cli")
         .and_then(|c| c.get("restore_code"))
@@ -575,38 +564,6 @@ worktree_type = "invalid"
             gate_grove_worktree_layers(Some(false), None, None, &local_grove, Some(&remote_kill)),
             (false, "request"),
             "the kill switch must not claim a request that asked for copy"
-        );
-    }
-
-    #[test]
-    fn inherited_subagent_grove_opts_follow_gate_layers() {
-        let local_grove: TomlValue = toml::from_str("[cli]\ngrove_worktree = true").unwrap();
-        let empty: TomlValue = toml::from_str("[cli]\nauto_update = true").unwrap();
-        let remote_kill = RemoteSettings {
-            grove_worktree: Some(false),
-            ..RemoteSettings::default()
-        };
-
-        let (on, src) = gate_grove_worktree_layers(None, None, None, &local_grove, None);
-        assert_eq!((on, src), (true, "local"));
-        assert!(
-            grove_worktree_opts_if_enabled(on).is_some_and(|opts| opts.enabled),
-            "inherited local gate must attach enabled Grove opts"
-        );
-
-        let (off, src) = gate_grove_worktree_layers(None, None, None, &empty, None);
-        assert_eq!((off, src), (false, "default"));
-        assert!(
-            grove_worktree_opts_if_enabled(off).is_none(),
-            "default-off must not attach Grove opts"
-        );
-
-        let (killed, src) =
-            gate_grove_worktree_layers(None, Some(true), None, &empty, Some(&remote_kill));
-        assert_eq!((killed, src), (false, "remote_kill"));
-        assert!(
-            grove_worktree_opts_if_enabled(killed).is_none(),
-            "remote kill must not attach Grove opts"
         );
     }
 

@@ -1,5 +1,5 @@
 use crate::capability::CapabilityMode;
-use xai_computer_hub_sdk::RefusalCode;
+
 /// Errors surfaced by the workspace public API.
 /// `#[non_exhaustive]` so new variants are non-breaking; match variants rather than scraping `Display`.
 #[derive(Debug, thiserror::Error)]
@@ -36,38 +36,21 @@ pub enum WorkspaceError {
     InvalidHunkAction(String),
     #[error("hunk action failed: {0}")]
     HunkActionFailed(String),
-    /// An error from the server connection or tool server.
+    /// An error from workspace operations or transport.
     #[error("hub error: {0}")]
     HubError(String),
-    /// The hub refused the WebSocket upgrade with an auth status; a 403 names its policy as
-    /// `refusal` when the hub is new enough to. Rendered as the `HubError` it used to be, which the
-    /// sidecars' `/ready` classifiers read.
-    #[error("hub error: handshake auth failed: HTTP {status}")]
-    HubRefused {
-        status: u16,
-        refusal: Option<RefusalCode>,
-    },
     #[error("unknown workspace method: {0}")]
     UnknownMethod(String),
-    #[error("workspace archive export failed: {0}")]
-    ExportArchiveLimitExceeded(String),
-    #[error("github export error: {message}")]
-    ExportGithub {
-        kind: xai_grok_workspace_types::rpc::export_github::ExportGithubError,
-        message: String,
-    },
     /// The workspace is draining/shutting down and is no longer accepting new sessions.
-    /// Surfaced when a `bind`/create races a terminal drain so the shared upload queue is never torn down out from under a fresh session.
     #[error("workspace is shutting down; not accepting new sessions")]
     ShuttingDown,
     /// The session's toolset is externally owned: a local (shell) bind installed it, and its `Terminal` resource is not the session-owned backend.
-    /// An RPC-driven toolset mutation is refused instead of silently skipped.
-    /// Hard error: retrying cannot succeed while the local bind holds the toolset.
     #[error("toolset externally owned (local bind), mutation refused: {0}")]
     ToolsetExternallyOwned(String),
 }
+
 impl WorkspaceError {
-    /// Low-cardinality `error_kind` metric label: the variant name in snake_case; `DeployError` reports its per-kind `wire_code()`.
+    /// Low-cardinality `error_kind` metric label: the variant name in snake_case.
     pub fn metric_kind(&self) -> &'static str {
         match self {
             Self::ParentSessionNotFound(_) => "parent_session_not_found",
@@ -84,19 +67,19 @@ impl WorkspaceError {
             Self::InvalidHunkAction(_) => "invalid_hunk_action",
             Self::HunkActionFailed(_) => "hunk_action_failed",
             Self::HubError(_) => "hub_error",
-            Self::HubRefused { .. } => "hub_refused",
             Self::UnknownMethod(_) => "unknown_method",
-            Self::ExportArchiveLimitExceeded(_) => "export_archive_limit_exceeded",
-            Self::ExportGithub { kind, .. } => kind.wire_code(),
             Self::ShuttingDown => "shutting_down",
             Self::ToolsetExternallyOwned(_) => "toolset_externally_owned",
         }
     }
 }
+
 pub type WorkspaceResult<T> = Result<T, WorkspaceError>;
+
 #[cfg(test)]
 mod tests {
     use super::WorkspaceError;
+
     #[test]
     fn metric_kind_is_message_free() {
         let err = WorkspaceError::HubError("something wildly unique 12345".into());

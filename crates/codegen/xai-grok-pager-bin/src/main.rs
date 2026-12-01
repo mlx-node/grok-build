@@ -17,18 +17,14 @@ use tokio_util::sync::CancellationToken;
 use xai_grok_pager::agent_runtime::AgentRuntime;
 use xai_grok_pager::app::{
     AgentCmd, Command, EARLY_PREFETCH_WAIT, HeadlessArgs, LeaderMgmtArgs, LeaderMgmtCommand,
-    LeaderMode, LeaderTargetArgs, PagerArgs, resolve_use_leader, warn_leader_disabled_by_sandbox,
+    LeaderMode, LeaderTargetArgs, PagerArgs, warn_leader_disabled_by_sandbox,
 };
-use xai_grok_pager::app::{WorkspaceMgmtArgs, WorkspaceMgmtCommand, WorkspaceStartArgs};
 use xai_grok_pager::client_identity::PAGER_CLIENT_VERSION;
 use xai_grok_shell::agent::app::{run_headless, run_leader};
 use xai_grok_shell::agent::config::Config as AgentConfig;
 use xai_grok_shell::leader::{
     ClientCapabilities, ClientMode, ControlCommand, LeaderCapabilities, LeaderDescriptor,
     LeaderRegistration, LeaderTarget,
-};
-use xai_grok_shell::leader::{
-    ControlPayload, LeaderClient, LeaderEnvUrls, connect_or_spawn, socket_path_for_ws_url,
 };
 use xai_grok_telemetry::process_info::{
     Entrypoint, Interactivity, ProcessIdentity, ReleaseChannel, set_identity, set_release_channel,
@@ -60,8 +56,7 @@ fn process_identity(command: Option<&Command>, is_interactive: bool) -> Option<P
             | Command::Version { .. }
             | Command::Completions { .. }
             | Command::Worktree(_)
-            | Command::DiskUsage(_)
-            | Command::Workspace(_),
+            | Command::DiskUsage(_),
         ) => (Entrypoint::Cli, Interactivity::Unattended),
         None if is_interactive => return None,
         None => (Entrypoint::Headless, Interactivity::Unattended),
@@ -99,8 +94,7 @@ fn command_needs_pre_sandbox_policy_heal(command: Option<&Command>) -> bool {
             | Command::Update { .. }
             | Command::Version { .. }
             | Command::Completions { .. }
-            | Command::DiskUsage(_)
-            | Command::Workspace(_),
+            | Command::DiskUsage(_),
         ) => false,
     }
 }
@@ -466,64 +460,6 @@ fn ensure_control_caps(reg: &LeaderRegistration) -> Result<&LeaderCapabilities> 
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("Leader does not advertise capabilities (legacy version)"))
 }
-/// Env override for the `grok workspace` gate: any truthy value enables the command locally, a falsy one disables it.
-/// Either way it bypasses the remote settings flag.
-const WORKSPACE_COMMAND_ENV: &str = "GROK_WORKSPACE_COMMAND";
-/// One leader door's CLI identity, shared by `connect_leader_control` and `spawn_and_connect_leader`.
-struct LeaderDoorCli {
-    /// The command name as the user types it (`grok workspace`); `<name> start` is its start command.
-    name: &'static str,
-    /// IPC client type the leader records for connections from this command.
-    client_type: &'static str,
-    /// Why the door needs leader mode, for the "requires leader mode" refusal.
-    leader_mode_reason: &'static str,
-}
-const WORKSPACE_DOOR: LeaderDoorCli = LeaderDoorCli {
-    name: "grok workspace",
-    client_type: "grok-workspace-cli",
-    leader_mode_reason: "the workspace is shared via the leader",
-};
-/// Resolution of the `grok workspace` gate.
-/// `Unknown` is kept separate from `Disabled` so we don't tell the user the flag is off when the settings were never read.
-/// Both fail closed, but `Unknown` earns an honest message.
-#[derive(Debug, PartialEq, Eq)]
-enum WorkspaceGate {
-    Enabled,
-    Disabled,
-    Unknown,
-}
-/// The `GROK_WORKSPACE_COMMAND` override, if set (`Some(true)`/`Some(false)`); `None` defers to the remote settings flag.
-fn workspace_command_env_override() -> Option<bool> {
-    std::env::var(WORKSPACE_COMMAND_ENV)
-        .ok()
-        .map(|v| env_flag_enabled(&v))
-}
-/// Resolve the gate.
-/// Precedence: the env override, then remote `Some(true)`, then loaded-but-off (`Disabled`), then settings-not-loaded (`Unknown`).
-fn workspace_command_gate(
-    env_override: Option<bool>,
-    remote_settings: Option<&xai_grok_shell::util::config::RemoteSettings>,
-) -> WorkspaceGate {
-    if let Some(enabled) = env_override {
-        return if enabled {
-            WorkspaceGate::Enabled
-        } else {
-            WorkspaceGate::Disabled
-        };
-    }
-    match remote_settings {
-        Some(rs) if rs.workspace_command_enabled.unwrap_or(false) => WorkspaceGate::Enabled,
-        Some(_) => WorkspaceGate::Disabled,
-        None => WorkspaceGate::Unknown,
-    }
-}
-/// Truthy parse for grok on/off env vars: everything enables except the common falsy spellings (`0`, `false`, `off`, `no`, empty).
-fn env_flag_enabled(value: &str) -> bool {
-    !matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "" | "0" | "false" | "off" | "no"
-    )
-}
 /// File and managed IdP for a settings query that runs before effective-config load.
 fn load_grok_com_config_for_settings() -> xai_grok_shell::auth::GrokComConfig {
     xai_grok_shell::config::load_agent_config_disk_only()
@@ -534,8 +470,7 @@ fn load_grok_com_config_for_settings() -> xai_grok_shell::auth::GrokComConfig {
 /// early-prefetch wait so a slow endpoint cannot stall the CLI. Awaits the async
 /// getter directly: this runs under a current-thread runtime where the sync
 /// `block_on_startup_settings` returns `TimedOut` immediately with no published
-/// value, so it would fall open and let workspace refuse the command before the
-/// load could complete.
+/// value, so it would fall open before the load could complete.
 async fn fetch_remote_settings(
     grok_com_config: &xai_grok_shell::auth::GrokComConfig,
 ) -> Option<xai_grok_shell::util::config::RemoteSettings> {
@@ -550,260 +485,6 @@ async fn fetch_remote_settings(
     )
     .await;
     xai_grok_shell::agent::remote_config::settings_get::consume_wait(wait, None, grok_com_config)
-}
-#[tracing::instrument(level = "debug", skip_all)]
-async fn run_workspace_mgmt(args: WorkspaceMgmtArgs) -> Result<()> {
-    if matches!(
-        &args.command,
-        WorkspaceMgmtCommand::Start(_)
-            | WorkspaceMgmtCommand::Restart(_)
-            | WorkspaceMgmtCommand::Resume { .. }
-    ) && let Some(profile) = xai_grok_sandbox::requested_confinement_profile()
-    {
-        anyhow::bail!(
-            "`grok workspace` start/restart/resume is unavailable under sandbox profile '{profile}': \
-             those commands (re)activate shared-leader workspace exposure that this session cannot \
-             prove is confined by that profile. Disable the profile at the source that selected it \
-             (CLI, env, config, or a managed requirement)."
-        );
-    }
-    let env_override = workspace_command_env_override();
-    let grok_com_config = load_grok_com_config_for_settings();
-    let remote_settings = if env_override.is_none() {
-        fetch_remote_settings(&grok_com_config).await
-    } else {
-        None
-    };
-    match workspace_command_gate(env_override, remote_settings.as_ref()) {
-        WorkspaceGate::Enabled => {}
-        WorkspaceGate::Disabled => {
-            anyhow::bail!(
-                "`grok workspace` is not enabled for this account \
-             (gated by a server-side feature flag that is currently off)."
-            )
-        }
-        WorkspaceGate::Unknown => {
-            anyhow::bail!(
-                "Could not load your settings for `grok workspace`. Check your \
-             network connection (run `grok login` if you are signed out), then \
-             try again."
-            )
-        }
-    }
-    match args.command {
-        WorkspaceMgmtCommand::Start(a) => {
-            let settings = match remote_settings {
-                Some(settings) => Some(settings),
-                None => fetch_remote_settings(&grok_com_config).await,
-            };
-            workspace_start(a, false, settings).await
-        }
-        WorkspaceMgmtCommand::Restart(a) => {
-            let settings = match remote_settings {
-                Some(settings) => Some(settings),
-                None => fetch_remote_settings(&grok_com_config).await,
-            };
-            workspace_start(a, true, settings).await
-        }
-        WorkspaceMgmtCommand::Pause { target, json } => {
-            workspace_control(&target, json, ControlCommand::WorkspacePause).await
-        }
-        WorkspaceMgmtCommand::Resume { target, json } => {
-            workspace_control(&target, json, ControlCommand::WorkspaceResume).await
-        }
-        WorkspaceMgmtCommand::Stop { target, json } => {
-            workspace_control(&target, json, ControlCommand::WorkspaceStop).await
-        }
-        WorkspaceMgmtCommand::Status { target, json } => {
-            workspace_control(&target, json, ControlCommand::WorkspaceStatus).await
-        }
-    }
-}
-fn ensure_workspace_caps(reg: &LeaderRegistration) -> Result<()> {
-    let caps = ensure_control_caps(reg)?;
-    if !caps.workspace_exposure {
-        anyhow::bail!(
-            "the running leader does not support workspace exposure — stop the \
-             leader process and re-run to pick up the new version"
-        );
-    }
-    Ok(())
-}
-/// Control connection for a leader door CLI: by PID when given, else the socket of the configured
-/// environment.
-#[tracing::instrument(level = "debug", skip_all)]
-async fn connect_leader_control(
-    agent_config: &AgentConfig,
-    target: &LeaderTargetArgs,
-    door: &LeaderDoorCli,
-) -> Result<LeaderClient> {
-    if target.pid.is_some() {
-        let (_descriptor, client) = connect_to_leader(target).await?;
-        return Ok(client);
-    }
-    let ws_url = &agent_config.grok_com_config.grok_ws_url;
-    let socket = socket_path_for_ws_url(ws_url);
-    LeaderClient::connect(
-        socket,
-        door.client_type,
-        ClientMode::Stdio,
-        ClientCapabilities::default(),
-    )
-    .await
-    .map_err(|e| {
-        anyhow::anyhow!(
-            "no running leader for this environment ({e}). \
-             Start a grok session, or run `{} start`.",
-            door.name
-        )
-    })
-}
-/// The `start` handshake shared by the door CLIs: effective config, the leader-mode decision,
-/// cached credentials, `connect_or_spawn`, then a fresh control client on the leader socket.
-#[tracing::instrument(level = "debug", skip_all)]
-async fn spawn_and_connect_leader(
-    leader: bool,
-    no_leader: bool,
-    remote_settings: Option<&xai_grok_shell::util::config::RemoteSettings>,
-    door: &LeaderDoorCli,
-) -> Result<LeaderClient> {
-    use xai_grok_login::ensure_authenticated;
-    xai_grok_shell::util::config::set_remote_campaigns_from_settings(remote_settings);
-    let raw_config = xai_grok_shell::config::load_effective_config()
-        .map_err(|e| anyhow::anyhow!("Failed to load config: {e}"))?;
-    let agent_config = AgentConfig::new_from_toml_cfg(&raw_config)
-        .map_err(|e| anyhow::anyhow!("Failed to create agent config: {e}"))?;
-    let (use_leader, _) = resolve_use_leader(
-        leader,
-        no_leader,
-        &raw_config,
-        remote_settings,
-        true,
-        xai_grok_sandbox::requested_confinement_profile(),
-    );
-    if !use_leader {
-        anyhow::bail!(
-            "`{}` requires leader mode ({}).\n\
-             Enable it with `[cli] use_leader = true` in {}, or pass --leader.",
-            door.name,
-            door.leader_mode_reason,
-            xai_grok_pager::util::display_user_grok_path(xai_grok_config::USER_CONFIG_FILENAME)
-        );
-    }
-    ensure_authenticated(
-        &agent_config.grok_com_config,
-        agent_config.login_device_flow,
-        agent_config.endpoints.proxy_url(),
-        false,
-        Some("No cached credentials found. Run `grok login` first."),
-    )
-    .await?;
-    let env_urls = LeaderEnvUrls::from(&agent_config.grok_com_config);
-    let capabilities = ClientCapabilities {
-        client_version: Some(PAGER_CLIENT_VERSION.to_string()),
-        ..Default::default()
-    };
-    let conn = connect_or_spawn(door.client_type, ClientMode::Stdio, &env_urls, capabilities)
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to start or connect to leader: {e}"))?;
-    drop(conn);
-    connect_leader_control(&agent_config, &LeaderTargetArgs::default(), door).await
-}
-#[tracing::instrument(level = "debug", skip_all)]
-async fn workspace_control(
-    target: &LeaderTargetArgs,
-    json: bool,
-    command: ControlCommand,
-) -> Result<()> {
-    let agent_config = xai_grok_shell::config::load_agent_config_disk_only()
-        .map_err(|e| anyhow::anyhow!("Failed to create agent config: {e}"))?;
-    let client = connect_leader_control(&agent_config, target, &WORKSPACE_DOOR).await?;
-    ensure_workspace_caps(client.registration())?;
-    let payload = client.send_control(command).await??;
-    render_workspace_payload(&payload, json);
-    client.cancel();
-    Ok(())
-}
-#[tracing::instrument(level = "debug", skip_all)]
-async fn workspace_start(
-    args: WorkspaceStartArgs,
-    restart: bool,
-    remote_settings: Option<xai_grok_shell::util::config::RemoteSettings>,
-) -> Result<()> {
-    let client = spawn_and_connect_leader(
-        args.leader,
-        args.no_leader,
-        remote_settings.as_ref(),
-        &WORKSPACE_DOOR,
-    )
-    .await?;
-    ensure_workspace_caps(client.registration())?;
-    if restart {
-        let _ = client.send_control(ControlCommand::WorkspaceStop).await;
-    }
-    let cwd = match args.cwd {
-        Some(p) => p,
-        None => std::env::current_dir()
-            .map_err(|e| anyhow::anyhow!("cannot determine current directory: {e}"))?,
-    };
-    let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
-    let payload = client
-        .send_control(ControlCommand::WorkspaceStart {
-            hub_url: args.hub_url.clone(),
-            cwd: cwd.display().to_string(),
-        })
-        .await??;
-    render_workspace_payload(&payload, args.json);
-    client.cancel();
-    Ok(())
-}
-fn render_workspace_payload(payload: &ControlPayload, json: bool) {
-    let ControlPayload::WorkspaceStatus {
-        state,
-        hub_url,
-        cwd,
-        uptime_ms,
-        active_tool_calls,
-        sessions,
-        pid,
-    } = payload
-    else {
-        eprintln!("unexpected control response: {payload:?}");
-        return;
-    };
-    if json {
-        let value = serde_json::json!({
-            "state": state,
-            "hubUrl": hub_url,
-            "cwd": cwd,
-            "uptimeMs": uptime_ms,
-            "activeToolCalls": active_tool_calls,
-            "sessions": sessions,
-            "pid": pid,
-        });
-        println!("{}", serde_json::to_string(&value).unwrap_or_default());
-        return;
-    }
-    if state == "none" {
-        println!("Workspace exposure: not running (leader PID {pid})");
-        return;
-    }
-    println!("Workspace exposure: {state}");
-    if let Some(url) = hub_url {
-        println!("  hub:      {url}");
-    }
-    if let Some(dir) = cwd {
-        println!("  cwd:      {dir}");
-    }
-    println!("  uptime:   {}s", uptime_ms / 1000);
-    println!("  active:   {active_tool_calls} tool call(s)");
-    let session_list = if sessions.is_empty() {
-        "-".to_string()
-    } else {
-        sessions.join(", ")
-    };
-    println!("  sessions: {} ({session_list})", sessions.len());
-    println!("  leader:   PID {pid}");
 }
 /// How to rebuild one session's `session/load` after a leader reconnect.
 #[derive(Default, Clone)]
@@ -2110,10 +1791,6 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                 init_tracing_simple("cli");
                 return xai_grok_pager::disk_usage_cmd::run(disk_usage_args);
             }
-            Command::Workspace(workspace_args) => {
-                init_tracing_simple("cli");
-                return run_workspace_mgmt(workspace_args).await;
-            }
             Command::Sessions(sessions_args) => {
                 init_tracing_simple("cli");
                 let agent_config = xai_grok_shell::config::load_agent_config_disk_only()
@@ -2499,51 +2176,6 @@ mod tests {
             std::env::var("GROK_OPEN_DASHBOARD_AT_STARTUP").is_err(),
             "failure path must not flag the startup hook",
         );
-    }
-    #[test]
-    fn workspace_command_gate_resolution() {
-        use xai_grok_shell::util::config::RemoteSettings;
-        let on = RemoteSettings {
-            workspace_command_enabled: Some(true),
-            ..RemoteSettings::default()
-        };
-        let off = RemoteSettings::default();
-        assert_eq!(
-            workspace_command_gate(None, Some(&on)),
-            WorkspaceGate::Enabled
-        );
-        assert_eq!(
-            workspace_command_gate(None, Some(&off)),
-            WorkspaceGate::Disabled
-        );
-        assert_eq!(workspace_command_gate(None, None), WorkspaceGate::Unknown);
-        assert_eq!(
-            workspace_command_gate(Some(true), Some(&off)),
-            WorkspaceGate::Enabled
-        );
-        assert_eq!(
-            workspace_command_gate(Some(true), None),
-            WorkspaceGate::Enabled
-        );
-        assert_eq!(
-            workspace_command_gate(Some(false), Some(&on)),
-            WorkspaceGate::Disabled
-        );
-        assert_eq!(
-            workspace_command_gate(Some(false), None),
-            WorkspaceGate::Disabled
-        );
-    }
-    #[serial_test::serial(GROK_WORKSPACE_COMMAND)]
-    #[test]
-    fn workspace_command_env_override_parsing() {
-        unsafe { std::env::remove_var("GROK_WORKSPACE_COMMAND") };
-        assert_eq!(workspace_command_env_override(), None);
-        unsafe { std::env::set_var("GROK_WORKSPACE_COMMAND", "1") };
-        assert_eq!(workspace_command_env_override(), Some(true));
-        unsafe { std::env::set_var("GROK_WORKSPACE_COMMAND", "off") };
-        assert_eq!(workspace_command_env_override(), Some(false));
-        unsafe { std::env::remove_var("GROK_WORKSPACE_COMMAND") };
     }
     fn make_state() -> std::sync::Mutex<StdioReplayState> {
         std::sync::Mutex::new(StdioReplayState::default())

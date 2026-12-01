@@ -18,8 +18,7 @@ pub(crate) struct ModifiedFilesResult {
     pub report: DirtyFilesReport,
 }
 
-/// Index-vs-worktree changes via `gix` (blocking). Does not expose porcelain
-/// `XY` staged-vs-worktree status; `sync::WorktreeSync` uses the CLI parser.
+/// Index-vs-worktree changes via `gix` (blocking).
 pub(crate) fn get_modified_files(source: &Path) -> Result<ModifiedFilesResult> {
     let repo = gix::discover(source).context("failed to discover git repository")?;
     let modified: DashSet<PathBuf> = DashSet::new();

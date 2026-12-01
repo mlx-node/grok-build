@@ -502,27 +502,6 @@ mod tests {
         );
     }
     #[test]
-    fn ext_request_builds_detach_salvage_clean() {
-        let d = ext_request(
-            "x.ai/git/worktree/detach",
-            &serde_json::json!({ "idOrPath": "/wt", "allowCopy": false }),
-        )
-        .unwrap();
-        assert_eq!(d.method.as_ref(), "x.ai/git/worktree/detach");
-        let s = ext_request(
-            "x.ai/git/worktree/salvage",
-            &serde_json::json!({ "idOrPath": "/wt", "out": "/out" }),
-        )
-        .unwrap();
-        assert_eq!(s.method.as_ref(), "x.ai/git/worktree/salvage");
-        let c = ext_request(
-            "x.ai/git/worktree/clean-artifacts",
-            &serde_json::json!({ "idOrPath": "/wt" }),
-        )
-        .unwrap();
-        assert_eq!(c.method.as_ref(), "x.ai/git/worktree/clean-artifacts");
-    }
-    #[test]
     fn ext_request_builds_db_stats_empty_params() {
         let req = ext_request("x.ai/git/worktree/db/stats", &()).unwrap();
         assert_eq!(req.method.as_ref(), "x.ai/git/worktree/db/stats");

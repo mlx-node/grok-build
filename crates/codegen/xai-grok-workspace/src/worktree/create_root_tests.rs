@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 
 use super::{
     create_source_layout_after_probe, git_or_grove_root, inject_grove_covering_mount,
-    inject_grove_parent, inject_grove_projected, inject_grove_status, jj_slug_and_source_git_root,
-    layout_from_status, lock_grove_parent_inject, nested_git_inside_mount, probe_grove_parent_sync,
-    resolve_create_source_layout,
+    inject_grove_parent, inject_grove_projected, jj_slug_and_source_git_root, layout_from_mount,
+    lock_grove_parent_inject, nested_git_inside_mount, probe_grove_parent_sync,
+    resolve_create_source_layout, source_git_root_spelling,
 };
 use crate::LockedTestEnv;
 use crate::worktree::{
@@ -13,31 +13,6 @@ use crate::worktree::{
     create_worktree_from_worktree_sync, create_worktree_streaming, prepare_worktree_creation,
     prepare_worktree_from_worktree, repo_slug,
 };
-use xai_fast_worktree::NfsStatusView;
-
-fn status_view(raw: serde_json::Value) -> NfsStatusView {
-    NfsStatusView {
-        hydration_percent: None,
-        raw: Some(raw),
-        port: None,
-        mount_id: None,
-        transport: None,
-    }
-}
-
-/// Live Grove `MountStatus` keys: `mountpoint` is the kernel dest; `worktree` is backing.
-fn mount_status_json(mountpoint: &str) -> serde_json::Value {
-    serde_json::json!({
-        "mounts":[{
-            "kind": "worktree",
-            "source_mode": "local",
-            "mountpoint": mountpoint,
-            "worktree": "/var/grove/store/abc/worktree",
-            "git_dir": "/var/grove/store/abc/git",
-            "store_id": "abc"
-        }]
-    })
-}
 
 fn write_partialclone_extension(repo: &Path) {
     xai_test_utils::git::run_git(repo, &["config", "core.repositoryformatversion", "1"]);
@@ -88,54 +63,26 @@ fn fork_req(
 }
 
 #[test]
-fn layout_from_status_uses_mountpoint_not_backing() {
-    let cwd = Path::new("/mnt/grove/acme/crates/foo");
-    let status = status_view(mount_status_json("/mnt/grove/acme"));
-    let layout = layout_from_status(cwd, Some(&status));
-    assert_eq!(layout.slug_root, PathBuf::from("/mnt/grove/acme"));
-    assert_eq!(layout.source_git_root.as_deref(), Some("/mnt/grove/acme"));
-}
-
-#[test]
-fn layout_from_status_does_not_use_backing_or_store_id() {
+fn layout_from_mount_falls_back_to_source_path() {
+    let _lock = lock_grove_parent_inject();
     let cwd = Path::new("/mnt/grove/acme");
-    let status = status_view(serde_json::json!({
-        "mounts":[{
-            "worktree": "/var/grove/store/abc/worktree",
-            "git_dir": "/var/grove/store/abc/git",
-            "store_id": "abc"
-        }]
-    }));
-    let layout = layout_from_status(cwd, Some(&status));
-    assert_eq!(layout.slug_root, cwd);
-    assert_eq!(layout.source_git_root.as_deref(), Some("/mnt/grove/acme"));
-}
-
-#[test]
-fn layout_from_status_falls_back_to_source_path() {
-    let cwd = Path::new("/mnt/grove/acme");
-    let layout = layout_from_status(cwd, None);
+    let layout = layout_from_mount(cwd);
     assert_eq!(layout.slug_root, cwd);
 }
 
 #[cfg(target_os = "macos")]
 #[test]
-fn layout_from_status_source_git_root_uses_launch_spelling() {
+fn source_git_root_spelling_uses_launch_spelling() {
+    let _lock = lock_grove_parent_inject();
     let source = Path::new("/tmp/grove/acme/crates/foo");
-    let slug = "/private/tmp/grove/acme";
-    let layout = layout_from_status(source, Some(&status_view(mount_status_json(slug))));
-    assert_eq!(layout.slug_root, PathBuf::from(slug));
+    let slug = Path::new("/private/tmp/grove/acme");
+    let spelled = source_git_root_spelling(source, slug);
     assert_eq!(
-        layout.source_git_root.as_deref(),
-        Some("/tmp/grove/acme"),
+        spelled,
+        PathBuf::from("/tmp/grove/acme"),
         "launch-cwd dest spelling without canonicalize"
     );
-    assert_eq!(
-        Path::new(layout.source_git_root.as_deref().unwrap())
-            .join("crates")
-            .join("foo"),
-        source
-    );
+    assert_eq!(spelled.join("crates").join("foo"), source);
 }
 
 #[test]
@@ -153,32 +100,6 @@ fn git_or_grove_root_prefers_nested_git_when_discover_works() {
     assert_eq!(
         dunce::canonicalize(&nested).unwrap(),
         dunce::canonicalize(&got).unwrap()
-    );
-}
-
-#[test]
-fn dest_slug_from_mountpoint_groups_subdirectory_cwd() {
-    let cwd = Path::new("/mnt/grove/acme/crates/foo");
-    let status = status_view(mount_status_json("/mnt/grove/acme"));
-    let layout =
-        create_source_layout_after_probe(cwd, Some(layout_from_status(cwd, Some(&status))))
-            .expect("grove parent");
-    assert!(layout.skipped_libgit2);
-    assert_eq!(layout.git_root, PathBuf::from("/mnt/grove/acme"));
-    assert_eq!(layout.source_git_root.as_deref(), Some("/mnt/grove/acme"));
-    let home = PathBuf::from("/tmp/grok-home");
-    let dest = crate::worktree::resolve_worktree_path(
-        &home,
-        &create_req("s".into(), cwd, Some(true), Some("probe-wt")),
-        &layout.git_root,
-    );
-    let expected_base = home
-        .join("worktrees")
-        .join(repo_slug(Path::new("/mnt/grove/acme")));
-    assert!(
-        Path::new(&dest).starts_with(&expected_base),
-        "dest {dest} must be under {}",
-        expected_base.display()
     );
 }
 
@@ -376,30 +297,6 @@ async fn resolve_grove_parent_uses_spawn_blocking_inject() {
 }
 
 #[tokio::test]
-async fn resolve_injected_status_uses_mountpoint_for_dest_and_source_git_root() {
-    let temp = tempfile::TempDir::new().unwrap();
-    let source = temp
-        .path()
-        .join("mnt")
-        .join("grove")
-        .join("acme")
-        .join("crates")
-        .join("foo");
-    std::fs::create_dir_all(&source).unwrap();
-    let mountpoint = temp.path().join("mnt").join("grove").join("acme");
-    let _inject = inject_grove_status(mount_status_json(&mountpoint.to_string_lossy()));
-    let layout = resolve_create_source_layout(&source, true)
-        .await
-        .expect("status grove parent");
-    assert!(layout.skipped_libgit2);
-    assert_eq!(layout.git_root, mountpoint);
-    assert_eq!(
-        layout.source_git_root.as_deref(),
-        Some(mountpoint.to_string_lossy().as_ref())
-    );
-}
-
-#[tokio::test]
 async fn projected_without_status_skips_discover_on_partialclone() {
     xai_test_utils::require_git!();
     let temp = tempfile::TempDir::new().unwrap();
@@ -482,7 +379,7 @@ async fn pinned_streaming_keeps_prepare_source_git_root() {
     xai_test_utils::git::git_commit_all(&repo, "initial");
 
     let _env = LockedTestEnv::lock().set("GROK_HOME", &home);
-    let _inject = inject_grove_status(mount_status_json(&repo.to_string_lossy()));
+    let _inject = inject_grove_covering_mount(repo.clone());
     let session_id = format!("grove-pin-sgr-{}", std::process::id());
     let prepared = prepare_worktree_creation(&create_req(
         session_id.clone(),
@@ -631,27 +528,6 @@ fn probe_without_inject_is_none_without_daemon() {
 }
 
 #[test]
-fn probe_status_fixture_keeps_grove_create() {
-    let _inject = inject_grove_status(mount_status_json("/mnt/grove/acme"));
-    let source = Path::new("/mnt/grove/acme/crates/foo");
-    let layout = probe_grove_parent_sync(source).expect("status fixture");
-    assert_eq!(layout.slug_root, PathBuf::from("/mnt/grove/acme"));
-    assert_eq!(layout.source_git_root.as_deref(), Some("/mnt/grove/acme"));
-}
-
-#[test]
-fn probe_status_fixture_without_keeps_grove_create_is_none() {
-    let _inject = inject_grove_status(serde_json::json!({
-        "mounts":[{"kind":"store"}]
-    }));
-    let source = Path::new("/mnt/grove/acme/crates/foo");
-    assert!(
-        probe_grove_parent_sync(source).is_none(),
-        "store-only Status must not skip libgit2"
-    );
-}
-
-#[test]
 fn probe_covering_mount_subdir_skips_without_status() {
     let dest = PathBuf::from("/mnt/grove/acme");
     let source = dest.join("crates").join("foo");
@@ -686,7 +562,7 @@ fn dest_root_gitfile_is_not_nested_when_mountpoint_case_differs() {
     let flipped = PathBuf::from(dest.to_string_lossy().to_ascii_uppercase());
     assert!(
         !nested_git_inside_mount(&dest, &flipped),
-        "Windows Status mountpoint case must not treat the dest as a nested clone"
+        "Windows mountpoint case must not treat the dest as a nested clone"
     );
 }
 
@@ -726,20 +602,6 @@ fn probe_nested_git_inside_covering_mount_is_none() {
     assert!(
         probe_grove_parent_sync(&nested).is_none(),
         "nested clone inside a Grove dest must still use git"
-    );
-}
-
-#[test]
-fn probe_status_nested_git_inside_dest_is_none() {
-    let temp = tempfile::TempDir::new().unwrap();
-    let dest = temp.path().join("acme");
-    let nested = dest.join("vendor").join("nested");
-    std::fs::create_dir_all(&nested).unwrap();
-    std::fs::write(nested.join(".git"), "gitdir: ./not-grove\n").unwrap();
-    let _inject = inject_grove_status(mount_status_json(&dest.to_string_lossy()));
-    assert!(
-        probe_grove_parent_sync(&nested).is_none(),
-        "Status keeps_grove_create must not skip libgit2 for a nested clone"
     );
 }
 

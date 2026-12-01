@@ -1,12 +1,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-static CREATE_NFS: AtomicU64 = AtomicU64::new(0);
-static CREATE_GROVE_FUSE: AtomicU64 = AtomicU64::new(0);
-static CREATE_GROVE_NFS: AtomicU64 = AtomicU64::new(0);
 static CREATE_COPY: AtomicU64 = AtomicU64::new(0);
 static CREATE_BTRFS: AtomicU64 = AtomicU64::new(0);
-static CREATE_OVERLAY: AtomicU64 = AtomicU64::new(0);
 static CREATE_GIT: AtomicU64 = AtomicU64::new(0);
 static CREATE_OTHER: AtomicU64 = AtomicU64::new(0);
 static LAST_DURATION_NS: AtomicU64 = AtomicU64::new(0);
@@ -15,12 +11,8 @@ static LAST_DURATION_NS: AtomicU64 = AtomicU64::new(0);
 pub enum DisposeMethod {
     #[strum(serialize = "btrfs")]
     Btrfs,
-    #[strum(serialize = "overlay")]
-    Overlay,
     #[strum(serialize = "bind")]
     Bind,
-    #[strum(serialize = "grove")]
-    Grove,
     #[strum(serialize = "rm")]
     Remove,
     #[strum(serialize = "rm_fallback")]
@@ -34,21 +26,17 @@ impl DisposeMethod {
     }
 }
 
-/// Record one completed worktree create. `strategy` matches the design label
-/// set (`nfs` / `copy` / `btrfs` / `overlay`); `git` and `standalone` map to
-/// `copy`/`git` as appropriate for the metric family.
+/// Record one completed worktree create. `strategy` matches the label set
+/// (`copy` / `btrfs` / `git`); `standalone` maps to `copy` for the metric
+/// family.
 pub fn record_grove_wt_create(strategy: &'static str, duration: Duration) {
     let metric_strategy = match strategy {
         "standalone" => "copy",
         other => other,
     };
     let counter = match metric_strategy {
-        "nfs" => &CREATE_NFS,
-        "grove-fuse" => &CREATE_GROVE_FUSE,
-        "grove-nfs" => &CREATE_GROVE_NFS,
         "copy" => &CREATE_COPY,
         "btrfs" => &CREATE_BTRFS,
-        "overlay" => &CREATE_OVERLAY,
         "git" => &CREATE_GIT,
         _ => &CREATE_OTHER,
     };
@@ -110,12 +98,8 @@ pub(crate) fn size_class_from_entries(entries: u64) -> &'static str {
 #[must_use]
 pub fn grove_wt_create_count(strategy: &str) -> u64 {
     let c = match strategy {
-        "nfs" => &CREATE_NFS,
-        "grove-fuse" => &CREATE_GROVE_FUSE,
-        "grove-nfs" => &CREATE_GROVE_NFS,
         "copy" => &CREATE_COPY,
         "btrfs" => &CREATE_BTRFS,
-        "overlay" => &CREATE_OVERLAY,
         "git" => &CREATE_GIT,
         _ => &CREATE_OTHER,
     };
@@ -144,18 +128,5 @@ mod tests {
         let before = grove_wt_create_count("copy");
         record_grove_wt_create("standalone", Duration::from_millis(1));
         assert_eq!(grove_wt_create_count("copy"), before + 1);
-    }
-
-    #[test]
-    fn grove_fuse_and_grove_nfs_have_named_counters() {
-        let fuse_before = grove_wt_create_count("grove-fuse");
-        let nfs_before = grove_wt_create_count("grove-nfs");
-        let alias_before = grove_wt_create_count("nfs");
-        record_grove_wt_create("grove-fuse", Duration::from_millis(1));
-        record_grove_wt_create("grove-nfs", Duration::from_millis(1));
-        record_grove_wt_create("nfs", Duration::from_millis(1));
-        assert_eq!(grove_wt_create_count("grove-fuse"), fuse_before + 1);
-        assert_eq!(grove_wt_create_count("grove-nfs"), nfs_before + 1);
-        assert_eq!(grove_wt_create_count("nfs"), alias_before + 1);
     }
 }

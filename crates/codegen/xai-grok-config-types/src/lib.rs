@@ -16,8 +16,6 @@ mod auth_provider;
 pub use auth_provider::*;
 mod privacy;
 pub use privacy::{PrivacyMode, SharedPrivacyMode};
-mod sandbox;
-pub use sandbox::*;
 
 pub use xai_grok_config::{
     CampaignOverride, ConsentGate, ContextualHintsRemote, DisplayRefreshSettings,

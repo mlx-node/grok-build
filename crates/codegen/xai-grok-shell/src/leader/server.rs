@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 /// The binary version of the currently running leader process. Registration compares it against each client's `ClientCapabilities::client_version` to catch mismatches early.
 /// A mismatch produces a structured ACP notification. In development builds where `VERSION_WITH_COMMIT` is not set, this is `"unknown"`. Version-mismatch detection is then disabled (no notification sent).
 const LEADER_VERSION: &str = match option_env!("VERSION_WITH_COMMIT") {
@@ -28,9 +28,6 @@ use parking_lot::Mutex;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, trace, warn};
-use xai_computer_hub_sdk::{AuthCredential, AuthIdentity, AuthProvider};
-use xai_grok_login::AuthManager;
-use xai_grok_workspace::WorkspaceHandle;
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(30);
 /// Separator for namespacing request IDs.
 /// The pipe is valid in JSON strings (no escaping needed) and unlikely to appear in typical JSON-RPC IDs (usually numbers or UUIDs).
@@ -170,7 +167,6 @@ pub struct LeaderServerMetadata {
 pub struct LeaderServerControlState {
     pub metadata: LeaderServerMetadata,
     pub cpu_profile: Arc<Mutex<CpuProfileManager>>,
-    pub workspace: Arc<WorkspaceControl>,
     pub(crate) cursor_worker: Arc<CursorWorkerControl>,
 }
 impl LeaderServerControlState {
@@ -178,7 +174,6 @@ impl LeaderServerControlState {
         Self {
             metadata,
             cpu_profile: Arc::new(Mutex::new(CpuProfileManager::new())),
-            workspace: Arc::new(WorkspaceControl::new(None)),
             cursor_worker: Arc::new(CursorWorkerControl::new(
                 CursorWorkerConfig::default(),
                 None,
@@ -186,10 +181,6 @@ impl LeaderServerControlState {
                 ExternalRoster::new(),
             )),
         }
-    }
-    pub(crate) fn with_default_hub_url(mut self, default_hub_url: Option<String>) -> Self {
-        self.workspace = Arc::new(WorkspaceControl::new(default_hub_url));
-        self
     }
     /// The worker door reads `[cursor_worker]`, falls back to `hub.url` for the hub
     /// origin, keeps its worktrees under `grok_home`, and publishes its claims into `roster`
@@ -215,162 +206,9 @@ impl LeaderServerControlState {
             control_v1: true,
             runtime_cpu_profile: manager.runtime_cpu_profile(),
             profile_formats: manager.profile_formats().to_vec(),
-            workspace_exposure: true,
             relaunch_v1: true,
             cursor_worker: cursor_worker::COMPILED_IN,
         }
-    }
-}
-pub struct WorkspaceControl {
-    default_hub_url: Option<String>,
-    /// Hub credential, wired to the leader's `AuthManager` once auth is ready.
-    /// A `watch` so a starting leader (socket up, auth pending) can be awaited instead of failing the command.
-    auth: tokio::sync::watch::Sender<Option<Arc<dyn AuthProvider>>>,
-    /// Serializes mutating commands (start/pause/resume/stop) so their long awaits (drain, reconnect) never interleave.
-    lock: tokio::sync::Mutex<()>,
-    /// Current exposure, published for lock-free reads so `status` never blocks behind an in-flight drain/reconnect.
-    exposure: arc_swap::ArcSwapOption<WorkspaceExposure>,
-}
-impl WorkspaceControl {
-    fn new(default_hub_url: Option<String>) -> Self {
-        Self {
-            default_hub_url,
-            auth: tokio::sync::watch::channel(None).0,
-            lock: tokio::sync::Mutex::new(()),
-            exposure: arc_swap::ArcSwapOption::empty(),
-        }
-    }
-    /// Wire the hub credential to the leader's shared `AuthManager` (sole owner of refresh and persistence).
-    pub(crate) fn set_auth_manager(&self, auth_manager: Arc<AuthManager>) {
-        self.auth.send_replace(Some(Arc::new(LeaderAuthProvider {
-            auth_manager,
-            refresh_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        })));
-    }
-}
-impl std::fmt::Debug for WorkspaceControl {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WorkspaceControl")
-            .field("default_hub_url", &self.default_hub_url)
-            .finish_non_exhaustive()
-    }
-}
-/// Hub [`AuthProvider`] backed by the leader's `AuthManager`: returns the current token at each connect/reconnect; never writes auth.json.
-struct LeaderAuthProvider {
-    auth_manager: Arc<AuthManager>,
-    /// One background refresh at a time. `current()` is called by a reconnect loop that can spin fast while offline. A `refresh_lock` would serialize those tasks but not collapse them.
-    /// Each queued one would still issue its own IdP call once the previous released.
-    refresh_in_flight: Arc<std::sync::atomic::AtomicBool>,
-}
-impl std::fmt::Debug for LeaderAuthProvider {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LeaderAuthProvider").finish_non_exhaustive()
-    }
-}
-impl AuthProvider for LeaderAuthProvider {
-    fn current(&self) -> AuthCredential {
-        use std::sync::atomic::Ordering;
-        let cached = self.auth_manager.current();
-        if cached.is_none()
-            && self.auth_manager.is_expired()
-            && self
-                .refresh_in_flight
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            struct ClaimGuard(Arc<std::sync::atomic::AtomicBool>);
-            impl Drop for ClaimGuard {
-                fn drop(&mut self) {
-                    self.0.store(false, std::sync::atomic::Ordering::Release);
-                }
-            }
-            let guard = ClaimGuard(Arc::clone(&self.refresh_in_flight));
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let am = Arc::clone(&self.auth_manager);
-                handle.spawn(async move {
-                    let _guard = guard;
-                    if let Err(e) = am.auth().await {
-                        tracing::debug!(error = %e, "leader hub auth: background refresh failed");
-                    }
-                });
-            }
-        }
-        let token = cached
-            .or_else(|| self.auth_manager.current_or_expired())
-            .map(|a| a.key)
-            .unwrap_or_default();
-        AuthCredential::bearer(token)
-    }
-    /// Owner identity from the leader's `AuthManager`. The workspace derives `WorkspaceIdentity` from this provider instead of a separate auth.json read. Mirrors the in-process path (`mvp_agent`).
-    /// Prefer `GrokAuth.team_id` (what shell telemetry/snapshot use) mapped onto a `"Team"` principal so team attribution is derived. Otherwise pass principal fields through.
-    /// `None` when no credential is available (identity resolution never blocks).
-    fn identity(&self) -> Option<AuthIdentity> {
-        let a = self.auth_manager.current_or_expired()?;
-        Some(match a.team_id.filter(|t| !t.is_empty()) {
-            Some(team) => AuthIdentity {
-                user_id: a.user_id,
-                principal_type: Some("Team".to_string()),
-                principal_id: Some(team),
-            },
-            None => AuthIdentity {
-                user_id: a.user_id,
-                principal_type: a.principal_type,
-                principal_id: a.principal_id,
-            },
-        })
-    }
-}
-struct WorkspaceExposure {
-    handle: WorkspaceHandle,
-    hub_url: String,
-    cwd: PathBuf,
-    started_at: Instant,
-    paused: std::sync::atomic::AtomicBool,
-    /// Drained before the hub connection closes and re-armed on resume, since the pump is
-    /// bound to one hub connection. `None` when the connect left no hub handle.
-    metric_donation: Mutex<Option<xai_computer_hub_sdk::MetricDonationPump>>,
-}
-/// Service name the hub allowlists for the leader's metric donation.
-const LEADER_METRIC_SERVICE: &str = "grok_leader";
-/// Bound on arming and draining the metric pump: both wait on the hub connection, and pause,
-/// stop, resume, start, and shutdown hold the workspace lock while they do.
-const METRIC_DONATION_TIMEOUT: Duration = Duration::from_secs(5);
-/// Start exporting the process-wide Prometheus registry (workspace and worker families)
-/// over the hub connection `handle` just opened. Only runs while that connection is up.
-async fn arm_metric_donation(
-    handle: &WorkspaceHandle,
-) -> Option<xai_computer_hub_sdk::MetricDonationPump> {
-    let pump = match tokio::time::timeout(
-        METRIC_DONATION_TIMEOUT,
-        handle.metric_donation_reporter(LEADER_METRIC_SERVICE),
-    )
-    .await
-    {
-        Ok(pump) => pump,
-        Err(_elapsed) => {
-            warn!(
-                timeout_secs = METRIC_DONATION_TIMEOUT.as_secs(),
-                "leader metric export not armed: the hub connection did not answer in time"
-            );
-            return None;
-        }
-    };
-    if pump.is_none() {
-        debug!("leader metric export not armed: workspace has no hub connection");
-    }
-    pump
-}
-/// Flush what the pump has queued before its hub connection closes; an unresponsive hub is
-/// abandoned after [`METRIC_DONATION_TIMEOUT`] so teardown never waits on it.
-async fn drain_metric_donation(pump: xai_computer_hub_sdk::MetricDonationPump) {
-    if tokio::time::timeout(METRIC_DONATION_TIMEOUT, pump.drain())
-        .await
-        .is_err()
-    {
-        warn!(
-            timeout_secs = METRIC_DONATION_TIMEOUT.as_secs(),
-            "leader metric export drain timed out; disconnecting hub anyway"
-        );
     }
 }
 /// Rewrite JSON-RPC request ID **in place** by prefixing with client ID to avoid collisions. Only rewrites IDs for **requests** (messages with a "method" field).
@@ -989,255 +827,6 @@ fn leader_info_payload(control_state: &LeaderServerControlState) -> ControlPaylo
         cursor_worker: Some(control_state.cursor_worker.info_summary()),
     }
 }
-use crate::env::PROD_COMPUTER_HUB_WS_URL as PROD_COMPUTER_HUB_URL;
-const WORKSPACE_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
-fn workspace_err(message: impl Into<String>) -> ControlError {
-    ControlError {
-        code: ControlErrorCode::InternalError,
-        message: message.into(),
-        details: None,
-    }
-}
-/// Resolve the hub credential, waiting if the leader is still wiring auth (the IPC socket comes up first).
-/// Resolves the instant auth is wired or the leader cancels; event-driven, no timeout.
-async fn wait_for_leader_auth(
-    ws: &WorkspaceControl,
-    cancel: &CancellationToken,
-) -> Result<Arc<dyn AuthProvider>, ControlError> {
-    let mut rx = ws.auth.subscribe();
-    let result = tokio::select! {
-        result = rx.wait_for(|v| v.is_some()) => result,
-        _ = cancel.cancelled() => {
-            return Err(workspace_err(
-                "leader is shutting down; cannot expose workspace to the hub",
-            ));
-        }
-    };
-    match result {
-        Ok(guard) => Ok(guard.clone().expect("waited for Some")),
-        Err(_) => Err(workspace_err(
-            "leader is shutting down; cannot expose workspace to the hub",
-        )),
-    }
-}
-fn workspace_server_id() -> String {
-    let raw = gethostname::gethostname()
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    let sanitized: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let name = sanitized.trim_matches('-');
-    if name.is_empty() {
-        "grok-workspace".to_string()
-    } else {
-        name.to_string()
-    }
-}
-async fn drain_and_disconnect(exposure: &WorkspaceExposure) {
-    let handle = &exposure.handle;
-    let tracker = handle.activity_tracker().clone();
-    tracker.set_draining();
-    if tokio::time::timeout(WORKSPACE_DRAIN_TIMEOUT, tracker.wait_until_drained())
-        .await
-        .is_err()
-    {
-        warn!(
-            active = tracker.total_active(),
-            "workspace drain timed out; disconnecting hub anyway"
-        );
-    }
-    let metric_donation = exposure.metric_donation.lock().take();
-    if let Some(pump) = metric_donation {
-        drain_metric_donation(pump).await;
-    }
-    handle.shutdown_hub().await;
-}
-fn build_workspace_status(
-    metadata: &LeaderServerMetadata,
-    exposure: Option<&WorkspaceExposure>,
-) -> ControlPayload {
-    match exposure {
-        None => ControlPayload::WorkspaceStatus {
-            state: "none".to_string(),
-            hub_url: None,
-            cwd: None,
-            uptime_ms: 0,
-            active_tool_calls: 0,
-            sessions: Vec::new(),
-            pid: metadata.pid,
-        },
-        Some(exp) => {
-            let snapshot = exp.handle.activity_tracker().snapshot();
-            let mut sessions = exp.handle.session_ids();
-            sessions.sort();
-            ControlPayload::WorkspaceStatus {
-                state: if exp.paused.load(std::sync::atomic::Ordering::Relaxed) {
-                    "paused"
-                } else {
-                    "running"
-                }
-                .to_string(),
-                hub_url: Some(exp.hub_url.clone()),
-                cwd: Some(exp.cwd.display().to_string()),
-                uptime_ms: exp.started_at.elapsed().as_millis() as u64,
-                active_tool_calls: snapshot.active_tool_calls,
-                sessions,
-                pid: metadata.pid,
-            }
-        }
-    }
-}
-async fn handle_workspace_start(
-    control_state: LeaderServerControlState,
-    hub_url: Option<String>,
-    cwd: String,
-    cancel: CancellationToken,
-) -> Result<ControlPayload, ControlError> {
-    let ws = &control_state.workspace;
-    let url_str = hub_url
-        .filter(|u| !u.trim().is_empty())
-        .or_else(|| ws.default_hub_url.clone())
-        .unwrap_or_else(|| PROD_COMPUTER_HUB_URL.to_string());
-    let url = url::Url::parse(&url_str)
-        .map_err(|e| workspace_err(format!("invalid hub url {url_str}: {e}")))?;
-    let cwd_path = PathBuf::from(&cwd);
-    let _serialize = ws.lock.lock().await;
-    if let Some(existing) = ws.exposure.load_full()
-        && !existing.paused.load(Ordering::Relaxed)
-        && existing.cwd == cwd_path
-        && existing.hub_url == url_str
-    {
-        return Ok(build_workspace_status(
-            &control_state.metadata,
-            Some(existing.as_ref()),
-        ));
-    }
-    let allow_insecure_ws =
-        url.scheme() == "ws" && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
-    let status_config = xai_grok_workspace::StatusConfig::from_env();
-    let alpha_test_key = None;
-    let auth = wait_for_leader_auth(ws, &cancel).await?;
-    let server_id = workspace_server_id();
-    let device_id = xai_grok_telemetry::id::agent_id_async().await;
-    let metadata = serde_json::json!({
-        "source": "grok-workspace",
-        "hostname": gethostname::gethostname().to_string_lossy(),
-        "cwd": cwd_path.display().to_string(),
-        "device_id": device_id,
-        "host_kind": xai_tool_protocol::HOST_KIND_DAEMON,
-        "platform": std::env::consts::OS,
-    });
-    let upload_queue_enabled =
-        std::env::var("GROK_WORKSPACE_UPLOAD_QUEUE_ENABLED").as_deref() != Ok("false");
-    crate::agent::folder_trust::resolve_and_record(&cwd_path, None, false);
-    let project_lsp_trusted = crate::agent::folder_trust::project_scope_allowed(&cwd_path);
-    let handle = xai_grok_workspace::connect_local_workspace(
-        cwd_path.clone(),
-        url,
-        auth,
-        xai_grok_workspace::LocalWorkspaceConnectOptions {
-            metadata: Some(metadata),
-            server_id: Some(server_id),
-            alpha_test_key,
-            allow_insecure_ws,
-            status_config,
-            upload_queue_enabled,
-            project_lsp_trusted,
-            ..Default::default()
-        },
-    )
-    .await
-    .map_err(|e| workspace_err(format!("failed to connect workspace to hub: {e}")))?;
-    let metric_donation = arm_metric_donation(&handle).await;
-    let exposure = Arc::new(WorkspaceExposure {
-        handle,
-        hub_url: url_str,
-        cwd: cwd_path,
-        started_at: Instant::now(),
-        paused: AtomicBool::new(false),
-        metric_donation: Mutex::new(metric_donation),
-    });
-    let payload = build_workspace_status(&control_state.metadata, Some(exposure.as_ref()));
-    if let Some(old) = ws.exposure.swap(Some(exposure)) {
-        drain_and_disconnect(&old).await;
-    }
-    Ok(payload)
-}
-async fn handle_workspace_pause(
-    control_state: LeaderServerControlState,
-) -> Result<ControlPayload, ControlError> {
-    let ws = &control_state.workspace;
-    let _serialize = ws.lock.lock().await;
-    let Some(exp) = ws.exposure.load_full() else {
-        return Err(workspace_err("no workspace exposure is running"));
-    };
-    if !exp.paused.load(Ordering::Relaxed) {
-        drain_and_disconnect(&exp).await;
-        exp.paused.store(true, Ordering::Relaxed);
-    }
-    Ok(build_workspace_status(
-        &control_state.metadata,
-        Some(exp.as_ref()),
-    ))
-}
-async fn handle_workspace_resume(
-    control_state: LeaderServerControlState,
-) -> Result<ControlPayload, ControlError> {
-    let ws = &control_state.workspace;
-    let _serialize = ws.lock.lock().await;
-    let Some(exp) = ws.exposure.load_full() else {
-        return Err(workspace_err("no workspace exposure is running"));
-    };
-    if exp.paused.load(Ordering::Relaxed) {
-        exp.handle.activity_tracker().set_active();
-        if let Err(e) = exp.handle.connect_hub().await {
-            exp.handle.activity_tracker().set_draining();
-            return Err(workspace_err(format!("failed to reconnect to hub: {e}")));
-        }
-        let metric_donation = arm_metric_donation(&exp.handle).await;
-        *exp.metric_donation.lock() = metric_donation;
-        exp.paused.store(false, Ordering::Relaxed);
-    }
-    Ok(build_workspace_status(
-        &control_state.metadata,
-        Some(exp.as_ref()),
-    ))
-}
-async fn handle_workspace_stop(
-    control_state: LeaderServerControlState,
-) -> Result<ControlPayload, ControlError> {
-    let ws = &control_state.workspace;
-    let _serialize = ws.lock.lock().await;
-    if let Some(exp) = ws.exposure.swap(None) {
-        drain_and_disconnect(&exp).await;
-    }
-    Ok(build_workspace_status(&control_state.metadata, None))
-}
-async fn handle_workspace_status(
-    control_state: LeaderServerControlState,
-) -> Result<ControlPayload, ControlError> {
-    let exposure = control_state.workspace.exposure.load_full();
-    Ok(build_workspace_status(
-        &control_state.metadata,
-        exposure.as_deref(),
-    ))
-}
-async fn finalize_workspace_on_shutdown(control_state: LeaderServerControlState) {
-    let ws = &control_state.workspace;
-    let _serialize = ws.lock.lock().await;
-    if let Some(exp) = ws.exposure.swap(None) {
-        info!("Draining workspace exposure on leader shutdown");
-        drain_and_disconnect(&exp).await;
-    }
-}
 fn handle_control_command(
     control_state: &LeaderServerControlState,
     command: ControlCommand,
@@ -1284,13 +873,6 @@ fn handle_control_command(
         }
         ControlCommand::StopCpuProfile => {
             unreachable!("StopCpuProfile must be handled asynchronously")
-        }
-        ControlCommand::WorkspaceStart { .. }
-        | ControlCommand::WorkspacePause
-        | ControlCommand::WorkspaceResume
-        | ControlCommand::WorkspaceStop
-        | ControlCommand::WorkspaceStatus => {
-            unreachable!("workspace control commands are handled asynchronously")
         }
         ControlCommand::CursorWorkerStart(_)
         | ControlCommand::CursorWorkerStop
@@ -1715,27 +1297,6 @@ pub async fn run_leader_server(
                             let result = match command {
                                 ControlCommand::StopCpuProfile => {
                                     handle_stop_cpu_profile(control_state).await
-                                }
-                                ControlCommand::WorkspaceStart { hub_url, cwd } => {
-                                    handle_workspace_start(
-                                        control_state,
-                                        hub_url,
-                                        cwd,
-                                        cancel.clone(),
-                                    )
-                                    .await
-                                }
-                                ControlCommand::WorkspacePause => {
-                                    handle_workspace_pause(control_state).await
-                                }
-                                ControlCommand::WorkspaceResume => {
-                                    handle_workspace_resume(control_state).await
-                                }
-                                ControlCommand::WorkspaceStop => {
-                                    handle_workspace_stop(control_state).await
-                                }
-                                ControlCommand::WorkspaceStatus => {
-                                    handle_workspace_status(control_state).await
                                 }
                                 ControlCommand::CursorWorkerStart(args) => {
                                     control_state
@@ -2286,7 +1847,6 @@ pub async fn run_leader_server(
         }
     }
     control_state.cursor_worker.finalize_on_shutdown().await;
-    finalize_workspace_on_shutdown(control_state.clone()).await;
     finalize_cpu_profile_on_shutdown(control_state).await;
     let _ = std::fs::remove_file(&socket_path);
     Ok(())

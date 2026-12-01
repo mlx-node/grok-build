@@ -458,39 +458,6 @@ impl WorkspaceRpc for WorktreeDbStatsReq {
     const ACTIVITY: RpcActivityClass = RpcActivityClass::Read;
     type Response = Value;
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorktreeDetachReq {
-    pub id_or_path: String,
-    #[serde(default)]
-    pub allow_copy: bool,
-}
-impl WorkspaceRpc for WorktreeDetachReq {
-    const ACTIVITY: RpcActivityClass = RpcActivityClass::Mutation;
-    const METHOD: &'static str = "workspace.worktree_detach";
-    type Response = Value;
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorktreeSalvageReq {
-    pub id_or_path: String,
-    pub out: String,
-}
-impl WorkspaceRpc for WorktreeSalvageReq {
-    const ACTIVITY: RpcActivityClass = RpcActivityClass::Mutation;
-    const METHOD: &'static str = "workspace.worktree_salvage";
-    type Response = Value;
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorktreeCleanArtifactsReq {
-    pub id_or_path: String,
-}
-impl WorkspaceRpc for WorktreeCleanArtifactsReq {
-    const ACTIVITY: RpcActivityClass = RpcActivityClass::Mutation;
-    const METHOD: &'static str = "workspace.worktree_clean_artifacts";
-    type Response = Value;
-}
 #[cfg(test)]
 mod tests {
     use super::*;

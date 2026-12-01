@@ -1,13 +1,22 @@
 //! Worktree execution planning.
 //!
 //! `WorktreePlan` makes the worktree creation pipeline explicit and testable.
-use crate::{BtrfsDelegate, CreationMode, IgnoredFilesMode, NfsWorktreeOpts, WorkingTreeMode};
+use crate::{BtrfsDelegate, CreationMode, IgnoredFilesMode, WorkingTreeMode};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+/// Worktree ids name on-disk directories. Reject empty ids, a leading dot,
+/// and path separators.
+pub(crate) fn is_safe_worktree_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('.')
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains('\0')
+}
 /// Same scheme as [`crate::db::id_from_path`]: `<basename>-<hash of full path>`.
-/// Derived pre-dispatch as the NFS IPC idempotency key. Lexical hash (no
-/// symlink follow); macOS `/tmp` `/var` rewrite so the two names stay one id.
+/// Lexical hash (no symlink follow); macOS `/tmp` `/var` rewrite so the two
+/// names stay one id.
 pub(crate) fn worktree_id_from_path(path: &Path) -> String {
     let path = canonicalize_for_id(path);
     let name = path
@@ -18,8 +27,8 @@ pub(crate) fn worktree_id_from_path(path: &Path) -> String {
     let sanitized = sanitize_worktree_id_base(base);
     format!("{sanitized}-{}", crate::copy::shard::short_path_hash(&path))
 }
-/// Map a dest basename onto `[A-Za-z0-9._-]+` without `..` so
-/// [`grove_git::validate_worktree_id`] accepts dests with spaces etc.
+/// Map a dest basename onto `[A-Za-z0-9._-]+` without `..` so worktree IDs
+/// stay safe for dests with spaces or unusual characters.
 fn sanitize_worktree_id_base(base: &str) -> String {
     let mut out: String = base
         .chars()
@@ -43,9 +52,9 @@ fn sanitize_worktree_id_base(base: &str) -> String {
     }
     out
 }
-/// Lexical absolute dest for id + IPC. Does not `stat` dest or parent —
-/// `dunce::canonicalize` blocks forever on a wedged NFS mount. Relative dests
-/// join `cwd` first so pre- and post-create paths hash to the same id.
+/// Lexical absolute dest for id derivation. Does not `stat` dest or parent.
+/// Relative dests join `cwd` first so pre- and post-create paths hash to the
+/// same id.
 pub(crate) fn canonicalize_for_id(path: &Path) -> PathBuf {
     {
         let abs = if path.is_absolute() {
@@ -59,8 +68,7 @@ pub(crate) fn canonicalize_for_id(path: &Path) -> PathBuf {
         macos_private_prefix(strip_trailing_slashes(dunce::simplified(&abs)))
     }
 }
-/// `/dest` and `/dest/` must hash to one id. GC already treats them as
-/// the same dest via `dest_paths_equivalent`. Leave `/` alone.
+/// `/dest` and `/dest/` must hash to one id. Leave `/` alone.
 fn strip_trailing_slashes(path: impl AsRef<Path>) -> PathBuf {
     let path = path.as_ref();
     let s = path.to_string_lossy();
@@ -127,8 +135,6 @@ pub(crate) struct WorktreePlan {
     pub btrfs_delegate: Option<Arc<dyn BtrfsDelegate>>,
     /// Idempotency key (and worktrees.db id). Always set before dispatch.
     pub worktree_id: String,
-    /// Explicit NFS enablement. `None` / `enabled: false` skips the NFS arm.
-    pub nfs: Option<NfsWorktreeOpts>,
 }
 impl std::fmt::Debug for WorktreePlan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -141,7 +147,6 @@ impl std::fmt::Debug for WorktreePlan {
             .field("creation_mode", &self.creation_mode)
             .field("has_btrfs_delegate", &self.btrfs_delegate.is_some())
             .field("worktree_id", &self.worktree_id)
-            .field("nfs_enabled", &self.nfs.as_ref().is_some_and(|o| o.enabled))
             .finish()
     }
 }
@@ -220,6 +225,31 @@ mod tests {
             worktree_id_from_path(&dest_real),
             worktree_id_from_path(&dest_link),
             "dest symlink must not collapse dest identity"
+        );
+    }
+    #[test]
+    fn is_safe_worktree_id_rejects_unsafe_names() {
+        assert!(is_safe_worktree_id("wt-abc123"));
+        assert!(!is_safe_worktree_id(""));
+        assert!(!is_safe_worktree_id(".hidden"));
+        assert!(!is_safe_worktree_id("a/b"));
+        assert!(!is_safe_worktree_id("a\\b"));
+        assert!(!is_safe_worktree_id("a\0b"));
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn canonicalize_for_id_strips_data_volume_firmlink() {
+        assert_eq!(
+            canonicalize_for_id(Path::new("/System/Volumes/Data/Users/me/wt")),
+            PathBuf::from("/Users/me/wt")
+        );
+        assert_eq!(
+            canonicalize_for_id(Path::new("/System/Volumes/Data/private/tmp/wt-probe")),
+            PathBuf::from("/private/tmp/wt-probe")
+        );
+        assert_eq!(
+            canonicalize_for_id(Path::new("/tmp/wt-probe")),
+            PathBuf::from("/private/tmp/wt-probe")
         );
     }
 }

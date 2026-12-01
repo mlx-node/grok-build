@@ -231,8 +231,6 @@ pub struct LeaderCapabilities {
     pub runtime_cpu_profile: bool,
     #[serde(default)]
     pub profile_formats: Vec<ProfileArtifactFormat>,
-    #[serde(default)]
-    pub workspace_exposure: bool,
     /// Whether the leader supports [`ControlCommand::RelaunchForUpdate`], a disruptive relaunch onto a freshly-installed binary driven by `grok update`.
     /// Old leaders default to `false`, so a new client falls back to advising a manual restart.
     #[serde(default)]
@@ -366,15 +364,6 @@ pub enum ControlCommand {
         frequency_hz: Option<i32>,
     },
     StopCpuProfile,
-    WorkspaceStart {
-        #[serde(default)]
-        hub_url: Option<String>,
-        cwd: String,
-    },
-    WorkspacePause,
-    WorkspaceResume,
-    WorkspaceStop,
-    WorkspaceStatus,
     /// Register the leader as a worker. Idempotent for identical arguments on a live door; different arguments, or a door that stopped, restart it.
     CursorWorkerStart(CursorWorkerStartArgs),
     CursorWorkerStop,
@@ -427,18 +416,6 @@ pub enum ControlPayload {
         svg_path: PathBuf,
         started_at: String,
         stopped_at: String,
-    },
-    WorkspaceStatus {
-        state: String,
-        #[serde(default)]
-        hub_url: Option<String>,
-        #[serde(default)]
-        cwd: Option<String>,
-        uptime_ms: u64,
-        active_tool_calls: u32,
-        #[serde(default)]
-        sessions: Vec<String>,
-        pid: u32,
     },
     /// `state` is one of `none`, `connecting`, `registered`, `reconnecting`, `stopped_link_required`, `stopped_hub_unavailable`, `stopped_unimplemented`.
     /// The flat fields mirror the bound door, else the first running door, else the `none` state,
@@ -822,7 +799,6 @@ mod tests {
                 control_v1: true,
                 runtime_cpu_profile: true,
                 profile_formats: vec![ProfileArtifactFormat::Svg],
-                workspace_exposure: true,
                 relaunch_v1: true,
                 cursor_worker: true,
             }),
@@ -841,7 +817,6 @@ mod tests {
                     control_v1: true,
                     runtime_cpu_profile: true,
                     profile_formats,
-                    workspace_exposure: true,
                     relaunch_v1: true,
                     cursor_worker: true,
                 }),
@@ -915,69 +890,11 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn workspace_control_command_roundtrip() {
-        let (mut client, mut server) = duplex(1024);
-        let msg = ClientMessage::Control {
-            request_id: "ws-1".into(),
-            command: ControlCommand::WorkspaceStart {
-                hub_url: Some("wss://hub.example/v1/tools".into()),
-                cwd: "/home/u/proj".into(),
-            },
-        };
-
-        write_message(&mut client, &msg).await.unwrap();
-        let received: ClientMessage = read_message(&mut server).await.unwrap();
-
-        assert!(matches!(
-            received,
-            ClientMessage::Control {
-                request_id,
-                command: ControlCommand::WorkspaceStart { hub_url: Some(url), cwd },
-            } if request_id == "ws-1"
-                && url == "wss://hub.example/v1/tools"
-                && cwd == "/home/u/proj"
-        ));
-    }
-
     #[test]
-    fn workspace_status_payload_roundtrip() {
-        let payload = ControlPayload::WorkspaceStatus {
-            state: "running".into(),
-            hub_url: Some("wss://hub.example/v1/tools".into()),
-            cwd: Some("/home/u/proj".into()),
-            uptime_ms: 4200,
-            active_tool_calls: 2,
-            sessions: vec!["grok-a".into(), "grok-b".into()],
-            pid: 4242,
-        };
-        let json = serde_json::to_string(&payload).unwrap();
-        let decoded: ControlPayload = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded, payload);
-        assert!(json.contains("\"type\":\"workspace_status\""));
-    }
-
-    #[test]
-    fn workspace_status_payload_defaults_optional_fields() {
-        let json = r#"{"type":"workspace_status","state":"none","uptime_ms":0,"active_tool_calls":0,"pid":1}"#;
-        let decoded: ControlPayload = serde_json::from_str(json).unwrap();
-        assert!(matches!(
-            decoded,
-            ControlPayload::WorkspaceStatus {
-                state,
-                hub_url: None,
-                cwd: None,
-                sessions,
-                ..
-            } if state == "none" && sessions.is_empty()
-        ));
-    }
-
-    #[test]
-    fn workspace_exposure_capability_defaults_false() {
+    fn optional_leader_capabilities_default_false() {
         let json = r#"{"control_v1":true,"runtime_cpu_profile":false,"profile_formats":[]}"#;
         let caps: LeaderCapabilities = serde_json::from_str(json).unwrap();
-        assert!(!caps.workspace_exposure);
+        assert!(!caps.relaunch_v1);
         assert!(!caps.cursor_worker);
     }
 

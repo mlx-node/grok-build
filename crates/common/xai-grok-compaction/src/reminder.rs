@@ -1,17 +1,10 @@
-//! Shared post-compaction reminder helpers (host-agnostic).
-//!
-//! Lives at the crate root rather than under a compaction-style submodule
-//! because it is consumed by *both* compaction styles and both harnesses:
-//!
-//! - Grok chat intra FullReplace ([`crate::intra_compaction`]) and inter
-//!   (appends after sampling via [`append_reminder_block`])
-//! - grok-build full-replace ([`crate::code_compaction`] assemble's
-//!   `system_reminder`)
+//! Post-compaction reminder helpers (host-agnostic).
 //!
 //! **What lives here:** pure formatting of the **common** active-agent
-//! sections — Running Background Tasks (bash/monitor, scheduled loops,
-//! live workflows), TODO List, and Running Subagents — plus
-//! `<system-reminder>` wrapping and summary append.
+//! sections — Running Background Tasks (bash/monitor, scheduled loops),
+//! Running Workflows, TODO List, and Running Subagents — plus
+//! `<system-reminder>` wrapping ([`wrap_system_reminder`]) and summary append
+//! ([`append_reminder_block`]).
 //!
 //! **What stays in the product host:** snapshotting, tool-name resolution, and harness-only
 //! sections (files, AGENTS.md, skills, MCP, memory). Callers pass **borrowed

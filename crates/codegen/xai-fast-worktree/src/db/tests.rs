@@ -233,43 +233,6 @@ fn sweep_dead_does_not_mark_dangling_symlink() {
 }
 
 #[test]
-fn sweep_dead_skips_live_grove_dests() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let db = WorktreeDb::open_in_memory().unwrap();
-    for (id, mode) in [
-        ("nfs-legacy", "nfs"),
-        ("grove-nfs", "grove-nfs"),
-        ("grove-fuse", "grove-fuse"),
-    ] {
-        let dest = tmp.path().join(id);
-        std::fs::create_dir(&dest).unwrap();
-        let mut rec = make_record(id, dest.to_str().unwrap(), WorktreeKind::Session);
-        rec.creation_mode = mode.into();
-        db.register(&rec).unwrap();
-    }
-    assert_eq!(db.sweep_dead().unwrap(), 0);
-    for id in ["nfs-legacy", "grove-nfs", "grove-fuse"] {
-        let fetched = db.get(id).unwrap().unwrap();
-        assert_eq!(fetched.status, WorktreeStatus::Alive, "{id}");
-    }
-}
-
-#[test]
-fn sweep_dead_marks_missing_grove_dest() {
-    let db = WorktreeDb::open_in_memory().unwrap();
-    let mut rec = make_record(
-        "grove-gone",
-        "/nonexistent/grove-fuse/dest",
-        WorktreeKind::Session,
-    );
-    rec.creation_mode = "grove-fuse".into();
-    db.register(&rec).unwrap();
-    assert_eq!(db.sweep_dead().unwrap(), 1);
-    let fetched = db.get("grove-gone").unwrap().unwrap();
-    assert_eq!(fetched.status, WorktreeStatus::Dead);
-}
-
-#[test]
 fn register_upsert_overwrites() {
     let db = WorktreeDb::open_in_memory().unwrap();
     let mut rec = make_record("up", "/tmp/up", WorktreeKind::Session);
@@ -618,9 +581,9 @@ fn network_mode_uses_fresh_per_host_truncate_db() {
     assert_eq!(journal_mode(&db), "truncate");
     // Fresh per-host DB: legacy rows are intentionally not visible.
     assert!(db.get("wt-legacy").unwrap().is_none());
-    db.register(&make_record("wt-nfs", "/tmp/wt-nfs", WorktreeKind::Manual))
+    db.register(&make_record("wt-net", "/tmp/wt-net", WorktreeKind::Manual))
         .unwrap();
-    assert!(db.get("wt-nfs").unwrap().is_some());
+    assert!(db.get("wt-net").unwrap().is_some());
     drop(db);
 
     let eff = JournalMode::Truncate.effective_db_path(&path);

@@ -1,50 +1,25 @@
-//! [`WorkspaceOps`]: dual-mode workspace operations handle.
+//! [`WorkspaceOps`]: local workspace operations handle.
 //!
-//! Two modes:
-//!
-//! - **`Local`**: extensions dispatch through [`WorkspaceHandle`]; tool calls dispatch through the workspace session's [`FinalizedToolset`].
-//!   The toolset is installed via [`WorkspaceOps::bind_local_session`] after the agent is built.
-//!
-//! - **`Proxy`**: everything routes through hub WebSocket to a remote workspace server.
-//!
-//! ## Type safety
-//!
-//! Each RPC method has a corresponding request struct that implements [`WorkspaceRpc`].
-//! The struct carries a `METHOD` constant and derives `Serialize + Deserialize`.
-//! Both the proxy client (`WorkspaceOps`) and the server (`WorkspaceRpcHandler::dispatch`) use the same struct.
-//! Add or rename a field and the compiler catches both sides.
+//! Extensions dispatch through [`WorkspaceHandle`]; tool calls dispatch through the workspace session's [`FinalizedToolset`](xai_grok_tools::registry::types::FinalizedToolset).
+//! The toolset is installed via [`WorkspaceOps::bind_local_session`] after the agent is built.
 use crate::error::{WorkspaceError, WorkspaceResult};
 use crate::file_system::ContentSearchRequest;
 use crate::handle::WorkspaceHandle;
 use crate::worktree::{ApplyWorktreeRequest, CreateWorktreeRequest, RemoveWorktreeRequest};
 use async_trait::async_trait;
-use base64::Engine;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io::Write;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use xai_computer_hub_sdk::ToolHarness;
 use xai_grok_tools::types::output::ToolRunResult;
-use xai_grok_tools::types::resources::SessionFolder;
-use xai_grok_workspace_client::{WorkspaceClient, is_transport_fatal};
-pub use xai_grok_workspace_types::rpc::agents_md::DiscoverAgentsMdReq;
-pub use xai_grok_workspace_types::rpc::export_github::ExportGithubReq;
-pub use xai_grok_workspace_types::rpc::fs::{
-    ClientFsListNode, ClientFsListReq, ClientFsListRes, ClientFsReadFileReq, ClientFsReadFileRes,
-    ClientFsStatReq, ClientFsStatRes, ClientFsWriteFileReq, ClientFsWriteFileRes, GetFileEntry,
-    GetFileResult, GetFilesReq, GetFilesRes, PutFileEntry, PutFileResult, PutFilesReq, PutFilesRes,
-    StoreSessionImageReq, StoreSessionImageRes,
-};
 pub use xai_grok_workspace_types::rpc::git::{
     BinaryFileInfoData, CheckoutCommitResponse, CommitWithPatchData, DetectVcsKindReq,
     DiffStatsSummary, GitBranchesReq, GitCheckoutCommitReq, GitCheckoutReq, GitCollectChangesReq,
     GitCollectChangesResponse, GitCommitReq, GitCurrentCommitReq, GitDiffReq, GitDiscardReq,
     GitEnsureBindingReq, GitFilesReq, GitInfoReq, GitMergeToMainReq, GitPushReq, GitResolveRootReq,
     GitStageContentReq, GitStageReq, GitStashReq, GitStatusExtReq, GitStatusExtResponse,
-    GitStatusFormat, GitStatusReq, GitSyncBaseReq, GitUnstageReq, IdentityData, PublicBaseData,
-    RepoInfo, UNTRACKED_CONTENT_THRESHOLD, UncommittedChangesData, UntrackedFileData,
+    GitStatusFormat, GitSyncBaseReq, GitUnstageReq, IdentityData, PublicBaseData, RepoInfo,
+    UNTRACKED_CONTENT_THRESHOLD, UncommittedChangesData, UntrackedFileData,
 };
 pub use xai_grok_workspace_types::rpc::hooks::{
     HookEventNameWire, HookRegistryReq, HookRegistryWire, HookSpecWire,
@@ -61,14 +36,10 @@ pub use xai_grok_workspace_types::rpc::repos::{
     ProvisionedRepo, RepoManifest, ReposListReq, ReposListResponse,
 };
 pub use xai_grok_workspace_types::rpc::search::{FuzzyChangeReq, FuzzyCloseReq, FuzzyOpenReq};
-pub use xai_grok_workspace_types::rpc::session::{BeginPromptReq, EndPromptReq, RewindToReq};
-pub use xai_grok_workspace_types::rpc::skills::DiscoverSkillsReq;
-pub use xai_grok_workspace_types::rpc::workspace::WorkspaceInfoReq;
 pub use xai_grok_workspace_types::rpc::worktree::{
     CreateWorktreeFromWorktreeRequestWire, CreateWorktreeFromWorktreeSyncReq,
-    PrepareWorktreeFromWorktreeResponse, WorktreeCleanArtifactsReq, WorktreeDbPathReq,
-    WorktreeDbPathResponse, WorktreeDbRebuildReq, WorktreeDbStatsReq, WorktreeDetachReq,
-    WorktreeGcReq, WorktreeListReq, WorktreeSalvageReq, WorktreeShowReq,
+    PrepareWorktreeFromWorktreeResponse, WorktreeDbPathReq, WorktreeDbPathResponse,
+    WorktreeDbRebuildReq, WorktreeDbStatsReq, WorktreeGcReq, WorktreeListReq, WorktreeShowReq,
 };
 pub use xai_grok_workspace_types::rpc::{RpcActivityClass, WorkspaceRpc};
 /// Implements [`WorkspaceRpc`] for request types whose responses reference crate-internal types and so cannot live in the types crate.
@@ -84,7 +55,6 @@ macro_rules! workspace_rpc {
     };
 }
 /// Typed workspace operation: the wire contract (`METHOD`, `Response`) comes from the [`WorkspaceRpc`] supertrait; this adds local-mode `execute()`.
-/// In proxy mode the op is serialized through the server RPC.
 #[async_trait]
 pub trait WorkspaceOp: WorkspaceRpc + DeserializeOwned + Send + Sync {
     /// Execute the operation locally against the workspace handle.
@@ -97,46 +67,6 @@ pub trait WorkspaceOp: WorkspaceRpc + DeserializeOwned + Send + Sync {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrepareWorktreeFromWorktreeReq {
     pub inner: crate::worktree::CreateWorktreeFromWorktreeRequest,
-}
-#[async_trait]
-impl WorkspaceOp for ExportGithubReq {
-    async fn execute(
-        &self,
-        ws: &WorkspaceHandle,
-        _session_id: Option<&str>,
-    ) -> WorkspaceResult<Self::Response> {
-        if std::path::Path::new(&self.project_dir).is_absolute() {
-            return Err(WorkspaceError::HubError(
-                "project_dir must be relative to the workspace root".into(),
-            ));
-        }
-        let canonical_root = ws.canonical_root().await?;
-        let project_dir = ws
-            .resolve_service_path(&self.project_dir, &canonical_root)
-            .await?;
-        crate::export_github::run_export(crate::export_github::ExportGithubParams {
-            project_dir: &project_dir,
-            repo_full_name: self.repo_full_name.as_deref(),
-            remote_url_base: "https://github.com",
-            web_url_base: "https://github.com",
-            branch: self.branch.as_deref(),
-            commit_message: self.commit_message.as_deref(),
-        })
-        .await
-        .map_err(|failure| WorkspaceError::ExportGithub {
-            kind: failure.kind,
-            message: failure.message,
-        })
-    }
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GetRewindPointsReq {
-    pub session_id: String,
-}
-impl WorkspaceRpc for GetRewindPointsReq {
-    const METHOD: &'static str = "workspace.get_rewind_points";
-    const ACTIVITY: RpcActivityClass = RpcActivityClass::Read;
-    type Response = Vec<crate::session::file_state::RewindPoint>;
 }
 fn hunk_line_info_to_wire(info: &xai_hunk_tracker::types::HunkLineInfo) -> HunkLineInfoWire {
     HunkLineInfoWire {
@@ -1029,146 +959,6 @@ impl WorkspaceOp for HookRegistryReq {
     }
 }
 #[async_trait]
-impl WorkspaceOp for StoreSessionImageReq {
-    async fn execute(
-        &self,
-        ws: &WorkspaceHandle,
-        session_id: Option<&str>,
-    ) -> WorkspaceResult<Self::Response> {
-        let session_id = session_id.ok_or_else(|| {
-            WorkspaceError::HubError("store_session_image requires a bound session".to_owned())
-        })?;
-        let session = ws
-            .session(session_id)
-            .ok_or_else(|| WorkspaceError::SessionNotFound(session_id.to_owned()))?;
-        if !matches!(self.extension.as_str(), "jpg" | "png" | "webp" | "gif") {
-            return Err(WorkspaceError::HubError(
-                "store_session_image extension must be jpg, png, webp, or gif".to_owned(),
-            ));
-        }
-        let folder = session
-            .toolset()
-            .resources
-            .lock()
-            .await
-            .require::<SessionFolder>()
-            .map_err(|e| WorkspaceError::HubError(format!("store_session_image: {e}")))?
-            .0
-            .clone();
-        if self.content_base64.len()
-            > xai_grok_workspace_types::rpc::fs::MAX_SESSION_IMAGE_BASE64_BYTES
-        {
-            return Err(WorkspaceError::HubError(format!(
-                "session image exceeds {} byte limit",
-                xai_grok_workspace_types::rpc::fs::MAX_SESSION_IMAGE_BYTES
-            )));
-        }
-        let content_base64 = self.content_base64.clone();
-        let extension = self.extension.clone();
-        tokio::task::spawn_blocking(move || {
-            let content = base64::engine::general_purpose::STANDARD
-                .decode(content_base64)
-                .map_err(|e| {
-                    WorkspaceError::HubError(format!("invalid session image base64: {e}"))
-                })?;
-            if content.len() > xai_grok_workspace_types::rpc::fs::MAX_SESSION_IMAGE_BYTES {
-                return Err(WorkspaceError::HubError(format!(
-                    "session image exceeds {} byte limit",
-                    xai_grok_workspace_types::rpc::fs::MAX_SESSION_IMAGE_BYTES
-                )));
-            }
-            let folder = dunce::canonicalize(&folder).map_err(|e| {
-                WorkspaceError::HubError(format!(
-                    "resolve session image folder {}: {e}",
-                    folder.display()
-                ))
-            })?;
-            let path = folder.join(format!("{}.{extension}", uuid::Uuid::new_v4()));
-            let file_path = path
-                .to_str()
-                .ok_or_else(|| {
-                    WorkspaceError::HubError("session image path is not UTF-8".to_owned())
-                })?
-                .to_owned();
-            let mut temp = tempfile::NamedTempFile::new_in(&folder).map_err(|e| {
-                WorkspaceError::HubError(format!("create session image temporary file: {e}"))
-            })?;
-            temp.write_all(&content)
-                .map_err(|e| WorkspaceError::HubError(format!("write session image: {e}")))?;
-            temp.as_file()
-                .sync_all()
-                .map_err(|e| WorkspaceError::HubError(format!("sync session image: {e}")))?;
-            temp.persist_noclobber(&path).map_err(|e| {
-                WorkspaceError::HubError(format!("persist session image {}: {e}", path.display()))
-            })?;
-            Ok(StoreSessionImageRes { file_path })
-        })
-        .await
-        .map_err(|e| WorkspaceError::JoinError(e.to_string()))?
-    }
-}
-#[async_trait]
-impl WorkspaceOp for PutFilesReq {
-    async fn execute(
-        &self,
-        ws: &WorkspaceHandle,
-        session_id: Option<&str>,
-    ) -> WorkspaceResult<Self::Response> {
-        ws.put_files(session_id, self.files.clone()).await
-    }
-}
-#[async_trait]
-impl WorkspaceOp for GetFilesReq {
-    async fn execute(
-        &self,
-        ws: &WorkspaceHandle,
-        session_id: Option<&str>,
-    ) -> WorkspaceResult<Self::Response> {
-        ws.get_files(session_id, self.files.clone()).await
-    }
-}
-#[async_trait]
-impl WorkspaceOp for ClientFsListReq {
-    async fn execute(
-        &self,
-        ws: &WorkspaceHandle,
-        session_id: Option<&str>,
-    ) -> WorkspaceResult<Self::Response> {
-        crate::file_system::client_fs::list(ws, session_id, self).await
-    }
-}
-#[async_trait]
-impl WorkspaceOp for ClientFsStatReq {
-    async fn execute(
-        &self,
-        ws: &WorkspaceHandle,
-        session_id: Option<&str>,
-    ) -> WorkspaceResult<Self::Response> {
-        crate::file_system::client_fs::stat(ws, session_id, self).await
-    }
-}
-#[async_trait]
-impl WorkspaceOp for ClientFsReadFileReq {
-    async fn execute(
-        &self,
-        ws: &WorkspaceHandle,
-        session_id: Option<&str>,
-    ) -> WorkspaceResult<Self::Response> {
-        crate::file_system::client_fs::read_file(ws, session_id, self).await
-    }
-}
-#[async_trait]
-impl WorkspaceOp for ClientFsWriteFileReq {
-    async fn execute(
-        &self,
-        ws: &WorkspaceHandle,
-        session_id: Option<&str>,
-    ) -> WorkspaceResult<Self::Response> {
-        crate::file_system::client_fs::write_file(ws, session_id, self).await
-    }
-}
-/// Resolve the index root for a code-nav op: the explicit per-session `root` (the cwd the client sends per window), else the workspace root.
-#[async_trait]
 impl WorkspaceOp for CreateWorktreeRequest {
     async fn execute(
         &self,
@@ -1255,57 +1045,6 @@ impl WorkspaceOp for WorktreeGcReq {
     }
 }
 #[async_trait]
-impl WorkspaceOp for WorktreeDetachReq {
-    async fn execute(
-        &self,
-        _ws: &WorkspaceHandle,
-        _session_id: Option<&str>,
-    ) -> WorkspaceResult<Self::Response> {
-        let id = self.id_or_path.clone();
-        let allow_copy = self.allow_copy;
-        let report = tokio::task::spawn_blocking(move || {
-            crate::worktree::detach_worktree_mgmt(&id, allow_copy)
-        })
-        .await
-        .map_err(|e| WorkspaceError::HubError(e.to_string()))?
-        .map_err(|e| WorkspaceError::HubError(e.to_string()))?;
-        serde_json::to_value(report).map_err(|e| WorkspaceError::HubError(e.to_string()))
-    }
-}
-#[async_trait]
-impl WorkspaceOp for WorktreeSalvageReq {
-    async fn execute(
-        &self,
-        _ws: &WorkspaceHandle,
-        _session_id: Option<&str>,
-    ) -> WorkspaceResult<Self::Response> {
-        let id = self.id_or_path.clone();
-        let out = self.out.clone();
-        let report =
-            tokio::task::spawn_blocking(move || crate::worktree::salvage_worktree_mgmt(&id, &out))
-                .await
-                .map_err(|e| WorkspaceError::HubError(e.to_string()))?
-                .map_err(|e| WorkspaceError::HubError(e.to_string()))?;
-        serde_json::to_value(report).map_err(|e| WorkspaceError::HubError(e.to_string()))
-    }
-}
-#[async_trait]
-impl WorkspaceOp for WorktreeCleanArtifactsReq {
-    async fn execute(
-        &self,
-        _ws: &WorkspaceHandle,
-        _session_id: Option<&str>,
-    ) -> WorkspaceResult<Self::Response> {
-        let id = self.id_or_path.clone();
-        let report =
-            tokio::task::spawn_blocking(move || crate::worktree::clean_artifacts_mgmt(&id))
-                .await
-                .map_err(|e| WorkspaceError::HubError(e.to_string()))?
-                .map_err(|e| WorkspaceError::HubError(e.to_string()))?;
-        serde_json::to_value(report).map_err(|e| WorkspaceError::HubError(e.to_string()))
-    }
-}
-#[async_trait]
 impl WorkspaceOp for WorktreeDbStatsReq {
     async fn execute(
         &self,
@@ -1317,13 +1056,11 @@ impl WorkspaceOp for WorktreeDbStatsReq {
         serde_json::to_value(stats).map_err(|e| WorkspaceError::HubError(e.to_string()))
     }
 }
-/// Dual-mode workspace operations handle. - **`Local`** wraps a [`WorkspaceHandle`]. Extensions dispatch through the handle.
+/// Local workspace operations handle wrapping a [`WorkspaceHandle`].
 #[derive(Clone)]
 pub enum WorkspaceOps {
     /// Local in-process mode: extensions dispatch through the handle, tool calls through the workspace session's toolset.
     Local { handle: WorkspaceHandle },
-    /// Proxy mode: routes through hub RPC.
-    Proxy { client: WorkspaceClient },
 }
 impl WorkspaceOps {
     /// Extensions dispatch through the handle immediately.
@@ -1332,41 +1069,16 @@ impl WorkspaceOps {
     pub fn local(handle: WorkspaceHandle) -> Self {
         Self::Local { handle }
     }
-    pub fn proxy(harness: Arc<ToolHarness>) -> Self {
-        Self::Proxy {
-            client: WorkspaceClient::new((*harness).clone()),
-        }
-    }
-    /// The same `Arc<AtomicBool>` should be wired into the harness builder's `on_reconnect` callback so reconnects reset the flag.
-    pub fn proxy_with_connected(harness: Arc<ToolHarness>, connected: Arc<AtomicBool>) -> Self {
-        Self::Proxy {
-            client: WorkspaceClient::with_connected_flag((*harness).clone(), connected),
-        }
-    }
-    /// Whether this handle routes through the server (proxy mode).
-    pub fn is_proxy(&self) -> bool {
-        matches!(self, Self::Proxy { .. })
-    }
-    /// Access the underlying workspace RPC client (proxy mode only).
-    pub fn client(&self) -> Option<&WorkspaceClient> {
-        match self {
-            Self::Proxy { client } => Some(client),
-            Self::Local { .. } => None,
-        }
-    }
-    /// Access the underlying workspace handle (local mode only).
+    /// Access the underlying workspace handle.
     pub fn workspace_handle(&self) -> Option<&WorkspaceHandle> {
-        match self {
-            Self::Local { handle } => Some(handle),
-            Self::Proxy { .. } => None,
-        }
+        let Self::Local { handle } = self;
+        Some(handle)
     }
     /// Create the workspace session and bind the agent's toolset for local mode, reusing the agent's hunk tracker so queries do not see a duplicate.
     /// `cwd` and `hunk_tracker` are only used on first create; a re-bind only replaces the toolset. The session's own terminal backend is never adopted, or teardown would SIGKILL one the shell shares.
     /// Last writer wins, so a caller binds only once it owns the id: the shell binds from the installer after
     /// the registry accepts the install, not from the spawning actor, so overlapping installs do not race here;
     /// the actor re-binds only as the owner, on its own rebuild.
-    /// Returns whether a binding was taken: `false` in proxy mode, where there is nothing to bind.
     pub fn bind_local_session(
         &self,
         session_id: &str,
@@ -1375,9 +1087,7 @@ impl WorkspaceOps {
         toolset: Arc<xai_grok_tools::registry::types::FinalizedToolset>,
         viewer_ctx: Option<xai_tool_runtime::WorkspaceViewerContext>,
     ) -> WorkspaceResult<bool> {
-        let Self::Local { handle } = self else {
-            return Ok(false);
-        };
+        let Self::Local { handle } = self;
         for _ in 0..2 {
             if handle.replace_session_toolset_if_mapped(session_id, Arc::clone(&toolset)) {
                 return Ok(true);
@@ -1389,7 +1099,6 @@ impl WorkspaceOps {
                 None,
                 crate::capability::CapabilityMode::All,
                 viewer_ctx.clone(),
-                false,
             ) {
                 Ok(_) | Err(WorkspaceError::SessionAlreadyExists(_)) => {}
                 Err(e) => return Err(e),
@@ -1400,26 +1109,21 @@ impl WorkspaceOps {
         }
         Err(WorkspaceError::SessionNotFound(session_id.to_owned()))
     }
-    /// Release the workspace session. No-op in proxy mode.
+    /// Release the workspace session.
     pub fn end_local_session(&self, session_id: &str) {
-        let Self::Local { handle } = self else {
-            return;
-        };
+        let Self::Local { handle } = self;
         handle.on_session_ended(session_id);
         if let Err(e) = handle.drop_session(session_id, session_id) {
             tracing::debug!(%session_id, error = %e, "end_local_session: drop_session failed (expected if never bound)");
         }
     }
-    /// [`Self::end_local_session`] only while `bound` is still the session's toolset; returns whether
-    /// it released. `false` in proxy mode.
+    /// [`Self::end_local_session`] only while `bound` is still the session's toolset; returns whether it released.
     pub fn end_local_session_if_bound(
         &self,
         session_id: &str,
         bound: &Arc<xai_grok_tools::registry::types::FinalizedToolset>,
     ) -> bool {
-        let Self::Local { handle } = self else {
-            return false;
-        };
+        let Self::Local { handle } = self;
         handle.drop_session_if_bound(session_id, bound)
     }
     pub async fn on_before_turn(
@@ -1427,89 +1131,32 @@ impl WorkspaceOps {
         session_id: &str,
         payload: &xai_tool_protocol::turn_hook::BeforeTurnPayload,
     ) {
-        match self {
-            Self::Local { handle } => {
-                handle.on_before_turn(session_id, payload).await;
-            }
-            Self::Proxy { .. } => {
-                tracing::debug!("on_before_turn called on Proxy WorkspaceOps (no-op)");
-            }
-        }
+        let Self::Local { handle } = self;
+        handle.on_before_turn(session_id, payload).await;
     }
     pub async fn on_after_turn(
         &self,
         session_id: &str,
         payload: &xai_tool_protocol::turn_hook::AfterTurnPayload,
     ) {
-        match self {
-            Self::Local { handle } => {
-                handle.on_after_turn(session_id, payload).await;
-            }
-            Self::Proxy { .. } => {
-                tracing::debug!("on_after_turn called on Proxy WorkspaceOps (no-op)");
-            }
-        }
+        let Self::Local { handle } = self;
+        handle.on_after_turn(session_id, payload).await;
     }
-    pub async fn rpc_raw(&self, method: &str, params: Value) -> WorkspaceResult<Value> {
-        let client = match self {
-            Self::Proxy { client } => client,
-            Self::Local { .. } => {
-                return Err(WorkspaceError::HubError(
-                    "rpc not available in local mode".into(),
-                ));
-            }
-        };
-        client
-            .rpc_raw(method, params)
-            .await
-            .map_err(|e| WorkspaceError::HubError(e.to_string()))
-    }
-    async fn rpc<R: WorkspaceRpc>(&self, req: &R) -> WorkspaceResult<R::Response> {
-        let params = serde_json::to_value(req)
-            .map_err(|e| WorkspaceError::HubError(format!("serialize failed: {e}")))?;
-        let terminal = self.rpc_raw(R::METHOD, params).await?;
-        let envelope: crate::rpc_envelope::RpcEnvelope<R::Response> =
-            serde_json::from_value(terminal)
-                .map_err(|e| WorkspaceError::HubError(format!("envelope parse failed: {e}")))?;
-        envelope
-            .into_result()
-            .map_err(crate::rpc_envelope::rpc_error_to_workspace)
-    }
-    /// Dispatch a typed operation in either local or proxy mode. The server handler owns session context, so `session_id` is only needed for local `execute()`.
+    /// Dispatch a typed operation locally against the workspace handle.
     pub async fn dispatch<Op: WorkspaceOp>(
         &self,
         op: &Op,
         session_id: Option<&str>,
     ) -> WorkspaceResult<Op::Response> {
-        let mode = match self {
-            Self::Local { .. } => "local",
-            Self::Proxy { .. } => "proxy",
-        };
-        tracing::debug!(method = Op::METHOD, mode, "WorkspaceOps::dispatch");
-        match self {
-            Self::Local { handle } => op.execute(handle, session_id).await,
-            Self::Proxy { .. } => self.rpc(op).await,
-        }
+        let Self::Local { handle } = self;
+        tracing::debug!(method = Op::METHOD, mode = "local", "WorkspaceOps::dispatch");
+        op.execute(handle, session_id).await
     }
-    pub async fn workspace_info(&self) -> WorkspaceResult<Value> {
-        self.rpc(&WorkspaceInfoReq {}).await
-    }
-    /// Server binary version without an RPC round-trip: own version in local mode, the hub bind report in proxy mode.
-    /// It is `None` before the first bind or against servers predating the field.
+    /// Own binary version.
     pub fn server_version(&self) -> Option<String> {
-        match self {
-            Self::Local { .. } => Some(xai_grok_version::VERSION.to_owned()),
-            Self::Proxy { client } => client.server_binary_version(),
-        }
+        Some(xai_grok_version::VERSION.to_owned())
     }
-    /// **DEPRECATED**: Use [`Self::git_status_ext`] with `format: GitStatusFormat::Prompt` instead.
-    /// This method will be removed in a future release.
-    pub async fn git_status(&self) -> WorkspaceResult<Value> {
-        self.rpc(&GitStatusReq {}).await
-    }
-    /// `GitStatusExtReq` implements `WorkspaceOp`, so this dispatches in both modes rather than being proxy-only.
-    /// `GitStatusFormat::Prompt` gives the compact JSON string output that replaces the deprecated `git_status()`.
-    /// `GitStatusFormat::Structured` (the default) gives structured `GitStatusData`.
+    /// `GitStatusFormat::Prompt` gives compact JSON string output; `GitStatusFormat::Structured` (default) gives structured `GitStatusData`.
     pub async fn git_status_ext(
         &self,
         req: &GitStatusExtReq,
@@ -1524,47 +1171,7 @@ impl WorkspaceOps {
         let wire = self.dispatch(&HookRegistryReq {}, None).await?;
         wire_to_hook_registry(&wire)
     }
-    pub async fn begin_prompt(&self, session_id: &str, prompt_index: usize) -> WorkspaceResult<()> {
-        self.rpc(&BeginPromptReq {
-            session_id: session_id.to_owned(),
-            prompt_index,
-        })
-        .await
-    }
-    pub async fn end_prompt(&self, session_id: &str, prompt_index: usize) -> WorkspaceResult<()> {
-        self.rpc(&EndPromptReq {
-            session_id: session_id.to_owned(),
-            prompt_index,
-        })
-        .await
-    }
-    pub async fn get_rewind_points(
-        &self,
-        session_id: &str,
-    ) -> WorkspaceResult<Vec<crate::session::file_state::RewindPoint>> {
-        self.rpc(&GetRewindPointsReq {
-            session_id: session_id.to_owned(),
-        })
-        .await
-    }
-    pub async fn rewind_to(
-        &self,
-        session_id: &str,
-        target_prompt_index: usize,
-    ) -> WorkspaceResult<crate::session::file_state::FileRewindResponse> {
-        self.rpc(&RewindToReq {
-            session_id: session_id.to_owned(),
-            target_prompt_index,
-        })
-        .await
-    }
-    pub async fn put_files(&self, req: PutFilesReq) -> WorkspaceResult<PutFilesRes> {
-        self.dispatch(&req, None).await
-    }
-    pub async fn get_files(&self, req: GetFilesReq) -> WorkspaceResult<GetFilesRes> {
-        self.dispatch(&req, None).await
-    }
-    /// Dispatch a tool call through the workspace. - **Local**: dispatches through the workspace session's [`FinalizedToolset`](xai_grok_tools::registry::types::FinalizedToolset) (in-process).
+    /// Dispatch a tool call through the workspace session's [`FinalizedToolset`](xai_grok_tools::registry::types::FinalizedToolset) (in-process).
     /// Requires `session_id` to look up the session.
     pub async fn call_tool(
         &self,
@@ -1578,7 +1185,7 @@ impl WorkspaceOps {
         self.call_tool_with_context(name, args, session_id, ctx)
             .await
     }
-    /// Local dispatch keeps the caller's context. The proxy hop cannot carry a slot, so it is not serialized.
+    /// Local dispatch keeps the caller's context.
     pub async fn call_tool_with_context(
         &self,
         name: &str,
@@ -1586,55 +1193,23 @@ impl WorkspaceOps {
         session_id: Option<&str>,
         ctx: xai_tool_runtime::ToolCallContext,
     ) -> Result<ToolRunResult, xai_tool_runtime::ToolError> {
-        match self {
-            Self::Local { handle } => {
-                let session_id = session_id.ok_or_else(|| {
-                    xai_tool_runtime::ToolError::custom(
-                        "missing_session",
-                        "session_id required for local tool dispatch",
-                    )
-                })?;
-                let session = handle.session(session_id).ok_or_else(|| {
-                    xai_tool_runtime::ToolError::custom(
-                        "session_not_found",
-                        format!(
-                            "workspace session not found: {session_id} \
-                             — call bind_local_session() first"
-                        ),
-                    )
-                })?;
-                session.toolset().call_with_context(name, args, ctx).await
-            }
-            Self::Proxy { client } => {
-                if !client.is_connected() {
-                    return Err(xai_tool_runtime::ToolError::network_error(
-                        "The workspace server connection was lost. \
-                         Please restart your session to reconnect.",
-                    ));
-                }
-                let tool_id = xai_tool_protocol::ToolId::new(name).map_err(|e| {
-                    xai_tool_runtime::ToolError::custom(
-                        "hub_proxy_error",
-                        format!("invalid tool name: {e}"),
-                    )
-                })?;
-                let proxy_ctx = xai_tool_runtime::ToolCallContext::new(ctx.call_id.clone());
-                let mut stream = client.harness().call(tool_id, args, proxy_ctx).await;
-                let typed = crate::hub_channel::consume_stream_terminal(&mut stream)
-                    .await
-                    .inspect_err(|e| {
-                        if is_transport_fatal(e) {
-                            client.mark_disconnected();
-                        }
-                    })?;
-                serde_json::from_value::<ToolRunResult>(typed.value).map_err(|e| {
-                    xai_tool_runtime::ToolError::custom(
-                        "tool_result_deserialize",
-                        format!("tool result deserialization failed: {e}"),
-                    )
-                })
-            }
-        }
+        let Self::Local { handle } = self;
+        let session_id = session_id.ok_or_else(|| {
+            xai_tool_runtime::ToolError::custom(
+                "missing_session",
+                "session_id required for local tool dispatch",
+            )
+        })?;
+        let session = handle.session(session_id).ok_or_else(|| {
+            xai_tool_runtime::ToolError::custom(
+                "session_not_found",
+                format!(
+                    "workspace session not found: {session_id} \
+                     — call bind_local_session() first"
+                ),
+            )
+        })?;
+        session.toolset().call_with_context(name, args, ctx).await
     }
 }
 #[cfg(any(test, feature = "test-support"))]
@@ -1660,9 +1235,7 @@ mod tests {
     #[tokio::test]
     async fn git_op_cwd_uses_explicit_git_root_per_window() {
         let ops = WorkspaceOps::for_test();
-        let WorkspaceOps::Local { handle } = &ops else {
-            unreachable!("for_test builds a local handle");
-        };
+        let WorkspaceOps::Local { handle } = &ops;
         let workspace_root = handle.root_cwd().unwrap();
         let window_a = std::path::PathBuf::from("/repos/xai-main");
         let window_b = std::path::PathBuf::from("/repos/xai-main-2");
@@ -1877,9 +1450,7 @@ mod tests {
     #[tokio::test]
     async fn end_local_session_drops_bound_toolset() {
         let ops = WorkspaceOps::for_test();
-        let WorkspaceOps::Local { handle } = &ops else {
-            unreachable!("for_test builds a local handle");
-        };
+        let WorkspaceOps::Local { handle } = &ops;
         let sid = "sess-teardown";
         let toolset = std::sync::Arc::new(
             xai_grok_tools::registry::types::FinalizedToolset::empty_for_test(),
@@ -1912,9 +1483,7 @@ mod tests {
     #[tokio::test]
     async fn end_local_session_if_bound_releases_only_the_named_toolset() {
         let ops = WorkspaceOps::for_test();
-        let WorkspaceOps::Local { handle } = &ops else {
-            unreachable!("for_test builds a local handle");
-        };
+        let WorkspaceOps::Local { handle } = &ops;
         let sid = "sess-owner-checked";
         let bind = |toolset: &Arc<xai_grok_tools::registry::types::FinalizedToolset>| {
             ops.bind_local_session(
@@ -1952,9 +1521,7 @@ mod tests {
     #[tokio::test]
     async fn bind_local_session_creates_when_a_rollback_unmapped_the_id() {
         let ops = WorkspaceOps::for_test();
-        let WorkspaceOps::Local { handle } = &ops else {
-            unreachable!("for_test builds a local handle");
-        };
+        let WorkspaceOps::Local { handle } = &ops;
         let sid = "sess-bind-after-unmap";
         let first = Arc::new(xai_grok_tools::registry::types::FinalizedToolset::empty_for_test());
         let second = Arc::new(xai_grok_tools::registry::types::FinalizedToolset::empty_for_test());
@@ -2392,132 +1959,5 @@ mod tests {
         .await
         .expect("execute should succeed");
         assert!(!found);
-    }
-    #[test]
-    fn put_file_entry_defaults() {
-        let json = serde_json::json!({
-            "path": "src/main.rs",
-            "content": "fn main() {}"
-        });
-        let entry: PutFileEntry = serde_json::from_value(json).unwrap();
-        assert_eq!(entry.path, "src/main.rs");
-        assert_eq!(entry.content, "fn main() {}");
-        assert!(entry.create_dirs, "create_dirs should default to true");
-        assert!(!entry.append, "append should default to false");
-    }
-    #[test]
-    fn put_files_req_round_trip() {
-        let req = PutFilesReq {
-            files: vec![PutFileEntry {
-                path: "a.txt".into(),
-                content: "hello".into(),
-                create_dirs: false,
-                append: true,
-            }],
-        };
-        let json = serde_json::to_value(&req).unwrap();
-        let recovered: PutFilesReq = serde_json::from_value(json).unwrap();
-        assert_eq!(recovered.files.len(), 1);
-        let Some(file) = recovered.files.first() else {
-            panic!("expected one file: {:?}", recovered.files);
-        };
-        assert_eq!(file.path, "a.txt");
-        assert!(!file.create_dirs);
-        assert!(file.append);
-    }
-    #[test]
-    fn put_file_result_skip_none() {
-        let result = PutFileResult {
-            path: "a.txt".into(),
-            ok: true,
-            error: None,
-            hash: Some("abc123".into()),
-        };
-        let json = serde_json::to_value(&result).unwrap();
-        assert!(!json.as_object().unwrap().contains_key("error"));
-        assert_eq!(json.get("hash").and_then(|v| v.as_str()), Some("abc123"));
-    }
-    #[test]
-    fn get_file_entry_defaults() {
-        let json = serde_json::json!({ "path": "lib.rs" });
-        let entry: GetFileEntry = serde_json::from_value(json).unwrap();
-        assert_eq!(entry.path, "lib.rs");
-        assert!(entry.if_none_match.is_none());
-        assert!(entry.offset.is_none());
-        assert!(entry.length.is_none());
-    }
-    #[test]
-    fn get_files_req_round_trip() {
-        let req = GetFilesReq {
-            files: vec![GetFileEntry {
-                path: "data.bin".into(),
-                if_none_match: Some("sha256-abc".into()),
-                offset: Some(100),
-                length: Some(200),
-            }],
-        };
-        let json = serde_json::to_value(&req).unwrap();
-        let recovered: GetFilesReq = serde_json::from_value(json).unwrap();
-        let Some(file) = recovered.files.first() else {
-            panic!("expected one file: {:?}", recovered.files);
-        };
-        assert_eq!(file.if_none_match.as_deref(), Some("sha256-abc"));
-        assert_eq!(file.offset, Some(100));
-        assert_eq!(file.length, Some(200));
-    }
-    #[test]
-    fn get_file_result_defaults_and_skip() {
-        let json = serde_json::json!({
-            "path": "a.txt",
-            "exists": true,
-        });
-        let result: GetFileResult = serde_json::from_value(json).unwrap();
-        assert!(!result.matched, "matched should default to false");
-        assert!(result.content.is_none());
-        assert!(result.hash.is_none());
-        assert!(result.size.is_none());
-        assert!(result.error.is_none());
-        let serialized = serde_json::to_value(&result).unwrap();
-        let obj = serialized.as_object().unwrap();
-        assert!(!obj.contains_key("content"));
-        assert!(!obj.contains_key("hash"));
-        assert!(!obj.contains_key("size"));
-        assert!(!obj.contains_key("error"));
-    }
-    #[test]
-    fn put_get_files_res_round_trip() {
-        let put_res = PutFilesRes {
-            results: vec![PutFileResult {
-                path: "x.rs".into(),
-                ok: false,
-                error: Some("permission denied".into()),
-                hash: None,
-            }],
-        };
-        let json = serde_json::to_value(&put_res).unwrap();
-        let recovered: PutFilesRes = serde_json::from_value(json).unwrap();
-        let Some(put) = recovered.results.first() else {
-            panic!("expected one put result: {:?}", recovered.results);
-        };
-        assert!(!put.ok);
-        assert_eq!(put.error.as_deref(), Some("permission denied"));
-        let get_res = GetFilesRes {
-            results: vec![GetFileResult {
-                path: "y.rs".into(),
-                exists: true,
-                content: Some("contents".into()),
-                hash: Some("deadbeef".into()),
-                matched: false,
-                size: Some(8),
-                error: None,
-            }],
-        };
-        let json = serde_json::to_value(&get_res).unwrap();
-        let recovered: GetFilesRes = serde_json::from_value(json).unwrap();
-        let Some(got) = recovered.results.first() else {
-            panic!("expected one get result: {:?}", recovered.results);
-        };
-        assert_eq!(got.size, Some(8));
-        assert_eq!(got.content.as_deref(), Some("contents"));
     }
 }

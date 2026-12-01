@@ -213,7 +213,6 @@ pub enum AutoGcOutcome {
 pub struct AutoGcReport {
     pub outcome: AutoGcOutcome,
     pub gc: Option<GcReport>,
-    pub overlay: Option<CleanupReport>,
     pub btrfs: Option<CleanupReport>,
     pub age_expiry_enabled: bool,
     pub stamped: bool,
@@ -230,7 +229,6 @@ impl AutoGcReport {
         Self {
             outcome,
             gc: None,
-            overlay: None,
             btrfs: None,
             age_expiry_enabled: false,
             stamped: false,
@@ -439,7 +437,7 @@ pub fn maybe_auto_gc(db: &WorktreeDb, auto_opts: &ResolvedWorktreeAutoGc) -> Res
         );
     }
 
-    let (overlay, btrfs) = run_orphan_cleaners(dry_run, auto_opts.include_orphan_snapshots);
+    let btrfs = run_orphan_cleaners(dry_run, auto_opts.include_orphan_snapshots);
 
     // Scrub each full pass when opted in (cheap vs discovery; not rebuild-throttled).
     let stale_registrations_cleaned = if include_rebuild && !dry_run {
@@ -469,7 +467,6 @@ pub fn maybe_auto_gc(db: &WorktreeDb, auto_opts: &ResolvedWorktreeAutoGc) -> Res
         }
     };
 
-    let overlay_errors = overlay.as_ref().map(|r| r.errors).unwrap_or(0);
     let btrfs_errors = btrfs.as_ref().map(|r| r.errors).unwrap_or(0);
     let rebuild_discovered = rebuild.as_ref().map(|r| r.discovered).unwrap_or(0);
     let rebuild_registered = rebuild.as_ref().map(|r| r.registered).unwrap_or(0);
@@ -485,7 +482,6 @@ pub fn maybe_auto_gc(db: &WorktreeDb, auto_opts: &ResolvedWorktreeAutoGc) -> Res
         not_judged = gc_report.not_judged,
         unnamed = gc_report.unnamed,
         remove_failed = gc_report.remove_failed,
-        overlay_errors,
         btrfs_errors,
         rebuild_discovered,
         rebuild_registered,
@@ -499,7 +495,6 @@ pub fn maybe_auto_gc(db: &WorktreeDb, auto_opts: &ResolvedWorktreeAutoGc) -> Res
     Ok(AutoGcReport {
         outcome: AutoGcOutcome::Ran,
         gc: Some(gc_report),
-        overlay,
         btrfs,
         age_expiry_enabled,
         stamped,
@@ -640,35 +635,25 @@ fn prune_stale_git_worktree_registrations(repos: &BTreeSet<PathBuf>) -> u64 {
     cleaned
 }
 
-fn run_orphan_cleaners(
-    dry_run: bool,
-    include_orphan_snapshots: bool,
-) -> (Option<CleanupReport>, Option<CleanupReport>) {
+fn run_orphan_cleaners(dry_run: bool, include_orphan_snapshots: bool) -> Option<CleanupReport> {
     #[cfg(target_os = "linux")]
     {
         if dry_run || !include_orphan_snapshots {
-            return (None, None);
+            return None;
         }
-        let overlay = crate::cleanup_orphaned_overlay_snapshots();
         let btrfs = crate::cleanup_orphaned_btrfs_snapshots();
-        if overlay.errors > 0 {
-            tracing::warn!(
-                errors = overlay.errors,
-                "auto worktree gc overlay orphan cleanup had errors"
-            );
-        }
         if btrfs.errors > 0 {
             tracing::warn!(
                 errors = btrfs.errors,
                 "auto worktree gc btrfs orphan cleanup had errors"
             );
         }
-        (Some(overlay), Some(btrfs))
+        Some(btrfs)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (dry_run, include_orphan_snapshots);
-        (None, None)
+        None
     }
 }
 
@@ -937,7 +922,7 @@ mod tests {
         .unwrap();
         assert_eq!(dry.outcome, AutoGcOutcome::Ran);
         assert!(
-            dry.overlay.is_none() && dry.btrfs.is_none(),
+            dry.btrfs.is_none(),
             "dry_run must not invoke orphan cleaners"
         );
 
@@ -955,12 +940,12 @@ mod tests {
         assert_eq!(real.outcome, AutoGcOutcome::Ran);
         #[cfg(target_os = "linux")]
         assert!(
-            real.overlay.is_some() && real.btrfs.is_some(),
+            real.btrfs.is_some(),
             "non-dry-run + include_orphan_snapshots must invoke cleaners on Linux"
         );
         #[cfg(not(target_os = "linux"))]
         assert!(
-            real.overlay.is_none() && real.btrfs.is_none(),
+            real.btrfs.is_none(),
             "orphan cleaners are compile-gated; non-Linux always None"
         );
     }

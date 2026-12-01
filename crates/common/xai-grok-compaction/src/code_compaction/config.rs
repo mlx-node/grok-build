@@ -1,16 +1,9 @@
 //! grok-build compaction configuration.
 //!
-//! Holds the [`FullReplaceConfig`] tunables struct (mirroring
-//! [`IntraCompactionConfig`](crate::intra_compaction::IntraCompactionConfig) /
-//! [`InterCompactionConfig`](crate::inter_compaction::InterCompactionConfig),
-//! which also live in their module's `config.rs`) plus the shared default
-//! values. Trigger *wiring* (pre-sampling checks, preflight overflow,
-//! model-switch, suppression) stays per-host.
-
-/// Default auto-compact threshold (% of context window) when no other source
-/// (env var, user config, remote per-model/global flags) sets it. Shared by
-/// grok-build and Grok chat (~85% trigger on both sides).
-pub const DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT: u8 = 85;
+//! Holds the [`FullReplaceConfig`] tunables struct plus the minimum cleaned
+//! summary seed threshold ([`MIN_SUMMARY_SEED_CHARS`]). Trigger *wiring*
+//! (pre-sampling checks, preflight overflow, model-switch, suppression) stays
+//! per-host.
 
 /// Minimum character count for a cleaned summary seed.
 ///

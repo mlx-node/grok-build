@@ -12,9 +12,6 @@ use crate::prompt::CompactionPrompt;
 // ---------------------------------------------------------------------------
 
 /// Raw text captured from a compaction LLM call, split by channel.
-///
-/// Used by both intra- and inter-compaction. Intra-compaction uses only
-/// `.response`; inter-compaction also persists `.thinking` for audit/debug.
 #[derive(Debug, Default, Clone)]
 pub struct LlmCompactionOutput {
     /// Text from the response channel — the actual compaction summary.
@@ -28,12 +25,9 @@ pub struct LlmCompactionOutput {
 /// deterministic failures (never retry) from transient ones.
 ///
 /// Harnesses should prefer the structured variants ([`Self::Build`],
-/// [`Self::Start`], [`Self::EmptyResponse`]) so the shared retry policy can
-/// classify without string matching. [`Self::Other`] remains for samplers
-/// that only surface an opaque error; the orchestrator falls back to
-/// matching the literal messages produced by the Grok chat sampler —
-/// keep those literals in sync (the `compaction_sample_error_to_intra*`
-/// tests guard the mapping).
+/// [`Self::Start`], [`Self::EmptyResponse`], [`Self::ContextOverflow`]) so the
+/// retry policy can classify without string matching. [`Self::Other`] remains
+/// for samplers that surface an opaque error.
 #[derive(Debug)]
 pub enum CompactionSampleError {
     /// The sampler hit its end-to-end timeout. Transient.
@@ -43,13 +37,8 @@ pub enum CompactionSampleError {
     },
     /// Sampler construction failed (bad config, unknown model). Deterministic.
     Build(String),
-    /// The sampling call could not be started.
-    ///
-    /// Classification is asymmetric for pre-migration parity: the *inter*
-    /// retry policy ([`Self::is_deterministic`]) treats it as deterministic
-    /// (no retry), while the *intra* orchestrator maps it to
-    /// `IntraCompactionError::SamplerStart` which its retry loop treats as
-    /// transient.
+    /// The sampling call could not be started. Deterministic in
+    /// [`Self::is_deterministic`].
     Start(String),
     /// The model produced no response-channel content. Transient.
     EmptyResponse,
@@ -126,13 +115,11 @@ impl CompactionSampleError {
 
 /// Interface for the LLM call that produces compaction summaries.
 ///
-/// Used by both intra-compaction (steps/history) and inter-compaction.
-/// Implemented by each harness's sampler adapter; grok-build wires its own
+/// Implemented by the harness's sampler adapter; grok-build wires its own
 /// transport.
 ///
 /// Returns [`LlmCompactionOutput`] containing both response and thinking
-/// channel text. Intra-compaction uses only `.response`; inter-compaction
-/// also persists `.thinking` for audit/debug.
+/// channel text.
 #[async_trait]
 pub trait CompactionSampler: Send + Sync {
     /// The harness's conversation item type.

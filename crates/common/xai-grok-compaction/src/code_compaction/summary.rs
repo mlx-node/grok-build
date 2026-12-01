@@ -1,10 +1,11 @@
-//! Summary output cleaning and carrier formatting.
+//! Summary output cleaning and degeneracy checks.
 //!
-//! Moved verbatim from `xai-chat-state`'s `compaction_utils`. Covers:
+//! Covers:
 //!
 //! - cleaning the compaction model's raw output ([`format_compact_summary`]),
-//! - the grok-build continuation carrier ([`format_compact_summary_content`]),
-//! - the canonical `<user_query>` wrapping ([`wrap_user_query`]).
+//! - rejecting degenerate summaries below
+//!   [`MIN_SUMMARY_SEED_CHARS`](super::config::MIN_SUMMARY_SEED_CHARS)
+//!   ([`is_degenerate_summary`]).
 
 /// Clean the compaction model's raw output into the plain-text `Summary:`
 /// block that seeds the next turn.
@@ -124,27 +125,6 @@ pub fn is_degenerate_summary(raw_summary: &str) -> bool {
     format_compact_summary(raw_summary).chars().count() < super::config::MIN_SUMMARY_SEED_CHARS
 }
 
-/// Clean tags via [`format_compact_summary`] and prepend the continuation
-/// preamble. This is the user message content that replaces the compacted
-/// conversation.
-pub fn format_compact_summary_content(raw_summary: &str) -> String {
-    let cleaned = format_compact_summary(raw_summary);
-    format!(
-        "This session is being continued from a previous conversation that ran out of context. \
-         The summary below covers the earlier portion of the conversation.\n\n{cleaned}"
-    )
-}
-
-/// Wrap text in `<user_query>...</user_query>` tags.
-///
-/// This is the canonical wrapping used for user messages that contain
-/// a query or compaction summary. Centralised here so all harnesses
-/// share the same format.
-pub fn wrap_user_query(text: impl Into<String>) -> String {
-    let text = text.into();
-    format!("<user_query>\n{text}\n</user_query>")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,24 +223,5 @@ mod tests {
         assert!(!result.contains("</summary>"));
         assert!(result.contains("intro"));
         assert!(result.contains("tail"));
-    }
-
-    #[test]
-    fn content_adds_preamble_and_cleans() {
-        let result = format_compact_summary_content(
-            "<analysis>\nThinking\n</analysis>\n\n<summary>\n1. Fix bug\n</summary>",
-        );
-        assert!(result.starts_with("This session is being continued"));
-        assert!(result.contains("Summary:\n1. Fix bug"));
-        assert!(!result.contains("Thinking"));
-        assert!(!result.contains("<summary>"));
-    }
-
-    #[test]
-    fn wrap_user_query_wraps_text() {
-        assert_eq!(
-            wrap_user_query("hello world"),
-            "<user_query>\nhello world\n</user_query>"
-        );
     }
 }

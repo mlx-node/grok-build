@@ -27,8 +27,6 @@ members = [
     "crates/codegen/xai-grok-config",
     "crates/codegen/xai-grok-config-types",
     "crates/codegen/xai-grok-dashboard-store",
-    "crates/codegen/xai-grok-diag-server",
-    "crates/codegen/xai-grok-egress-proxy",
     "crates/codegen/xai-grok-env",
     "crates/codegen/xai-grok-external-agent-migration",
     "crates/codegen/xai-grok-extra-ca",
@@ -38,7 +36,6 @@ members = [
     "crates/codegen/xai-grok-hooks",
     "crates/codegen/xai-grok-http",
     "crates/codegen/xai-grok-image",
-    "crates/codegen/xai-grok-lifecycle",
     "crates/codegen/xai-grok-login",
     "crates/codegen/xai-grok-markdown",
     "crates/codegen/xai-grok-markdown-core",
@@ -64,7 +61,6 @@ members = [
     "crates/codegen/xai-grok-shared",
     "crates/codegen/xai-grok-shell",
     "crates/codegen/xai-grok-shell-base",
-    "crates/codegen/xai-grok-shell-session-support",
     "crates/codegen/xai-grok-shell-terminal",
     "crates/codegen/xai-grok-status-line",
     "crates/codegen/xai-grok-subagent-resolution",
@@ -74,8 +70,6 @@ members = [
     "crates/codegen/xai-grok-tools-api",
     "crates/codegen/xai-grok-version",
     "crates/codegen/xai-grok-workspace",
-    "crates/codegen/xai-grok-workspace-client",
-    "crates/codegen/xai-grok-workspace-daemon",
     "crates/codegen/xai-grok-workspace-types",
     "crates/codegen/xai-hooks-plugins-types",
     "crates/codegen/xai-hunk-tracker",
@@ -90,7 +84,6 @@ members = [
     "crates/codegen/xai-workflow",
     "crates/common/xai-circuit-breaker",
     "crates/common/xai-computer-hub-core",
-    "crates/common/xai-computer-hub-mcp-adapter",
     "crates/common/xai-computer-hub-sdk",
     "crates/common/xai-grok-compaction",
     "crates/common/xai-interjection-core",
@@ -124,7 +117,6 @@ anyhow = { version = "1", features = ["backtrace"] }
 arboard = "3.6"
 arc-swap = "1.7"
 assert_matches = "1.5.0"
-async-compression = { version = "0.4.17", default-features = false, features = ["gzip", "zstd", "tokio"] }
 async-lsp = { version = "0.2.3", features = ["tokio", "tracing"] }
 async-openai = { version = "0.33.0", features = ["responses"] }
 async-stream = "0.3"
@@ -178,8 +170,6 @@ htmd = "0.5.4"
 html-escape = "0.2"
 http = "1"
 http-body-util = "0.1"
-httparse = "1"
-humantime-serde = "1"
 ignore = "0.4"
 image = { version = "0.25.10", default-features = false }
 indexmap = { version = "2", features = ["serde"] }
@@ -240,7 +230,6 @@ serde_json = "1"
 serde_path_to_error = "0.1"
 serde_yaml = "0.9"
 serial_test = "3"
-sha1 = "0.10"
 sha2 = { version = "0.10", features = ["force-soft"] }
 shlex = "1"
 signal-hook = "0.3"
@@ -249,7 +238,6 @@ siphasher = "1"
 smallvec = "1"
 strip-ansi-escapes = "0.2.1"
 strum = { version = "0.27", features = ["derive"] }
-subtle = "2"
 supports-color = "3.0"
 syntect = { version = "5.3", default-features = false, features = ["default-onig"] }
 tar = "0.4"
@@ -292,7 +280,6 @@ walkdir = "2"
 webbrowser = { version = "1.0.4" }
 webpki-roots = "0.26"
 which = "8"
-whoami = "1.4"
 wildmatch = "2"
 windows = { version = "0.61", features = ["Win32_Security", "Win32_Security_Authorization", "Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Console", "Win32_System_Pipes"] }
 wiremock = "0.6"
@@ -315,7 +302,6 @@ xai-grok-cloud-config = { path = "crates/codegen/xai-grok-cloud-config" }
 xai-grok-config = { path = "crates/codegen/xai-grok-config" }
 xai-grok-config-types = { path = "crates/codegen/xai-grok-config-types" }
 xai-grok-dashboard-store = { path = "crates/codegen/xai-grok-dashboard-store" }
-xai-grok-diag-server = { path = "crates/codegen/xai-grok-diag-server" }
 xai-grok-env = { path = "crates/codegen/xai-grok-env" }
 xai-grok-external-agent-migration = { path = "crates/codegen/xai-grok-external-agent-migration" }
 xai-grok-extra-ca = { path = "crates/codegen/xai-grok-extra-ca" }
@@ -324,7 +310,6 @@ xai-grok-file-lock = { path = "crates/codegen/xai-grok-file-lock" }
 xai-grok-foreign-sessions = { path = "crates/codegen/xai-grok-foreign-sessions" }
 xai-grok-http = { path = "crates/codegen/xai-grok-http" }
 xai-grok-image = { path = "crates/codegen/xai-grok-image" }
-xai-grok-lifecycle = { path = "crates/codegen/xai-grok-lifecycle" }
 xai-grok-login = { path = "crates/codegen/xai-grok-login" }
 xai-grok-markdown = { path = "crates/codegen/xai-grok-markdown" }
 xai-grok-markdown-core = { path = "crates/codegen/xai-grok-markdown-core" }
@@ -339,7 +324,6 @@ xai-grok-session-events = { path = "crates/codegen/xai-grok-session-events" }
 xai-grok-session-search = { path = "crates/codegen/xai-grok-session-search" }
 xai-grok-shared = { path = "crates/codegen/xai-grok-shared" }
 xai-grok-shell-base = { path = "crates/codegen/xai-grok-shell-base" }
-xai-grok-shell-session-support = { path = "crates/codegen/xai-grok-shell-session-support" }
 xai-grok-shell-terminal = { path = "crates/codegen/xai-grok-shell-terminal" }
 xai-grok-status-line = { path = "crates/codegen/xai-grok-status-line" }
 xai-grok-telemetry = { path = "crates/codegen/xai-grok-telemetry", default-features = false }
@@ -365,7 +349,6 @@ xai-tool-types = { path = "crates/common/xai-tool-types" }
 xai-tracing = { path = "crates/common/xai-tracing" }
 xai-tty-utils = { path = "crates/codegen/xai-tty-utils" }
 zbus = { version = "5" }
-zip = "3"
 zstd = "0.13"
 
 [profile.release]

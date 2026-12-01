@@ -843,7 +843,6 @@ async fn handle_commands_list(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRe
             compat,
             false,
             Some("chat"),
-            Some(agent.auth_manager.clone()),
         )
         .await?;
         return Ok(acp::ExtResponse::new(Arc::from(
@@ -878,7 +877,6 @@ async fn handle_commands_list(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRe
         compat,
         false,
         req.kind.as_deref(),
-        Some(agent.auth_manager.clone()),
     )
     .await?;
     Ok(acp::ExtResponse::new(Arc::from(

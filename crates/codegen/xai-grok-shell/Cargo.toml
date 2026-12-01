@@ -122,7 +122,6 @@ xai-fast-worktree = { path = "../xai-fast-worktree", features = ["metadata"] }
 
 xai-grok-paths = { path = "../xai-grok-paths" }
 xai-grok-shell-base = { workspace = true }
-xai-grok-shell-session-support = { workspace = true }
 xai-grok-shell-terminal = { workspace = true }
 xai-grok-shared = { workspace = true }
 xai-grok-status-line = { workspace = true }

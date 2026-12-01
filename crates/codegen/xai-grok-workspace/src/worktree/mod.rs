@@ -43,6 +43,7 @@ pub use xai_grok_workspace_types::rpc::worktree::{
 };
 
 const WORKTREE_LOG: &str = "xai_worktree";
+pub(super) const SKIP_SOURCE_IS_GROVE_MOUNT: &str = "source is itself a Grove mount";
 
 pub(crate) async fn blocking_copy_on_write<F, T>(
     work: F,
@@ -198,7 +199,7 @@ mod grove_fuse_tests {
         assert_eq!(t.resolved, WorktreeType::Git);
         assert_eq!(
             t.reason,
-            Some(xai_fast_worktree::SKIP_SOURCE_IS_GROVE_MOUNT),
+            Some(SKIP_SOURCE_IS_GROVE_MOUNT),
             "the rewrite is the only account of why grove did not run"
         );
         let t = resolve_grove_fuse_creation_type(
@@ -280,13 +281,6 @@ mod grove_fuse_tests {
     }
 }
 
-pub(crate) fn enabled_grove_opts() -> xai_fast_worktree::NfsWorktreeOpts {
-    xai_fast_worktree::NfsWorktreeOpts {
-        enabled: true,
-        ..xai_fast_worktree::NfsWorktreeOpts::default()
-    }
-}
-
 /// A pre-dispatch decision about which arm may run, and why the source forced it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CreationTypeRewrite {
@@ -310,15 +304,14 @@ impl CreationTypeRewrite {
 fn resolve_grove_fuse_creation_type(
     source: &Path,
     requested: WorktreeType,
-    grove_enabled: bool,
+    _grove_enabled: bool,
     working_tree: &WorkingTreeMode,
     session_id: &str,
 ) -> CreationTypeRewrite {
     if !is_grove_fuse_mount(source) {
         return CreationTypeRewrite::kept(requested);
     }
-    let keep_requested = grove_enabled
-        && xai_fast_worktree::source_keeps_grove_create(&enabled_grove_opts(), source);
+    let keep_requested = false;
     resolve_grove_fuse_creation_type_for(
         requested,
         keep_requested,
@@ -354,7 +347,7 @@ fn resolve_grove_fuse_creation_type_for(
         resolved: WorktreeType::Git,
         // Same condition the Grove arm reports when it does get to run, so the
         // two paths give the user the same account.
-        reason: Some(xai_fast_worktree::SKIP_SOURCE_IS_GROVE_MOUNT),
+        reason: Some(SKIP_SOURCE_IS_GROVE_MOUNT),
     }
 }
 
@@ -1295,9 +1288,6 @@ pub async fn create_worktree_streaming_in<N: WorktreeNotificationSender>(
         if let Some(delegate) = btrfs_delegate {
             builder = builder.btrfs_delegate(delegate);
         }
-        if grove_enabled {
-            builder = builder.grove_worktree(enabled_grove_opts());
-        }
 
         builder.create()
     })
@@ -1542,7 +1532,32 @@ pub async fn remove_worktree(
             })
         }
         Ok(Err(e)) => {
+            if e.downcast_ref::<xai_fast_worktree::ActiveMountError>()
+                .is_some()
+            {
+                let elapsed_ms = remove_start.elapsed().as_millis() as u64;
+                tracing::warn!(
+                    target: WORKTREE_LOG,
+                    path = %resolved,
+                    force,
+                    elapsed_ms,
+                    error = %e,
+                    "REMOVE_REFUSED_ACTIVE_MOUNT: refusing fallback removal of mounted worktree"
+                );
+                return Err(e);
+            }
             if force {
+                if let Err(mount_err) = xai_fast_worktree::ensure_no_active_mount(worktree_path) {
+                    let elapsed_ms = remove_start.elapsed().as_millis() as u64;
+                    tracing::warn!(
+                        target: WORKTREE_LOG,
+                        path = %resolved,
+                        elapsed_ms,
+                        error = %mount_err,
+                        "REMOVE_REFUSED_ACTIVE_MOUNT: refusing git --force fallback on mounted worktree"
+                    );
+                    return Err(mount_err);
+                }
                 tracing::info!(
                     target: WORKTREE_LOG,
                     path = %resolved,
@@ -2054,9 +2069,6 @@ pub async fn create_worktree_from_worktree_streaming<N: WorktreeNotificationSend
             if let Some(delegate) = btrfs_delegate {
                 builder = builder.btrfs_delegate(delegate);
             }
-            if grove_enabled {
-                builder = builder.grove_worktree(enabled_grove_opts());
-            }
 
             builder.create()
         })
@@ -2360,9 +2372,6 @@ pub async fn create_worktree_from_worktree_sync(
 
         if let Some(delegate) = btrfs_delegate {
             builder = builder.btrfs_delegate(delegate);
-        }
-        if grove_enabled {
-            builder = builder.grove_worktree(enabled_grove_opts());
         }
 
         builder.create()
@@ -2913,58 +2922,6 @@ pub fn gc_worktrees_mgmt(
     fw_gc_worktrees(&db, &opts)
 }
 
-fn resolve_mgmt_path(id_or_path: &str) -> Result<std::path::PathBuf> {
-    // DB lookup only: resolve_worktree_by_id_or_path canonicalizes and calls exists() on path misses
-    // That hangs on a wedged NFS dest before salvage/clean/detach can run
-    let db = open_db()?;
-    if let Some(rec) = db.get(id_or_path)? {
-        return Ok(rec.path);
-    }
-    Ok(std::path::PathBuf::from(id_or_path))
-}
-
-pub fn detach_worktree_mgmt(
-    id_or_path: &str,
-    allow_copy: bool,
-) -> Result<xai_fast_worktree::DetachReply> {
-    let path = resolve_mgmt_path(id_or_path)?;
-    let client = xai_fast_worktree::NfsWorktreeClient::from_opts(
-        &xai_fast_worktree::NfsWorktreeOpts::default(),
-    );
-    client.detach_worktree(&path, allow_copy)
-}
-
-pub fn salvage_worktree_mgmt(
-    id_or_path: &str,
-    out: &str,
-) -> Result<xai_fast_worktree::SalvageReply> {
-    let path = resolve_mgmt_path(id_or_path)?;
-    let client = xai_fast_worktree::NfsWorktreeClient::from_opts(
-        &xai_fast_worktree::NfsWorktreeOpts::default(),
-    );
-    match client.salvage_worktree(&path, std::path::Path::new(out)) {
-        Ok(r) => Ok(r),
-        Err(e) if e.to_string().contains("unreachable") => {
-            xai_fast_worktree::local_salvage(&path, std::path::Path::new(out))
-        }
-        Err(e) => Err(e),
-    }
-}
-
-pub fn clean_artifacts_mgmt(id_or_path: &str) -> Result<xai_fast_worktree::CleanArtifactsReply> {
-    let path = resolve_mgmt_path(id_or_path)?;
-    let client = xai_fast_worktree::NfsWorktreeClient::from_opts(
-        &xai_fast_worktree::NfsWorktreeOpts::default(),
-    );
-    match client.clean_artifacts(&path) {
-        Ok(r) => Ok(r),
-        Err(e) if e.to_string().contains("unreachable") => {
-            xai_fast_worktree::local_clean_artifacts(&path)
-        }
-        Err(e) => Err(e),
-    }
-}
-
 /// Map settings to a resolve layer (shared by shell and workspace).
 pub fn worktree_auto_gc_layer_from_settings(
     s: &xai_grok_config_types::WorktreeAutoGcSettings,
@@ -3207,16 +3164,6 @@ pub fn build_candidate_list(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-
-    /// The pager's factory closure feeds these defaults into the snapshot helper, which stores them verbatim.
-    /// That guards the helper RPC timeout defaults without referencing the delegate crate.
-    #[test]
-    fn default_status_config_timeouts_match_legacy_hardcoded_values() {
-        let cfg = crate::StatusConfig::default();
-        assert_eq!(cfg.agent_rpc_timeout, Duration::from_secs(30));
-        assert_eq!(cfg.agent_connect_timeout, Duration::from_secs(5));
-    }
 
     /// The workspace hook is remote-blind, so it runs only on an explicit local opt-in.
     /// Without one it must return `None` (skip), not a forced dry-run pass.

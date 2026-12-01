@@ -1,7 +1,7 @@
 //! Shared filesystem core for the fs list/read ops.
 //!
-//! The shell-local `session::file_system`, [`ext_fs`](super::ext_fs), and [`client_fs`](super::client_fs) all list and read through here.
-//! A walk or read fix lands in all three at once.
+//! The shell-local `session::file_system` and [`ext_fs`](super::ext_fs) both list and read through here.
+//! A walk or read fix lands in both at once.
 //! Each maps the neutral [`ListedEntry`] / [`ChunkPayload`] to its own wire shape (path form, timestamp format, type tags).
 
 use std::path::{Path, PathBuf};

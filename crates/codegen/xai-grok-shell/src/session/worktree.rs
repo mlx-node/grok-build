@@ -479,10 +479,6 @@ pub(crate) async fn rehydrate_session_in_worktree(
                 .creation_mode(CreationMode::Linked)
                 .worktree_kind(xai_fast_worktree::WorktreeKind::Fork)
                 .session_id(session_id);
-            if let Some(opts) = crate::util::config::grove_worktree_opts_if_enabled(grove_worktree)
-            {
-                builder = builder.grove_worktree(opts);
-            }
             if let Some(delegate) = btrfs_delegate {
                 builder = builder.btrfs_delegate(delegate);
             }

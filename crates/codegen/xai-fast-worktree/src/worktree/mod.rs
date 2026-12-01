@@ -6,106 +6,19 @@ use anyhow::Result;
 pub(crate) use plan::WorktreePlan;
 use std::path::PathBuf;
 /// Strategy strings written to `worktrees.db` `creation_mode` and metrics.
-pub const STRATEGY_GROVE_FUSE: &str = "grove-fuse";
-pub const STRATEGY_GROVE_NFS: &str = "grove-nfs";
-pub const STRATEGY_GROVE_PROJFS: &str = "grove-projfs";
-/// Deprecated alias for [`STRATEGY_GROVE_NFS`]. Still accepted on read/GC.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub const STRATEGY_NFS: &str = "nfs";
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub const STRATEGY_OVERLAY: &str = "overlay";
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const STRATEGY_BTRFS: &str = "btrfs";
 pub const STRATEGY_COPY: &str = "copy";
 pub const STRATEGY_GIT: &str = "git";
 pub const STRATEGY_STANDALONE: &str = "standalone";
-/// Projected grove worktree: Linux FUSE, macOS NFS, Windows ProjFS, or the
-/// legacy `nfs` spelling.
-#[must_use]
-pub fn is_grove_strategy(s: &str) -> bool {
-    matches!(
-        s,
-        STRATEGY_GROVE_FUSE | STRATEGY_GROVE_NFS | STRATEGY_GROVE_PROJFS | STRATEGY_NFS
-    )
-}
-/// The one decline both the Grove arm and the workspace's pre-dispatch rewrite
-/// can reach, so they account for the same source the same way.
-pub const SKIP_SOURCE_IS_GROVE_MOUNT: &str = "source is itself a Grove mount";
-/// Why the Grove arm declined. Every variant is a fallthrough: the next arm runs.
-/// `Display` is the wording that reaches the user through the strategy report.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GroveSkip {
-    /// Linux-only: macOS reaches Grove over NFS and never reads `/dev/fuse`.
-    #[cfg(target_os = "linux")]
-    FuseUnavailable,
-    #[cfg(target_os = "linux")]
-    PrivateMountNamespace,
-    /// Windows-only: `ProjectedFSLib.dll` is absent (the `Client-ProjFS`
-    /// optional feature is off) or the build predates Windows 11 22H2.
-    #[cfg(windows)]
-    ProjfsUnavailable,
-    SourceIsGroveMount,
-    PreserveOnLinkedView,
-    MountTableInconclusive,
-    PreserveOnInconclusiveLinkedView,
-    JjSourceRepo,
-    PreserveNonHeadRef,
-    HeadUnreadableAfterAdopt,
-    DaemonDeclined,
-}
-impl GroveSkip {}
-impl std::fmt::Display for GroveSkip {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            #[cfg(target_os = "linux")]
-            Self::FuseUnavailable => "/dev/fuse or fusermount is missing",
-            #[cfg(target_os = "linux")]
-            Self::PrivateMountNamespace => "this process is in a private mount namespace",
-            #[cfg(windows)]
-            Self::ProjfsUnavailable => {
-                "Windows Projected File System is not available (enable the Client-ProjFS \
-                 feature on Windows 11 22H2 or later)"
-            }
-            Self::SourceIsGroveMount => crate::worktree::SKIP_SOURCE_IS_GROVE_MOUNT,
-            Self::PreserveOnLinkedView => {
-                "uncommitted changes cannot be carried onto a linked Grove view"
-            }
-            Self::MountTableInconclusive => "the source's mount table could not be read",
-            Self::PreserveOnInconclusiveLinkedView => {
-                "uncommitted changes cannot be carried onto a possibly linked Grove view"
-            }
-            Self::JjSourceRepo => "the source is a jj repo",
-            Self::PreserveNonHeadRef => {
-                "uncommitted changes cannot be carried onto a different ref"
-            }
-            Self::HeadUnreadableAfterAdopt => "the new worktree's HEAD could not be read",
-            Self::DaemonDeclined => "the Grove daemon declined or was unreachable",
-        })
-    }
-}
 /// A dispatch arm that can decline before a later arm serves the worktree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorktreeArm {
-    GroveFuse,
-    GroveNfs,
-    GroveProjfs,
-    Overlay,
     Btrfs,
 }
 impl WorktreeArm {
-    /// Only a Grove skip explains why Grove did not serve the worktree; a
-    /// snapshot arm's skip means an earlier arm lost and Grove never ran.
-    #[must_use]
-    pub fn is_grove(self) -> bool {
-        matches!(self, Self::GroveFuse | Self::GroveNfs | Self::GroveProjfs)
-    }
     #[must_use]
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::GroveFuse => STRATEGY_GROVE_FUSE,
-            Self::GroveNfs => STRATEGY_GROVE_NFS,
-            Self::GroveProjfs => STRATEGY_GROVE_PROJFS,
-            Self::Overlay => STRATEGY_OVERLAY,
             Self::Btrfs => STRATEGY_BTRFS,
         }
     }
@@ -114,25 +27,14 @@ impl WorktreeArm {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArmSkip {
     pub arm: WorktreeArm,
-    /// One line: a typed Grove decline, or a flattened error chain.
+    /// One line: a flattened error chain.
     pub detail: String,
-    /// Set when the Grove arm declined with a [`GroveSkip`]. Absent on snapshot-arm
-    /// failures and flattened error chains, which have no typed Grove decline.
-    pub grove_skip: Option<GroveSkip>,
 }
 impl ArmSkip {
     pub fn new(arm: WorktreeArm, detail: impl Into<String>) -> Self {
         Self {
             arm,
             detail: detail.into(),
-            grove_skip: None,
-        }
-    }
-    pub fn from_grove(arm: WorktreeArm, skip: GroveSkip) -> Self {
-        Self {
-            arm,
-            detail: skip.to_string(),
-            grove_skip: Some(skip),
         }
     }
 }
@@ -163,13 +65,12 @@ pub struct CreateWorktreeResult {
     pub ignored_stats: Option<CopyStats>,
     /// Report about dirty files (modified/untracked/deleted) in the source worktree
     pub dirty_files_report: Option<DirtyFilesReport>,
-    /// Which dispatch arm actually ran (`grove-fuse` / `grove-nfs` / `grove-projfs` / `overlay` / `btrfs` / `copy` / `git` / `standalone`).
+    /// Which dispatch arm actually ran (`btrfs` / `copy` / `git` / `standalone`).
     pub resolved_strategy: &'static str,
-    /// Arm-specific metadata (NFS mount/backing/pin; overlay/btrfs snapshot paths).
+    /// Arm-specific metadata (btrfs snapshot paths).
     pub strategy_metadata: Option<serde_json::Value>,
     /// Arms that declined before the one that ran.
     pub skipped: Vec<ArmSkip>,
-    pub daemon_capability_class: Option<&'static str>,
 }
 /// Execute worktree creation plan. This is a blocking operation.
 pub(crate) fn execute_plan(plan: WorktreePlan) -> Result<CreateWorktreeResult> {
@@ -179,14 +80,6 @@ pub(crate) fn execute_plan(plan: WorktreePlan) -> Result<CreateWorktreeResult> {
 mod tests {
     use super::*;
     use crate::{IgnoredFilesMode, WorkingTreeMode, WorktreeBuilder};
-    #[test]
-    fn grove_strategy_names() {
-        assert!(is_grove_strategy(STRATEGY_GROVE_FUSE));
-        assert!(is_grove_strategy(STRATEGY_GROVE_NFS));
-        assert!(is_grove_strategy(STRATEGY_NFS));
-        assert!(!is_grove_strategy(STRATEGY_COPY));
-        assert!(!is_grove_strategy("linked"));
-    }
     use tempfile::TempDir;
     use xai_test_utils::git::{git_commit_all, init_git_repo};
     #[test]
@@ -707,49 +600,8 @@ mod tests {
         );
     }
     #[test]
-    fn test_worktree_with_btrfs_disabled() {
-        xai_test_utils::require_git!();
-        use crate::BtrfsMode;
-        let temp = TempDir::new().unwrap();
-        let repo_path = temp.path().join("repo");
-        std::fs::create_dir(&repo_path).unwrap();
-        init_git_repo(&repo_path);
-        std::fs::write(repo_path.join("file.txt"), "content").unwrap();
-        git_commit_all(&repo_path, "initial");
-        let worktree_path = temp.path().join("worktree");
-        let result = WorktreeBuilder::new(repo_path.clone(), worktree_path.clone())
-            .btrfs_mode(BtrfsMode::Disabled)
-            .create()
-            .unwrap();
-        assert!(result.worktree_path.exists());
-        assert!(result.worktree_path.join("file.txt").exists());
-        assert!(!result.commit.is_empty());
-        assert!(result.unignored_copy.files_copied > 0);
-    }
-    #[test]
-    fn test_worktree_with_btrfs_auto_on_non_btrfs() {
-        xai_test_utils::require_git!();
-        use crate::BtrfsMode;
-        let temp = TempDir::new().unwrap();
-        let repo_path = temp.path().join("repo");
-        std::fs::create_dir(&repo_path).unwrap();
-        init_git_repo(&repo_path);
-        std::fs::write(repo_path.join("file.txt"), "content").unwrap();
-        git_commit_all(&repo_path, "initial");
-        let worktree_path = temp.path().join("worktree");
-        let result = WorktreeBuilder::new(repo_path.clone(), worktree_path.clone())
-            .btrfs_mode(BtrfsMode::Auto)
-            .create()
-            .unwrap();
-        assert!(result.worktree_path.exists());
-        assert!(result.worktree_path.join("file.txt").exists());
-        assert!(!result.commit.is_empty());
-        assert!(result.unignored_copy.files_copied > 0);
-    }
-    #[test]
     #[cfg(target_os = "linux")]
     fn test_worktree_btrfs_snapshot_integration() {
-        use crate::BtrfsMode;
         fn get_btrfs_test_dir() -> Option<std::path::PathBuf> {
             if let Ok(path) = std::env::var("BTRFS_TEST_PATH") {
                 let path = std::path::PathBuf::from(&path);
@@ -794,9 +646,7 @@ mod tests {
         init_git_repo(&repo_path);
         std::fs::write(repo_path.join("file.txt"), "btrfs test content").unwrap();
         git_commit_all(&repo_path, "initial");
-        let result = WorktreeBuilder::new(repo_path.clone(), worktree_path.clone())
-            .btrfs_mode(BtrfsMode::Auto)
-            .create();
+        let result = WorktreeBuilder::new(repo_path.clone(), worktree_path.clone()).create();
         match result {
             Ok(report) => {
                 assert!(report.worktree_path.exists());

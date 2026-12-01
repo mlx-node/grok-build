@@ -11,7 +11,7 @@ use xai_grok_workspace::permission::types::{
 };
 use xai_grok_workspace::permission::{
     AccessKind, ClientType, Decision, PermissionCommand, PermissionHandle, PermissionRequest,
-    PermissionState, spawn_permission_manager, spawn_permission_manager_with_hub,
+    PermissionState, spawn_permission_manager, spawn_permission_manager_with_pin,
 };
 
 fn test_home() -> &'static PathBuf {
@@ -309,7 +309,7 @@ async fn policy_ask_suppresses_mcp_tool_allowlist() {
             .unwrap();
 
             let (gw, _gw_task) = fake_gateway();
-            let (handle, _events) = spawn_permission_manager_with_hub(
+            let (handle, _events) = spawn_permission_manager_with_pin(
                 make_session_id(),
                 gw.sender.clone(),
                 cwd.clone(),
@@ -354,7 +354,7 @@ async fn policy_ask_suppresses_mcp_server_allowlist() {
             .unwrap();
 
             let (gw, _gw_task) = fake_gateway();
-            let (handle, _events) = spawn_permission_manager_with_hub(
+            let (handle, _events) = spawn_permission_manager_with_pin(
                 make_session_id(),
                 gw.sender.clone(),
                 cwd.clone(),

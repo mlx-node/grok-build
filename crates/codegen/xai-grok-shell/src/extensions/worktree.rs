@@ -500,65 +500,6 @@ pub async fn handle(
                 .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
             to_response(Ok(result))
         }
-        "x.ai/git/worktree/detach" => {
-            #[derive(serde::Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct DetachReq {
-                id_or_path: String,
-                #[serde(default)]
-                allow_copy: bool,
-            }
-            let req = serde_json::from_str::<DetachReq>(args.params.get())?;
-            let result = ops
-                .dispatch(
-                    &xai_grok_workspace::workspace_ops::WorktreeDetachReq {
-                        id_or_path: req.id_or_path,
-                        allow_copy: req.allow_copy,
-                    },
-                    None,
-                )
-                .await
-                .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
-            to_response(Ok(result))
-        }
-        "x.ai/git/worktree/salvage" => {
-            #[derive(serde::Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct SalvageReq {
-                id_or_path: String,
-                out: String,
-            }
-            let req = serde_json::from_str::<SalvageReq>(args.params.get())?;
-            let result = ops
-                .dispatch(
-                    &xai_grok_workspace::workspace_ops::WorktreeSalvageReq {
-                        id_or_path: req.id_or_path,
-                        out: req.out,
-                    },
-                    None,
-                )
-                .await
-                .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
-            to_response(Ok(result))
-        }
-        "x.ai/git/worktree/clean-artifacts" => {
-            #[derive(serde::Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct CleanReq {
-                id_or_path: String,
-            }
-            let req = serde_json::from_str::<CleanReq>(args.params.get())?;
-            let result = ops
-                .dispatch(
-                    &xai_grok_workspace::workspace_ops::WorktreeCleanArtifactsReq {
-                        id_or_path: req.id_or_path,
-                    },
-                    None,
-                )
-                .await
-                .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
-            to_response(Ok(result))
-        }
         _ => Err(acp::Error::method_not_found()),
     }
 }
@@ -679,10 +620,6 @@ mod tests {
         let src = apply_grove_worktree_gate(&mut slot, &root, None);
         assert_eq!(src, "local");
         assert_eq!(slot, Some(true));
-        assert!(
-            crate::util::config::grove_worktree_opts_if_enabled(slot.unwrap_or(false))
-                .is_some_and(|opts| opts.enabled)
-        );
     }
 
     #[test]
@@ -694,9 +631,6 @@ mod tests {
         let src = apply_grove_worktree_gate(&mut slot, &root, None);
         assert_eq!(src, "default");
         assert_eq!(slot, Some(false));
-        assert!(
-            crate::util::config::grove_worktree_opts_if_enabled(slot.unwrap_or(false)).is_none()
-        );
     }
 
     #[test]
@@ -712,9 +646,6 @@ mod tests {
         let src = apply_grove_worktree_gate(&mut slot, &root, Some(&remote));
         assert_eq!(src, "remote_kill");
         assert_eq!(slot, Some(false));
-        assert!(
-            crate::util::config::grove_worktree_opts_if_enabled(slot.unwrap_or(false)).is_none()
-        );
     }
 
     #[test]

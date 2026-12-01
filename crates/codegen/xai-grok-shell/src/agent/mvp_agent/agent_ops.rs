@@ -933,7 +933,7 @@ impl MvpAgent {
                 cfg.hub.url.as_deref(),
             )
         };
-        let auth_path = xai_grok_workspace::hub_auth::default_auth_path().ok();
+        let auth_path = xai_grok_config::user_grok_home().map(|g| g.join("auth.json"));
         let binary = crate::gateway_bridge::local_workspace_supervisor::resolve_workspace_server_bin()
             .ok();
         let agent_ref = LocalRef::new(self);

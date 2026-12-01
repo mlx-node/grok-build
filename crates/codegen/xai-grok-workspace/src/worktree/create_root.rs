@@ -1,11 +1,8 @@
 //! Session `-w` create: Grove parent probe before libgit2 discover.
-//!
-//! is enough to identify the parent.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use xai_fast_worktree::{NfsStatusView, NfsWorktreeClient};
 
 /// Dest-layout root and optional source identity when libgit2 is skipped.
 #[derive(Debug, Clone)]
@@ -28,7 +25,6 @@ struct GroveInject {
     parent: bool,
     projected: bool,
     covering: Option<PathBuf>,
-    status: Option<serde_json::Value>,
 }
 
 #[cfg(test)]
@@ -38,7 +34,6 @@ impl GroveInject {
             parent: false,
             projected: false,
             covering: None,
-            status: None,
         }
     }
 }
@@ -87,18 +82,6 @@ pub(crate) fn inject_grove_parent() -> GroveParentInjectGuard {
     guard
 }
 
-/// Status JSON matching live `MountStatus` keys. Skip follows `keeps_grove_create`.
-#[cfg(test)]
-pub(crate) fn inject_grove_status(raw: serde_json::Value) -> GroveParentInjectGuard {
-    let guard = lock_grove_parent_inject();
-    INJECT_STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .status = Some(raw);
-    guard
-}
-
-/// `dest_is_grove_projection` hit with no Status (old daemon / miss).
 #[cfg(test)]
 pub(crate) fn inject_grove_projected() -> GroveParentInjectGuard {
     let guard = lock_grove_parent_inject();
@@ -135,22 +118,11 @@ fn covering_projected_mount(source: &Path) -> Option<PathBuf> {
     {
         return Some(mount);
     }
-    let mut cur = source;
-    loop {
-        if xai_fast_worktree::dest_is_projected_mount(cur) {
-            return Some(cur.to_path_buf());
-        }
-        match cur.parent() {
-            Some(parent) if parent != cur => cur = parent,
-            _ => return None,
-        }
-    }
+    let _ = source;
+    None
 }
 
-fn visible_dest_root(source: &Path, status: Option<&NfsStatusView>) -> PathBuf {
-    if let Some(p) = status.and_then(NfsStatusView::slug_root) {
-        return p;
-    }
+fn visible_dest_root(source: &Path) -> PathBuf {
     covering_projected_mount(source).unwrap_or_else(|| source.to_path_buf())
 }
 
@@ -259,8 +231,8 @@ pub(crate) fn nested_git_inside_mount(source: &Path, mount: &Path) -> bool {
     }
 }
 
-fn layout_from_status(source: &Path, status: Option<&NfsStatusView>) -> GroveParentLayout {
-    let dest = visible_dest_root(source, status);
+fn layout_from_mount(source: &Path) -> GroveParentLayout {
+    let dest = visible_dest_root(source);
     GroveParentLayout {
         source_git_root: Some(
             source_git_root_spelling(source, &dest)
@@ -272,7 +244,6 @@ fn layout_from_status(source: &Path, status: Option<&NfsStatusView>) -> GrovePar
 }
 
 /// Covering Grove dest used as git root when libgit2 cannot open `extensions.partialclone`.
-/// Walks `dest_is_projected_mount` so a ProjFS subdirectory matches Unix FUSE/NFS prefix.
 #[must_use]
 pub fn grove_visible_git_root(path: &Path) -> Option<PathBuf> {
     let mount = covering_projected_mount(path);
@@ -280,14 +251,8 @@ pub fn grove_visible_git_root(path: &Path) -> Option<PathBuf> {
     if inject_state().covering.is_some() {
         return mount;
     }
-    let grove = xai_fast_worktree::dest_is_grove_projection(path)
-        || mount
-            .as_deref()
-            .is_some_and(xai_fast_worktree::dest_is_grove_projection);
-    if !grove {
-        return None;
-    }
-    Some(mount.unwrap_or_else(|| path.to_path_buf()))
+    let _ = mount;
+    None
 }
 
 /// Nested clones keep libgit2; Grove dest is the fallback when discover fails.
@@ -330,55 +295,26 @@ pub async fn git_or_grove_is_jj_async(path: &Path, grove: bool) -> bool {
     .unwrap_or(false)
 }
 
-///
-/// Grove-on ordinary git still waits on Status (ping timeout 250ms) before
-/// libgit2: the RPC is the skip decision when the mount table is unavailable.
 pub(crate) fn probe_grove_parent_sync(source: &Path) -> Option<GroveParentLayout> {
     #[cfg(test)]
     {
         let inj = inject_state();
-        if let Some(raw) = inj.status {
-            let status = NfsStatusView {
-                hydration_percent: None,
-                raw: Some(raw),
-                port: None,
-                mount_id: None,
-                transport: None,
-            };
-            if status.keeps_grove_create() || inj.projected {
-                return grove_parent_unless_nested(source, Some(&status));
-            }
-            return None;
-        }
         if inj.parent {
             return Some(layout_from_source(source));
         }
         if inj.projected {
-            return grove_parent_unless_nested(source, None);
+            return grove_parent_unless_nested(source);
         }
     }
 
-    // Covering dest already decided skip vs git; Status is the mount-table miss.
     if grove_visible_git_root(source).is_some() {
-        return grove_parent_unless_nested(source, None);
+        return grove_parent_unless_nested(source);
     }
-    let opts = crate::worktree::enabled_grove_opts();
-    let status = NfsWorktreeClient::from_opts(&opts).status_for_dir(source);
-    if status
-        .as_ref()
-        .is_some_and(NfsStatusView::keeps_grove_create)
-    {
-        grove_parent_unless_nested(source, status.as_ref())
-    } else {
-        None
-    }
+    None
 }
 
-fn grove_parent_unless_nested(
-    source: &Path,
-    status: Option<&NfsStatusView>,
-) -> Option<GroveParentLayout> {
-    let layout = layout_from_status(source, status);
+fn grove_parent_unless_nested(source: &Path) -> Option<GroveParentLayout> {
+    let layout = layout_from_mount(source);
     (!nested_git_inside_mount(source, &layout.slug_root)).then_some(layout)
 }
 

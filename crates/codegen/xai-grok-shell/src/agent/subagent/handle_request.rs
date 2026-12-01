@@ -617,11 +617,6 @@ pub(crate) async fn run_shell_child(
                     .creation_mode(creation_mode)
                     .worktree_kind(xai_fast_worktree::WorktreeKind::Subagent)
                     .session_id(subagent_id);
-                if let Some(opts) =
-                    crate::util::config::grove_worktree_opts_if_enabled(grove_enabled)
-                {
-                    builder = builder.grove_worktree(opts);
-                }
                 if let Some(delegate) = btrfs_delegate {
                     builder = builder.btrfs_delegate(delegate);
                 }

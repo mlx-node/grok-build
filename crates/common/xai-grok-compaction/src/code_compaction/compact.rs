@@ -1,54 +1,28 @@
-//! grok-build's full-replace compaction pass.
+//! grok-build's full-replace compaction sampling pass.
 //!
 //! grok-build does not select a tail to keep; it summarizes the whole
 //! conversation and rebuilds a fresh history from scratch. This module is the
-//! transport-agnostic orchestration of that pass:
+//! transport-agnostic orchestration of the sampling pass:
 //!
 //! ```text
-//! build prompt → sample (retry + classify) → clean → assemble
+//! build prompt → sample (retry + classify)
 //! ```
 //!
-//! Per-harness concerns stay in the product host (for example `xai-grok-shell`): the triggers, the
-//! conversation *gathering / sanitization* that produces `llm_turns`, the
-//! verbatim→fitted→lossy input ladder, the live LLM transport (the
-//! [`CompactionSampler`] impl), persistence/replay, and the rendering of
-//! `system_reminder`. This function takes those as inputs and returns the
-//! rebuilt history; it never commits or persists.
+//! Per-harness concerns stay in the product host (for example `xai-grok-shell`):
+//! the triggers, conversation gathering / sanitization that produces
+//! `llm_turns`, the verbatim→fitted→lossy input ladder, the live LLM transport
+//! (the [`CompactionSampler`] impl), history assembly, persistence/replay, and
+//! rendering of `system_reminder`.
 
 use std::time::{Duration, Instant};
 
-use tracing::info;
-
-use crate::item::CompactionItemFactory;
 use crate::prompt::CompactionPrompt;
 use crate::sampler::CompactionSampler;
 
-use super::assemble::{CompactedHistoryParts, assemble_compacted_history};
 use super::config::FullReplaceConfig;
 use super::observer::FullReplaceObserver;
 use super::prompt::build_summary_prompt;
 use super::sample::{SampleRetryError, SampledSummary, sample_summary_with_retries};
-
-/// Everything the assembler needs that the harness extracts from its own
-/// state (separate from the conversation that gets summarized).
-pub struct FullReplaceContext<T> {
-    /// The original system message, carried over verbatim.
-    pub system_message: T,
-    /// The user-info / project-layout prefix (no `<user_query>` tags).
-    pub user_message_prefix: String,
-    /// Pre-rendered AGENTS.md block to re-inject, if any.
-    pub agents_md_reminder: Option<String>,
-    /// The last real user query (raw), kept verbatim post-compaction.
-    pub last_user_query: Option<String>,
-    /// Working tail retained verbatim (tool/subagent results from the current
-    /// turn). grok-build keeps this; pass empty to drop it.
-    pub recent_messages: Vec<T>,
-    /// Pre-rendered `<system-reminder>` (edited files, running tasks,
-    /// subagents, MCP, …). The harness builds this; we only carry it.
-    pub system_reminder: Option<String>,
-    /// Optional transcript-pointer block appended to the summary.
-    pub transcript_hint: Option<String>,
-}
 
 /// Outcome of a failed full-replace pass.
 #[derive(Debug)]
@@ -84,26 +58,12 @@ impl std::fmt::Display for FullReplaceError {
 
 impl std::error::Error for FullReplaceError {}
 
-/// A successful full-replace pass.
-pub struct FullReplaceOutput<T> {
-    /// The rebuilt, compacted history (`[SP, UP', AGENTS_MD?, UQ_last?,
-    /// recent…, summary, reminder?]`).
-    pub history: Vec<T>,
-    /// The **raw** model summary (pre-clean), so the product host can persist
-    /// it (request artifact, compaction segment) exactly as the model emitted
-    /// it. The cleaned form is already embedded in `history` by the assembler.
-    pub summary: String,
-    /// Total sample attempts made (first try + retries).
-    pub attempts: u32,
-}
-
 /// A successful full-replace **sampling** pass (summary only, no assembly).
 ///
 /// Returned by [`sample_full_replace_summary`] for harnesses (grok-build's
-/// shell) that drive the input ladder and assemble the history themselves —
-/// they build the assembly inputs (state-context system-reminder, AGENTS.md,
-/// plan-mode) *after* the LLM call, so they cannot use the bundled
-/// [`apply_full_replace_compaction`].
+/// shell) that drive the input ladder and assemble the history themselves from
+/// inputs gathered after the LLM call.
+#[derive(Debug)]
 pub struct FullReplaceSummary {
     /// The **raw** model summary (pre-clean).
     pub summary: String,
@@ -111,63 +71,7 @@ pub struct FullReplaceSummary {
     pub attempts: u32,
 }
 
-/// Run grok-build's full-replace compaction pass and return the rebuilt
-/// history. Pure orchestration: no triggers, no persistence, no commit.
-///
-/// - `llm_turns` — the (harness-prepared/sanitized) conversation the model
-///   summarizes. Empty ⇒ [`FullReplaceError::NothingToCompact`].
-/// - `user_context` — optional `/compact <text>` context spliced into the prompt.
-/// - `ctx` — the assembly inputs the harness extracted from its state.
-/// - `observer` — per-attempt + terminal telemetry seam (pass `&()` for none).
-///
-/// The **input ladder** (verbatim → fitted → lossy) stays in the product host: on a
-/// context-length overflow this returns
-/// [`FullReplaceError::Sampler`] with `context_overflow = true`, and the
-/// harness rebuilds a smaller input and calls this pass again.
-pub async fn apply_full_replace_compaction<T, S, O>(
-    sampler: &S,
-    llm_turns: &[T],
-    user_context: Option<&str>,
-    ctx: FullReplaceContext<T>,
-    config: &FullReplaceConfig,
-    observer: &O,
-) -> Result<FullReplaceOutput<T>, FullReplaceError>
-where
-    T: CompactionItemFactory + Send + Sync,
-    S: CompactionSampler<Item = T> + ?Sized,
-    O: FullReplaceObserver + ?Sized,
-{
-    let FullReplaceSummary { summary, attempts } =
-        sample_full_replace_summary(sampler, llm_turns, user_context, config, observer).await?;
-
-    info!(
-        turns = llm_turns.len(),
-        summary_chars = summary.len(),
-        attempts,
-        "[FullReplaceCompaction] sampled summary; assembling history"
-    );
-
-    // Clean (inside the assembler via `format_compact_summary_content`) and
-    // rebuild the compacted history. `compaction_summary` is the raw model
-    // output; the assembler strips scratchpad / control tokens.
-    let parts = CompactedHistoryParts {
-        system_message: ctx.system_message,
-        user_message_prefix: ctx.user_message_prefix,
-        agents_md_reminder: ctx.agents_md_reminder,
-        last_user_query: ctx.last_user_query,
-        recent_messages: ctx.recent_messages,
-        compaction_summary: summary.clone(),
-        system_reminder: ctx.system_reminder,
-        transcript_hint: ctx.transcript_hint,
-    };
-    Ok(FullReplaceOutput {
-        history: assemble_compacted_history(parts),
-        summary,
-        attempts,
-    })
-}
-
-/// Run only the **sampling** half of the full-replace pass: build the prompt,
+/// Run the **sampling** half of the full-replace pass: build the prompt,
 /// sample with bounded retries (transient + degenerate), classify failures,
 /// and report every attempt through `observer`. Returns the raw summary; the
 /// caller assembles the history (and owns the input ladder).
@@ -246,36 +150,11 @@ mod tests {
     use crate::code_compaction::observer::FullReplaceAttemptOutcome;
     use crate::sampler::{CompactionSampleError, LlmCompactionOutput};
 
-    /// Mock item recording which factory constructor produced it.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    enum MockItem {
-        System(String),
-        User(String),
-        UserMeta(String),
-        ProjectInstructions(String),
-        SystemReminder(String),
-        Tail(String),
-    }
-
-    impl CompactionItemFactory for MockItem {
-        fn new_user(text: String) -> Self {
-            Self::User(text)
-        }
-        fn new_user_meta(text: String) -> Self {
-            Self::UserMeta(text)
-        }
-        fn new_project_instructions(text: String) -> Self {
-            Self::ProjectInstructions(text)
-        }
-        fn new_system_reminder(text: String) -> Self {
-            Self::SystemReminder(text)
-        }
-    }
-
     /// Mock sampler with scripted responses (consumed in order).
     struct MockSampler {
         responses: Mutex<Vec<Result<String, CompactionSampleError>>>,
         calls: Mutex<usize>,
+        last_prompt: Mutex<Option<CompactionPrompt>>,
     }
 
     impl MockSampler {
@@ -283,30 +162,36 @@ mod tests {
             Self {
                 responses: Mutex::new(vec![Ok(text.to_string())]),
                 calls: Mutex::new(0),
+                last_prompt: Mutex::new(None),
             }
         }
         fn scripted(responses: Vec<Result<String, CompactionSampleError>>) -> Self {
             Self {
                 responses: Mutex::new(responses),
                 calls: Mutex::new(0),
+                last_prompt: Mutex::new(None),
             }
         }
         fn call_count(&self) -> usize {
             *self.calls.lock().unwrap()
         }
+        fn last_prompt(&self) -> Option<CompactionPrompt> {
+            self.last_prompt.lock().unwrap().clone()
+        }
     }
 
     #[async_trait]
     impl CompactionSampler for MockSampler {
-        type Item = MockItem;
+        type Item = String;
 
         async fn sample_compaction(
             &self,
-            _turns: &[MockItem],
-            _prompt: &CompactionPrompt,
+            _turns: &[String],
+            prompt: &CompactionPrompt,
             _timeout: Duration,
         ) -> Result<LlmCompactionOutput, CompactionSampleError> {
             *self.calls.lock().unwrap() += 1;
+            *self.last_prompt.lock().unwrap() = Some(prompt.clone());
             let mut responses = self.responses.lock().unwrap();
             if responses.is_empty() {
                 return Err(CompactionSampleError::Other(anyhow::anyhow!(
@@ -317,20 +202,6 @@ mod tests {
                 response,
                 thinking: String::new(),
             })
-        }
-    }
-
-    fn ctx(recent: Vec<MockItem>) -> FullReplaceContext<MockItem> {
-        FullReplaceContext {
-            system_message: MockItem::System("you are a helpful assistant".into()),
-            user_message_prefix: "<user_info>OS: macos</user_info>".into(),
-            agents_md_reminder: Some("# AGENTS.md\nbe nice".into()),
-            last_user_query: Some("fix the login bug".into()),
-            recent_messages: recent,
-            system_reminder: Some(
-                "<system-reminder>\n## Running Subagents\n- sub-1\n</system-reminder>".into(),
-            ),
-            transcript_hint: None,
         }
     }
 
@@ -365,109 +236,59 @@ mod tests {
         )
     }
 
-    /// Golden end-to-end test: a realistic conversation + a mock sampler that
-    /// returns a structured summary must produce grok-build's exact compacted
-    /// history shape, with the LLM output cleaned and the agent-state reminder
-    /// carried through as the final item.
     #[tokio::test]
-    async fn full_replace_produces_grok_build_history_shape() {
-        let llm_turns = vec![
-            MockItem::System("you are a helpful assistant".into()),
-            MockItem::User("fix the login bug".into()),
-            MockItem::Tail("assistant: looked at auth.rs".into()),
-        ];
-        let recent = vec![MockItem::Tail("tool: read_file(auth.rs) -> ...".into())];
-        let sampler = MockSampler::returns(&healthy_summary("fix login bug"));
+    async fn returns_raw_summary_and_passes_built_prompt() {
+        let llm_turns = vec!["fix the login bug".to_string()];
+        let raw = healthy_summary("fix login bug");
+        let sampler = MockSampler::returns(&raw);
 
         let out =
-            apply_full_replace_compaction(&sampler, &llm_turns, None, ctx(recent), &cfg(), &())
+            sample_full_replace_summary(&sampler, &llm_turns, Some("focus on auth"), &cfg(), &())
                 .await
-                .expect("compaction should succeed")
-                .history;
+                .expect("compaction should succeed");
 
-        // [system, prefix, agents_md, last_query, recent_tail, summary, reminder]
-        assert_eq!(out.len(), 7, "got: {out:#?}");
-        assert_eq!(
-            out[0],
-            MockItem::System("you are a helpful assistant".into())
-        );
-        assert_eq!(
-            out[1],
-            MockItem::UserMeta("<user_info>OS: macos</user_info>".into())
-        );
-        assert_eq!(
-            out[2],
-            MockItem::ProjectInstructions("# AGENTS.md\nbe nice".into())
-        );
-        assert_eq!(
-            out[3],
-            MockItem::User("<user_query>\nfix the login bug\n</user_query>".into())
-        );
-        assert_eq!(
-            out[4],
-            MockItem::Tail("tool: read_file(auth.rs) -> ...".into())
-        );
-
-        // Summary carrier: cleaned (no <analysis>/<summary> tags), with preamble.
-        let MockItem::UserMeta(summary) = &out[5] else {
-            panic!("expected UserMeta summary at [5], got {:?}", out[5]);
-        };
-        assert!(summary.starts_with("This session is being continued"));
-        assert!(summary.contains("Summary:\n1. Primary Request: fix login bug"));
-        assert!(
-            !summary.contains("<analysis>"),
-            "scratchpad leaked: {summary}"
-        );
-        assert!(!summary.contains("<summary>"), "live tag leaked: {summary}");
-        assert!(!summary.contains("thinking about it"));
-
-        // Agent-state reminder carried through verbatim as the final item.
-        assert_eq!(
-            out[6],
-            MockItem::SystemReminder(
-                "<system-reminder>\n## Running Subagents\n- sub-1\n</system-reminder>".into()
-            )
-        );
+        assert_eq!(out.summary, raw);
+        assert_eq!(out.attempts, 1);
+        let prompt = sampler.last_prompt().expect("prompt recorded");
+        assert!(prompt.system.is_empty());
+        assert_eq!(prompt.user, build_summary_prompt(Some("focus on auth")));
     }
 
     #[tokio::test]
     async fn empty_turns_is_nothing_to_compact() {
         let sampler = MockSampler::returns("unused");
-        let result =
-            apply_full_replace_compaction(&sampler, &[], None, ctx(vec![]), &cfg(), &()).await;
+        let result = sample_full_replace_summary(&sampler, &[], None, &cfg(), &()).await;
         assert!(matches!(result, Err(FullReplaceError::NothingToCompact)));
         assert_eq!(sampler.call_count(), 0, "must not call the LLM");
     }
 
     #[tokio::test]
     async fn retries_transient_then_succeeds() {
-        let llm_turns = vec![MockItem::User("q".into())];
+        let llm_turns = vec!["q".to_string()];
+        let raw = healthy_summary("q");
         let sampler = MockSampler::scripted(vec![
             Err(CompactionSampleError::Timeout {
                 timeout_secs: 5,
                 collected_bytes: 0,
             }),
-            Ok(healthy_summary("q")),
+            Ok(raw.clone()),
         ]);
-        let out =
-            apply_full_replace_compaction(&sampler, &llm_turns, None, ctx(vec![]), &cfg(), &())
-                .await
-                .expect("should succeed after one retry")
-                .history;
+        let out = sample_full_replace_summary(&sampler, &llm_turns, None, &cfg(), &())
+            .await
+            .expect("should succeed after one retry");
         assert_eq!(sampler.call_count(), 2);
-        assert!(matches!(out.last(), Some(MockItem::SystemReminder(_))));
+        assert_eq!(out.attempts, 2);
+        assert_eq!(out.summary, raw);
     }
 
     #[tokio::test]
     async fn deterministic_failure_does_not_retry() {
-        let llm_turns = vec![MockItem::User("q".into())];
+        let llm_turns = vec!["q".to_string()];
         let sampler = MockSampler::scripted(vec![
             Err(CompactionSampleError::Build("bad model".into())),
             Ok("never reached".into()),
         ]);
-        let result =
-            apply_full_replace_compaction(&sampler, &llm_turns, None, ctx(vec![]), &cfg(), &())
-                .await;
+        let result = sample_full_replace_summary(&sampler, &llm_turns, None, &cfg(), &()).await;
         assert!(matches!(
             result,
             Err(FullReplaceError::Sampler {
@@ -485,45 +306,37 @@ mod tests {
 
     #[tokio::test]
     async fn empty_response_after_retries_errors() {
-        let llm_turns = vec![MockItem::User("q".into())];
+        let llm_turns = vec!["q".to_string()];
         let sampler = MockSampler::scripted(vec![Ok("   ".into()), Ok("".into()), Ok("".into())]);
-        let result =
-            apply_full_replace_compaction(&sampler, &llm_turns, None, ctx(vec![]), &cfg(), &())
-                .await;
+        let result = sample_full_replace_summary(&sampler, &llm_turns, None, &cfg(), &()).await;
         assert!(matches!(result, Err(FullReplaceError::EmptyResponse)));
         assert_eq!(sampler.call_count(), 3);
     }
 
     #[tokio::test]
     async fn degenerate_summary_retries_then_succeeds() {
-        let llm_turns = vec![MockItem::User("q".into())];
+        let llm_turns = vec!["q".to_string()];
         let short = "<summary>\n1. Primary Request: q\n</summary>";
         let long = format!(
             "<summary>\n1. Primary Request: fix the login bug\n{}\n</summary>",
             "x".repeat(600)
         );
         let sampler = MockSampler::scripted(vec![Ok(short.into()), Ok(long.clone())]);
-        let out =
-            apply_full_replace_compaction(&sampler, &llm_turns, None, ctx(vec![]), &cfg(), &())
-                .await
-                .expect("should succeed after degenerate retry")
-                .history;
+        let out = sample_full_replace_summary(&sampler, &llm_turns, None, &cfg(), &())
+            .await
+            .expect("should succeed after degenerate retry");
         assert_eq!(sampler.call_count(), 2);
-        let MockItem::UserMeta(summary) = &out[out.len() - 2] else {
-            panic!("expected summary carrier");
-        };
-        assert!(summary.contains("fix the login bug"));
+        assert_eq!(out.attempts, 2);
+        assert_eq!(out.summary, long);
     }
 
     #[tokio::test]
     async fn degenerate_summary_after_retries_errors() {
-        let llm_turns = vec![MockItem::User("q".into())];
+        let llm_turns = vec!["q".to_string()];
         let short = "<summary>\n1. Primary Request: q\n</summary>";
         let sampler =
             MockSampler::scripted(vec![Ok(short.into()), Ok(short.into()), Ok(short.into())]);
-        let result =
-            apply_full_replace_compaction(&sampler, &llm_turns, None, ctx(vec![]), &cfg(), &())
-                .await;
+        let result = sample_full_replace_summary(&sampler, &llm_turns, None, &cfg(), &()).await;
         assert!(matches!(result, Err(FullReplaceError::EmptyResponse)));
         assert_eq!(sampler.call_count(), 3);
     }
@@ -532,16 +345,14 @@ mod tests {
     /// `context_overflow = true` so the product host steps its input ladder.
     #[tokio::test]
     async fn context_overflow_is_terminal_and_flagged() {
-        let llm_turns = vec![MockItem::User("q".into())];
+        let llm_turns = vec!["q".to_string()];
         let sampler = MockSampler::scripted(vec![
             Err(CompactionSampleError::Other(anyhow::anyhow!(
                 "API error (status 400): The prompt is too long for this model's context window."
             ))),
             Ok(healthy_summary("never reached")),
         ]);
-        let result =
-            apply_full_replace_compaction(&sampler, &llm_turns, None, ctx(vec![]), &cfg(), &())
-                .await;
+        let result = sample_full_replace_summary(&sampler, &llm_turns, None, &cfg(), &()).await;
         assert!(matches!(
             result,
             Err(FullReplaceError::Sampler {
@@ -554,11 +365,9 @@ mod tests {
     }
 
     /// The observer sees one terminal `on_success` and the right per-attempt
-    /// outcomes (a degenerate retry then a success).
+    /// outcomes (a degenerate retry then a success), and `on_error` on failure.
     #[tokio::test]
-    async fn observer_receives_attempt_and_success_callbacks() {
-        use std::sync::Mutex;
-
+    async fn observer_receives_attempt_and_terminal_callbacks() {
         #[derive(Default)]
         struct RecordingObserver {
             attempts: Mutex<Vec<String>>,
@@ -583,20 +392,13 @@ mod tests {
             }
         }
 
-        let llm_turns = vec![MockItem::User("q".into())];
+        let llm_turns = vec!["q".to_string()];
         let short = "<summary>\n1. Primary Request: q\n</summary>";
         let sampler = MockSampler::scripted(vec![Ok(short.into()), Ok(healthy_summary("q"))]);
         let observer = RecordingObserver::default();
-        let out = apply_full_replace_compaction(
-            &sampler,
-            &llm_turns,
-            None,
-            ctx(vec![]),
-            &cfg(),
-            &observer,
-        )
-        .await
-        .expect("should succeed");
+        let out = sample_full_replace_summary(&sampler, &llm_turns, None, &cfg(), &observer)
+            .await
+            .expect("should succeed");
         assert_eq!(out.attempts, 2);
         assert_eq!(
             *observer.attempts.lock().unwrap(),
@@ -604,5 +406,15 @@ mod tests {
         );
         assert_eq!(*observer.successes.lock().unwrap(), 1);
         assert_eq!(*observer.errors.lock().unwrap(), 0);
+
+        let failing = MockSampler::scripted(vec![Err(CompactionSampleError::Build("bad".into()))]);
+        let err_observer = RecordingObserver::default();
+        let err = sample_full_replace_summary(&failing, &llm_turns, None, &cfg(), &err_observer)
+            .await
+            .expect_err("should fail");
+        assert!(matches!(err, FullReplaceError::Sampler { .. }));
+        assert_eq!(*err_observer.attempts.lock().unwrap(), vec!["failure"]);
+        assert_eq!(*err_observer.successes.lock().unwrap(), 0);
+        assert_eq!(*err_observer.errors.lock().unwrap(), 1);
     }
 }

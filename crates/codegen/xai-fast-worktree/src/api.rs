@@ -31,7 +31,6 @@ use tokio_util::sync::CancellationToken;
 use crate::copy::CopyStats;
 pub use crate::copy::DirtyFilesReport;
 use crate::copy::ParallelCopyConfig;
-pub use crate::nfs::NfsWorktreeOpts;
 
 /// Result from a delegated btrfs snapshot creation.
 #[derive(Debug, Clone)]
@@ -53,21 +52,6 @@ pub trait BtrfsDelegate: Send + Sync {
     /// Delete a btrfs snapshot worktree. Unmount first if `worktree_path` is a
     /// bind mount.
     fn delete_snapshot(&self, worktree_path: &Path) -> Result<RemoveReport>;
-
-    /// Mount overlayfs at `target` in the caller's namespace. Overlay cannot be
-    /// exposed via a namespace-crossing symlink the way a btrfs snapshot can.
-    /// Default errors so btrfs-only delegates still compile.
-    fn mount_overlay(&self, lower: &Path, upper: &Path, work: &Path, target: &Path) -> Result<()> {
-        let _ = (lower, upper, work, target);
-        anyhow::bail!("overlay mount delegation not supported by this delegate")
-    }
-
-    /// Unmount an overlay worktree previously mounted via [`Self::mount_overlay`]
-    /// (in the caller's mount namespace).
-    fn unmount_overlay(&self, target: &Path) -> Result<()> {
-        let _ = target;
-        anyhow::bail!("overlay unmount delegation not supported by this delegate")
-    }
 }
 
 /// How to treat the source working tree when creating the destination worktree.
@@ -95,21 +79,6 @@ pub enum IgnoredFilesMode {
     /// Copy ONLY ignored files (no worktree creation), optionally skipping additional patterns.
     /// This is for standalone use via `copy_ignored_only()`.
     CopyOnly { skip_patterns: Vec<String> },
-}
-
-/// Btrfs snapshot mode. O(1) standalone repo instead of file-by-file CoW
-/// when the source is a btrfs subvolume.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub enum BtrfsMode {
-    /// Auto-detect: use BTRFS snapshot if source is on a BTRFS subvolume.
-    /// Falls back to file-by-file copy if not on BTRFS or not a subvolume.
-    #[default]
-    Auto,
-    /// Force use of BTRFS snapshot. Returns an error if the source is not
-    /// on a BTRFS subvolume.
-    Force,
-    /// Disable BTRFS snapshot optimization. Always use file-by-file copy.
-    Disabled,
 }
 
 /// Linked vs standalone vs git-native checkout, including btrfs snapshots.
@@ -171,13 +140,12 @@ pub struct WorktreeReport {
     pub commit: String,
     pub unignored_copy: CopyReport,
     pub ignored_copy: Option<CopyReport>,
-    /// Dispatch arm that actually ran (`grove-fuse` / `grove-nfs` / `overlay` / `btrfs` / `copy` / `git` / `standalone`).
+    /// Dispatch arm that actually ran (`btrfs` / `copy` / `git` / `standalone`).
     pub resolved_strategy: &'static str,
     /// Arm-specific metadata persisted into worktrees.db.
     pub strategy_metadata: Option<serde_json::Value>,
     /// Arms that declined before the one that ran.
     pub skipped: Vec<crate::ArmSkip>,
-    pub daemon_capability_class: Option<&'static str>,
 }
 
 /// Blocking worktree builder. Use `spawn_blocking` from async.
@@ -205,7 +173,6 @@ pub struct WorktreeBuilder {
     /// Grok home whose `worktrees.db` receives the record; the resolved home when `None`.
     #[cfg(feature = "metadata")]
     registry_home: Option<PathBuf>,
-    nfs: Option<NfsWorktreeOpts>,
 }
 
 impl std::fmt::Debug for WorktreeBuilder {
@@ -245,7 +212,6 @@ impl WorktreeBuilder {
             metadata: None,
             #[cfg(feature = "metadata")]
             registry_home: None,
-            nfs: None,
         }
     }
 
@@ -334,18 +300,6 @@ impl WorktreeBuilder {
         self
     }
 
-    /// Force or disable btrfs auto-detection. `Linked` and `Standalone` already
-    /// snapshot when the source is a btrfs subvolume.
-    pub fn btrfs_mode(self, mode: BtrfsMode) -> Self {
-        // This method is kept for backward compatibility with the CLI.
-        tracing::warn!(
-            ?mode,
-            "WorktreeBuilder::btrfs_mode() is deprecated and has no effect. \
-             BtrfsMode is now handled automatically based on CreationMode."
-        );
-        self
-    }
-
     /// Privileged btrfs fallback when the caller lacks `CAP_SYS_ADMIN`. Tried
     /// when direct snapshot create/delete fails or is unavailable.
     pub fn btrfs_delegate(mut self, delegate: Arc<dyn BtrfsDelegate>) -> Self {
@@ -353,21 +307,9 @@ impl WorktreeBuilder {
         self
     }
 
-    /// Explicit grove worktree enablement (macOS NFS / Linux FUSE).
-    /// The library never reads pager config.
-    pub fn grove_worktree(mut self, opts: NfsWorktreeOpts) -> Self {
-        self.nfs = Some(opts);
-        self
-    }
-
-    /// Deprecated alias for [`Self::grove_worktree`].
-    pub fn nfs_worktree(self, opts: NfsWorktreeOpts) -> Self {
-        self.grove_worktree(opts)
-    }
-
     /// Blocking. Use `spawn_blocking` from async.
     pub fn create(self) -> Result<WorktreeReport> {
-        // One canonical dest for the plan id, IPC idempotency key, and DB id.
+        // One canonical dest for the plan id and DB id.
         let dest = crate::worktree::plan::canonicalize_for_id(&self.dest);
         let worktree_id = {
             #[cfg(feature = "metadata")]
@@ -380,7 +322,7 @@ impl WorktreeBuilder {
                 crate::worktree::plan::worktree_id_from_path(&dest)
             }
         };
-        if !crate::nfs::is_safe_worktree_id(&worktree_id) {
+        if !crate::worktree::plan::is_safe_worktree_id(&worktree_id) {
             anyhow::bail!("invalid worktree id from dest: {worktree_id}");
         }
 
@@ -408,7 +350,6 @@ impl WorktreeBuilder {
             cancellation_token: self.cancellation_token,
             btrfs_delegate: self.btrfs_delegate,
             worktree_id,
-            nfs: self.nfs,
         };
 
         let result = crate::worktree::execute_plan(plan).map_err(annotate_disk_full)?;
@@ -447,7 +388,6 @@ impl WorktreeBuilder {
             resolved_strategy: result.resolved_strategy,
             strategy_metadata: result.strategy_metadata,
             skipped: result.skipped,
-            daemon_capability_class: result.daemon_capability_class,
         })
     }
 
@@ -569,7 +509,6 @@ pub struct RemoveReport {
     /// Whether a btrfs subvolume delete was used (O(1)) vs git worktree remove (O(n)).
     pub used_btrfs_delete: bool,
     pub unmounted_bind: bool,
-    pub unmounted_overlay: bool,
 }
 
 impl RemoveReport {
@@ -632,38 +571,134 @@ fn remove_worktree_inner(
     Ok(report)
 }
 
-/// Remove the worktree from disk (overlay/btrfs/metadata fast paths or `rm -rf`
+/// Returned when refusing to recursively remove a worktree directory because an
+/// active filesystem mount exists at or underneath it, or because the Linux
+/// mount table could not be inspected to verify it is safe to delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveMountError {
+    Mounted {
+        path: std::path::PathBuf,
+        mount_point: std::path::PathBuf,
+        fs_type: String,
+    },
+    MountTableUnavailable {
+        path: std::path::PathBuf,
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for ActiveMountError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mounted {
+                path,
+                mount_point,
+                fs_type,
+            } => write!(
+                f,
+                "refusing to remove worktree {} while active {} mount exists at {}; unmount it first",
+                path.display(),
+                fs_type,
+                mount_point.display()
+            ),
+            Self::MountTableUnavailable { path, reason } => write!(
+                f,
+                "refusing to remove worktree {} because mount table could not be inspected: {}",
+                path.display(),
+                reason
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ActiveMountError {}
+
+#[cfg(any(target_os = "linux", test))]
+fn ensure_no_active_mount_in(
+    worktree_path: &std::path::Path,
+    entries: &[crate::mount_info::MountEntry],
+) -> Result<()> {
+    match std::fs::symlink_metadata(worktree_path) {
+        Ok(md) if md.file_type().is_symlink() => return Ok(()),
+        Err(_) => return Ok(()),
+        Ok(_) => {}
+    }
+    let canonical = dunce::canonicalize(worktree_path).ok();
+    let matched = canonical
+        .as_deref()
+        .and_then(|canon| crate::mount_info::active_mount_at_or_under(entries, canon))
+        .or_else(|| crate::mount_info::active_mount_at_or_under(entries, worktree_path));
+    if let Some(entry) = matched {
+        return Err(anyhow::Error::new(ActiveMountError::Mounted {
+            path: worktree_path.to_path_buf(),
+            mount_point: entry.mount_point.clone(),
+            fs_type: entry.fs_type.clone(),
+        }));
+    }
+    Ok(())
+}
+
+/// Verify that `worktree_path` has no active Linux mount at or underneath it.
+///
+/// Returns `Ok(())` on non-Linux hosts or if `worktree_path` does not exist / is
+/// a symlink. Returns `Err(ActiveMountError)` on Linux if a mount is present or
+/// `/proc/self/mountinfo` cannot be read.
+pub fn ensure_no_active_mount(worktree_path: &std::path::Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        match std::fs::symlink_metadata(worktree_path) {
+            Ok(md) if !md.file_type().is_symlink() => {
+                let entries = crate::mount_info::parse_mountinfo().map_err(|err| {
+                    anyhow::Error::new(ActiveMountError::MountTableUnavailable {
+                        path: worktree_path.to_path_buf(),
+                        reason: err.to_string(),
+                    })
+                })?;
+                ensure_no_active_mount_in(worktree_path, &entries)?;
+            }
+            _ => {}
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = worktree_path;
+    Ok(())
+}
+
+/// Remove the worktree from disk (btrfs/metadata fast paths or `rm -rf`
 /// + deregister), without touching the metadata DB. Returns `Err` if the on-disk
 /// removal fails, so the caller can keep the DB record.
 fn remove_worktree_from_disk(
     worktree_path: &std::path::Path,
     delegate: Option<&Arc<dyn BtrfsDelegate>>,
 ) -> Result<RemoveReport> {
-    use anyhow::Context;
+    #[cfg(target_os = "linux")]
+    let mount_entries = match std::fs::symlink_metadata(worktree_path) {
+        Ok(md) if !md.file_type().is_symlink() => Some(
+            crate::mount_info::parse_mountinfo().map_err(|err| {
+                anyhow::Error::new(ActiveMountError::MountTableUnavailable {
+                    path: worktree_path.to_path_buf(),
+                    reason: err.to_string(),
+                })
+            })?,
+        ),
+        _ => None,
+    };
+    #[cfg(all(not(target_os = "linux"), test))]
+    let mount_entries: Option<Vec<crate::mount_info::MountEntry>> = None;
+    #[cfg(all(not(target_os = "linux"), not(test)))]
+    let mount_entries: Option<Vec<()>> = None;
 
+    remove_worktree_from_disk_with_mounts(worktree_path, delegate, mount_entries.as_deref())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn remove_worktree_from_disk_with_mounts(
+    worktree_path: &std::path::Path,
+    delegate: Option<&Arc<dyn BtrfsDelegate>>,
+    mount_entries: Option<&[crate::mount_info::MountEntry]>,
+) -> Result<RemoveReport> {
     #[cfg(not(target_os = "linux"))]
     let _ = delegate;
-
-    // NFS: daemon-first verified unmount. Never `umount -f`, never rm -rf a live mount.
-    {
-        match crate::nfs::try_nfs_remove(worktree_path) {
-            Ok(Some(report)) => return Ok(report),
-            Ok(None) => {}
-            Err(e) => {
-                // Fail closed for any NFS arm Err (inconclusive mount table, live non-grove NFS,
-                // or post-marker teardown). Swallowing would let the caller rm -rf a dest that
-                // may still be mounted or only partially cleaned.
-                return Err(e);
-            }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(report) = try_overlay_remove(worktree_path, delegate)? {
-            return Ok(report);
-        }
-    }
 
     #[cfg(target_os = "linux")]
     {
@@ -678,6 +713,25 @@ fn remove_worktree_from_disk(
             return Ok(report);
         }
     }
+
+    if let Some(entries) = mount_entries {
+        ensure_no_active_mount_in(worktree_path, entries)?;
+    }
+
+    remove_worktree_via_fs(worktree_path)
+}
+
+#[cfg(all(not(target_os = "linux"), not(test)))]
+fn remove_worktree_from_disk_with_mounts(
+    worktree_path: &std::path::Path,
+    _delegate: Option<&Arc<dyn BtrfsDelegate>>,
+    _mount_entries: Option<&[()]>,
+) -> Result<RemoveReport> {
+    remove_worktree_via_fs(worktree_path)
+}
+
+fn remove_worktree_via_fs(worktree_path: &std::path::Path) -> Result<RemoveReport> {
+    use anyhow::Context;
 
     tracing::debug!(
         path = %worktree_path.display(),
@@ -734,7 +788,6 @@ fn remove_worktree_from_disk(
         method: crate::metrics::DisposeMethod::Remove,
         used_btrfs_delete: false,
         unmounted_bind: false,
-        unmounted_overlay: false,
     })
 }
 
@@ -742,7 +795,6 @@ fn remove_worktree_from_disk(
 #[derive(Debug, Default)]
 pub struct CleanupReport {
     pub removed: u64,
-    pub overlays_unmounted: u64,
     pub btrfs_deleted: u64,
     pub errors: u64,
 }
@@ -804,7 +856,6 @@ pub fn cleanup_worktrees_in_with_delegate(
     tracing::info!(
         dir = %dir.display(),
         removed = report.removed,
-        overlays = report.overlays_unmounted,
         btrfs = report.btrfs_deleted,
         errors = report.errors,
         "worktree cleanup complete"
@@ -821,9 +872,6 @@ fn cleanup_single_worktree(
     match remove_worktree_inner(path, delegate, None) {
         Ok(r) => {
             report.removed += 1;
-            if r.unmounted_overlay {
-                report.overlays_unmounted += 1;
-            }
             if r.used_btrfs_delete {
                 report.btrfs_deleted += 1;
             }
@@ -837,33 +885,6 @@ fn cleanup_single_worktree(
             report.errors += 1;
         }
     }
-}
-
-/// Orphan overlay snapshots whose mount is gone. For host startup / periodic
-/// cleanup after an unclean exit. Blocking.
-#[cfg(target_os = "linux")]
-pub fn cleanup_orphaned_overlay_snapshots() -> CleanupReport {
-    crate::overlay::cleanup_orphaned_overlay_snapshots()
-}
-
-/// Try to remove an overlay worktree.
-/// Returns `Ok(Some(report))` if overlay was detected and removed, `Ok(None)` to fall back.
-#[cfg(target_os = "linux")]
-fn try_overlay_remove(
-    worktree_path: &std::path::Path,
-    delegate: Option<&Arc<dyn BtrfsDelegate>>,
-) -> Result<Option<RemoveReport>> {
-    use crate::overlay;
-
-    if let Some(report) = overlay::try_remove_from_mountinfo(worktree_path, delegate)? {
-        return Ok(Some(report));
-    }
-
-    if let Some(report) = overlay::try_remove_from_metadata(worktree_path, delegate)? {
-        return Ok(Some(report));
-    }
-
-    Ok(None)
 }
 
 /// Resolved `gitdir:` registration path from a linked worktree's `.git` file.
@@ -956,7 +977,6 @@ fn try_btrfs_remove(
                     method: crate::metrics::DisposeMethod::Remove,
                     used_btrfs_delete: false,
                     unmounted_bind: false,
-                    unmounted_overlay: false,
                 }));
             }
 
@@ -984,7 +1004,6 @@ fn try_btrfs_remove(
                 method: crate::metrics::DisposeMethod::Btrfs,
                 used_btrfs_delete: true,
                 unmounted_bind: false,
-                unmounted_overlay: false,
             }));
         }
 
@@ -1066,7 +1085,6 @@ fn try_btrfs_remove(
         method: crate::metrics::DisposeMethod::Btrfs,
         used_btrfs_delete: true,
         unmounted_bind,
-        unmounted_overlay: false,
     }))
 }
 
@@ -1213,7 +1231,6 @@ fn try_btrfs_remove_from_metadata_inner(
                     },
                     used_btrfs_delete: deleted,
                     unmounted_bind: unmounted,
-                    unmounted_overlay: false,
                 }));
             }
         }
@@ -1223,7 +1240,6 @@ fn try_btrfs_remove_from_metadata_inner(
 }
 
 /// Orphan btrfs snapshots whose `mount_target` is not an active mount.
-/// Counterpart to `cleanup_orphaned_overlay_snapshots()`.
 #[cfg(target_os = "linux")]
 pub fn cleanup_orphaned_btrfs_snapshots() -> CleanupReport {
     let mount_entries = match crate::mount_info::parse_mountinfo() {
@@ -1473,7 +1489,6 @@ impl BtrfsDelegate for RecordingDelegate {
             method: crate::metrics::DisposeMethod::Btrfs,
             used_btrfs_delete: true,
             unmounted_bind: false,
-            unmounted_overlay: false,
         })
     }
 }
@@ -1494,18 +1509,15 @@ mod tests {
         use crate::metrics::DisposeMethod;
 
         let cases = [
-            (DisposeMethod::Grove, [false, false, false], "grove"),
-            (DisposeMethod::Overlay, [true, false, true], "overlay"),
-            (DisposeMethod::Btrfs, [true, false, false], "btrfs"),
-            (DisposeMethod::Bind, [false, true, false], "bind"),
-            (DisposeMethod::Remove, [false, false, false], "rm"),
+            (DisposeMethod::Btrfs, [true, false], "btrfs"),
+            (DisposeMethod::Bind, [false, true], "bind"),
+            (DisposeMethod::Remove, [false, false], "rm"),
         ];
-        for (method, [used_btrfs_delete, unmounted_bind, unmounted_overlay], label) in cases {
+        for (method, [used_btrfs_delete, unmounted_bind], label) in cases {
             let report = RemoveReport {
                 method,
                 used_btrfs_delete,
                 unmounted_bind,
-                unmounted_overlay,
             };
             assert_eq!(report.dispose_method(), method);
             assert_eq!(report.dispose_method().as_str(), label);
@@ -1734,7 +1746,6 @@ mod tests {
         let report = result.unwrap();
         assert!(!report.used_btrfs_delete);
         assert!(!report.unmounted_bind);
-        assert!(!report.unmounted_overlay);
     }
 
     #[test]
@@ -1881,6 +1892,53 @@ mod tests {
             decoy.join("keep.txt").exists(),
             "a directory that is not a worktrees entry must not be removed"
         );
+    }
+
+    #[test]
+    fn remove_worktree_refuses_active_overlay_mount_without_deleting_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let wt = tmp.path().join("Andr\u{00e9}-legacy-overlay-wt");
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        let sentinel = wt.join("src/keep.rs");
+        std::fs::write(&sentinel, b"must survive").unwrap();
+
+        let canonical_wt = dunce::canonicalize(&wt).unwrap();
+        let mountinfo = format!(
+            "22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n\
+             99 22 0:42 / {} rw,relatime - overlay overlay rw,lowerdir=/l,upperdir=/u,workdir=/w\n",
+            canonical_wt.display()
+        );
+        let entries = crate::mount_info::parse_mountinfo_from(&mountinfo);
+
+        let err = remove_worktree_from_disk_with_mounts(&wt, None, Some(&entries))
+            .expect_err("active overlay mount must block recursive directory removal");
+        let active = err
+            .downcast_ref::<ActiveMountError>()
+            .expect("error should expose typed ActiveMountError");
+        assert!(matches!(
+            active,
+            ActiveMountError::Mounted { fs_type, mount_point, .. }
+                if fs_type == "overlay" && mount_point == &canonical_wt
+        ));
+        assert!(
+            sentinel.exists(),
+            "files inside an active mount must remain untouched"
+        );
+    }
+
+    #[test]
+    fn remove_worktree_allows_normal_dir_under_ancestor_mount() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let wt = tmp.path().join("normal-wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join("file.txt"), b"ok").unwrap();
+
+        let mountinfo = "22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n";
+        let entries = crate::mount_info::parse_mountinfo_from(mountinfo);
+
+        remove_worktree_from_disk_with_mounts(&wt, None, Some(&entries))
+            .expect("ancestor root mount must not block removing a normal worktree");
+        assert!(!wt.exists());
     }
 
     /// When the direct `btrfs delete` fails (e.g. EPERM on a rootless host),

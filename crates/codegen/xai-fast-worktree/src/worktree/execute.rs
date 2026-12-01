@@ -4,7 +4,7 @@ use crate::copy::{self, ParallelCopyConfig};
 use crate::git;
 use crate::worktree::CreateWorktreeResult;
 use crate::worktree::plan::WorktreePlan;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", test))]
 use crate::worktree::{ArmSkip, WorktreeArm};
 use crate::{IgnoredFilesMode, WorkingTreeMode};
 use anyhow::{Context, Result};
@@ -214,8 +214,8 @@ fn record_main_repo_marker(source: &Path, worktree: &Path) {
 }
 /// Skip details are surfaced verbatim in a one-line strategy notice, so an
 /// anyhow chain carrying subprocess output must be flattened and capped here.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn arm_failed(arm: crate::worktree::WorktreeArm, err: &anyhow::Error) -> crate::worktree::ArmSkip {
+#[cfg(any(target_os = "linux", test))]
+fn arm_failed(arm: WorktreeArm, err: &anyhow::Error) -> ArmSkip {
     const MAX_SKIP_REASON_CHARS: usize = 200;
     let chain = format!("{err:#}");
     let mut text: String = chain.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -223,198 +223,59 @@ fn arm_failed(arm: crate::worktree::WorktreeArm, err: &anyhow::Error) -> crate::
         text = text.chars().take(MAX_SKIP_REASON_CHARS).collect();
         text.push('…');
     }
-    crate::worktree::ArmSkip::new(arm, text)
-}
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn grove_arm(
-    _plan: &WorktreePlan,
-    _arm: WorktreeArm,
-    _skipped: &mut Vec<ArmSkip>,
-    _grove_lost_to_daemon: &mut bool,
-) -> Result<Option<CreateWorktreeResult>> {
-    Ok(None)
+    ArmSkip::new(arm, text)
 }
 /// Dispatch worktree creation to the strategy implied by the creation mode.
 fn execute_create_worktree_dispatch(plan: WorktreePlan) -> Result<CreateWorktreeResult> {
     use crate::CreationMode;
     match &plan.creation_mode {
         CreationMode::Linked | CreationMode::Standalone => {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            let mut skipped: Vec<crate::worktree::ArmSkip> = Vec::new();
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            let mut grove_lost_to_daemon = false;
-            #[cfg(windows)]
-            {
-                if let Some(result) = grove_arm(
-                    &plan,
-                    WorktreeArm::GroveProjfs,
-                    &mut skipped,
-                    &mut grove_lost_to_daemon,
-                )? {
-                    return Ok(result);
-                }
-            }
-            #[cfg(target_os = "macos")]
-            {
-                if let Some(result) = grove_arm(
-                    &plan,
-                    WorktreeArm::GroveNfs,
-                    &mut skipped,
-                    &mut grove_lost_to_daemon,
-                )? {
-                    return Ok(result);
-                }
-            }
+            #[cfg(target_os = "linux")]
+            let mut skipped: Vec<ArmSkip> = Vec::new();
             #[cfg(target_os = "linux")]
             {
-                let skip_snapshots = crate::nfs::source_is_grove_parent(&plan.source);
-                if !skip_snapshots {
-                    match try_overlay_worktree(&plan) {
-                        Ok(Some(mut result)) => {
-                            result.skipped = skipped;
-                            return Ok(result);
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            tracing::warn!(
-                                error = %e,
-                                "overlay snapshot failed, falling back to next strategy"
-                            );
-                            skipped.push(arm_failed(WorktreeArm::Overlay, &e));
-                        }
-                    }
-                    match try_btrfs_worktree(&plan) {
-                        Ok(Some(mut result)) => {
-                            result.skipped = skipped;
-                            return Ok(result);
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            tracing::warn!(
-                                error = %e,
-                                "btrfs snapshot failed, falling back to file copy"
-                            );
-                            skipped.push(arm_failed(WorktreeArm::Btrfs, &e));
-                        }
+                match try_btrfs_worktree(&plan) {
+                    Ok(Some(result)) => return Ok(result),
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "btrfs snapshot failed, falling back to file copy"
+                        );
+                        skipped.push(arm_failed(WorktreeArm::Btrfs, &e));
                     }
                 }
+                if !skipped.is_empty() {
+                    tracing::info!(
+                        reasons = crate::worktree::render_arm_skips(&skipped),
+                        "using file copy fallback (fast paths failed)"
+                    );
+                }
             }
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+            let mut result = match plan.creation_mode {
+                CreationMode::Linked => execute_copy_worktree(plan)?,
+                CreationMode::Standalone => execute_standalone_worktree(plan)?,
+                CreationMode::GitCheckout => unreachable!(),
+            };
             #[cfg(target_os = "linux")]
-            {
-                if let Some(result) = grove_arm(
-                    &plan,
-                    WorktreeArm::GroveFuse,
-                    &mut skipped,
-                    &mut grove_lost_to_daemon,
-                )? {
-                    return Ok(result);
-                }
-            }
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            if !skipped.is_empty() {
-                tracing::info!(
-                    reasons = crate::worktree::render_arm_skips(&skipped),
-                    "using file copy fallback (fast paths failed)"
-                );
-            }
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            let daemon_class = grove_lost_to_daemon
-                .then(|| crate::nfs::probe_daemon_capability_class(plan.nfs.as_ref()))
-                .flatten();
-            let mut result = grove_copy_fallback(plan)?;
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             {
                 result.skipped = skipped;
-                result.daemon_capability_class = daemon_class;
             }
             Ok(result)
         }
         CreationMode::GitCheckout => execute_git_checkout_worktree(plan),
     }
 }
-/// Linked/Standalone refuse-vs-git-checkout-vs-copy after Grove declined.
-/// Status RPC runs only when the mount table did not already name a Grove parent.
-fn grove_copy_fallback(plan: WorktreePlan) -> Result<CreateWorktreeResult> {
-    use crate::CreationMode;
-    match &plan.creation_mode {
-        CreationMode::Linked => {
-            if crate::nfs::source_is_grove_parent(&plan.source) {
-                if matches!(
-                    plan.working_tree,
-                    crate::WorkingTreeMode::PreserveWorkingTree
-                ) {
-                    anyhow::bail!("preserve on a projected Grove source is not supported");
-                }
-                tracing::info!(
-                    source = %plan.source.display(),
-                    "projected source: skipping copy fallback, using git checkout"
-                );
-                execute_git_checkout_worktree(plan)
-            } else if plan
-                .nfs
-                .as_ref()
-                .is_some_and(|opts| crate::nfs::source_keeps_grove_create(opts, &plan.source))
-            {
-                anyhow::bail!("Grove source: CreateWorktree declined; refusing copy fallback");
-            } else {
-                execute_copy_worktree(plan)
-            }
-        }
-        CreationMode::Standalone => {
-            if crate::nfs::dest_is_grove_projection(&plan.source) {
-                anyhow::bail!("Grove source: CreateWorktree declined; refusing copy fallback");
-            }
-            if plan
-                .nfs
-                .as_ref()
-                .is_some_and(|opts| crate::nfs::source_keeps_grove_create(opts, &plan.source))
-            {
-                anyhow::bail!("Grove source: CreateWorktree declined; refusing copy fallback");
-            }
-            execute_standalone_worktree(plan)
-        }
-        _ => unreachable!(),
-    }
-}
-/// Skip overlay only for a positively `Private` namespace. Overlay mounts are
-/// namespace-local and cannot be exposed via a symlink. `Unknown` stays enabled
-/// so a non-root host caller is not forced onto the slow copy path.
-#[cfg(target_os = "linux")]
-fn should_skip_overlay(status: crate::mount_info::MountNsStatus) -> bool {
-    matches!(status, crate::mount_info::MountNsStatus::Private)
-}
-/// Overlay upper dirty? A top-level `readdir` of only `.git` proves no copy-up
-/// or untracked file, avoiding a FUSE `git clean` walk. Read error means dirty.
-#[cfg(target_os = "linux")]
-fn overlay_upper_has_worktree_changes(upper: &Path) -> bool {
-    match std::fs::read_dir(upper) {
-        Ok(entries) => entries
-            .flatten()
-            .any(|e| e.file_name() != std::ffi::OsStr::new(".git")),
-        Err(_) => true,
-    }
-}
-/// Apply working-tree mode, skipping git steps already satisfied. On repo-fuse
-/// each full-tree walk is a cold FUSE stat storm; a clean overlay upper skips
-/// `reset`/`clean`. Non-overlay paths pass `None`.
+/// Apply working-tree mode, skipping git steps already satisfied.
 #[cfg(target_os = "linux")]
 fn finalize_clean_and_ref(
     worktree_path: &Path,
     working_tree: &WorkingTreeMode,
     git_ref: &str,
-    overlay_upper: Option<&Path>,
 ) -> Result<String> {
-    let overlay_pristine = match (working_tree, overlay_upper) {
-        (WorkingTreeMode::CleanTracked | WorkingTreeMode::CleanAll, Some(upper)) => {
-            !overlay_upper_has_worktree_changes(upper) && !git::has_staged_changes(worktree_path)?
-        }
-        _ => false,
-    };
     match working_tree {
         WorkingTreeMode::PreserveWorkingTree => {}
-        _ if overlay_pristine => {
-            tracing::debug!("skipping git reset/clean: overlay snapshot is clean");
-        }
         WorkingTreeMode::CleanTracked => {
             if git::worktree_has_tracked_changes(worktree_path)? {
                 git::git_reset_hard_command(worktree_path, None)?;
@@ -446,7 +307,6 @@ fn finalize_clean_and_ref(
 }
 #[cfg(all(test, target_os = "linux"))]
 thread_local! {
-    static INJECT_OVERLAY_SOME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static INJECT_BTRFS_SOME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 #[cfg(all(test, target_os = "linux"))]
@@ -460,103 +320,7 @@ fn dummy_injected_result(plan: &WorktreePlan, strategy: &'static str) -> CreateW
         resolved_strategy: strategy,
         strategy_metadata: None,
         skipped: Vec::new(),
-        daemon_capability_class: None,
     }
-}
-/// Try to create worktree using overlay-on-FUSE snapshot.
-/// Returns `Ok(Some(result))` if overlay was used, `Ok(None)` to fall back.
-#[cfg(target_os = "linux")]
-fn try_overlay_worktree(plan: &WorktreePlan) -> Result<Option<CreateWorktreeResult>> {
-    #[cfg(test)]
-    if INJECT_OVERLAY_SOME.with(std::cell::Cell::get) {
-        return Ok(Some(dummy_injected_result(
-            plan,
-            crate::worktree::STRATEGY_OVERLAY,
-        )));
-    }
-    use crate::overlay;
-    let has_delegate = plan.btrfs_delegate.is_some();
-    if !has_delegate && should_skip_overlay(crate::mount_info::current_mount_ns_status()) {
-        tracing::info!(
-            "private mount namespace detected, skipping overlay snapshot strategy \
-             (namespace-local mounts vanish on restart and across shells)"
-        );
-        return Ok(None);
-    }
-    let source_root = git::find_worktree_root(&plan.source)
-        .with_context(|| format!("failed to find git root for {}", plan.source.display()))?;
-    let info = match overlay::detect_fuse_overlay(&source_root)? {
-        Some(info) => info,
-        None => return Ok(None),
-    };
-    tracing::info!(
-        source = %source_root.display(),
-        lower = %info.lower_dir.display(),
-        upper = %info.upper_dir.display(),
-        "detected FUSE+overlay with btrfs upper, using overlay snapshot for O(1) worktree"
-    );
-    execute_overlay_worktree(plan.clone(), info).map(Some)
-}
-/// Execute worktree creation using overlay-on-FUSE snapshot.
-#[cfg(target_os = "linux")]
-fn execute_overlay_worktree(
-    plan: WorktreePlan,
-    info: crate::overlay::OverlayInfo,
-) -> Result<CreateWorktreeResult> {
-    let start = std::time::Instant::now();
-    if let Some(parent) = plan.dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "failed to create parent directory for worktree dest: {}",
-                parent.display()
-            )
-        })?;
-    }
-    let snapshot_start = std::time::Instant::now();
-    let result =
-        crate::overlay::create_overlay_worktree(&info, &plan.dest, plan.btrfs_delegate.as_ref())?;
-    tracing::info!(
-        elapsed = ?snapshot_start.elapsed(),
-        snapshot = %result.snapshot_root.display(),
-        "overlay snapshot created and mounted"
-    );
-    let snapshot_upper = result.snapshot_root.join("upper");
-    let post_mount = || -> Result<String> {
-        cleanup_snapshot_git_state(&plan.dest);
-        finalize_clean_and_ref(
-            &plan.dest,
-            &plan.working_tree,
-            &plan.git_ref,
-            Some(&snapshot_upper),
-        )
-    };
-    let commit = finalize_or_reclaim_snapshot(post_mount, || {
-        let _ = crate::overlay::remove_overlay_worktree(
-            &plan.dest,
-            &result.snapshot_root,
-            &result.work_dir,
-            plan.btrfs_delegate.as_ref(),
-        );
-    })?;
-    tracing::info!(
-        elapsed = ?start.elapsed(),
-        commit = %commit,
-        method = "overlay_snapshot",
-        "worktree created via overlay snapshot"
-    );
-    Ok(CreateWorktreeResult {
-        worktree_path: plan.dest,
-        commit,
-        copy_stats: CopyStats::default(),
-        ignored_stats: None,
-        dirty_files_report: None,
-        resolved_strategy: crate::worktree::STRATEGY_OVERLAY,
-        strategy_metadata: Some(serde_json::json!({
-            "overlay": { "snapshot_root": result.snapshot_root }
-        })),
-        skipped: Vec::new(),
-        daemon_capability_class: None,
-    })
 }
 /// Try to create worktree using BTRFS snapshot.
 /// Returns Ok(Some(result)) if BTRFS was used, Ok(None) if we should fall back to copy.
@@ -683,7 +447,7 @@ fn try_btrfs_delegate(plan: &WorktreePlan) -> Result<Option<CreateWorktreeResult
     );
     let worktree_path = &snapshot.worktree_path;
     let post_snapshot = || -> Result<String> {
-        finalize_clean_and_ref(worktree_path, &plan.working_tree, &plan.git_ref, None)
+        finalize_clean_and_ref(worktree_path, &plan.working_tree, &plan.git_ref)
     };
     let commit = finalize_or_reclaim_snapshot(post_snapshot, || {
         if let Err(del_err) = delegate.delete_snapshot(&plan.dest) {
@@ -707,7 +471,6 @@ fn try_btrfs_delegate(plan: &WorktreePlan) -> Result<Option<CreateWorktreeResult
             "btrfs": { "worktree_path": plan.dest }
         })),
         skipped: Vec::new(),
-        daemon_capability_class: None,
     }))
 }
 /// Execute worktree creation using BTRFS snapshot.
@@ -750,7 +513,7 @@ fn execute_btrfs_worktree(
         .unwrap_or(&snapshot_result.snapshot_path);
     let post_snapshot = || -> Result<String> {
         cleanup_snapshot_git_state(worktree_path);
-        finalize_clean_and_ref(worktree_path, &plan.working_tree, &plan.git_ref, None)
+        finalize_clean_and_ref(worktree_path, &plan.working_tree, &plan.git_ref)
     };
     let commit =
         finalize_or_reclaim_snapshot(post_snapshot, || reclaim_btrfs_snapshot(&snapshot_result))?;
@@ -769,7 +532,6 @@ fn execute_btrfs_worktree(
         resolved_strategy: crate::worktree::STRATEGY_BTRFS,
         strategy_metadata: None,
         skipped: Vec::new(),
-        daemon_capability_class: None,
     })
 }
 /// Execute worktree creation using file-by-file copy (original implementation).
@@ -789,7 +551,6 @@ fn execute_copy_worktree(plan: WorktreePlan) -> Result<CreateWorktreeResult> {
         cancellation_token,
         btrfs_delegate: _,
         worktree_id: _,
-        nfs: _,
     } = plan;
     let source_root = git::find_worktree_root(&source)
         .with_context(|| format!("failed to find git root for {}", source.display()))?;
@@ -896,7 +657,6 @@ fn execute_copy_worktree(plan: WorktreePlan) -> Result<CreateWorktreeResult> {
         resolved_strategy: crate::worktree::STRATEGY_COPY,
         strategy_metadata: None,
         skipped: Vec::new(),
-        daemon_capability_class: None,
     })
 }
 fn finalize_worktree(
@@ -953,7 +713,6 @@ fn execute_standalone_worktree(plan: WorktreePlan) -> Result<CreateWorktreeResul
         cancellation_token,
         btrfs_delegate: _,
         worktree_id: _,
-        nfs: _,
     } = plan;
     let source_root = git::find_worktree_root(&source)
         .with_context(|| format!("failed to find git root for {}", source.display()))?;
@@ -1150,7 +909,6 @@ fn execute_standalone_worktree(plan: WorktreePlan) -> Result<CreateWorktreeResul
         resolved_strategy: crate::worktree::STRATEGY_STANDALONE,
         strategy_metadata: None,
         skipped: Vec::new(),
-        daemon_capability_class: None,
     })
 }
 /// Plain `git worktree add` with parallel checkout. Avoids split-index and
@@ -1217,23 +975,21 @@ fn execute_git_checkout_worktree(plan: WorktreePlan) -> Result<CreateWorktreeRes
         resolved_strategy: crate::worktree::STRATEGY_GIT,
         strategy_metadata: None,
         skipped: Vec::new(),
-        daemon_capability_class: None,
     })
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn skip_line_stays_one_line() {
-        let err = anyhow::anyhow!("mount failed:\n  stderr: permission denied\n")
-            .context("overlay snapshot");
-        let skip = arm_failed(WorktreeArm::Overlay, &err);
-        assert_eq!(skip.arm, WorktreeArm::Overlay);
+        let err = anyhow::anyhow!("snapshot failed:\n  stderr: permission denied\n")
+            .context("btrfs snapshot");
+        let skip = arm_failed(WorktreeArm::Btrfs, &err);
+        assert_eq!(skip.arm, WorktreeArm::Btrfs);
         assert_eq!(
             skip.to_string(),
-            "overlay: overlay snapshot: mount failed: stderr: permission denied"
+            "btrfs: btrfs snapshot: snapshot failed: stderr: permission denied"
         );
         let long = anyhow::anyhow!("{}", "x ".repeat(400));
         let line = arm_failed(WorktreeArm::Btrfs, &long).to_string();
@@ -1264,20 +1020,6 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("post-snapshot git op failed"));
         assert!(reclaimed.get(), "reclaim must run when post ops fail");
-    }
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_overlay_upper_has_worktree_changes() {
-        let tmp = TempDir::new().unwrap();
-        let upper = tmp.path().join("upper");
-        std::fs::create_dir_all(&upper).unwrap();
-        assert!(!overlay_upper_has_worktree_changes(&upper));
-        std::fs::create_dir(upper.join(".git")).unwrap();
-        std::fs::write(upper.join(".git").join("index"), b"x").unwrap();
-        assert!(!overlay_upper_has_worktree_changes(&upper));
-        std::fs::create_dir(upper.join("crates")).unwrap();
-        assert!(overlay_upper_has_worktree_changes(&upper));
-        assert!(overlay_upper_has_worktree_changes(&tmp.path().join("nope")));
     }
     #[cfg(target_os = "linux")]
     #[test]
@@ -1321,7 +1063,6 @@ mod tests {
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             btrfs_delegate: Some(delegate),
             worktree_id: crate::worktree::plan::worktree_id_from_path(&base.join("dest")),
-            nfs: None,
         }
     }
     #[cfg(target_os = "linux")]
@@ -1380,14 +1121,6 @@ mod tests {
             0,
             "no reclaim when post-snapshot ops succeed"
         );
-    }
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_should_skip_overlay_polarity() {
-        use crate::mount_info::MountNsStatus;
-        assert!(should_skip_overlay(MountNsStatus::Private));
-        assert!(!should_skip_overlay(MountNsStatus::Host));
-        assert!(!should_skip_overlay(MountNsStatus::Unknown));
     }
     /// Create a fake .git directory with lock files and transient state,
     /// simulating what a btrfs snapshot would capture.

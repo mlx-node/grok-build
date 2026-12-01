@@ -91,18 +91,15 @@ pub(crate) fn checkout_ref(worktree_path: &Path, git_ref: &str) -> Result<()> {
     Ok(())
 }
 
-/// Blocking tracked-only dirty check. `cached` skips the worktree stat walk.
-/// Only over-reports (error counts as dirty), so `false` is safe to skip reset.
+/// Blocking tracked-only dirty check. Only over-reports (error counts as dirty),
+/// so `false` is safe to skip the reset on.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn diff_index_dirty(worktree_path: &Path, cached: bool) -> Result<bool> {
-    let mut cmd = git_command();
-    cmd.current_dir(worktree_path)
-        .args(["diff-index", "--quiet"]);
-    if cached {
-        cmd.arg("--cached");
-    }
-    cmd.args(["HEAD", "--"]);
-    let status = cmd.status().context("failed to run git diff-index")?;
+pub(crate) fn worktree_has_tracked_changes(worktree_path: &Path) -> Result<bool> {
+    let status = git_command()
+        .current_dir(worktree_path)
+        .args(["diff-index", "--quiet", "HEAD", "--"])
+        .status()
+        .context("failed to run git diff-index")?;
     match status.code() {
         Some(0) => Ok(false),
         Some(1) => Ok(true),
@@ -110,21 +107,6 @@ fn diff_index_dirty(worktree_path: &Path, cached: bool) -> Result<bool> {
         // runs the reset (correctness over the optimization).
         _ => Ok(true),
     }
-}
-
-/// Blocking tracked-only dirty check. Only over-reports, so `false` is safe
-/// to skip the reset on.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn worktree_has_tracked_changes(worktree_path: &Path) -> Result<bool> {
-    diff_index_dirty(worktree_path, false)
-}
-
-/// Whether the index has staged changes vs `HEAD` (`diff-index --cached`).
-/// Unlike [`worktree_has_tracked_changes`], `--cached` skips the working-tree
-/// stat walk (cheap over FUSE). Over-reports on error. Blocking.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn has_staged_changes(worktree_path: &Path) -> Result<bool> {
-    diff_index_dirty(worktree_path, true)
 }
 
 /// Cheap `rev-parse` equality so the caller can skip a redundant checkout.
@@ -577,7 +559,6 @@ fn rehydrate_worktree_from_ref_inner(
         resolved_strategy: crate::worktree::STRATEGY_GIT,
         strategy_metadata: None,
         skipped: Vec::new(),
-        daemon_capability_class: None,
     })
 }
 
@@ -636,41 +617,6 @@ mod tests {
         // Untracked files are NOT tracked changes (clean -fd handles those).
         std::fs::write(temp.path().join("new.txt"), "untracked").unwrap();
         assert!(!worktree_has_tracked_changes(temp.path()).unwrap());
-    }
-
-    #[test]
-    fn test_has_staged_changes() {
-        xai_test_utils::require_git!();
-        let temp = TempDir::new().unwrap();
-        init_git_repo(temp.path());
-        std::fs::write(temp.path().join("file.txt"), "original").unwrap();
-        git_commit_all(temp.path(), "initial");
-
-        // Clean index → no staged changes.
-        assert!(!has_staged_changes(temp.path()).unwrap());
-
-        // A working-tree-only modification is NOT staged.
-        std::fs::write(temp.path().join("file.txt"), "modified").unwrap();
-        assert!(!has_staged_changes(temp.path()).unwrap());
-
-        // `git add` stages it → staged changes.
-        git_command()
-            .current_dir(temp.path())
-            .args(["add", "file.txt"])
-            .status()
-            .unwrap();
-        assert!(has_staged_changes(temp.path()).unwrap());
-
-        // A staged deletion (no other path copied up) is also detected — the
-        // case the pristine-upper fast path must not skip.
-        git_reset_hard_command(temp.path(), None).unwrap();
-        assert!(!has_staged_changes(temp.path()).unwrap());
-        git_command()
-            .current_dir(temp.path())
-            .args(["rm", "--cached", "file.txt"])
-            .status()
-            .unwrap();
-        assert!(has_staged_changes(temp.path()).unwrap());
     }
 
     #[test]

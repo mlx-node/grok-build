@@ -267,6 +267,21 @@ impl PromptOutcome {
     }
 }
 
+/// Whether `outcome` allows the requested tool call to proceed.
+pub(crate) fn prompt_outcome_allows(outcome: &PromptOutcome) -> bool {
+    matches!(
+        outcome,
+        PromptOutcome::AllowOnce
+            | PromptOutcome::AllowAlways
+            | PromptOutcome::AllowEditsForSession
+            | PromptOutcome::AllowAlwaysBashCommand(_)
+            | PromptOutcome::AllowAlwaysBashGlob(_)
+            | PromptOutcome::AllowAlwaysDomain(_)
+            | PromptOutcome::AllowAlwaysMcpTool(_)
+            | PromptOutcome::AllowAlwaysMcpServer(_)
+    )
+}
+
 pub struct AcpPrompter {
     session_id: acp::SessionId,
     gateway: GatewaySender,
@@ -281,8 +296,6 @@ pub struct AcpPrompter {
     /// [`request`](Self::request) emits a `PermissionRequested` at prompt-start and a paired `PermissionResolved` at decision-time through it.
     /// `EventWriter::noop()` when events recording is disabled (the default for the permission scaffolding's own tests).
     event_writer: EventWriter,
-    /// Server permission transport: when set, [`request`](Self::request) asks chat for the decision over the server; `None` keeps the local prompt.
-    hub_permission: Option<Arc<dyn crate::permission::PermissionHookTransport>>,
     /// When `false` (default, fail-safe), the per-tool "Always allow …" options are stripped (see [`REMEMBER_TOOL_APPROVALS_GATED_IDS`]).
     remember_tool_approvals: bool,
 }
@@ -472,9 +485,7 @@ impl AcpPrompter {
             fallback_options,
             agent_message_options,
             // Defaults to noop: the live shell path's own `EventTracker` already emits Permission* events, so the prompter must not double-emit
-            // A workspace-server-side caller that owns the per-session `events.jsonl` opts in via [`with_event_writer`]
             event_writer: EventWriter::noop(),
-            hub_permission: None,
             // Fail-safe construction default, deliberately not the product default (which is on)
             // A caller that forgets to wire the gate via `with_remember_tool_approvals` gets no remember rows rather than un-resolved ones
             remember_tool_approvals: false,
@@ -485,15 +496,6 @@ impl AcpPrompter {
     /// See [`AcpPrompter::remember_tool_approvals`].
     pub fn with_remember_tool_approvals(mut self, enabled: bool) -> Self {
         self.remember_tool_approvals = enabled;
-        self
-    }
-
-    /// Route the permission prompt to chat over the server when `Some`; `None` keeps the local prompt.
-    pub fn with_hub_permission(
-        mut self,
-        hub_permission: Option<Arc<dyn crate::permission::PermissionHookTransport>>,
-    ) -> Self {
-        self.hub_permission = hub_permission;
         self
     }
 
@@ -761,49 +763,33 @@ impl AcpPrompter {
             prompt_start,
         };
 
-        let outcome = match &self.hub_permission {
-            // Route the prompt to chat over the server (see `ToolServerPermissionTransport` for the await/release contract)
-            Some(transport) => {
-                crate::permission::hub_permission::request_permission_via_hub(
-                    transport.as_ref(),
+        let permission_options = self.build_options(access);
+        let req = acp::RequestPermissionRequest::new(
+            self.session_id.clone(),
+            with_hook_ask_header(tool_call_update, hook_ask, &tool_name),
+            permission_options.values().cloned().collect(),
+        )
+        .meta(self.permission_request_meta(
+            access,
+            protected_edit,
+            hook_ask,
+            requester,
+        ));
+        let outcome = match self.gateway.request_permission(req).await {
+            Ok(resp) => match resp.outcome {
+                acp::RequestPermissionOutcome::Cancelled => PromptOutcome::Cancelled,
+                acp::RequestPermissionOutcome::Selected(selected) => map_selected_outcome(
+                    &permission_options,
+                    &selected.option_id,
+                    resp.meta.as_ref(),
                     access,
-                    tool_call_update.tool_call_id.0.as_ref(),
-                    hook_ask,
-                    // The manager records "always" answers in its own store.
-                    xai_tool_runtime::ToolApprovalPolicy::GrantsAllowed,
-                )
-                .await
-            }
-            None => {
-                let permission_options = self.build_options(access);
-                let req = acp::RequestPermissionRequest::new(
-                    self.session_id.clone(),
-                    with_hook_ask_header(tool_call_update, hook_ask, &tool_name),
-                    permission_options.values().cloned().collect(),
-                )
-                .meta(self.permission_request_meta(
-                    access,
-                    protected_edit,
-                    hook_ask,
-                    requester,
-                ));
-                match self.gateway.request_permission(req).await {
-                    Ok(resp) => match resp.outcome {
-                        acp::RequestPermissionOutcome::Cancelled => PromptOutcome::Cancelled,
-                        acp::RequestPermissionOutcome::Selected(selected) => map_selected_outcome(
-                            &permission_options,
-                            &selected.option_id,
-                            resp.meta.as_ref(),
-                            access,
-                        ),
-                        // TODO(acp-0.10): `RequestPermissionOutcome` is #[non_exhaustive].
-                        _ => PromptOutcome::Error("unknown permission outcome".to_owned()),
-                    },
-                    Err(e) => {
-                        tracing::error!(?e, "failed to request permission");
-                        PromptOutcome::Error("failed to request permission".to_owned())
-                    }
-                }
+                ),
+                // TODO(acp-0.10): `RequestPermissionOutcome` is #[non_exhaustive].
+                _ => PromptOutcome::Error("unknown permission outcome".to_owned()),
+            },
+            Err(e) => {
+                tracing::error!(?e, "failed to request permission");
+                PromptOutcome::Error("failed to request permission".to_owned())
             }
         };
 

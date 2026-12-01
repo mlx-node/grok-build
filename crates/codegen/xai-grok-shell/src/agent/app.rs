@@ -782,14 +782,12 @@ pub async fn run_leader(
         ws_url_suffix: compute_ws_url_suffix(ws_url),
         leader_binary_version: xai_grok_version::VERSION.to_string(),
     })
-    .with_default_hub_url(agent_config.hub.url.clone())
     .with_cursor_worker(
         agent_config.cursor_worker.clone(),
         agent_config.hub.url.clone(),
         grok_home::grok_home(),
         external_roster.clone(),
     );
-    let workspace_control = control_state.workspace.clone();
     let cursor_worker_control = control_state.cursor_worker.clone();
     let leader_pid = control_state.metadata.pid;
     let ipc_server_cancel = cancel.clone();
@@ -878,7 +876,6 @@ pub async fn run_leader(
         shared_auth_manager.hot_swap(session.clone());
     }
     let relay_config = relay_config_for_session(auth.as_ref(), &agent_config, &shared_auth_manager);
-    workspace_control.set_auth_manager(shared_auth_manager.clone());
     cursor_worker_control.set_auth_manager(shared_auth_manager.clone());
     let auth_manager_for_agent = shared_auth_manager.clone();
     let auth_manager_for_config = shared_auth_manager.clone();

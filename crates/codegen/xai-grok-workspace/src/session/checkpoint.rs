@@ -943,7 +943,6 @@ mod tests {
                 None,
                 crate::capability::CapabilityMode::All,
                 None,
-                false,
             )
             .expect("create session with noop tracker");
         let cwd = session.cwd().to_path_buf();

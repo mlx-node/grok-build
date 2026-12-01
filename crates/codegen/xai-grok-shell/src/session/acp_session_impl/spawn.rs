@@ -429,32 +429,6 @@ pub(crate) async fn spawn_session_actor(
                 .as_ref()
                 .map(permission_resolution::deny_read_globs_from_config)
                 .unwrap_or_default();
-            let hub_permission = if xai_grok_workspace::permission::hitl_permission_live_enabled() {
-                let server = match workspace_ops.workspace_handle() {
-                    Some(handle) => handle.hub_server_blocking().await,
-                    None => None,
-                };
-                let transport = server
-                    .and_then(|server| xai_grok_workspace::permission::ToolServerPermissionTransport::from_session_id(
-                        server,
-                        session_info.id.0.as_ref(),
-                    ))
-                    .map(|t| {
-                        std::sync::Arc::new(t)
-                            as std::sync::Arc<
-                                dyn xai_grok_workspace::permission::PermissionHookTransport,
-                            >
-                    });
-                if transport.is_none() {
-                    tracing::debug!(
-                        session_id = %session_info.id.0,
-                        "hitl permission live enabled but no remote transport available; using local prompt"
-                    );
-                }
-                transport
-            } else {
-                None
-            };
             let (permissions, permission_events_rx) = xai_grok_workspace::permission::spawn_permission_manager_with_pin(
                 session_info.id.clone(),
                 gateway.clone(),
@@ -467,7 +441,6 @@ pub(crate) async fn spawn_session_actor(
                 session_client_identifier.clone(),
                 crate::util::config::remember_tool_approvals_from_disk(),
                 yolo_pin,
-                hub_permission,
             );
             if crate::util::config::auto_mode_session_active(
                 crate::util::config::auto_permission_mode_enabled_from_disk(),

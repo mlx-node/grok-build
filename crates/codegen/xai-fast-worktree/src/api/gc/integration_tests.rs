@@ -419,13 +419,13 @@ fn expired_path_that_will_not_remove_loses_its_record_and_keeps_its_bytes() {
 
 #[test]
 fn gc_removes_an_expired_path_with_no_repo_and_counts_it_apart() {
-    // An overlay mount or btrfs snapshot needs no `.git`, and only
-    // `remove_worktree` reclaims either. GROK_HOME is the gc DB dir so
-    // its unregister hits the DB holding the record.
+    // A btrfs snapshot needs no `.git`, and `remove_worktree` reclaims it.
+    // GROK_HOME is the gc DB dir so its unregister hits the DB holding the
+    // record.
     let fx = crate::db::GrokHomeFixture::new();
     let db = WorktreeDb::open(&fx.home).unwrap();
 
-    // What an unmounted overlay leaves: directories, no files.
+    // Empty directories with no files.
     let path = fx.home.join("no-repo-wt");
     std::fs::create_dir_all(path.join("subdir")).unwrap();
 
@@ -764,10 +764,6 @@ fn gc_report_serde_round_trip() {
         not_judged: 0,
         unnamed: 2,
         names_collected: 7,
-        pin_gc_examined: 2,
-        pin_gc_pruned: 1,
-        pin_gc_deferred: 0,
-        pin_gc_kept: 1,
     };
     let json = serde_json::to_string(&report).unwrap();
     let deser: gc::GcReport = serde_json::from_str(&json).unwrap();

@@ -109,11 +109,6 @@ See README.md in the agent home for more information.
     /// Show what the grok home (~/.grok) uses on disk
     #[command(name = "du", visible_alias = "disk-usage")]
     DiskUsage(crate::disk_usage_cmd::DiskUsageArgs),
-    /// Expose this workspace to the Computer Hub (via the leader).
-    ///
-    /// Disabled by default and enabled server-side per account; set `GROK_WORKSPACE_COMMAND=1` to enable it locally for testing.
-    #[command(hide = true)]
-    Workspace(WorkspaceMgmtArgs),
     /// Open the Agent Dashboard view at startup.
     /// The dashboard shows every session, top-level and subagents.
     /// Disabled when `[dashboard].enabled = false` in `~/.grok/config.toml` or when the `GROK_AGENT_DASHBOARD=0` env var is set.
@@ -132,7 +127,7 @@ pub struct WrapArgs {
     )]
     pub command: Vec<String>,
 }
-/// Targets a running leader process by PID (used by `grok leader` / `grok workspace`).
+/// Targets a running leader process by PID (used by `grok leader`).
 #[derive(Debug, clap::Args, Clone, Default)]
 pub struct LeaderTargetArgs {
     /// Leader process ID from `grok leader list`.
@@ -162,69 +157,6 @@ pub enum LeaderMgmtCommand {
     },
     /// Stop all running leader processes
     Kill,
-}
-#[derive(Debug, clap::Args, Clone)]
-pub struct WorkspaceMgmtArgs {
-    #[command(subcommand)]
-    pub command: WorkspaceMgmtCommand,
-}
-#[derive(Debug, Subcommand, Clone)]
-pub enum WorkspaceMgmtCommand {
-    /// Start (or update) the workspace-to-hub exposure.
-    Start(WorkspaceStartArgs),
-    /// Drain and disconnect from the hub, keeping the exposure warm.
-    Pause {
-        #[command(flatten)]
-        target: LeaderTargetArgs,
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Reconnect a paused exposure to the hub.
-    Resume {
-        #[command(flatten)]
-        target: LeaderTargetArgs,
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Stop exposing the workspace (the leader keeps running).
-    Stop {
-        #[command(flatten)]
-        target: LeaderTargetArgs,
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Restart the exposure (stop, then start with the given options).
-    Restart(WorkspaceStartArgs),
-    /// Show the current workspace-exposure status.
-    #[command(visible_alias = "list")]
-    Status {
-        #[command(flatten)]
-        target: LeaderTargetArgs,
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
-}
-#[derive(Debug, clap::Args, Clone)]
-pub struct WorkspaceStartArgs {
-    /// Computer Hub WebSocket URL (default: `[hub].url`, then the prod hub).
-    #[arg(long, value_name = "URL")]
-    pub hub_url: Option<String>,
-    /// Workspace root directory to expose. Defaults to the current directory.
-    #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
-    pub cwd: Option<PathBuf>,
-    /// Force leader mode for this command, overriding config.
-    #[arg(long, conflicts_with = "no_leader")]
-    pub leader: bool,
-    /// Refuse to start even when config enables leader mode.
-    #[arg(long, conflicts_with = "leader")]
-    pub no_leader: bool,
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 /// Arguments for the `agent` subcommand.
 #[derive(Debug, clap::Args, Clone)]

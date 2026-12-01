@@ -9,7 +9,6 @@ const ALLOWED: &[(&str, &str)] = &[
         "xai-grok-permission-rules/src/shell_access.rs",
         "*name == \".grok\"",
     ),
-    ("xai-grok-sandbox/src/command/protected.rs", "\".grok\","),
     (
         "xai-grok-shell/src/builtin.rs",
         "content.replace(&home_prefix, \"~/.grok/\")",
