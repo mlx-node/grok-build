@@ -7777,40 +7777,6 @@ fn mcp_recursive_config_watch_feature_flag_used_when_no_higher_layer() {
     assert!(!r.value);
     assert_eq!(r.source, ConfigSource::Remote);
 }
-#[test]
-#[serial_test::serial(remote_sig_disarm)]
-fn remote_settings_disarm_managed_config_signatures() {
-    let prod = crate::env::PROD_CLI_CHAT_PROXY_BASE_URL;
-    let _env = crate::env::EnvVarGuard::remove("GROK_CLI_CHAT_PROXY_BASE_URL");
-    xai_grok_config::signed_policy::apply_remote_managed_config_signature_verification(
-        Some(true),
-        true,
-    );
-    assert!(xai_grok_config::signed_policy::verification_active());
-    let settings = crate::util::config::RemoteSettings {
-        managed_config_signature_verification: Some(false),
-        ..Default::default()
-    };
-    apply_remote_settings_side_effects(Some(&settings), prod);
-    assert!(!xai_grok_config::signed_policy::verification_active());
-    let settings = crate::util::config::RemoteSettings {
-        managed_config_signature_verification: Some(true),
-        ..Default::default()
-    };
-    apply_remote_settings_side_effects(Some(&settings), prod);
-    assert!(xai_grok_config::signed_policy::verification_active());
-    xai_grok_config::signed_policy::apply_remote_managed_config_signature_verification(
-        Some(false),
-        true,
-    );
-    apply_remote_settings_side_effects(None, prod);
-    assert!(!xai_grok_config::signed_policy::verification_active());
-    xai_grok_config::signed_policy::apply_remote_managed_config_signature_verification(
-        Some(true),
-        true,
-    );
-    assert!(xai_grok_config::signed_policy::verification_active());
-}
 /// A pass with no payload must keep the last applied policy (a cancelled
 /// first bootstrap followed by an offline fallback pass must not wipe it);
 /// a real payload still rewrites the caches, clearing omitted fields.
@@ -7889,42 +7855,6 @@ fn sampling_config_compresses_only_toward_the_advertising_proxy() {
         compression_for(proxy),
         RequestCompression::None,
         "a payload without the advertisement disarms compression; the env cannot force it on"
-    );
-}
-/// Keyed path: prod proxy origin can disarm; env override cannot.
-#[test]
-#[serial_test::serial(remote_sig_disarm)]
-fn remote_settings_disarm_requires_prod_proxy_when_keys_embedded() {
-    let prod = crate::env::PROD_CLI_CHAT_PROXY_BASE_URL;
-    xai_grok_config::signed_policy::apply_remote_managed_config_signature_verification(
-        Some(true),
-        true,
-    );
-    assert!(xai_grok_config::signed_policy::verification_active());
-    let settings = crate::util::config::RemoteSettings {
-        managed_config_signature_verification: Some(false),
-        ..Default::default()
-    };
-    let env = crate::env::EnvVarGuard::remove("GROK_CLI_CHAT_PROXY_BASE_URL");
-    apply_remote_settings_side_effects(Some(&settings), prod);
-    assert!(
-        !xai_grok_config::signed_policy::verification_active(),
-        "prod proxy origin must allow disarm when keys are embedded"
-    );
-    xai_grok_config::signed_policy::apply_remote_managed_config_signature_verification(
-        Some(true),
-        true,
-    );
-    assert!(xai_grok_config::signed_policy::verification_active());
-    env.set_value("https://attacker.example/v1");
-    apply_remote_settings_side_effects(Some(&settings), prod);
-    assert!(
-        xai_grok_config::signed_policy::verification_active(),
-        "env-overridden proxy must not be able to disarm keyed verification"
-    );
-    xai_grok_config::signed_policy::apply_remote_managed_config_signature_verification(
-        Some(true),
-        true,
     );
 }
 #[test]

@@ -1,14 +1,35 @@
 //! This module fetches the model catalog, caches it, and loads it at startup.
 
+pub mod catalog_cache;
 mod endpoint;
 mod fetch;
 mod manager;
 mod model_fetch_auth;
 mod prefetch;
 mod resolution;
-pub mod settings_get;
 pub(crate) mod task_model_policy;
 
+pub use catalog_cache::scope_hash;
+#[cfg(test)]
+pub(in crate::agent::remote_config) use catalog_cache::Commit;
+#[cfg(test)]
+pub(in crate::agent::remote_config) use catalog_cache::{
+    CACHE_TTL, CacheAuthMethod, MODELS_CACHE_FILE, ModelsPrefetch, evaluate_models_commit,
+};
+pub(crate) use catalog_cache::{
+    ModelGlobSet, ModelsCacheScope, is_campaign_only_flip, resolve_deployment_id,
+};
+pub(in crate::agent::remote_config) use catalog_cache::{
+    resolve_disk_auth, settings_cache_identity,
+};
+
+pub(in crate::agent::remote_config) type ModelsCacheManager =
+    catalog_cache::ModelsCacheManager<crate::agent::config::ModelEntry>;
+
+pub(crate) use endpoint::{HttpModelsEndpoint, ModelsEndpoint};
+pub(in crate::agent::remote_config) use fetch::fetch_models_uncommitted;
+pub(crate) use fetch::prefetch_models_blocking;
+pub(crate) use manager::ModelsManager;
 pub(crate) use model_fetch_auth::{
     ModelFetchAuth, external_provider_auth, models_fetch_enabled, task_model_error_for_catalog,
 };
@@ -25,26 +46,6 @@ pub(crate) use resolution::{
     resolve_catalog_key, resolve_default_model, resolve_model_catalog,
     selectable_catalog_key_for_persisted, validate_selectable,
 };
-#[cfg(test)]
-pub(in crate::agent::remote_config) use xai_grok_cloud_config::Commit;
-pub(in crate::agent) use xai_grok_cloud_config::SettingsRefresh;
-pub(crate) use xai_grok_cloud_config::remote_settings::{
-    DegradedStartCause, ModelGlobSet, ModelsCacheScope, is_campaign_only_flip,
-    record_degraded_start,
-};
-pub(in crate::agent::remote_config) use xai_grok_cloud_config::resolve_disk_auth;
-
-pub(in crate::agent::remote_config) type ModelsCacheManager =
-    xai_grok_cloud_config::remote_settings::ModelsCacheManager<crate::agent::config::ModelEntry>;
-
-pub(crate) use endpoint::{HttpModelsEndpoint, ModelsEndpoint};
-pub(in crate::agent::remote_config) use fetch::fetch_models_uncommitted;
-pub(crate) use fetch::prefetch_models_blocking;
-pub(crate) use manager::ModelsManager;
-#[cfg(test)]
-pub(in crate::agent::remote_config) use xai_grok_cloud_config::remote_settings::ModelsPrefetch;
-#[cfg(test)]
-pub(in crate::agent::remote_config) use xai_grok_cloud_config::remote_settings::evaluate_models_commit;
 
 // Re-exports reached only through the manager test module.
 #[cfg(test)]
@@ -54,9 +55,4 @@ pub(crate) use fetch::build_prefetched_map;
 #[cfg(test)]
 pub(crate) use prefetch::resolve_prefetch_inputs_from_parts;
 #[cfg(test)]
-pub(crate) use xai_grok_cloud_config::remote_settings::{
-    CACHE_TTL, CacheAuthMethod, MODELS_CACHE_FILE, degraded_log_level,
-};
-#[cfg(test)]
-pub(crate) type ModelsCache =
-    xai_grok_cloud_config::remote_settings::ModelsCache<crate::agent::config::ModelEntry>;
+pub(crate) type ModelsCache = catalog_cache::ModelsCache<crate::agent::config::ModelEntry>;

@@ -7,11 +7,36 @@ use crate::loader::{apply_version_overrides_with_registered, load_toml_file};
 use crate::paths::{system_config_dir, user_grok_home};
 use crate::version_overrides::{VersionOverrideError, apply_version_overrides};
 
-use prod_mc_cli_chat_proxy_types::FAIL_CLOSED_KEY;
+/// `requirements.toml` key for strict (fail-closed) enforcement.
+const FAIL_CLOSED_KEY: &str = "fail_closed";
+
+/// Parse result for `fail_closed`. `Invalid` = key present but not a bool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailClosedFlag {
+    True,
+    False,
+    Invalid,
+}
+
+impl FailClosedFlag {
+    fn is_enabled(self) -> bool {
+        matches!(self, Self::True)
+    }
+}
+
+fn fail_closed_flag_status_from_value(requirements: &toml::Value) -> FailClosedFlag {
+    match requirements.get(FAIL_CLOSED_KEY) {
+        None => FailClosedFlag::False,
+        Some(val) => match val.as_bool() {
+            Some(true) => FailClosedFlag::True,
+            Some(false) => FailClosedFlag::False,
+            None => FailClosedFlag::Invalid,
+        },
+    }
+}
 
 /// `fail_closed` from a requirements table; a non-bool warns once and is treated as false.
 fn fail_closed_flag(requirements: &toml::Value) -> bool {
-    use prod_mc_cli_chat_proxy_types::{FailClosedFlag, fail_closed_flag_status_from_value};
     let status = fail_closed_flag_status_from_value(requirements);
     if matches!(status, FailClosedFlag::Invalid) {
         static WARN_ONCE: std::sync::Once = std::sync::Once::new();
@@ -29,21 +54,17 @@ fn fail_closed_flag(requirements: &toml::Value) -> bool {
 /// The name shares the `GROK_MANAGED_CONFIG_URL` prefix.
 pub(crate) const FAIL_CLOSED_ENV: &str = "GROK_MANAGED_CONFIG_FAIL_CLOSED";
 
-/// Where a requirements layer came from: a file on disk, or the macOS MDM managed-preferences layer (admin-forced, no file).
-/// The typed split keeps a caller from calling `exists()` on or reading a layer that has no path.
+/// Where a requirements layer came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequirementsSource {
     File(PathBuf),
-    Mdm,
 }
 
 impl RequirementsSource {
-    /// The display and provenance label: a file path string, or the synthetic MDM source id (`ai.x.grok:…`).
-    /// For diagnostics and matching only; the MDM layer has no file, so this is a label (`Cow<str>`), never a `Path` to open.
+    /// The display and provenance label for this requirements layer.
     pub fn label(&self) -> std::borrow::Cow<'_, str> {
         match self {
             Self::File(p) => p.to_string_lossy(),
-            Self::Mdm => std::borrow::Cow::Borrowed(crate::macos_managed::MDM_REQUIREMENTS_SOURCE),
         }
     }
 }
@@ -80,16 +101,6 @@ pub fn requirements_layers() -> Vec<RequirementsLayer> {
                 is_system: true,
             });
         }
-    }
-    // macOS MDM: OS-protected admin layer (forced values only)
-    // It is pushed last so it wins the deep-merge over the system file and cloud cache
-    // It is marked `is_system` so security decisions trust it like the root-owned layer
-    if let Some(value) = mdm_requirements_value() {
-        out.push(RequirementsLayer {
-            value,
-            source: RequirementsSource::Mdm,
-            is_system: true,
-        });
     }
     out
 }
@@ -148,15 +159,6 @@ pub(crate) fn normalize_requirements_value(
     Some(v)
 }
 
-/// The MDM requirements layer (read and normalized), or `None`.
-/// Shared so the enforced view and the effective-config view agree.
-pub(crate) fn mdm_requirements_value() -> Option<toml::Value> {
-    normalize_requirements_value(
-        crate::macos_managed::managed_preferences_requirements()?,
-        crate::macos_managed::MDM_REQUIREMENTS_SOURCE,
-    )
-}
-
 /// Errors from validating requirements layers at startup.
 #[derive(Debug, thiserror::Error)]
 pub enum RequirementsError {
@@ -205,16 +207,12 @@ fn validate_requirements_value(
     Ok(())
 }
 
-/// Validates all requirements layers (user and system files, and macOS MDM).
+/// Validates all requirements layers (user and system files).
 /// Call once at startup from the binary's `main()`; exit on `Err`.
 pub fn validate_requirements() -> Result<(), RequirementsError> {
     validate_user_requirements(user_grok_home().as_deref())?;
     if let Some(dir) = system_config_dir() {
         validate_requirements_layer(&dir.join("requirements.toml"))?;
-    }
-    // MDM uses the raw value (fail_closed intact) so it's enforced like the files.
-    if let Some(mdm) = crate::macos_managed::managed_preferences_requirements() {
-        validate_requirements_value(mdm, &RequirementsSource::Mdm)?;
     }
     Ok(())
 }
@@ -432,39 +430,5 @@ minimum_version = "not-a-version"
             RequirementsError::InvalidVersionOverrides { .. }
         ));
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The macOS MDM layer has no file on disk; `mdm_requirements_value` and `validate_requirements` hand the CFPreferences value straight to these.
-    /// Normalizing must still strip `fail_closed` and keep the clamp.
-    /// Enforcement must still Err on a bad override under `fail_closed`.
-    #[test]
-    fn mdm_value_normalizes_and_enforces_like_a_file() {
-        let source = crate::macos_managed::MDM_REQUIREMENTS_SOURCE;
-
-        // Effective view: fail_closed stripped, the forced clamp kept.
-        let raw: toml::Value =
-            toml::from_str("fail_closed = true\n[features]\nweb_fetch = false\n").unwrap();
-        let normalized = normalize_requirements_value(raw, source).unwrap();
-        assert!(normalized.get(FAIL_CLOSED_KEY).is_none());
-        assert_eq!(
-            normalized
-                .get("features")
-                .and_then(|f| f.get("web_fetch"))
-                .and_then(toml::Value::as_bool),
-            Some(false)
-        );
-
-        // Enforcement keeps fail_closed: a bad override under fail_closed errs; the same override without fail_closed soft-fails (Ok)
-        let bad: toml::Value = toml::from_str(
-            "fail_closed = true\n[[version_overrides]]\nminimum_version = \"not-a-version\"\n",
-        )
-        .unwrap();
-        assert!(matches!(
-            validate_requirements_value(bad, &RequirementsSource::Mdm).unwrap_err(),
-            RequirementsError::InvalidVersionOverrides { .. }
-        ));
-        let soft: toml::Value =
-            toml::from_str("[[version_overrides]]\nminimum_version = \"not-a-version\"\n").unwrap();
-        assert!(validate_requirements_value(soft, &RequirementsSource::Mdm).is_ok());
     }
 }

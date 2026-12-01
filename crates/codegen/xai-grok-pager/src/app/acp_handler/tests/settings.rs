@@ -358,8 +358,8 @@
                 "/share stays out of the completion menu"
             );
             assert!(
-                reg.get_for_dispatch("share").is_some(),
-                "typed /share still resolves so the disable path can run"
+                reg.get_for_dispatch("share").is_none(),
+                "/share has been removed"
             );
         }
     }

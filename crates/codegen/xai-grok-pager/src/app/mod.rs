@@ -451,14 +451,10 @@ struct ConnectFailure {
     timeout_secs: Option<u64>,
     longest_step: Option<crate::acp::StartupPhase>,
 }
-/// Slice the connect wait so a launch-profile escalation can extend the budget
-/// without parking on the original timeout.
-const CONNECT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 /// Bound connect so a hung leader/spawn cannot blank-screen forever.
 async fn bounded_connect(
     cancel: &CancellationToken,
     timeout: std::time::Duration,
-    connect_ui_timeout_env: Option<&str>,
     target: crate::acp::AgentKind,
     attempt: startup_failure::ConnectAttempt,
     timer: &crate::acp::StartupTimer,
@@ -474,44 +470,24 @@ async fn bounded_connect(
         ),
         log_path: xai_grok_telemetry::unified_log::path(),
     };
-    let started = std::time::Instant::now();
-    let mut deadline = started + timeout;
     let mut connect = std::pin::pin!(connect);
-    loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        let slice = remaining.min(CONNECT_POLL_INTERVAL);
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(ConnectFailure {
-                outcome: StartupOutcome::Cancelled,
-                error: anyhow::Error::new(startup_failure::StartupFailure::cancelled(context())),
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(ConnectFailure {
+            outcome: StartupOutcome::Cancelled,
+            error: anyhow::Error::new(startup_failure::StartupFailure::cancelled(context())),
+            timeout_secs: None,
+            longest_step: None,
+        }),
+        connected = connect.as_mut() => {
+            return connected.map_err(|error| ConnectFailure {
+                outcome: StartupOutcome::Error,
+                error,
                 timeout_secs: None,
                 longest_step: None,
-            }),
-            connected = connect.as_mut() => {
-                return connected.map_err(|error| ConnectFailure {
-                    outcome: StartupOutcome::Error,
-                    error,
-                    timeout_secs: None,
-                    longest_step: None,
-                });
-            }
-            () = tokio::time::sleep(slice) => {
-                let profile = xai_grok_cloud_config::managed_config::startup_profile();
-                let floor = connect_timeout::resolve(connect_ui_timeout_env, profile);
-                let escalated = started + floor;
-                if escalated > deadline {
-                    tracing::info!(
-                        timeout_secs = floor.as_secs(),
-                        "connect budget extended after launch profile escalated to managed"
-                    );
-                    deadline = escalated;
-                }
-            }
+            });
         }
+        () = tokio::time::sleep(timeout) => {}
     }
     let timings = timer.phase_snapshot();
     let longest_step = timings.longest_step();
@@ -530,12 +506,7 @@ async fn bounded_connect(
             timer.elapsed(),
             timings,
         )),
-        timeout_secs: Some(
-            deadline
-                .saturating_duration_since(started)
-                .as_secs()
-                .max(timeout_secs),
-        ),
+        timeout_secs: Some(timeout_secs),
         longest_step,
     })
 }
@@ -559,7 +530,7 @@ pub async fn run(mut args: PagerArgs) -> anyhow::Result<bool> {
                 )
             }
         };
-    if let xai_grok_login::PreTuiLoginOutcome::SignedIn(auth) =
+    if let xai_grok_login::PreTuiLoginOutcome::SignedIn(_auth) =
         xai_grok_login::maybe_run_pre_tui_external_login(
             &grok_com_config,
             proxy_base_url.clone(),
@@ -568,58 +539,21 @@ pub async fn run(mut args: PagerArgs) -> anyhow::Result<bool> {
         )
         .await?
     {
-        xai_grok_shell::agent::init::apply_post_login_config(*auth).await?;
         args.force_login = false;
     }
     xai_tty_utils::redirect_native_stderr();
-    let refreshed_auth = tokio::time::timeout(
+    let _refreshed_auth = tokio::time::timeout(
         xai_grok_shell::http::STARTUP_AUTH_REFRESH_TIMEOUT,
         xai_grok_login::try_ensure_fresh_auth(&grok_com_config, proxy_base_url),
     )
     .await
     .unwrap_or(None);
-    let settings_query = xai_grok_shell::agent::remote_config::settings_get::SettingsQuery::resolve(
-        refreshed_auth,
-        Some(grok_com_config.clone()),
-    );
-    let had_prefetch =
-        xai_grok_shell::agent::remote_config::settings_get::is_eligible(&settings_query);
-    if had_prefetch {
-        xai_grok_shell::agent::remote_config::settings_get::warm_startup_settings(
-            settings_query.clone(),
-        );
-    }
     xai_grok_shell::agent::mvp_agent::warm_async_http_client();
     tokio::task::spawn_blocking(|| {});
     if let Ok(cwd) = std::env::current_dir() {
         crate::git_info::populate_from_cwd_async(cwd);
     }
-    let prefetch_wait_started = std::time::Instant::now();
-    let remote_settings = if had_prefetch {
-        let _wait_span = region!("startup.prefetch_join_wait", Parent::Inherit);
-        let warmed_auth = settings_query.auth().cloned();
-        let wait = {
-            let _settings = region!(
-                "startup.prefetch_join_wait.settings",
-                Parent::Explicit(_wait_span.span())
-            );
-            xai_grok_shell::agent::remote_config::settings_get::await_startup_settings(
-                settings_query,
-                EARLY_PREFETCH_WAIT,
-                &tokio_util::sync::CancellationToken::new(),
-            )
-            .await
-        };
-        let settings = xai_grok_shell::agent::remote_config::settings_get::consume_wait(
-            wait,
-            warmed_auth.as_ref(),
-            &grok_com_config,
-        );
-        xai_grok_telemetry::startup::record_prefetch_wait(prefetch_wait_started.elapsed());
-        settings
-    } else {
-        None
-    };
+    let remote_settings: Option<xai_grok_shell::util::config::RemoteSettings> = None;
     seed_remote_ui_caches(remote_settings.as_ref());
     let raw_config = xai_grok_shell::config::load_effective_config()
         .map_err(|e| anyhow::anyhow!("Failed to load config: {e}"))?;
@@ -886,10 +820,7 @@ pub async fn run(mut args: PagerArgs) -> anyhow::Result<bool> {
         set_terminal_title(t);
     }
     let connect_ui_timeout_env = std::env::var(connect_timeout::CONNECT_UI_TIMEOUT_ENV).ok();
-    let connect_ui_timeout = connect_timeout::resolve(
-        connect_ui_timeout_env.as_deref(),
-        xai_grok_cloud_config::managed_config::startup_profile(),
-    );
+    let connect_ui_timeout = connect_timeout::resolve(connect_ui_timeout_env.as_deref());
     if let Some(ref raw) = connect_ui_timeout_env {
         crate::unified_log::write_direct_info(
             "startup connect budget from env",
@@ -912,7 +843,6 @@ pub async fn run(mut args: PagerArgs) -> anyhow::Result<bool> {
     let connect_result = bounded_connect(
         &cancel,
         connect_ui_timeout,
-        connect_ui_timeout_env.as_deref(),
         primary_target,
         startup_failure::ConnectAttempt::First,
         &timer,
@@ -938,7 +868,6 @@ pub async fn run(mut args: PagerArgs) -> anyhow::Result<bool> {
             let fallback = bounded_connect(
                 &cancel,
                 connect_ui_timeout,
-                connect_ui_timeout_env.as_deref(),
                 target,
                 startup_failure::ConnectAttempt::AfterFallback(startup_failure::EarlierAttempt {
                     target: primary_target,
@@ -1799,13 +1728,13 @@ mod tests {
     /// clap accepts top-level --leader with agent subcommand, so main() must reject the combination at runtime.
     #[test]
     fn cli_top_level_leader_with_agent_subcommand_parses_flag() {
-        let args = try_parse_pager(&["grok-pager", "--leader", "agent"]).unwrap();
+        let args = try_parse_pager(&["grok-pager", "--leader", "agent", "stdio"]).unwrap();
         assert!(args.leader);
         assert!(matches!(args.command, Some(Command::Agent(_))));
     }
     #[test]
     fn cli_top_level_no_leader_with_agent_subcommand_parses_flag() {
-        let args = try_parse_pager(&["grok-pager", "--no-leader", "agent"]).unwrap();
+        let args = try_parse_pager(&["grok-pager", "--no-leader", "agent", "stdio"]).unwrap();
         assert!(args.no_leader);
         assert!(matches!(args.command, Some(Command::Agent(_))));
     }

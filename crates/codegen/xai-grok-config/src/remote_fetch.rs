@@ -29,13 +29,11 @@ pub fn remote_fetch_enabled_from_layers(layers: &crate::ConfigLayers) -> bool {
         env_overlay: _,
         user_requirements,
         system_requirements,
-        mdm_requirements,
         campaigns: _,
     } = layers;
     remote_fetch_enabled_first_match(
         Distribution::current(),
         [
-            mdm_requirements.as_ref(),
             system_requirements.as_ref(),
             user_requirements.as_ref(),
             Some(managed),
@@ -46,7 +44,7 @@ pub fn remote_fetch_enabled_from_layers(layers: &crate::ConfigLayers) -> bool {
 }
 
 /// The fallback for [`resolve_remote_fetch_enabled`] when `ConfigLayers::load` fails.
-/// `load_merged_requirements` lets MDM override system and system override user, like `remote_fetch_enabled_from_layers`.
+/// `load_merged_requirements` lets system override user, like `remote_fetch_enabled_from_layers`.
 /// The user `config.toml` is skipped because it holds no deployment policy.
 fn remote_fetch_enabled_from_policy_layers(
     merged_requirements: Option<&toml::Value>,

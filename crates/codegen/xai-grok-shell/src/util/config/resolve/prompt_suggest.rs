@@ -129,7 +129,6 @@ fn prompt_suggestions_enabled_from_layers(
         env_overlay: _,
         user_requirements: _,
         system_requirements: _,
-        mdm_requirements: _,
         campaigns: _,
     } = layers;
     resolve_prompt_suggestions_layers(

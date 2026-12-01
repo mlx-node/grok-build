@@ -3,7 +3,7 @@ use std::cell::Cell;
 use indexmap::IndexMap;
 
 use super::run_catalog_prefetch;
-use crate::remote_settings::{
+use crate::agent::remote_config::catalog_cache::{
     CacheAuthMethod, ModelsCacheManager, ModelsCacheScope, ModelsPrefetch, fetch_catalog,
 };
 

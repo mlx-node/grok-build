@@ -85,7 +85,6 @@ fn version_candidates(
         env_overlay: _,
         user_requirements,
         system_requirements,
-        mdm_requirements,
         campaigns: _,
     } = layers;
     [
@@ -98,9 +97,6 @@ fn version_candidates(
             .as_ref()
             .and_then(|l| cli_version_from_toml(l, key)),
         system_requirements
-            .as_ref()
-            .and_then(|l| cli_version_from_toml(l, key)),
-        mdm_requirements
             .as_ref()
             .and_then(|l| cli_version_from_toml(l, key)),
     ]
@@ -289,7 +285,7 @@ mod tests {
         None
     }
 
-    fn layers(managed: &str, user: &str, mdm: &str) -> crate::config::ConfigLayers {
+    fn layers(managed: &str, user: &str, sys_req: &str) -> crate::config::ConfigLayers {
         let parse = |s: &str| {
             if s.is_empty() {
                 TomlValue::Table(Default::default())
@@ -302,11 +298,10 @@ mod tests {
             managed: parse(managed),
             user: parse(user),
             user_requirements: None,
-            system_requirements: None,
-            mdm_requirements: if mdm.is_empty() {
+            system_requirements: if sys_req.is_empty() {
                 None
             } else {
-                Some(parse(mdm))
+                Some(parse(sys_req))
             },
             ..Default::default()
         }

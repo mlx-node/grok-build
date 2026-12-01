@@ -145,10 +145,10 @@ fn managed_toml_policy_layers(
     }
     for layer in requirements {
         toml_layers.push(PolicyLayer {
-            tier: match layer.source {
-                xai_grok_config::RequirementsSource::Mdm => PolicyLayerTier::Mdm,
-                _ if layer.is_system => PolicyLayerTier::SystemRequirements,
-                _ => PolicyLayerTier::UserRequirements,
+            tier: if layer.is_system {
+                PolicyLayerTier::SystemRequirements
+            } else {
+                PolicyLayerTier::UserRequirements
             },
             path: PathBuf::from(layer.source.label().as_ref()),
             value: layer.value,

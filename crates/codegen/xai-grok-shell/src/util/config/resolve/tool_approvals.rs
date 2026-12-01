@@ -74,7 +74,6 @@ fn remember_tool_approvals_from_layers(
         env_overlay: _,
         user_requirements: _,
         system_requirements: _,
-        mdm_requirements: _,
         campaigns: _,
     } = layers;
     resolve_remember_tool_approvals_layers(

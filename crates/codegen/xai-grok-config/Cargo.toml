@@ -7,15 +7,11 @@ description = "Grok config: grok_home, effective config (requirements over user 
 
 [dependencies]
 agent-client-protocol = { workspace = true }
-base64 = { workspace = true }
 blake3 = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 dunce = { workspace = true }
 fs2 = { workspace = true }
 indexmap = { workspace = true }
-# Shared signed deployment-config envelope contract with the cli-chat-proxy signer.
-prod-mc-cli-chat-proxy-types = { path = "../../../prod/mc/cli-chat-proxy-types" }
-ring = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -30,11 +26,6 @@ xai-dirs = { workspace = true }
 xai-grok-env = { workspace = true }
 xai-tty-utils = { workspace = true }
 xai-grok-version = { workspace = true }
-
-# core-foundation: read macOS MDM managed preferences (`ai.x.grok`) for the
-# admin-deployed requirements layer.
-[target.'cfg(target_os = "macos")'.dependencies]
-core-foundation = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

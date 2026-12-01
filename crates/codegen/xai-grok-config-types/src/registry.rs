@@ -381,14 +381,10 @@ impl Feature {
         let layer_value = |layer: FeatureConfigLayer, document: &toml::Value| {
             key_in(document).map(|value| FeatureLayerValue { layer, value })
         };
-        let pin = [
-            &layers.mdm_requirements,
-            &layers.system_requirements,
-            &layers.user_requirements,
-        ]
-        .into_iter()
-        .flatten()
-        .find_map(key_in);
+        let pin = [&layers.system_requirements, &layers.user_requirements]
+            .into_iter()
+            .flatten()
+            .find_map(key_in);
         let user = key_in(&layers.user);
         let below_user = layer_value(FeatureConfigLayer::Managed, &layers.managed)
             .or_else(|| layer_value(FeatureConfigLayer::SystemManaged, &layers.system_managed));

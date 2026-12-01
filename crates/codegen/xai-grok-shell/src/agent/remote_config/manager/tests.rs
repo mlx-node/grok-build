@@ -2,8 +2,8 @@ use super::super::resolution::CatalogSource;
 use super::super::{
     CACHE_TTL, CacheAuthMethod, Commit, MODELS_CACHE_FILE, ModelsCache, ModelsCacheManager,
     ModelsCacheScope, ModelsFetchFuture, allowlist_denied_message, build_prefetched_map,
-    degraded_log_level, evaluate_models_commit, resolve_live_models_cache_scope,
-    resolve_models_cache_scope, resolve_prefetch_inputs_from_parts, resolve_startup_endpoints,
+    evaluate_models_commit, resolve_live_models_cache_scope, resolve_models_cache_scope,
+    resolve_prefetch_inputs_from_parts, resolve_startup_endpoints,
     selectable_catalog_key_for_persisted,
 };
 use super::*;
@@ -1497,11 +1497,11 @@ fn models_cache_read_is_scoped_by_alpha_test_key() {
     let auth = GrokAuth::test_default();
     let base = mgr.cache_scope();
     let scope_a = ModelsCacheScope {
-        identity: xai_grok_cloud_config::settings_cache_identity(&auth, Some("alpha-a")),
+        identity: crate::agent::remote_config::settings_cache_identity(&auth, Some("alpha-a")),
         ..base.clone()
     };
     let scope_b = ModelsCacheScope {
-        identity: xai_grok_cloud_config::settings_cache_identity(&auth, Some("alpha-b")),
+        identity: crate::agent::remote_config::settings_cache_identity(&auth, Some("alpha-b")),
         ..base
     };
     cache.persist(
@@ -1609,7 +1609,7 @@ fn models_commit_gate_detects_account_switch() {
     let scope_for = |user_id: &str| ModelsCacheScope {
         auth_method: CacheAuthMethod::Session,
         origin: "https://origin.example/v1/models".to_string(),
-        identity: xai_grok_cloud_config::settings_cache_identity(
+        identity: crate::agent::remote_config::settings_cache_identity(
             &GrokAuth {
                 user_id: user_id.to_string(),
                 ..GrokAuth::test_default()
@@ -2198,21 +2198,6 @@ async fn identity_switch_clears_user_pick_latch() {
         mgr.current_model_id().0.as_ref(),
         "grok-4.5",
         "a new identity's first catalog must reselect the default after clear()",
-    );
-}
-#[test]
-fn personal_offline_boot_does_not_emit_a_managed_degraded_warn() {
-    use xai_grok_cloud_config::managed_config::LaunchProfile;
-    use xai_grok_telemetry::unified_log::LogLevel;
-    assert_eq!(
-        degraded_log_level(LaunchProfile::Personal),
-        LogLevel::Debug,
-        "a personal offline boot must not WARN on every degraded start",
-    );
-    assert_eq!(
-        degraded_log_level(LaunchProfile::Managed),
-        LogLevel::Warn,
-        "a managed degraded start stays a WARN: settings can gate the client",
     );
 }
 const EXTERNAL_AUTH: &str = "[auth]\nauth_provider_command = \"/usr/local/bin/my-auth-provider\"\n";

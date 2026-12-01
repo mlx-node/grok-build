@@ -2,13 +2,14 @@ use indexmap::IndexMap;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::{ModelsCacheScope, ModelsPrefetch, commit_catalog_fetch};
+use super::backend::{ModelsPrefetch, commit_catalog_fetch};
+use super::validation::ModelsCacheScope;
 
 #[must_use]
-pub struct InitialModelsLoad<E>(tokio::sync::oneshot::Receiver<Option<IndexMap<String, E>>>);
+pub(crate) struct InitialModelsLoad<E>(tokio::sync::oneshot::Receiver<Option<IndexMap<String, E>>>);
 
 impl<E> InitialModelsLoad<E> {
-    pub async fn join(
+    pub(crate) async fn join(
         self,
         cancel: &tokio_util::sync::CancellationToken,
         timeout: std::time::Duration,
@@ -31,7 +32,7 @@ impl<E> InitialModelsLoad<E> {
 }
 
 /// Fetch, then commit. `live`'s fetch policy is read after the fetch so a mid-fetch disable abandons the result.
-pub fn run_catalog_prefetch<E>(
+pub(crate) fn run_catalog_prefetch<E>(
     cancel: &tokio_util::sync::CancellationToken,
     expected: &ModelsCacheScope,
     fetch: impl FnOnce() -> ModelsPrefetch<E>,
@@ -66,7 +67,7 @@ where
         .map(|_| ())
 }
 
-pub fn start_catalog_load<E>(
+pub(crate) fn start_catalog_load<E>(
     name: &str,
     cancel: tokio_util::sync::CancellationToken,
     work: impl FnOnce(&tokio_util::sync::CancellationToken) -> Option<IndexMap<String, E>>
@@ -83,7 +84,7 @@ where
     Some(InitialModelsLoad(rx))
 }
 
-pub fn fetch_catalog_blocking<E>(
+pub(crate) fn fetch_catalog_blocking<E>(
     name: &str,
     cancel: &tokio_util::sync::CancellationToken,
     timeout: std::time::Duration,

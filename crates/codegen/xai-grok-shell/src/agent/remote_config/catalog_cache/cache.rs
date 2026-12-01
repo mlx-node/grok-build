@@ -8,49 +8,49 @@ use xai_grok_config::cache_file::{
     CacheFileMode, CacheLoadError, is_fresh, read_capped, write_atomic,
 };
 
-pub const MODELS_CACHE_FILE: &str = "models_cache.json";
-pub const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+pub(crate) const MODELS_CACHE_FILE: &str = "models_cache.json";
+pub(crate) const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 const MODELS_CACHE_MAX_BYTES: u64 = 4 << 20;
 
 // One lock covers read, check, and write so an older fetch cannot win.
 static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(serde::Serialize, serde::Deserialize)]
-pub struct ModelsCache<E> {
-    pub fetched_at: DateTime<Utc>,
+pub(crate) struct ModelsCache<E> {
+    pub(crate) fetched_at: DateTime<Utc>,
 
     /// A TTL renewal writes this field and leaves `fetched_at` unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub renewed_at: Option<DateTime<Utc>>,
+    pub(crate) renewed_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grok_version: Option<String>,
+    pub(crate) grok_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth_method: Option<CacheAuthMethod>,
+    pub(crate) auth_method: Option<CacheAuthMethod>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin: Option<String>,
+    pub(crate) origin: Option<String>,
 
     /// A legacy `None` misses and refetches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity: Option<String>,
+    pub(crate) identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub etag: Option<String>,
-    pub models: IndexMap<String, E>,
+    pub(crate) etag: Option<String>,
+    pub(crate) models: IndexMap<String, E>,
 }
 
-pub struct CacheResult<E> {
-    pub models: IndexMap<String, E>,
-    pub etag: Option<String>,
+pub(crate) struct CacheResult<E> {
+    pub(crate) models: IndexMap<String, E>,
+    pub(crate) etag: Option<String>,
 }
 
 #[derive(Clone)]
-pub struct ModelsCacheManager<E> {
-    pub path: std::path::PathBuf,
-    pub ttl: std::time::Duration,
+pub(crate) struct ModelsCacheManager<E> {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) ttl: std::time::Duration,
     entry: std::marker::PhantomData<E>,
 }
 
 impl<E> ModelsCacheManager<E> {
-    pub fn at(path: std::path::PathBuf, ttl: std::time::Duration) -> Self {
+    pub(crate) fn at(path: std::path::PathBuf, ttl: std::time::Duration) -> Self {
         Self {
             path,
             ttl,
@@ -58,7 +58,7 @@ impl<E> ModelsCacheManager<E> {
         }
     }
 
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 }
@@ -73,7 +73,7 @@ impl<E> ModelsCacheManager<E>
 where
     E: Serialize + DeserializeOwned + Clone,
 {
-    pub fn load_fresh(&self, scope: &ModelsCacheScope) -> Option<CacheResult<E>> {
+    pub(crate) fn load_fresh(&self, scope: &ModelsCacheScope) -> Option<CacheResult<E>> {
         match self.try_load_fresh(scope) {
             Ok(hit) => Some(hit),
             Err(status) => {
@@ -110,7 +110,7 @@ where
         })
     }
 
-    pub fn persist(
+    pub(crate) fn persist(
         &self,
         models: &IndexMap<String, E>,
         etag: Option<&str>,
@@ -157,7 +157,7 @@ where
     /// `WRITE_LOCK` and re-reads inside it, so a concurrent in-process commit is
     /// never clobbered. `WRITE_LOCK` is process-local, so a cross-process commit
     /// can still race; that self-heals on the next etag-driven refresh.
-    pub async fn renew_ttl(&self, scope: &ModelsCacheScope) {
+    pub(crate) async fn renew_ttl(&self, scope: &ModelsCacheScope) {
         let path = self.path.clone();
         let ttl = self.ttl;
         let scope = scope.clone();
@@ -190,7 +190,7 @@ where
         .await;
     }
 
-    pub fn invalidate(&self) {
+    pub(crate) fn invalidate(&self) {
         let _guard = WRITE_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());

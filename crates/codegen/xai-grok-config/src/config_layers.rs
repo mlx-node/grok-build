@@ -26,8 +26,6 @@ pub struct ConfigLayers {
     pub env_overlay: Option<toml::Value>,
     pub user_requirements: Option<toml::Value>,
     pub system_requirements: Option<toml::Value>,
-    /// macOS MDM requirements; highest requirements tier when present.
-    pub mdm_requirements: Option<toml::Value>,
     pub campaigns: crate::campaigns::CampaignOverrides,
 }
 
@@ -40,7 +38,6 @@ impl Default for ConfigLayers {
             env_overlay: None,
             user_requirements: None,
             system_requirements: None,
-            mdm_requirements: None,
             campaigns: crate::campaigns::CampaignOverrides::default(),
         }
     }
@@ -63,14 +60,10 @@ impl ConfigLayers {
 
         let mut user_requirements = load_requirements();
         let mut system_requirements = load_system_requirements();
-        let mut mdm_requirements = crate::validation::mdm_requirements_value();
 
-        // Highest-authority tier first: `merge_campaign_entries` is first-id-wins, so a duplicate campaign id must resolve mdm > system > user
-        // That matches the layer precedence in `effective_config_base`, where mdm is merged last/highest
+        // Highest-authority tier first: `merge_campaign_entries` is first-id-wins, so a duplicate campaign id must resolve system > user
+        // That matches the layer precedence in `effective_config_base`, where system is merged last/highest
         let mut requirements_campaigns = Vec::new();
-        if let Some(ref mut req) = mdm_requirements {
-            requirements_campaigns.extend(take_campaign_entries(req, "requirements"));
-        }
         if let Some(ref mut req) = system_requirements {
             requirements_campaigns.extend(take_campaign_entries(req, "requirements"));
         }
@@ -84,13 +77,9 @@ impl ConfigLayers {
         normalize_config_layer(&mut system_managed);
         normalize_config_layer(&mut managed);
         normalize_config_layer(&mut user);
-        for req in [
-            &mut user_requirements,
-            &mut system_requirements,
-            &mut mdm_requirements,
-        ]
-        .into_iter()
-        .flatten()
+        for req in [&mut user_requirements, &mut system_requirements]
+            .into_iter()
+            .flatten()
         {
             normalize_config_layer(req);
         }
@@ -102,7 +91,6 @@ impl ConfigLayers {
             env_overlay,
             user_requirements,
             system_requirements,
-            mdm_requirements,
             campaigns: CampaignOverrides {
                 requirements: requirements_campaigns,
                 user: user_campaigns,
@@ -132,7 +120,6 @@ impl ConfigLayers {
             env_overlay,
             user_requirements: _,
             system_requirements: _,
-            mdm_requirements: _,
             campaigns: _,
         } = self;
         let mut merged = system_managed.clone();
@@ -148,13 +135,9 @@ impl ConfigLayers {
     }
 
     fn requirements_in_order(&self) -> impl Iterator<Item = &toml::Value> {
-        [
-            &self.user_requirements,
-            &self.system_requirements,
-            &self.mdm_requirements,
-        ]
-        .into_iter()
-        .flatten()
+        [&self.user_requirements, &self.system_requirements]
+            .into_iter()
+            .flatten()
     }
 
     /// Campaign source slices in priority order (first id wins): requirements > remote > user > managed > system_managed.
@@ -331,25 +314,6 @@ mod tests {
                 .effective_config_base()
                 .get("subagents")
                 .and_then(|section| section.get("enabled"))
-                .and_then(toml::Value::as_bool),
-            Some(false),
-        );
-    }
-
-    #[test]
-    fn effective_config_mdm_requirements_win_over_system_and_user() {
-        // MDM is merged last, so an admin-forced value clamps the effective config over both the user config and the system requirements layer
-        let layers = ConfigLayers {
-            user: toml::from_str("[features]\nweb_fetch = true\n").unwrap(),
-            system_requirements: Some(toml::from_str("[features]\nweb_fetch = true\n").unwrap()),
-            mdm_requirements: Some(toml::from_str("[features]\nweb_fetch = false\n").unwrap()),
-            ..Default::default()
-        };
-        assert_eq!(
-            layers
-                .effective_config_disk_only()
-                .get("features")
-                .and_then(|f| f.get("web_fetch"))
                 .and_then(toml::Value::as_bool),
             Some(false),
         );

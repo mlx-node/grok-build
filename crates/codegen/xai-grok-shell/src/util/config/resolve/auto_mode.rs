@@ -123,7 +123,6 @@ fn auto_permission_mode_enabled_from_layers(
         env_overlay: _,
         user_requirements: _,
         system_requirements: _,
-        mdm_requirements: _,
         campaigns: _,
     } = layers;
     resolve_auto_permission_mode_layers(

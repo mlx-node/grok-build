@@ -2,14 +2,14 @@
 
 use indexmap::IndexMap;
 
+use super::catalog_cache::{
+    InitialModelsLoad, fetch_catalog_blocking, run_catalog_prefetch, start_catalog_load,
+};
 use super::{
     ModelFetchAuth, ModelsCacheScope, fetch_models_uncommitted, models_fetch_enabled,
     resolve_disk_auth, resolve_live_models_cache_scope, resolve_models_cache_scope,
 };
 use crate::agent::config::{self, ModelEntry};
-use xai_grok_cloud_config::remote_settings::{
-    InitialModelsLoad, fetch_catalog_blocking, run_catalog_prefetch, start_catalog_load,
-};
 use xai_grok_login::{GrokAuth, GrokComConfig};
 
 pub(crate) struct PrefetchInputs {
@@ -20,11 +20,7 @@ pub(crate) struct PrefetchInputs {
 
 /// Resolves startup endpoints from the effective config rather than env vars alone, so the prefetch cannot leak the bearer to api.x.ai.
 pub(in crate::agent::remote_config) fn resolve_startup_endpoints() -> config::EndpointsConfig {
-    let mut endpoints = config::EndpointsConfig::from_effective_config();
-    if endpoints.deployment_key.is_none() {
-        endpoints.deployment_key = xai_grok_cloud_config::managed_config::resolve_deployment_key();
-    }
-    endpoints
+    config::EndpointsConfig::from_effective_config()
 }
 
 pub(crate) fn resolve_prefetch_inputs_from_parts(
@@ -67,9 +63,6 @@ fn models_prefetch_inputs(
     grok_com_config: Option<GrokComConfig>,
     warmed_auth: Option<GrokAuth>,
 ) -> Option<ModelsPrefetchPlan> {
-    if xai_grok_cloud_config::managed_config::policy_repair_pending() {
-        return None;
-    }
     // Prefer the live in-memory session so a just-refreshed or just-logged-in
     // credential drives the catalog fetch, not a stale or absent disk token.
     let auth = warmed_auth.or_else(|| resolve_disk_auth(grok_com_config.clone()));

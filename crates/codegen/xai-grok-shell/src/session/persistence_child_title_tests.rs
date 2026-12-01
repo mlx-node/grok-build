@@ -225,7 +225,6 @@ async fn main_session_title_still_comes_from_one_model_call() {
             sampling_client: title_sampler(&server),
             storage_mode: StorageMode::Local,
             auth_manager: None,
-            relay_sync: None,
             gateway: None,
             session_summary_model: "title-model".to_owned(),
             registry_title_sync: None,

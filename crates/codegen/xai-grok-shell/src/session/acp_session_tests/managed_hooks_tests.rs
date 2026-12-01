@@ -1,7 +1,7 @@
 //! A managed-policy hook must not be disabled through `handle_hooks_action`.
 //!
 //! These tests drive the shipped `handle_hooks_action` with a real registry whose hook carries a managed-policy provenance
-//! (the root-owned `/etc/grok` tier and the signed synced `$GROK_HOME/requirements.toml`).
+//! (the root-owned `/etc/grok` tier).
 //! The per-hook `Disable` action must be refused and the bulk `ToggleSource` must skip it, both before writing any disable state.
 //! The dispatcher-level exemption and the display predicate are covered with a sandboxed `GROK_HOME` in `xai_grok_hooks::dispatcher` tests.
 
@@ -17,13 +17,7 @@ use xai_grok_hooks::config::HookProvenance;
 const MANAGED_HOOK: &str = "requirements/system:pre_tool_use[0].hooks[0]";
 
 /// One hook per managed-policy tier that `/hooks` must refuse to disable.
-const MANAGED_HOOKS: [(&str, HookProvenance); 2] = [
-    (MANAGED_HOOK, HookProvenance::Requirements),
-    (
-        "requirements/signed:pre_tool_use[0].hooks[0]",
-        HookProvenance::SignedRequirements,
-    ),
-];
+const MANAGED_HOOKS: [(&str, HookProvenance); 1] = [(MANAGED_HOOK, HookProvenance::Requirements)];
 
 /// Snapshots and restores the disabled-hooks file wherever the process actually resolves it.
 /// A temp `GROK_HOME` alone cannot redirect it: `grok_home()` is `OnceLock`-cached and another test in this binary may have resolved it first.

@@ -52,15 +52,6 @@ pub enum Command {
     Sessions(crate::sessions_cmd::SessionsArgs),
     /// Print persisted token and cost usage for a session
     Usage(crate::usage_cmd::UsageArgs),
-    /// Fetch and install managed configuration
-    Setup {
-        /// Print the fetched configuration as JSON instead of installing it; writes nothing to ~/.grok.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Share a session and print the share URL
-    #[command(hide = true)]
-    Share(crate::share_cmd::ShareArgs),
     /// Run any command with local clipboard support (forwards OSC 52 to the system clipboard).
     #[cfg_attr(not(any(unix, windows)), command(hide = true))]
     #[command(long_about = "\
@@ -208,7 +199,7 @@ pub struct AgentArgs {
     pub xai_api_base_url: Option<String>,
     /// Agent runtime mode
     #[command(subcommand)]
-    pub mode: Option<AgentCmd>,
+    pub mode: AgentCmd,
 }
 impl AgentArgs {
     /// Canonicalized `--plugin-dir` paths, warning to stderr and skipping anything that isn't an existing directory.
@@ -238,8 +229,6 @@ impl AgentArgs {
 pub enum AgentCmd {
     /// Run the agent over stdio
     Stdio,
-    /// Run the agent headlessly over the Grok WebSocket relay
-    Headless(HeadlessArgs),
     /// Run the agent as a WebSocket server
     Serve(ServeArgs),
     /// Run as the shared leader process for other clients
@@ -1100,7 +1089,7 @@ mod tests {
             panic!("expected agent subcommand");
         };
         assert_eq!(agent.plugin_dirs, vec![dir.clone(), file, missing]);
-        assert!(matches!(agent.mode, Some(AgentCmd::Stdio)));
+        assert!(matches!(agent.mode, AgentCmd::Stdio));
         assert!(agent.no_leader);
         assert_eq!(
             agent.canonical_plugin_dirs(),

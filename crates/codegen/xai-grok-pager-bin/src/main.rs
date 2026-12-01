@@ -16,86 +16,18 @@ use std::num::NonZeroUsize;
 use tokio_util::sync::CancellationToken;
 use xai_grok_pager::agent_runtime::AgentRuntime;
 use xai_grok_pager::app::{
-    AgentCmd, Command, EARLY_PREFETCH_WAIT, HeadlessArgs, LeaderMgmtArgs, LeaderMgmtCommand,
-    LeaderMode, LeaderTargetArgs, PagerArgs, warn_leader_disabled_by_sandbox,
+    AgentCmd, Command, HeadlessArgs, LeaderMgmtArgs, LeaderMgmtCommand, LeaderMode,
+    LeaderTargetArgs, PagerArgs, warn_leader_disabled_by_sandbox,
 };
 use xai_grok_pager::client_identity::PAGER_CLIENT_VERSION;
-use xai_grok_shell::agent::app::{run_headless, run_leader};
+use xai_grok_shell::agent::app::run_leader;
 use xai_grok_shell::agent::config::Config as AgentConfig;
 use xai_grok_shell::leader::{
     ClientCapabilities, ClientMode, ControlCommand, LeaderCapabilities, LeaderDescriptor,
     LeaderRegistration, LeaderTarget,
 };
 mod agent_command;
-/// True when this command later boots an agent (`spawn_grok_shell` / agent subcommand) that heals managed policy after `apply_sandbox`.
-fn command_needs_pre_sandbox_policy_heal(command: Option<&Command>) -> bool {
-    match command {
-        None
-        | Some(Command::Agent(_))
-        | Some(Command::Dashboard)
-        | Some(Command::Models)
-        | Some(Command::Worktree(_)) => true,
-        Some(
-            Command::Inspect { .. }
-            | Command::Doctor(_)
-            | Command::Leader(_)
-            | Command::Logout
-            | Command::Login { .. }
-            | Command::Mcp(_)
-            | Command::Plugin(_)
-            | Command::Memory(_)
-            | Command::Sessions(_)
-            | Command::Usage(_)
-            | Command::Setup { .. }
-            | Command::Share(_)
-            | Command::Wrap(_)
-            | Command::Export(_)
-            | Command::Trace(_)
-            | Command::Update { .. }
-            | Command::Version { .. }
-            | Command::Completions { .. }
-            | Command::DiskUsage(_),
-        ) => false,
-    }
-}
 use std::env;
-#[cfg(all(feature = "test-seams", debug_assertions))]
-mod test_seam {
-    const TEST_TRUSTED_PUBKEY_FILE_ENV: &str = "GROK_TEST_TRUSTED_PUBKEY_FILE";
-    pub(super) fn install() {
-        let Ok(path) = std::env::var(TEST_TRUSTED_PUBKEY_FILE_ENV) else {
-            return;
-        };
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                eprintln!("grok test-seams: cannot read {path}: {e}");
-                return;
-            }
-        };
-        let Some(separator) = bytes.iter().position(|byte| *byte == b'\n') else {
-            eprintln!("grok test-seams: pubkey file lacks a key_id separator");
-            return;
-        };
-        let (key_id, rest) = bytes.split_at(separator);
-        let Some(public_key) = rest.get(1..) else {
-            return;
-        };
-        let Ok(key_id) = std::str::from_utf8(key_id) else {
-            eprintln!("grok test-seams: key_id is not utf8");
-            return;
-        };
-        let key_id = key_id.trim();
-        if public_key.len() != 32 {
-            eprintln!(
-                "grok test-seams: pubkey must be 32 bytes, found {}",
-                public_key.len()
-            );
-            return;
-        }
-        xai_grok_config::signed_policy::test_seam::set_embedded_keys(Some(&[(key_id, public_key)]));
-    }
-}
 /// Apply headless args to an existing config, only overriding values that are explicitly set.
 /// Unset args leave the environment defaults in place.
 fn apply_headless_args_to_config(args: &HeadlessArgs, config: &mut AgentConfig) {
@@ -179,78 +111,6 @@ fn init_tracing_simple(app_entrypoint: &'static str) {
         .with(xai_grok_telemetry::instrumentation::layer())
         .with(xai_grok_telemetry::hooks_log::layer());
     xai_grok_telemetry::debug_log::install_firehose(registry, app_entrypoint);
-}
-/// `json` prints the managed configuration without installing it.
-#[tracing::instrument(level = "debug", skip_all)]
-async fn run_setup_command(json: bool) {
-    use xai_grok_cloud_config::managed_config::{self, SetupOutcome};
-    if !managed_config::has_principal() {
-        eprintln!("No deployment key or team sign-in found.");
-        eprintln!();
-        eprintln!("To install managed configuration, sign in with a team using `grok login`,");
-        eprintln!("or set a deployment key:");
-        eprintln!();
-        if cfg!(unix) {
-            eprintln!("  export GROK_DEPLOYMENT_KEY=<your-key>");
-        } else {
-            eprintln!("  $env:GROK_DEPLOYMENT_KEY=\"<your-key>\"");
-        }
-        eprintln!("  grok setup");
-        eprintln!();
-        eprintln!(
-            "Or add the key to {}:",
-            xai_grok_pager::util::display_user_grok_path(xai_grok_config::USER_CONFIG_FILENAME)
-        );
-        eprintln!();
-        eprintln!("  [endpoints]");
-        eprintln!("  deployment_key = \"<your-key>\"");
-        eprintln!();
-        eprintln!(
-            "If you don't have a deployment key, contact your organization's Grok administrator."
-        );
-        std::process::exit(1);
-    }
-    if json {
-        match managed_config::fetch_setup_report().await {
-            Ok(report) => {
-                let out = serde_json::to_string_pretty(&report)
-                    .expect("setup report has no non-serializable values");
-                println!("{out}");
-                if !report.configured {
-                    eprintln!(
-                        "Your team doesn't have a managed configuration yet. A team admin can set one up at console.x.ai."
-                    );
-                }
-            }
-            Err(e) => {
-                eprintln!("Couldn't fetch managed configuration. {e}");
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-    match managed_config::run_setup().await {
-        SetupOutcome::Installed => eprintln!("Applied managed configuration."),
-        SetupOutcome::NothingConfigured => {
-            eprintln!(
-                "Your team doesn't have a managed configuration yet. A team admin can set one up at console.x.ai."
-            );
-        }
-        SetupOutcome::Skipped => {
-            eprintln!(
-                "Managed configuration was not applied this run (another process held the apply lock, or the credential changed during the fetch). Run `grok setup` again."
-            );
-        }
-        SetupOutcome::Staged => {
-            eprintln!(
-                "Managed configuration update verified; it takes effect the next time Grok starts."
-            );
-        }
-        SetupOutcome::Failed(e) => {
-            eprintln!("Couldn't apply managed configuration. {e}");
-            std::process::exit(1);
-        }
-    }
 }
 #[tracing::instrument(level = "debug", skip_all)]
 async fn run_leader_mgmt(args: LeaderMgmtArgs) -> Result<()> {
@@ -416,26 +276,6 @@ fn load_grok_com_config_for_settings() -> xai_grok_shell::auth::GrokComConfig {
     xai_grok_shell::config::load_agent_config_disk_only()
         .map(|cfg| cfg.grok_com_config)
         .unwrap_or_default()
-}
-/// Async fetch of remote settings via the startup getter, capped at the
-/// early-prefetch wait so a slow endpoint cannot stall the CLI. Awaits the async
-/// getter directly: this runs under a current-thread runtime where the sync
-/// `block_on_startup_settings` returns `TimedOut` immediately with no published
-/// value, so it would fall open before the load could complete.
-async fn fetch_remote_settings(
-    grok_com_config: &xai_grok_shell::auth::GrokComConfig,
-) -> Option<xai_grok_shell::util::config::RemoteSettings> {
-    let query = xai_grok_shell::agent::remote_config::settings_get::SettingsQuery::resolve(
-        None,
-        Some(grok_com_config.clone()),
-    );
-    let wait = xai_grok_shell::agent::remote_config::settings_get::await_startup_settings(
-        query,
-        EARLY_PREFETCH_WAIT,
-        &tokio_util::sync::CancellationToken::new(),
-    )
-    .await;
-    xai_grok_shell::agent::remote_config::settings_get::consume_wait(wait, None, grok_com_config)
 }
 /// How to rebuild one session's `session/load` after a leader reconnect.
 #[derive(Default, Clone)]
@@ -853,41 +693,15 @@ async fn run_agent_command(
             }
         }
     }
-    let grok_com_config = load_grok_com_config_for_settings();
-    let settings_query = xai_grok_shell::agent::remote_config::settings_get::SettingsQuery::resolve(
-        None,
-        Some(grok_com_config.clone()),
-    );
-    let had_prefetch =
-        xai_grok_shell::agent::remote_config::settings_get::is_eligible(&settings_query);
-    if had_prefetch {
-        xai_grok_shell::agent::remote_config::settings_get::warm_startup_settings(
-            settings_query.clone(),
-        );
-    }
-    let is_stdio = matches!(agent_args.mode, Some(AgentCmd::Stdio));
-    let is_leader = matches!(agent_args.mode, Some(AgentCmd::Leader(_)));
+    let is_stdio = matches!(agent_args.mode, AgentCmd::Stdio);
+    let is_leader = matches!(agent_args.mode, AgentCmd::Leader(_));
     if !is_stdio && !is_leader {
         eprintln!(
             "Grok Build (pager) - v{}",
             xai_grok_version::display_version_with_commit(env!("VERSION_WITH_COMMIT"), "")
         );
     }
-    let remote_settings = if had_prefetch {
-        let wait = xai_grok_shell::agent::remote_config::settings_get::await_startup_settings(
-            settings_query,
-            EARLY_PREFETCH_WAIT,
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await;
-        xai_grok_shell::agent::remote_config::settings_get::consume_wait(
-            wait,
-            None,
-            &grok_com_config,
-        )
-    } else {
-        None
-    };
+    let remote_settings: Option<xai_grok_shell::util::config::RemoteSettings> = None;
     xai_grok_shell::util::config::set_remote_campaigns_from_settings(remote_settings.as_ref());
     let raw_config = xai_grok_shell::config::load_effective_config()
         .map_err(|e| anyhow::anyhow!("Failed to load config: {}", e))?;
@@ -966,11 +780,7 @@ async fn run_agent_command(
         use xai_grok_shell::leader::{
             ClientCapabilities, ClientMode, LeaderReconnector, ReconnectPolicy, connect_or_spawn,
         };
-        let mode = match &agent_args.mode {
-            Some(AgentCmd::Stdio) => ClientMode::Stdio,
-            Some(AgentCmd::Headless(_)) | None => ClientMode::Headless,
-            _ => ClientMode::Stdio,
-        };
+        let mode = ClientMode::Stdio;
         let env_urls = xai_grok_shell::leader::LeaderEnvUrls::from(&agent_config.grok_com_config);
         let default_model = agent_config
             .default_model_override
@@ -1106,53 +916,14 @@ async fn run_agent_command(
                 }
                 return Ok(());
             }
-            ClientMode::Headless => {
-                drop(tx);
-                let mut rx = rx;
-                loop {
-                    match rx.recv().await {
-                        Some(_) => continue,
-                        None => {
-                            tracing::warn!(
-                                "Leader disconnected (headless), attempting reconnect..."
-                            );
-                            match reconnector
-                                .reconnect(ReconnectPolicy::bounded(), &cancel)
-                                .await
-                            {
-                                Ok((_new_tx, new_rx, _disconnect_rx)) => {
-                                    tracing::info!("Reconnected to leader (headless)");
-                                    rx = new_rx;
-                                    reconnector.notify_connected();
-                                    continue;
-                                }
-                                Err(e) => {
-                                    tracing::error!(error = %e, "Failed to reconnect (headless)");
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                return Ok(());
-            }
+            ClientMode::Headless => unreachable!("only stdio clients connect through leader"),
         }
     }
     match agent_args.mode {
-        Some(AgentCmd::Stdio) => {
+        AgentCmd::Stdio => {
             agent_command::run_stdio(&runtime, &agent_config, signal_flush).await
         }
-        Some(AgentCmd::Headless(a)) => {
-            let mut agent_config = agent_config.clone();
-            apply_headless_args_to_config(&a, &mut agent_config);
-            run_headless(
-                &agent_config,
-                agent_args.reauthenticate,
-                agent_memory_config,
-            )
-            .await
-        }
-        Some(AgentCmd::Serve(a)) => {
+        AgentCmd::Serve(a) => {
             let mut agent_config = agent_config.clone();
             apply_headless_args_to_config(&a.headless, &mut agent_config);
             let secret = a.get_secret();
@@ -1163,7 +934,7 @@ async fn run_agent_command(
             print_serve_startup_info(a.bind, &secret);
             xai_grok_shell::agent::run_agent_server(server_config, agent_config).await
         }
-        Some(AgentCmd::Leader(a)) => {
+        AgentCmd::Leader(a) => {
             let mut agent_config = agent_config.clone();
             apply_headless_args_to_config(&a.headless, &mut agent_config);
             let cursor_worker = None;
@@ -1171,21 +942,10 @@ async fn run_agent_command(
                 &agent_config,
                 xai_grok_shell::agent::app::LeaderRunOptions {
                     no_exit_on_disconnect: a.no_exit_on_disconnect,
-                    relay_on_demand: a.relay_on_demand,
                     auto_update_check: None,
                     memory_config: agent_memory_config,
                     cursor_worker,
                 },
-            )
-            .await
-        }
-        None => {
-            let mut agent_config = agent_config.clone();
-            apply_headless_args_to_config(&agent_args.headless, &mut agent_config);
-            run_headless(
-                &agent_config,
-                agent_args.reauthenticate,
-                agent_memory_config,
             )
             .await
         }
@@ -1461,7 +1221,7 @@ fn crash_dir_for(args: &PagerArgs) -> std::path::PathBuf {
     let base = xai_grok_shell::util::grok_home::grok_home().join("crash");
     let is_leader = matches!(
         &args.command,
-        Some(Command::Agent(agent)) if matches!(agent.mode, Some(AgentCmd::Leader(_)))
+        Some(Command::Agent(agent)) if matches!(agent.mode, AgentCmd::Leader(_))
     );
     if is_leader { base.join("leader") } else { base }
 }
@@ -1496,8 +1256,6 @@ fn main() {
         return;
     }
     xai_grok_pager_minimal::install();
-    #[cfg(all(feature = "test-seams", debug_assertions))]
-    test_seam::install();
     #[cfg(all(feature = "jemalloc", unix))]
     xai_grok_pager::memory_release::install_release_hook(purge_jemalloc_retained_pages);
     #[cfg(all(feature = "jemalloc", unix))]
@@ -1609,30 +1367,6 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
             }
         }
     }
-    if command_needs_pre_sandbox_policy_heal(args.command.as_ref()) {
-        match xai_grok_shell::config::load_agent_config_disk_only() {
-            Ok(agent_cfg) => {
-                let auth_manager =
-                    std::sync::Arc::new(xai_grok_login::AuthManager::new_with_proxy_base_url(
-                        &xai_grok_shell::util::grok_home::grok_home(),
-                        agent_cfg.grok_com_config.clone(),
-                        agent_cfg.endpoints.proxy_url(),
-                    ));
-                auth_manager.configure_refresher(
-                    agent_cfg.grok_com_config.auth_provider_command.clone(),
-                    None,
-                );
-                xai_grok_cloud_config::managed_config::ensure_managed_policy_present(&auth_manager)
-                    .await;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "managed policy: skipped session-start heal (disk config load failed)"
-                );
-            }
-        }
-    }
     xai_grok_shell::config::apply_sandbox(
         None,
         sandbox_profile_arg.as_deref(),
@@ -1680,11 +1414,6 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                 xai_grok_shell::inspect::inspect(&cwd, json).await?;
                 return Ok(());
             }
-            Command::Setup { json } => {
-                init_tracing_simple("cli");
-                run_setup_command(json).await;
-                return Ok(());
-            }
             Command::Mcp(mcp_args) => {
                 init_tracing_simple("cli");
                 return xai_grok_pager::mcp_cmd::run(mcp_args).await;
@@ -1724,24 +1453,14 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                 init_tracing_simple("cli");
                 return xai_grok_pager::usage_cmd::run(usage_args);
             }
-            Command::Share(ref share_args) => {
-                init_tracing_simple("cli");
-                let agent_config = xai_grok_shell::config::load_agent_config_disk_only()
-                    .map_err(|e| anyhow::anyhow!("Failed to create agent config: {e}"))?;
-                return xai_grok_pager::share_cmd::run(share_args, &agent_config).await;
-            }
             Command::Export(export_args) => {
                 init_tracing_simple("cli");
                 return xai_grok_pager::export_cmd::run(export_args);
             }
             Command::Trace(trace_args) => {
                 init_tracing_simple("cli");
-                let mut agent_config = xai_grok_shell::config::load_agent_config_disk_only()
+                let agent_config = xai_grok_shell::config::load_agent_config_disk_only()
                     .map_err(|e| anyhow::anyhow!("Failed to create agent config: {e}"))?;
-                if !trace_args.local {
-                    agent_config.remote_settings =
-                        fetch_remote_settings(&agent_config.grok_com_config).await;
-                }
                 return xai_grok_pager::trace_cmd::run(trace_args, &agent_config).await;
             }
             Command::Update { .. } => {
@@ -1751,17 +1470,12 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                 return Ok(());
             }
             Command::Memory(memory_args) => {
-                let grok_com_config = load_grok_com_config_for_settings();
-                let remote_settings = fetch_remote_settings(&grok_com_config).await;
-                xai_grok_shell::util::config::set_remote_campaigns_from_settings(
-                    remote_settings.as_ref(),
-                );
                 let config = xai_grok_shell::config::load_effective_config()?;
                 let mode = xai_grok_shell::config::MemoryConfig::resolve(
                     args.experimental_memory,
                     args.no_memory,
                     &config,
-                    remote_settings.as_ref(),
+                    None,
                 )
                 .mode;
                 return xai_grok_pager::memory_cmd::run(memory_args, mode);
@@ -1775,7 +1489,7 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                 init_tracing_simple("cli");
                 let config = xai_grok_shell::config::load_agent_config_disk_only()
                     .map_err(|e| anyhow::anyhow!("Failed to create agent config: {e}"))?;
-                let authenticated = xai_grok_login::run_cli_login(
+                let _authenticated = xai_grok_login::run_cli_login(
                     config.grok_com_config.clone(),
                     config.login_device_flow,
                     config.endpoints.proxy_url(),
@@ -1785,7 +1499,6 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                     |_| {},
                 )
                 .await?;
-                xai_grok_shell::agent::init::apply_post_login_config(authenticated).await?;
                 println!();
                 xai_grok_shell::instrumentation::finalize_and_exit(0);
             }
@@ -1893,37 +1606,7 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn embedded_agent_commands_heal_managed_policy_before_sandboxing() {
-        for args in [
-            vec!["grok"],
-            vec!["grok", "agent", "stdio"],
-            vec!["grok", "dashboard"],
-            vec!["grok", "models"],
-            vec!["grok", "worktree", "list"],
-        ] {
-            let args = PagerArgs::try_parse_from(args).unwrap();
-            assert!(
-                command_needs_pre_sandbox_policy_heal(args.command.as_ref()),
-                "{args:?}"
-            );
-        }
-    }
-    #[test]
-    fn utility_commands_skip_managed_policy_heal() {
-        for args in [
-            vec!["grok", "inspect"],
-            vec!["grok", "mcp", "list"],
-            vec!["grok", "sessions", "list"],
-            vec!["grok", "update"],
-            vec!["grok", "update", "--check"],
-            vec!["grok", "version"],
-        ] {
-            let args = PagerArgs::try_parse_from(args).unwrap();
-            assert!(
-                !command_needs_pre_sandbox_policy_heal(args.command.as_ref()),
-                "{args:?}"
-            );
-        }
+    fn update_subcommand_parses_compat_args() {
         for args in [vec!["grok", "update"], vec!["grok", "update", "--check"]] {
             let parsed = PagerArgs::try_parse_from(args).unwrap();
             assert!(matches!(parsed.command, Some(Command::Update { .. })));

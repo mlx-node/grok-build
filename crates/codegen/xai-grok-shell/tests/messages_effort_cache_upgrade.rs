@@ -39,7 +39,7 @@ fn v0_3_4_cache(server_url: &str) -> serde_json::Value {
         "grok_version": xai_grok_version::VERSION,
         "auth_method": "api_key",
         "origin": format!("{server_url}/models"),
-        "identity": xai_grok_cloud_config::remote_settings::scope_hash(&[
+        "identity": xai_grok_shell::agent::remote_config::scope_hash(&[
             "models-api-key",
             "test-key-for-ci",
             "",

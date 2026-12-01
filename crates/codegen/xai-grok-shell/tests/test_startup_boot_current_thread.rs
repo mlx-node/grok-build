@@ -5,14 +5,13 @@ mod common;
 use tokio_util::sync::CancellationToken;
 use xai_grok_shell::agent::config::Config;
 use xai_grok_shell::agent::init::{bootstrap_with_cancel, resolve_boot_startup_settings};
-use xai_grok_shell::util::config::RemoteSettings;
 use xai_grok_test_support::MockModelEntry;
 
 /// The production current-thread boot path (`resolve_boot_startup_settings` then
 /// `bootstrap_with_cancel`) the pager worker uses; every other suite drives the
 /// multi-thread `bootstrap()`, so only this test covers the current-thread arm.
 #[test]
-fn current_thread_boot_installs_settings_and_fetched_catalog() {
+fn current_thread_boot_installs_fetched_catalog() {
     let home = common::isolated_home();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -20,10 +19,6 @@ fn current_thread_boot_installs_settings_and_fetched_catalog() {
         .expect("build current-thread runtime");
     runtime.block_on(async {
         let server = common::start_seeded_mock(home.path()).await;
-        server.set_settings(RemoteSettings {
-            tips: Some(vec!["current-thread-boot".into()]),
-            ..RemoteSettings::default()
-        });
         server.set_models(vec![MockModelEntry::new("mock-catalog-model")]);
 
         let mut cfg = Config::default();
@@ -41,19 +36,10 @@ fn current_thread_boot_installs_settings_and_fetched_catalog() {
             .expect("prefetch must have written models_cache.json to remove");
         server.set_models(vec![MockModelEntry::new("resync-should-not-appear")]);
 
-        let (resolved, models_manager) =
+        let (_resolved, models_manager) =
             bootstrap_with_cancel(&cfg, &auth_manager, None, &cancel, Some(boot))
                 .expect("current-thread bootstrap succeeds");
-        drop(xai_grok_shell::managed_config::take_refresh_supervisor());
 
-        assert_eq!(
-            resolved
-                .remote_settings
-                .as_ref()
-                .and_then(|s| s.tips.clone()),
-            Some(vec!["current-thread-boot".to_string()]),
-            "the current-thread boot must install the settings it fetched",
-        );
         let models = models_manager.models();
         assert!(
             models.contains_key("mock-catalog-model"),

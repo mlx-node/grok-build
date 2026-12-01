@@ -2071,7 +2071,6 @@ impl SessionActor {
         _req_id: &str,
         snapshot: Option<&TurnDeltaSnapshot>,
         _turn_duration_ms: Option<u64>,
-        _turn_outcome: prod_mc_cli_chat_proxy_types::feedback_types::TurnOutcome,
     ) {
         if let Some(snap) = snapshot {
             let _ = self
@@ -2471,8 +2470,10 @@ impl SessionActor {
                 (transient_retry_attempts > 0).then(|| transient_retry_attempts.to_string());
             if request.x_grok_deployment_id.is_none() {
                 request.x_grok_deployment_id =
-                    xai_grok_cloud_config::managed_config::resolve_deployment_id(
-                        xai_grok_cloud_config::managed_config::resolve_deployment_key().as_deref(),
+                    crate::agent::remote_config::resolve_deployment_id(
+                        xai_grok_config::EndpointsConfig::from_effective_config()
+                            .deployment_key
+                            .as_deref(),
                     );
             }
             if structured_output_native {

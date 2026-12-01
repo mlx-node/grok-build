@@ -2,7 +2,6 @@
 
 use super::turn_end_hooks::{cancel_details, cancel_reason_for_completion};
 use super::*;
-use prod_mc_cli_chat_proxy_types::feedback_types;
 
 impl SessionActor {
     /// Emit a cosmetic `Plan` update at turn end to clear stale spinners.
@@ -449,11 +448,6 @@ impl SessionActor {
         .await;
 
         // Behind the finalization lease, so a turn posts exactly one delta whichever path settles it.
-        let turn_outcome = match mapped {
-            Ok(acp::StopReason::Cancelled) => feedback_types::TurnOutcome::Cancelled,
-            Ok(_) => feedback_types::TurnOutcome::Completed,
-            Err(_) => feedback_types::TurnOutcome::Error,
-        };
         let taken;
         let snapshot = match snapshot {
             Some(snapshot) => Some(snapshot),
@@ -469,7 +463,7 @@ impl SessionActor {
                 taken.as_ref()
             }
         };
-        self.report_turn_delta(&prompt_id, snapshot, elapsed_ms, turn_outcome)
+        self.report_turn_delta(&prompt_id, snapshot, elapsed_ms)
             .await;
 
         // Cost, context occupancy and the turn timer all moved during the turn.

@@ -18,10 +18,8 @@ const SYS_REQ: &str = "/etc/grok/requirements.toml";
 const USER_REQ: &str = "/home/u/.grok/requirements.toml";
 const SYS_MANAGED: &str = "/etc/grok/managed_config.toml";
 const USER_MANAGED: &str = "/home/u/.grok/managed_config.toml";
-const MDM_REQ: &str = "ai.x.grok:requirements_toml_base64";
 /// Every admin-owned TOML tier with its path label.
-const ADMIN_TIERS: [(PolicyLayerTier, &str); 3] = [
-    (PolicyLayerTier::Mdm, MDM_REQ),
+const ADMIN_TIERS: [(PolicyLayerTier, &str); 2] = [
     (PolicyLayerTier::SystemRequirements, SYS_REQ),
     (PolicyLayerTier::SystemManaged, SYS_MANAGED),
 ];
@@ -1991,7 +1989,7 @@ server_url = "https://ok.example.com/*"
         &layered(
             None,
             &[
-                (PolicyLayerTier::Mdm, MDM_REQ, LOCKDOWN),
+                (PolicyLayerTier::SystemRequirements, SYS_REQ, LOCKDOWN),
                 (PolicyLayerTier::SystemManaged, SYS_MANAGED, GRANT),
             ],
         ),

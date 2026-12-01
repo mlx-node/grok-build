@@ -208,10 +208,9 @@ pub(super) fn cmp_total_order(a: &UnifiedRow, b: &UnifiedRow) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::Conversation;
     use crate::session::merge::MergedSession;
     use crate::session::unified_list::{
-        conversation_to_row, facet_registry, merged_session_to_row,
+        NormalizedItem, SessionKind, facet_registry, merged_session_to_row,
     };
     use std::collections::BTreeSet;
 
@@ -242,13 +241,31 @@ mod tests {
     }
 
     fn conv(id: &str, ts: &str) -> UnifiedRow {
-        let c = Conversation {
-            conversation_id: id.into(),
-            title: "t".into(),
-            modify_time: Some(ts.into()),
-            ..Conversation::default()
+        let item = NormalizedItem {
+            kind: SessionKind::Chat,
+            cwd: String::new(),
+            repo_name: None,
+            branch: None,
+            worktree_label: None,
+            git_root_dir: None,
+            source_workspace_dir: None,
+            workspace_ids: Vec::new(),
+            starred: false,
         };
-        conversation_to_row(c, facet_registry())
+        UnifiedRow {
+            kind: SessionKind::Chat,
+            legacy: MergedSession {
+                session_id: id.into(),
+                summary: "t".into(),
+                updated_at: ts.into(),
+                source: "conversation".into(),
+                last_active_at: Some(ts.into()),
+                ..MergedSession::default()
+            },
+            title: "t".into(),
+            updated_at: Some(ts.into()),
+            facets: facet_registry().extract_all(&item),
+        }
     }
 
     struct ConvSource {

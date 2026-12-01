@@ -4,7 +4,6 @@ use serde::Serialize;
 
 use super::envelope::{FacetMap, FacetValue, SessionKind};
 use super::row::UnifiedRow;
-use crate::remote::Conversation;
 use crate::session::merge::MergedSession;
 
 pub const KIND_FACET_KEY: &str = "kind";
@@ -42,25 +41,6 @@ impl NormalizedItem {
             source_workspace_dir: m.source_workspace_dir.clone(),
             workspace_ids: Vec::new(),
             starred: false,
-        }
-    }
-
-    pub(crate) fn from_conversation(c: &Conversation) -> Self {
-        Self {
-            kind: SessionKind::Chat,
-            cwd: String::new(),
-            repo_name: None,
-            branch: None,
-            worktree_label: None,
-            git_root_dir: None,
-            source_workspace_dir: None,
-            workspace_ids: c
-                .workspaces
-                .iter()
-                .map(|w| w.workspace_id.clone())
-                .filter(|id| !id.is_empty())
-                .collect(),
-            starred: c.starred,
         }
     }
 }
@@ -393,7 +373,7 @@ pub struct FacetSummaryValue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::unified_list::{conversation_to_row, merged_session_to_row};
+    use crate::session::unified_list::merged_session_to_row;
 
     fn local_row(session_id: &str, repo: Option<&str>, branch: Option<&str>) -> UnifiedRow {
         let m = MergedSession {
@@ -421,43 +401,62 @@ mod tests {
         merged_session_to_row(m, &build_facet_registry())
     }
 
+    fn conv_item(workspaces: &[&str], starred: bool) -> NormalizedItem {
+        NormalizedItem {
+            kind: SessionKind::Chat,
+            cwd: String::new(),
+            repo_name: None,
+            branch: None,
+            worktree_label: None,
+            git_root_dir: None,
+            source_workspace_dir: None,
+            workspace_ids: workspaces.iter().map(|w| (*w).to_owned()).collect(),
+            starred,
+        }
+    }
+
     fn conv_row(conversation_id: &str, workspaces: &[&str]) -> UnifiedRow {
-        let c = Conversation {
-            conversation_id: conversation_id.into(),
+        let reg = build_facet_registry();
+        let facets = reg.extract_all(&conv_item(workspaces, false));
+        UnifiedRow {
+            kind: SessionKind::Chat,
+            legacy: MergedSession {
+                session_id: conversation_id.into(),
+                summary: "t".into(),
+                updated_at: "2026-06-01T00:00:00Z".into(),
+                source: "conversation".into(),
+                last_active_at: Some("2026-06-01T00:00:00Z".into()),
+                ..MergedSession::default()
+            },
             title: "t".into(),
-            modify_time: Some("2026-06-01T00:00:00Z".into()),
-            workspaces: workspaces
-                .iter()
-                .map(|w| crate::remote::conversations_client::Workspace {
-                    workspace_id: (*w).into(),
-                })
-                .collect(),
-            ..Conversation::default()
-        };
-        conversation_to_row(c, &build_facet_registry())
+            updated_at: Some("2026-06-01T00:00:00Z".into()),
+            facets,
+        }
     }
 
     fn conv_row_starred(conversation_id: &str, starred: bool) -> UnifiedRow {
-        let c = Conversation {
-            conversation_id: conversation_id.into(),
+        let reg = build_facet_registry();
+        let facets = reg.extract_all(&conv_item(&[], starred));
+        UnifiedRow {
+            kind: SessionKind::Chat,
+            legacy: MergedSession {
+                session_id: conversation_id.into(),
+                summary: "t".into(),
+                updated_at: "2026-06-01T00:00:00Z".into(),
+                source: "conversation".into(),
+                last_active_at: Some("2026-06-01T00:00:00Z".into()),
+                ..MergedSession::default()
+            },
             title: "t".into(),
-            modify_time: Some("2026-06-01T00:00:00Z".into()),
-            starred,
-            ..Conversation::default()
-        };
-        conversation_to_row(c, &build_facet_registry())
+            updated_at: Some("2026-06-01T00:00:00Z".into()),
+            facets,
+        }
     }
 
     #[test]
     fn project_facet_only_on_conversations() {
         let reg = build_facet_registry();
-        let conv = NormalizedItem::from_conversation(&Conversation {
-            conversation_id: "c1".into(),
-            workspaces: vec![crate::remote::conversations_client::Workspace {
-                workspace_id: "ws_9f3a".into(),
-            }],
-            ..Conversation::default()
-        });
+        let conv = conv_item(&["ws_9f3a"], false);
         let facets = reg.extract_all(&conv);
         assert!(matches!(
             facets.get(WORKSPACE_FACET_KEY),
@@ -577,20 +576,12 @@ mod tests {
     #[test]
     fn starred_facet_present_only_for_starred_conversations() {
         let reg = build_facet_registry();
-        let starred = NormalizedItem::from_conversation(&Conversation {
-            conversation_id: "c1".into(),
-            starred: true,
-            ..Conversation::default()
-        });
+        let starred = conv_item(&[], true);
         assert!(matches!(
             reg.extract_all(&starred).get(STARRED_FACET_KEY),
             Some(FacetValue::One(serde_json::Value::Bool(true)))
         ));
-        let plain = NormalizedItem::from_conversation(&Conversation {
-            conversation_id: "c2".into(),
-            starred: false,
-            ..Conversation::default()
-        });
+        let plain = conv_item(&[], false);
         assert!(!reg.extract_all(&plain).contains_key(STARRED_FACET_KEY));
         let local = NormalizedItem::from_merged(&MergedSession {
             session_id: "s".into(),
@@ -700,10 +691,7 @@ mod tests {
         ));
 
         // Conversations carry no local git data
-        let conv = NormalizedItem::from_conversation(&Conversation {
-            conversation_id: "c1".into(),
-            ..Conversation::default()
-        });
+        let conv = conv_item(&[], false);
         let cf = reg.extract_all(&conv);
         assert!(!cf.contains_key(GIT_ROOT_FACET_KEY));
         assert!(!cf.contains_key(SOURCE_WORKSPACE_FACET_KEY));

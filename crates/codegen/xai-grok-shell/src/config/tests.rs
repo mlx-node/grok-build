@@ -3072,7 +3072,6 @@ fn config_layers_user_overrides_managed() {
         user: toml::from_str("[features]\ntelemetry = true\n").unwrap(),
         user_requirements: None,
         system_requirements: None,
-        mdm_requirements: None,
         ..Default::default()
     };
     let cfg = crate::agent::config::Config::new_from_toml_cfg(
@@ -3180,7 +3179,6 @@ trace_upload_endpoint_url = "https://s3.acme-corp.example"
         user: toml::Value::Table(Default::default()),
         user_requirements: Some(requirements),
         system_requirements: None,
-        mdm_requirements: None,
         ..Default::default()
     };
     let cfg = crate::agent::config::Config::new_from_toml_cfg(
@@ -3299,7 +3297,6 @@ fn config_layers_origins_tracks_source() {
         user: toml::from_str("[ui]\ntheme = \"dark\"\n").unwrap(),
         user_requirements: None,
         system_requirements: None,
-        mdm_requirements: None,
         ..Default::default()
     };
     let origins = config_origins(&layers);
@@ -3321,7 +3318,6 @@ fn config_layers_origins_user_wins() {
         user: toml::from_str("[features]\ntelemetry = true\n").unwrap(),
         user_requirements: None,
         system_requirements: None,
-        mdm_requirements: None,
         ..Default::default()
     };
     let origins = config_origins(&layers);
@@ -3338,7 +3334,6 @@ fn config_layers_system_managed_lowest_priority() {
         user: toml::from_str("[features]\ntelemetry = true\n").unwrap(),
         user_requirements: None,
         system_requirements: None,
-        mdm_requirements: None,
         ..Default::default()
     };
     let cfg = crate::agent::config::Config::new_from_toml_cfg(

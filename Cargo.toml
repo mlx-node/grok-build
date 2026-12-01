@@ -21,7 +21,6 @@ members = [
     "crates/codegen/xai-grok-active-sessions",
     "crates/codegen/xai-grok-agent",
     "crates/codegen/xai-grok-auth",
-    "crates/codegen/xai-grok-cloud-config",
     "crates/codegen/xai-grok-config",
     "crates/codegen/xai-grok-config-types",
     "crates/codegen/xai-grok-dashboard-store",
@@ -86,7 +85,6 @@ members = [
     "crates/common/xai-tool-protocol",
     "crates/common/xai-tool-runtime",
     "crates/common/xai-tool-types",
-    "prod/mc/cli-chat-proxy-types",
     "third_party/dagre_rust",
     "third_party/graphlib_rust",
     "third_party/mermaid-to-svg",
@@ -244,7 +242,6 @@ tiny-skia = "0.12"
 tokio = { version = "1", features = ["full"] }
 tokio-retry = "0.3"
 tokio-stream = { version = "0.1", features = ["net"] }
-tokio-tungstenite = "0.28"
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "0.9"
 toml_edit = "0.22"
@@ -283,7 +280,6 @@ xai-gix-status = { path = "crates/codegen/xai-gix-status" }
 xai-grok-active-sessions = { path = "crates/codegen/xai-grok-active-sessions" }
 xai-grok-agent = { path = "crates/codegen/xai-grok-agent" }
 xai-grok-auth = { path = "crates/codegen/xai-grok-auth" }
-xai-grok-cloud-config = { path = "crates/codegen/xai-grok-cloud-config" }
 xai-grok-config = { path = "crates/codegen/xai-grok-config" }
 xai-grok-config-types = { path = "crates/codegen/xai-grok-config-types" }
 xai-grok-dashboard-store = { path = "crates/codegen/xai-grok-dashboard-store" }

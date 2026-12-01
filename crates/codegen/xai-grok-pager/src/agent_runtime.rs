@@ -35,17 +35,14 @@ impl Backend {
         Backend::Shell
     }
     fn resolve(self, args: &AgentArgs, config: &Config, raw_config: &toml::Value) -> AgentRuntime {
-        let backend = self.for_command(args.mode.as_ref());
+        let backend = self.for_command(&args.mode);
         let leader_mode = match backend {
             Backend::Shell => resolve_leader_mode(
                 args.leader,
                 args.no_leader,
                 raw_config,
                 config.remote_settings.as_ref(),
-                matches!(
-                    &args.mode,
-                    None | Some(AgentCmd::Stdio) | Some(AgentCmd::Headless(_))
-                ),
+                matches!(&args.mode, AgentCmd::Stdio),
                 xai_grok_sandbox::requested_confinement_profile(),
             ),
         };
@@ -54,12 +51,10 @@ impl Backend {
             leader_mode,
         }
     }
-    fn for_command(self, command: Option<&AgentCmd>) -> Backend {
+    fn for_command(self, command: &AgentCmd) -> Backend {
         match command {
-            Some(AgentCmd::Stdio) => self,
-            None | Some(AgentCmd::Headless(_) | AgentCmd::Serve(_) | AgentCmd::Leader(_)) => {
-                Backend::Shell
-            }
+            AgentCmd::Stdio => self,
+            AgentCmd::Serve(_) | AgentCmd::Leader(_) => Backend::Shell,
         }
     }
 }

@@ -354,7 +354,7 @@ fn default_directives() -> String {
     use xai_grok_telemetry::debug_log::RMCP_SSE_NOISE_TARGET;
     let payload_level = "off";
     format!(
-        "xai_grok_shell=info,xai_grok_gateway=info,xai_grok_config=info,xai_grok_cloud_config=info,xai_grok_agent_config=info,xai_grok_external_agent_migration=info,xai_grok_login=info,xai_grok_pager=trace,xai_grok_tools=info,xai_grok_session_search=info,xai_acp_lib=info,{RMCP_SSE_NOISE_TARGET}=error,sampling_log=off,{ACP_UPDATE_TARGET}=debug,{ACP_UPDATE_PAYLOAD_TARGET}={payload_level}"
+        "xai_grok_shell=info,xai_grok_gateway=info,xai_grok_config=info,xai_grok_agent_config=info,xai_grok_external_agent_migration=info,xai_grok_login=info,xai_grok_pager=trace,xai_grok_tools=info,xai_grok_session_search=info,xai_acp_lib=info,{RMCP_SSE_NOISE_TARGET}=error,sampling_log=off,{ACP_UPDATE_TARGET}=debug,{ACP_UPDATE_PAYLOAD_TARGET}={payload_level}"
     )
 }
 #[cfg(test)]
@@ -367,7 +367,6 @@ mod tests {
         for target in [
             "xai_grok_gateway",
             "xai_grok_config",
-            "xai_grok_cloud_config",
             "xai_grok_agent_config",
             "xai_grok_external_agent_migration",
         ] {

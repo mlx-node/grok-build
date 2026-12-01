@@ -100,7 +100,7 @@ fn remote_fetch_prefers_managed_then_system_managed_then_user() {
 }
 
 #[test]
-fn remote_fetch_prefers_mdm_then_system_then_user_requirements() {
+fn remote_fetch_prefers_system_then_user_requirements() {
     let mut layers = ConfigLayers {
         user_requirements: Some(features_remote_fetch(true)),
         system_requirements: Some(features_remote_fetch(false)),
@@ -108,12 +108,9 @@ fn remote_fetch_prefers_mdm_then_system_then_user_requirements() {
     };
     assert!(!remote_fetch_enabled_from_layers(&layers));
 
-    layers.mdm_requirements = Some(features_remote_fetch(true));
-    assert!(remote_fetch_enabled_from_layers(&layers));
-
-    layers.mdm_requirements = Some(features_remote_fetch(false));
+    layers.user_requirements = Some(features_remote_fetch(false));
     layers.system_requirements = Some(features_remote_fetch(true));
-    assert!(!remote_fetch_enabled_from_layers(&layers));
+    assert!(remote_fetch_enabled_from_layers(&layers));
 }
 
 #[test]

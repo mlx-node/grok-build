@@ -624,17 +624,6 @@ impl MvpAgent {
                 .with_auth(self.auth_manager.clone()),
         )
     }
-    pub(crate) fn conversations_client(
-        &self,
-    ) -> Option<crate::remote::ConversationsClient> {
-        if !crate::session::unified_list::conversations_lane_active() {
-            return None;
-        }
-        Some(crate::remote::ConversationsClient::new(self.auth_manager.clone()))
-    }
-    pub(crate) fn workspaces_client(&self) -> crate::remote::WorkspacesClient {
-        crate::remote::WorkspacesClient::new(self.auth_manager.clone())
-    }
     /// Pre-session command availability snapshot. Used by the `x.ai/commands/list` ext method and the `InitializeResponse._meta` path (`builtin_commands()`). Both fire before any session exists.
     /// The eventual agent's toolset is unknown (it depends on the model the user picks). So runtime/tool-dependent gates (`/flush`, `/loop`, `/memory`, …) fail closed.
     /// The session-scoped `available_commands_update` in `acp_session.rs` fills in the real per-model gating as soon as a session starts.
@@ -1463,7 +1452,6 @@ impl MvpAgent {
                 );
             *self.allow_access_resolved_for.borrow_mut() = Some(identity);
         }
-        self.reapply_storage_mode();
         self.reapply_official_marketplace();
         {
             let cfg_snapshot = self.cfg.borrow().clone();
@@ -1491,102 +1479,7 @@ impl MvpAgent {
             *self.official_marketplace_register.borrow_mut() = Some(task);
         }
     }
-    /// Upgrade storage mode from newly-arrived remote settings.
-    /// Mirrors the `resolve_config` gate: only upgrades from `Local`, writeback needs xai auth.
-    fn reapply_storage_mode(&self) {
-        if self.storage_mode.get() != StorageMode::Local {
-            return;
-        }
-        let resolved_mode = {
-            let cfg = self.cfg.borrow();
-            if cfg.mode == crate::agent::config::AgentMode::Generic {
-                return;
-            }
-            let has_xai_auth = self
-                .auth_manager
-                .current_or_expired()
-                .is_some_and(|a| a.is_xai_auth());
-            StorageMode::from_remote_gated(cfg.remote_settings.as_ref(), has_xai_auth)
-        };
-        if resolved_mode == self.storage_mode.get() {
-            return;
-        }
-        tracing::info!(?resolved_mode, "storage mode upgraded from remote settings");
-        self.storage_mode.set(resolved_mode);
-        if resolved_mode == StorageMode::Writeback {
-            self.session_registry
-                .for_each_resident(|_, handle| {
-                    let _ = handle
-                        .persistence_tx
-                        .send(crate::session::persistence::PersistenceMsg::UpgradeToWriteback {
-                            auth_manager: self.auth_manager.clone(),
-                        });
-                });
-        }
-    }
-    /// Live `/v1/settings` read. Does not join the startup load and does not
-    /// accept a warm disk cache. `Rejected` is preserved for 401 self-heal.
-    async fn fetch_settings(
-        &self,
-        auth: &xai_grok_login::GrokAuth,
-    ) -> crate::remote::SettingsFetch {
-        let query = {
-            let cfg = self.cfg.borrow();
-            crate::agent::remote_config::settings_get::SettingsQuery::from_endpoints(
-                &cfg.endpoints,
-                auth.clone(),
-                cfg.grok_com_config.clone(),
-            )
-        };
-        xai_grok_cloud_config::settings_get::fetch_settings_live(
-                query,
-                xai_grok_cloud_config::managed_config::policy_repair_pending,
-            )
-            .await
-    }
-    /// Fetch remote settings for `auth`, returning the settings only on a successful fetch for the still-live identity.
-    /// Both post-auth callers funnel through here.
-    pub(super) async fn fetch_settings_resolving_gate(
-        &self,
-        auth: &xai_grok_login::GrokAuth,
-    ) -> Option<crate::util::config::RemoteSettings> {
-        let identity = auth.user_id.clone();
-        let outcome = self
-            .settings_refresh
-            .refresh(auth, || self.fetch_settings_self_healing_401(auth))
-            .await;
-        let live = self.auth_manager.current_or_expired().map(|a| a.user_id);
-        if live.as_deref() != Some(identity.as_str()) {
-            return None;
-        }
-        match outcome {
-            Some(crate::remote::SettingsFetch::Fetched(settings)) => Some(*settings),
-            _ => None,
-        }
-    }
-    /// Fetch settings; on a `401` try one self-healing [`AuthManager::auth`] refresh and re-fetch if it yields a *different* token. This recovers a 401 from a token that expired mid-fetch.
-    /// The caller waits at most `STARTUP_AUTH_REFRESH_TIMEOUT`, but the refresh is spawned and runs to completion past the deadline. Dropping it mid-exchange could abandon an IdP response carrying the rotated refresh token.
-    /// On timeout or error the original `Rejected` stands.
-    async fn fetch_settings_self_healing_401(
-        &self,
-        auth: &xai_grok_login::GrokAuth,
-    ) -> crate::remote::SettingsFetch {
-        let outcome = self.fetch_settings(auth).await;
-        if matches!(outcome, crate::remote::SettingsFetch::Rejected) {
-            let manager = self.auth_manager.clone();
-            let attempt = tokio::spawn(async move { manager.auth().await });
-            if let Ok(Ok(Ok(fresh))) = tokio::time::timeout(
-                    crate::http::STARTUP_AUTH_REFRESH_TIMEOUT,
-                    attempt,
-                )
-                .await && fresh.key != auth.key
-            {
-                return self.fetch_settings(&fresh).await;
-            }
-        }
-        outcome
-    }
-    /// Writes remote settings into `cfg` along with the fields derived from them, so no derived field drifts between post-fetch callers.
+    /// Writes remote settings into `cfg` along with the fields derived from them, so no derived field drifts between callers.
     pub(super) fn store_remote_settings(
         &self,
         settings: crate::util::config::RemoteSettings,
@@ -1603,190 +1496,12 @@ impl MvpAgent {
         }
     }
     /// Stores settings and fans out side effects via [`Self::on_remote_settings_changed`].
-    /// Shared tail for callers that do not also re-init the telemetry client (those use [`Self::refresh_remote_settings`]).
     pub(super) fn install_remote_settings(
         &self,
         settings: crate::util::config::RemoteSettings,
     ) {
         self.store_remote_settings(settings);
         self.on_remote_settings_changed();
-    }
-    /// Re-fetch remote settings, apply side effects, and push `x.ai/settings/update` to clients. Called from both auth handlers (first install and reauth/account switch).
-    /// Agent-level fields resolved at startup (`worktree_type`, `restore_code`) are NOT re-resolved here. That requires a broader refactor of the init path.
-    pub(super) async fn refresh_remote_settings(&self, auth: &xai_grok_login::GrokAuth) {
-        if !crate::util::config::resolve_remote_fetch_enabled() {
-            tracing::debug!("post-auth settings refresh skipped: remote_fetch disabled");
-            return;
-        }
-        let remote_was_absent = self.cfg.borrow().remote_settings.is_none();
-        let Some(settings) = self.fetch_settings_resolving_gate(auth).await else {
-            if remote_was_absent {
-                self.run_deferred_remote_work();
-            }
-            return;
-        };
-        tracing::info!("post-auth settings refreshed");
-        self.store_remote_settings(settings);
-        {
-            let cfg = self.cfg.borrow();
-            crate::util::config::cache_remote_mcp_startup_timeout_secs(
-                cfg.remote_settings.as_ref().and_then(|s| s.mcp_startup_timeout_secs),
-            );
-            let telemetry_mode = cfg.resolve_telemetry_mode();
-            let trace_upload = cfg.resolve_trace_upload();
-            tracing::info!(
-                telemetry = %telemetry_mode,
-                trace_upload = %trace_upload,
-                "post-auth data capture config re-resolved",
-            );
-        }
-        self.on_remote_settings_changed();
-        if remote_was_absent {
-            self.run_deferred_remote_work();
-        }
-    }
-    /// Refresh remote settings and re-resolve eagerly-resolved config fields. Called on `/new` session creation so feature flags reflect the latest remote settings state without requiring a TUI restart.
-    /// Extends [`refresh_remote_settings`] by also re-running [`resolve_runtime_fields`] with the fresh settings. In-flight sessions are unaffected; they snapshot config at creation.
-    pub(super) async fn refresh_settings_and_reapply(
-        &self,
-        auth: &xai_grok_login::GrokAuth,
-    ) {
-        self.refresh_remote_settings(auth).await;
-        {
-            let mut cfg = self.cfg.borrow_mut();
-            crate::util::config::sync_campaign_fields(&mut cfg);
-        }
-        let raw_config = crate::config::load_effective_config()
-            .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "config reload failed during settings refresh");
-                toml::Value::Table(toml::map::Map::new())
-            });
-        self.re_resolve_runtime_fields_and_sync_memory(&raw_config);
-        self.sync_collection_config_gate();
-        self.emit_settings_update_notification();
-    }
-    /// Spawns a background task coalesced on `in_flight`: a request while one is in flight is dropped.
-    /// The task is bounded by `SETTINGS_REAPPLY_TIMEOUT`.
-    /// Returns whether a task was spawned.
-    fn spawn_coalesced_settings_task(
-        &self,
-        in_flight: &std::rc::Rc<std::cell::Cell<bool>>,
-        task: impl std::future::Future<Output = ()> + 'static,
-    ) -> bool {
-        if in_flight.replace(true) {
-            return false;
-        }
-        let in_flight = in_flight.clone();
-        tokio::task::spawn_local(async move {
-            struct ClearOnDrop(std::rc::Rc<std::cell::Cell<bool>>);
-            impl Drop for ClearOnDrop {
-                fn drop(&mut self) {
-                    self.0.set(false);
-                }
-            }
-            let _clear = ClearOnDrop(in_flight);
-            let _ = tokio::time::timeout(crate::http::SETTINGS_REAPPLY_TIMEOUT, task)
-                .await;
-        });
-        true
-    }
-    /// Fire-and-forget remote settings refresh for new sessions (at most one in flight).
-    pub(super) fn spawn_settings_reapply(&self) {
-        let agent_ref = LocalRef::new(self);
-        let auth_manager = self.auth_manager.clone();
-        let _spawned = self
-            .spawn_coalesced_settings_task(
-                &self.settings_reapply_in_flight,
-                async move {
-                    let auth_result = tokio::time::timeout(
-                            crate::http::STARTUP_FETCH_TIMEOUT,
-                            auth_manager.auth(),
-                        )
-                        .await;
-                    let mut deferred_to_sibling = false;
-                    if let Ok(Ok(auth)) = auth_result {
-                        let agent = agent_ref.get();
-                        if agent.post_auth_settings_in_flight.get() {
-                            deferred_to_sibling = true;
-                        } else {
-                            agent.refresh_settings_and_reapply(&auth).await;
-                        }
-                    }
-                    if !deferred_to_sibling {
-                        agent_ref.get().run_deferred_remote_work();
-                    }
-                },
-            );
-        #[cfg(test)]
-        if _spawned {
-            self.settings_reapply_spawn_count
-                .set(self.settings_reapply_spawn_count.get() + 1);
-        }
-    }
-    /// Resolve post-auth remote settings in the background. A slow or hung `/settings` then can't gate `authenticate` (and thus the client's first draw).
-    /// The external-OTEL gate stays fail-closed until this resolves; the result reaches clients via `x.ai/settings/update`. Its own guard keeps an in-flight reapply from coalescing away the authenticated identity.
-    pub(super) fn spawn_post_auth_settings(&self, auth: xai_grok_login::GrokAuth) {
-        let agent_ref = LocalRef::new(self);
-        let _spawned = self
-            .spawn_coalesced_settings_task(
-                &self.post_auth_settings_in_flight,
-                async move {
-                    let agent = agent_ref.get();
-                    agent.refresh_remote_settings(&auth).await;
-                    agent.maybe_fetch_post_auth_settings().await;
-                },
-            );
-        #[cfg(test)]
-        if _spawned {
-            self.post_auth_settings_spawn_count
-                .set(self.post_auth_settings_spawn_count.get() + 1);
-        }
-    }
-    /// Spawn the periodic remote-settings poll that refreshes per-turn settings (e.g. request encodings). Idempotent.
-    /// Plain loop (no cancellation) like `ensure_session_supervisor`; the LocalSet drop at process exit ends it. Skipped under `cfg!(test)` like the managed-config sync (PTY e2e runs the real binary and is unaffected).
-    pub(super) fn spawn_settings_refresh(&self) {
-        if cfg!(test) || self.settings_refresh_started.replace(true) {
-            return;
-        }
-        let agent_ref = LocalRef::new(self);
-        tokio::task::spawn_local(async move {
-            let mut interval = tokio::time::interval(settings_refresh_interval());
-            interval.tick().await;
-            loop {
-                interval.tick().await;
-                let result = futures::FutureExt::catch_unwind(
-                        std::panic::AssertUnwindSafe(
-                            agent_ref.get().poll_settings_refresh_once(),
-                        ),
-                    )
-                    .await;
-                if result.is_err() {
-                    tracing::error!("settings refresh tick panicked; continuing");
-                }
-            }
-        });
-    }
-    /// One poll cycle. With no settings baseline, first population is delegated to the fill-if-missing path. Otherwise refresh the polled fields best-effort.
-    async fn poll_settings_refresh_once(&self) {
-        if self.cfg.borrow().remote_settings.is_none() {
-            self.maybe_fetch_post_auth_settings().await;
-            return;
-        }
-        self.fetch_and_store_polled_settings().await;
-    }
-    /// Fetch half of a poll cycle: fresh settings from the proxy, then the poll-only apply.
-    /// Every failure path is a silent skip; the next tick retries.
-    async fn fetch_and_store_polled_settings(&self) {
-        let Ok(auth) = self.auth_manager.auth().await else {
-            tracing::debug!("settings refresh skipped: not authenticated");
-            return;
-        };
-        let pre_fetch = self.cfg.borrow().remote_settings.as_ref().map(polled_fields);
-        let Some(settings) = self.fetch_remote_settings(auth).await else {
-            tracing::debug!("settings refresh skipped: settings fetch failed");
-            return;
-        };
-        self.apply_polled_settings(settings, pre_fetch);
     }
     pub(super) fn apply_polled_settings(
         &self,
@@ -1807,34 +1522,6 @@ impl MvpAgent {
             &origin,
             &stored.accept_request_encodings,
         );
-    }
-    /// Shared fetch half of every settings refresh. Endpoint fields come from a scoped `cfg` borrow; failures normalize to `None`. `fetch_settings_blocking` runs off-executor (it already retries transient errors internally).
-    /// Callers own their miss logging; the apply halves deliberately stay separate (full reapply vs announcements-only).
-    pub(super) async fn fetch_remote_settings(
-        &self,
-        auth: xai_grok_login::GrokAuth,
-    ) -> Option<crate::util::config::RemoteSettings> {
-        if !crate::util::config::resolve_remote_fetch_enabled() {
-            tracing::debug!("settings fetch skipped: remote_fetch disabled");
-            return None;
-        }
-        let (base_url, alpha_test_key) = {
-            let cfg = self.cfg.borrow();
-            (cfg.endpoints.proxy_url(), cfg.endpoints.alpha_test_key.clone())
-        };
-        match tokio::task::spawn_blocking(move || crate::remote::fetch_settings_blocking(
-                &base_url,
-                &auth,
-                alpha_test_key.as_deref(),
-            ))
-            .await
-        {
-            Ok(outcome) => outcome.into_option(),
-            Err(e) => {
-                tracing::warn!(error = %e, "settings fetch task panicked");
-                None
-            }
-        }
     }
     pub(super) async fn send_model_auto_switched(
         &self,
@@ -1962,7 +1649,7 @@ impl MvpAgent {
         let cfg = self.cfg.borrow();
         let alpha_test_key = cfg.endpoints.alpha_test_key.clone();
         let client_version = cfg.client_version.clone();
-        let deployment_id = xai_grok_cloud_config::managed_config::resolve_deployment_id(
+        let deployment_id = crate::agent::remote_config::resolve_deployment_id(
             cfg.endpoints.deployment_key.as_deref(),
         );
         drop(cfg);
@@ -2174,12 +1861,6 @@ impl MvpAgent {
         let storage_mode = cfg.storage_mode;
         let default_yolo_mode = cfg.default_yolo_mode;
         let default_auto_mode = cfg.default_auto_mode;
-        let tui_mode = cfg.mode == crate::agent::config::AgentMode::Tui;
-        let relay_config_enabled = crate::util::config::load_relay_sync_enabled_sync();
-        let has_xai_auth = auth_manager
-            .current_or_expired()
-            .is_some_and(|a| a.is_xai_auth());
-        let relay_sync_enabled = tui_mode && relay_config_enabled && has_xai_auth;
         let config_root = crate::config::load_effective_config().ok();
         let empty_config = toml::Value::Table(toml::map::Map::new());
         let raw = config_root.as_ref().unwrap_or(&empty_config);
@@ -2199,15 +1880,6 @@ impl MvpAgent {
             source = wt_source,
             "WORKTREE_CONFIG_SHELL: resolved worktree type at agent startup"
         );
-        if relay_sync_enabled {
-            tracing::info!("[grok] Relay sync: ENABLED");
-        } else if tui_mode && relay_config_enabled && !has_xai_auth {
-            tracing::info!("[grok] Relay sync: DISABLED (no auth - run 'grok login' first)");
-        } else if tui_mode && !relay_config_enabled {
-            tracing::debug!("Relay sync: DISABLED (not configured in config.toml or env)");
-        } else {
-            tracing::debug!("Relay sync: DISABLED (not in TUI mode)");
-        }
         if cfg.telemetry.trace_upload == Some(false) {
             tracing::info!(
                 enabled = false,
@@ -2232,15 +1904,6 @@ impl MvpAgent {
             ),
             plugin_registry_initialized: std::cell::Cell::new(false),
             models_manager,
-            chat_modes: {
-                let chat_modes = crate::agent::chat_modes::ChatModesManager::new(
-                    auth_manager.clone(),
-                );
-                if crate::agent::chat_modes::process_chat_mode_enabled() {
-                    chat_modes.warm_in_background();
-                }
-                chat_modes
-            },
             cfg: RefCell::new(cfg.clone()),
             auth_method_id: crate::agent::auth_method::new_shared_auth_method_id(None),
             sampling_config: RefCell::new(sampling_config),
@@ -2262,7 +1925,6 @@ impl MvpAgent {
             ),
             memory_config: RefCell::new(None),
             config_watcher_path_tx: None,
-            relay_sync_enabled,
             buffering_settings: RefCell::new(None),
             background_copy_context: BackgroundCopyContext::new(),
             search_index: crate::session::storage::search::SharedSearchIndex::default(),
@@ -2302,10 +1964,6 @@ impl MvpAgent {
                 RefCell::new(std::collections::HashSet::new()),
             ),
             supervisor_started: std::cell::Cell::new(false),
-            settings_reapply_in_flight: std::rc::Rc::new(std::cell::Cell::new(false)),
-            post_auth_settings_in_flight: std::rc::Rc::new(std::cell::Cell::new(false)),
-            settings_refresh: crate::agent::remote_config::SettingsRefresh::default(),
-            settings_refresh_started: std::cell::Cell::new(false),
             #[cfg(test)]
             finalize_spy: RefCell::new(Vec::new()),
             #[cfg(test)]
@@ -2313,11 +1971,7 @@ impl MvpAgent {
             #[cfg(test)]
             supervisor_spawn_count: std::cell::Cell::new(0),
             #[cfg(test)]
-            settings_reapply_spawn_count: std::cell::Cell::new(0),
-            #[cfg(test)]
             auto_gc_spawn_count: std::cell::Cell::new(0),
-            #[cfg(test)]
-            post_auth_settings_spawn_count: std::cell::Cell::new(0),
             #[cfg(test)]
             tier_recheck_run_count: std::cell::Cell::new(0),
         };
@@ -2756,84 +2410,6 @@ impl MvpAgent {
             Ok(Err(_)) => Err("channel closed"),
             Err(_) => Err("timeout"),
         }
-    }
-    /// RelaySync is only enabled when: Running in TUI interactive mode (cfg.enable_relay_sync)
-    /// Config file/env enables it ([relay] enabled or GROK_RELAY_SYNC_ENABLED)
-    /// User is authenticated
-    pub(super) fn create_relay_sync(
-        &self,
-        session_id: &str,
-        session_info: &crate::session::info::Info,
-    ) -> Option<crate::relay::RelaySync> {
-        if !self.relay_sync_enabled {
-            return None;
-        }
-        let auth = self.auth_manager.current_or_expired()?;
-        if auth.is_zdr_team() {
-            tracing::debug!("ZDR team: skipping relay sync");
-            return None;
-        }
-        let cfg = self.cfg.borrow();
-        let relay_config = crate::agent::relay::RelayConfig::for_session(
-            &auth,
-            &cfg.grok_com_config,
-            cfg.endpoints.alpha_test_key.clone(),
-            None,
-        )?;
-        let session_dir = crate::session::persistence::session_dir(session_info);
-        Some(
-            crate::relay::RelaySync::new(
-                session_id.to_string(),
-                relay_config,
-                crate::relay::AgentType::Tui,
-                Some(session_dir),
-                None,
-            ),
-        )
-    }
-    /// Spawn a local task that watches `ConnectionState` changes and forwards them to the TUI as `ExtNotification`s containing `RelaySyncStatus`.
-    pub(super) fn spawn_relay_state_forwarder(
-        mut state_rx: tokio::sync::watch::Receiver<crate::relay::ConnectionState>,
-        session_id: String,
-        gateway: GatewaySender,
-    ) {
-        use crate::extensions::notification::RelaySyncStatus;
-        let session_id = acp::SessionId::new(session_id);
-        tokio::task::spawn_local(async move {
-            while state_rx.changed().await.is_ok() {
-                let state = *state_rx.borrow_and_update();
-                let status = match state {
-                    crate::relay::ConnectionState::Connected => {
-                        let share_url = crate::relay::sync::build_share_url(
-                            &session_id.0,
-                        );
-                        RelaySyncStatus::Connected {
-                            share_url,
-                        }
-                    }
-                    crate::relay::ConnectionState::Disconnected => {
-                        RelaySyncStatus::Disconnected
-                    }
-                    crate::relay::ConnectionState::Connecting => {
-                        RelaySyncStatus::Reconnecting {
-                            attempt: 0,
-                        }
-                    }
-                };
-                let notification = SessionNotification {
-                    session_id: session_id.clone(),
-                    update: SessionUpdate::RelaySyncStatus(status),
-                    meta: None,
-                };
-                if let Ok(params) = serde_json::value::to_raw_value(&notification) {
-                    let ext_notification = acp::ExtNotification::new(
-                        "x.ai/session_notification",
-                        params.into(),
-                    );
-                    let _ = gateway.ext_notification(ext_notification).await;
-                }
-            }
-        });
     }
     /// Returns None if the session is not found.
     pub(crate) fn get_session_cwd(

@@ -332,14 +332,7 @@ impl RestoreProcessGlobals {
         Self
     }
 
-    fn reset() {
-        // These seams exist only when the library is built with test-support
-        // (integration tests) or as a unit-test crate.
-        #[cfg(feature = "test-support")]
-        {
-            xai_grok_shell::managed_config::clear_startup_profile_for_tests();
-        }
-    }
+    fn reset() {}
 }
 
 impl Drop for RestoreProcessGlobals {
@@ -417,7 +410,6 @@ fn run_agent_test_on_servers<const N: usize, F, Fut>(
     Fut: std::future::Future<Output = ()>,
 {
     let _env_guard = hold_global_env();
-    xai_grok_shell::agent::remote_config::settings_get::reset_startup_settings_for_tests();
     xai_grok_extra_ca::ensure_default_crypto_provider();
 
     // Own thread: agent startup blocks on a models prefetch and would starve the mock.

@@ -1276,27 +1276,6 @@ fn list_config_sources(cwd: &Path) -> ConfigSources {
         }
     }
 
-    // macOS MDM managed preferences: a synthetic, admin-forced requirements layer with no file on disk
-    // It comes from requirements_layers() (keyed on the synthetic label), and the in-memory value decides contribution rather than a path probe
-    // Absent on non-macOS or when no profile is forced
-    let rt_layers = crate::config::requirements_layers();
-    if let Some(mdm) = rt_layers
-        .iter()
-        .find(|l| matches!(l.source, crate::config::RequirementsSource::Mdm))
-    {
-        let path_s = mdm.source.label().into_owned();
-        let note = if requirements_layer_contributes(&rt_layers, &path_s) {
-            None
-        } else {
-            Some("empty".to_string())
-        };
-        layers.push(ConfigLayer {
-            role: "mdm".to_string(),
-            path: path_s,
-            note,
-        });
-    }
-
     // Project configs (from git root up); each is its own "project" role entry
     for p in crate::config::find_project_configs(cwd) {
         if p.exists()
@@ -1817,7 +1796,6 @@ fn print_human(r: &InspectReport, out: &mut impl Write) -> std::io::Result<()> {
             "managed" => "Managed",
             "system-requirements" => "System Requirements",
             "requirements" => "Requirements",
-            "mdm" => "MDM Requirements",
             "project" => "Project",
             other => other,
         };
@@ -2388,27 +2366,6 @@ mod tests {
             panic!("expected one alwaysApprove row: {enforced:?}");
         };
         assert_eq!(row.source, "/etc/grok/requirements.toml");
-    }
-
-    /// An MDM-only lockdown has no requirements.toml; the enforced row must
-    /// carry the MDM layer's label.
-    #[test]
-    fn mdm_pin_attributes_enforced_row_to_mdm_layer() {
-        let lock = xai_grok_workspace::permission::resolution::YoloPolicyLock {
-            source_label: crate::config::MDM_REQUIREMENTS_SOURCE.to_string(),
-            reason: xai_grok_workspace::permission::resolution::YoloPinReason::DisableBypassPermissionsMode,
-        };
-
-        let PermissionPolicyReport {
-            enforced,
-            claude_bypass_lock_advisory: advisory,
-        } = permission_policy_report(&Default::default(), Some(&lock));
-        assert!(!advisory);
-        let [row] = enforced.as_slice() else {
-            panic!("expected one alwaysApprove row: {enforced:?}");
-        };
-        assert_eq!(row.setting, EnforcedSetting::AlwaysApprove);
-        assert_eq!(row.source, crate::config::MDM_REQUIREMENTS_SOURCE);
     }
 
     /// The pins report as enforced rows with stable camelCase setting keys.

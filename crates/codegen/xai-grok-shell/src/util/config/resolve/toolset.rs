@@ -92,7 +92,6 @@ pub(crate) fn resolve_login_shell_capture(remote: Option<bool>) -> bool {
         env_overlay,
         user_requirements: _,
         system_requirements: _,
-        mdm_requirements: _,
         campaigns: _,
     } = &layers;
     resolve_login_shell_capture_tiers(LoginShellCaptureTiers {

@@ -3,10 +3,11 @@ use indexmap::IndexMap;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::{ModelsCacheManager, ModelsCacheScope, evaluate_models_commit};
-use crate::Commit;
+use super::Commit;
+use super::cache::ModelsCacheManager;
+use super::validation::{ModelsCacheScope, evaluate_models_commit};
 
-pub enum ModelsPrefetch<E> {
+pub(crate) enum ModelsPrefetch<E> {
     Cached(IndexMap<String, E>),
     Fetched(ModelsCacheWrite<E>),
     Unavailable,
@@ -25,7 +26,7 @@ where
     }
 }
 
-pub struct ModelsCacheWrite<E> {
+pub(crate) struct ModelsCacheWrite<E> {
     models: IndexMap<String, E>,
     etag: Option<String>,
     scope: ModelsCacheScope,
@@ -35,7 +36,8 @@ pub struct ModelsCacheWrite<E> {
 
 impl<E> ModelsCacheWrite<E> {
     /// The fetched catalog without persisting it.
-    pub fn into_models(self) -> IndexMap<String, E> {
+    #[cfg(test)]
+    pub(crate) fn into_models(self) -> IndexMap<String, E> {
         self.models
     }
 }
@@ -55,7 +57,7 @@ where
     }
 }
 
-pub fn fetch_catalog<E>(
+pub(crate) fn fetch_catalog<E>(
     cache: &ModelsCacheManager<E>,
     scope: &ModelsCacheScope,
     remote_fetch_enabled: bool,
@@ -88,7 +90,7 @@ where
 
 /// Persist without the policy/identity gate because the caller resolved auth synchronously before any session exists.
 /// Catalog loads go through `commit_catalog_fetch`.
-pub fn prefetch_catalog_blocking<E>(
+pub(crate) fn prefetch_catalog_blocking<E>(
     manager: &ModelsCacheManager<E>,
     scope: &ModelsCacheScope,
     remote_fetch_enabled: bool,
@@ -102,7 +104,7 @@ where
 
 /// Apply the commit gate. `live` runs only after a real fetch, so a cache hit does not re-read disk auth.
 /// Its fetch policy is read after the fetch so a mid-fetch disable abandons the result.
-pub fn commit_catalog_fetch<E>(
+pub(super) fn commit_catalog_fetch<E>(
     expected: &ModelsCacheScope,
     fetched: ModelsPrefetch<E>,
     live: impl FnOnce() -> (ModelsCacheScope, bool),
@@ -136,7 +138,12 @@ where
             tracing::info!("models fetch served in memory; not cached until the session persists");
             Some(write.models)
         }
-        Commit::Retry | Commit::Abandon => {
+        #[cfg(test)]
+        Commit::Retry => {
+            tracing::info!("models load discarded fetch: policy repair pending");
+            None
+        }
+        Commit::Abandon => {
             tracing::info!("models load discarded fetch: policy or origin changed");
             None
         }
@@ -146,7 +153,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote_settings::CacheAuthMethod;
+    use crate::agent::remote_config::catalog_cache::CacheAuthMethod;
 
     fn scope(origin: &str, identity: &str) -> ModelsCacheScope {
         ModelsCacheScope {

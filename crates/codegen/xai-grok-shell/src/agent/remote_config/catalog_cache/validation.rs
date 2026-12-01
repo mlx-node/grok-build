@@ -1,20 +1,20 @@
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
-use crate::Commit;
+use super::Commit;
 
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq, Clone, Debug)]
 #[serde(rename_all = "snake_case")]
-pub enum CacheAuthMethod {
+pub(crate) enum CacheAuthMethod {
     Session,
     ApiKey,
     Deployment,
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub struct ModelsCacheScope {
-    pub auth_method: CacheAuthMethod,
-    pub origin: String,
-    pub identity: String,
+pub(crate) struct ModelsCacheScope {
+    pub(crate) auth_method: CacheAuthMethod,
+    pub(crate) origin: String,
+    pub(crate) identity: String,
 }
 
 /// The hash uses the same scheme as `settings_cache_identity`.
@@ -33,14 +33,11 @@ pub fn scope_hash(parts: &[&str]) -> String {
         .collect()
 }
 
-pub fn evaluate_models_commit(
+pub(crate) fn evaluate_models_commit(
     expected: &ModelsCacheScope,
     live: &ModelsCacheScope,
     models_fetch_enabled: bool,
 ) -> Commit {
-    if crate::managed_config::policy_repair_pending() {
-        return Commit::Retry;
-    }
     if !models_fetch_enabled || live.origin != expected.origin {
         return Commit::Abandon;
     }
@@ -51,7 +48,7 @@ pub fn evaluate_models_commit(
     }
 }
 
-pub fn is_campaign_only_flip(
+pub(crate) fn is_campaign_only_flip(
     old_preferred: &Option<String>,
     new_preferred: &Option<String>,
     campaign_defaults: &std::collections::HashSet<String>,
@@ -68,11 +65,11 @@ pub fn is_campaign_only_flip(
 }
 
 /// Compiled glob matcher shared by `allowed_models`, `disabled_models`, and `hidden_models` (matched against catalog key or model id).
-pub struct ModelGlobSet(GlobSet);
+pub(crate) struct ModelGlobSet(GlobSet);
 
 impl ModelGlobSet {
     /// Compile a filter list (`Ok(None)` for `None`/empty). Fails **closed**: an invalid pattern returns `Err` listing every bad one.
-    pub fn compile(patterns: Option<&[String]>) -> Result<Option<Self>, Vec<String>> {
+    pub(crate) fn compile(patterns: Option<&[String]>) -> Result<Option<Self>, Vec<String>> {
         let patterns = match patterns {
             Some(patterns) if !patterns.is_empty() => patterns,
             Some(_) | None => return Ok(None),
@@ -98,11 +95,15 @@ impl ModelGlobSet {
             .map_err(|error| vec![error.to_string()])
     }
 
-    pub fn matches(&self, key: &str, model: &str) -> bool {
+    pub(crate) fn matches(&self, key: &str, model: &str) -> bool {
         self.0.is_match(key) || self.0.is_match(model)
     }
 
-    pub fn matches_model(&self, model: &str) -> bool {
+    pub(crate) fn matches_model(&self, model: &str) -> bool {
         self.0.is_match(model)
     }
 }
+
+#[cfg(test)]
+#[path = "validation_tests.rs"]
+mod tests;

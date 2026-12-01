@@ -46,7 +46,6 @@ pub mod recent_dirs;
 pub mod scrollback;
 pub mod sessions_cmd;
 pub mod settings;
-pub mod share_cmd;
 pub mod signal_streams;
 pub mod slash;
 pub mod startup;

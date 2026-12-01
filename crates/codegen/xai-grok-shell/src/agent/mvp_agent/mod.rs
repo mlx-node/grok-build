@@ -632,8 +632,6 @@ pub struct MvpAgent {
     pub(crate) sampling_config: RefCell<SamplingConfig>,
     pub(crate) auth_manager: Arc<AuthManager>,
     pub(crate) models_manager: crate::agent::remote_config::ModelsManager,
-    /// grok.com chat-product catalog (`/rest/modes`) for chat sessions; distinct from `models_manager` (the build `/v1/models` catalog).
-    pub(crate) chat_modes: crate::agent::chat_modes::ChatModesManager,
     /// Single-flight guard for interactive login (device poll / loopback wait).
     /// Owns the active attempt's cancel token and its code/url channels; a new `authenticate` or `x.ai/auth/cancel` cancels the prior attempt.
     pub(crate) interactive_auth: xai_grok_login::single_flight::AuthSingleFlight,
@@ -680,7 +678,6 @@ pub struct MvpAgent {
     pub(crate) config_watcher_path_tx: Option<
         tokio::sync::mpsc::UnboundedSender<std::path::PathBuf>,
     >,
-    relay_sync_enabled: bool,
     /// LEADER-SAFE(init-once): set once per connection during initialize from client capabilities, read when spawning sessions.
     /// In leader mode, the last client to initialize overwrites previous settings.
     /// Same caveat as client_type; acceptable for non-safety-critical config.
@@ -770,16 +767,6 @@ pub struct MvpAgent {
     /// Idempotency guard: the join-handle supervisor task is spawned at most once (on the first `spawn_and_register_session`).
     /// See `ensure_session_supervisor`.
     supervisor_started: std::cell::Cell<bool>,
-    /// Dedup guard for `spawn_settings_reapply`; at most one task in flight.
-    /// `Rc` so the drop-guard owns a clone without dereferencing the agent.
-    settings_reapply_in_flight: std::rc::Rc<std::cell::Cell<bool>>,
-    /// Separate dedup guard for `spawn_post_auth_settings`.
-    /// An in-flight reapply then can't coalesce away a freshly authenticated identity's gate and settings resolution.
-    post_auth_settings_in_flight: std::rc::Rc<std::cell::Cell<bool>>,
-    settings_refresh: crate::agent::remote_config::SettingsRefresh,
-    /// Idempotency guard: the periodic settings refresh task is spawned at most once (on the first `initialize`).
-    /// See `spawn_settings_refresh`.
-    settings_refresh_started: std::cell::Cell<bool>,
     /// Test-only spy recording every session id whose cloud replica was finalized via `finalize_session_replica`.
     /// Lets the no-evict tests assert that `finalize()` does NOT fire on a mere client disconnect (only on a terminal/explicit close).
     #[cfg(test)]
@@ -793,15 +780,9 @@ pub struct MvpAgent {
     /// Asserts `ensure_session_supervisor` is idempotent.
     #[cfg(test)]
     supervisor_spawn_count: std::cell::Cell<usize>,
-    /// Test-only: counts `spawn_settings_reapply` tasks spawned past the in-flight guard.
-    #[cfg(test)]
-    settings_reapply_spawn_count: std::cell::Cell<usize>,
     /// Test-only: counts auto-GC runs spawned past the settled guard.
     #[cfg(test)]
     auto_gc_spawn_count: std::cell::Cell<usize>,
-    /// Test-only: counts `spawn_post_auth_settings` tasks spawned past its own guard.
-    #[cfg(test)]
-    post_auth_settings_spawn_count: std::cell::Cell<usize>,
     /// Test-only: counts tier re-checks that claimed the single-flight flag (i.e. `retry_subscription_check` bodies that actually ran).
     #[cfg(test)]
     tier_recheck_run_count: std::cell::Cell<usize>,
@@ -1473,24 +1454,6 @@ impl MvpAgent {
                 }),
                 ),
             );
-            let remote_was_absent = self.cfg.borrow().remote_settings.is_none();
-            if crate::util::config::resolve_remote_fetch_enabled()
-                && let Some(auth) = self.auth_manager.current()
-                && let Some(settings) = self.fetch_settings_resolving_gate(&auth).await
-            {
-                if self
-                    .tier_recheck_identity_changed(
-                        &user_id,
-                        canonical_user_id.as_deref(),
-                    )
-                {
-                    return;
-                }
-                self.install_remote_settings(settings);
-                if remote_was_absent {
-                    self.run_deferred_remote_work();
-                }
-            }
             if self.tier_recheck_identity_changed(&user_id, canonical_user_id.as_deref())
             {
                 return;
@@ -1691,31 +1654,9 @@ impl MvpAgent {
             });
         AuthenticateResponse::new().meta(meta)
     }
-    /// Fetch remote settings after authentication when early prefetch had none.
-    /// Notifies the pager so soft-default permission_mode applies post-login.
-    pub(super) async fn maybe_fetch_post_auth_settings(&self) {
-        if self.cfg.borrow().remote_settings.is_some() {
-            return;
-        }
-        if !crate::util::config::resolve_remote_fetch_enabled() {
-            return;
-        }
-        let Some(auth) = self.auth_manager.current() else {
-            self.run_deferred_remote_work();
-            return;
-        };
-        let Some(settings) = self.fetch_settings_resolving_gate(&auth).await else {
-            self.run_deferred_remote_work();
-            return;
-        };
-        tracing::info!("post-auth remote_settings fetch succeeded");
-        self.install_remote_settings(settings);
-        self.run_deferred_remote_work();
-    }
-    /// Remote settings are on the config, or they are never coming.
+    /// Local settings are always settled at boot (cloud `/v1/settings` fetch is removed).
     pub(super) fn remote_settings_settled(&self) -> bool {
-        let arrived = self.cfg.borrow().remote_settings.is_some();
-        arrived || !crate::util::config::resolve_remote_fetch_enabled()
+        true
     }
     /// The two switches `initialize` defers, which share no precondition: auto-GC guards itself, the index decides on whatever has arrived.
     pub(super) fn run_deferred_remote_work(&self) {

@@ -13,7 +13,6 @@ dhat-heap = ["dep:dhat"]
 # `test-support` so downstream test builds see those crates' test seams
 # (`isolated_spawn_e2e` uses `WorkspaceOps::for_test`).
 test-support = [
-    "xai-grok-cloud-config/test-support",
     "xai-grok-login/test-support",
     "xai-grok-sampler/test-support",
     "xai-grok-workspace/test-support",
@@ -49,6 +48,7 @@ ignore = { workspace = true }
 jsonschema = { workspace = true }
 futures = { workspace = true }
 glob = { workspace = true }
+globset = { workspace = true }
 regex = { workspace = true }
 # rmcp 2.1 + reqwest 0.13 are quarantined inside `xai-grok-mcp`. The remaining
 # MCP code in this crate (extensions/mcp.rs, mcp_doctor.rs) reaches rmcp model
@@ -88,12 +88,6 @@ xai-acp-lib = { workspace = true }
 axum = { workspace = true, features = ["ws", "multipart"] }
 backon = { workspace = true }
 webbrowser = { workspace = true }
-tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
-tokio-rustls = { version = "0.26", default-features = false, features = [
-    "ring",
-    "logging",
-    "tls12",
-] }
 rustls = { version = "0.23", default-features = false, features = [
     "ring",
     "logging",
@@ -151,7 +145,6 @@ xai-grok-workspace = { workspace = true }
 xai-grok-foreign-sessions = { workspace = true }
 xai-grok-subagent-resolution = { path = "../xai-grok-subagent-resolution" }
 xai-grok-agent = { path = "../xai-grok-agent" }
-xai-grok-cloud-config = { workspace = true }
 # Agent entries in active_sessions.json for the lifetime of each session actor.
 xai-grok-active-sessions = { workspace = true }
 xai-grok-config = { workspace = true }
@@ -169,7 +162,6 @@ xai-grok-telemetry = { workspace = true }
 xai-grok-http = { workspace = true }
 xai-grok-login = { workspace = true }
 xai-grok-models = { workspace = true }
-prod-mc-cli-chat-proxy-types = { path = "../../../prod/mc/cli-chat-proxy-types" }
 flate2 = { workspace = true }
 fs2 = { workspace = true }
 zstd = { workspace = true }
@@ -209,8 +201,6 @@ xai-grok-memory = { workspace = true, features = ["test-support"] }
 # sandbox-enforce: keep tests running against the enforcing sandbox build.
 xai-grok-workspace = { workspace = true, features = ["test-support", "sandbox-enforce"] }
 xai-grok-config = { workspace = true, features = [] }
-# Shell tests call the test-only functions in `xai_grok_cloud_config::settings_get`.
-xai-grok-cloud-config = { workspace = true, features = ["test-support"] }
 tar = { workspace = true }
 flate2 = { workspace = true }
 semver = { workspace = true }
@@ -255,26 +245,6 @@ harness = false
 # is the package wildcard). Process-isolated suites stay as implicit
 # `tests/*.rs` binaries.
 [[test]]
-name = "test_startup_prefetch_fallback"
-required-features = ["test-support"]
-
-[[test]]
-name = "test_startup_prefetch_overlap"
-required-features = ["test-support"]
-
-[[test]]
-name = "test_startup_prefetch_policy"
-required-features = ["test-support"]
-
-[[test]]
-name = "test_startup_prefetch_repair_overlap"
-required-features = ["test-support"]
-
-[[test]]
-name = "test_startup_prefetch_repair_skip"
-required-features = ["test-support"]
-
-[[test]]
 name = "mcp_toggle_gateway_persist"
 required-features = ["test-support"]
 
@@ -316,14 +286,6 @@ required-features = ["test-support"]
 
 [[test]]
 name = "test_startup_boot_current_thread"
-required-features = ["test-support"]
-
-[[test]]
-name = "test_startup_settings_unpersisted_session"
-required-features = ["test-support"]
-
-[[test]]
-name = "test_startup_prefetch_shared"
 required-features = ["test-support"]
 
 [lints]

@@ -198,9 +198,7 @@ pub enum HookProvenance {
     Managed,
     /// System-tier `requirements.toml` (root-owned, e.g. `/etc/grok`).
     Requirements,
-    /// `$GROK_HOME/requirements.toml` while its bytes match the server-signed envelope (see [`crate::signed_policy::signed_requirements_attest`]).
-    SignedRequirements,
-    /// `$GROK_HOME/requirements.toml` without a signed attestation (user-writable).
+    /// `$GROK_HOME/requirements.toml` (user-writable).
     UserRequirements,
     /// `$GROK_HOME/config.toml`.
     User,
@@ -224,14 +222,10 @@ impl Default for HookProvenance {
 impl HookProvenance {
     /// Admin policy tiers; the user cannot disable or skip their hooks.
     /// Every disable path must consult this predicate rather than re-derive the rule from names or paths.
-    /// Root-owned tiers qualify by OS ownership, `SignedRequirements` by the server's signature over the exact bytes.
-    /// `Managed` stays disableable even though the same envelope signs `managed_config.toml`: that file is distribution (defaults the user may override), requirements is enforcement.
-    /// The unsigned `$GROK_HOME` tiers never qualify, since the user owns that directory.
+    /// Root-owned tiers qualify by OS ownership.
+    /// `$GROK_HOME` tiers never qualify, since the user owns that directory.
     pub fn is_managed_policy(self) -> bool {
-        matches!(
-            self,
-            Self::SystemManaged | Self::Requirements | Self::SignedRequirements
-        )
+        matches!(self, Self::SystemManaged | Self::Requirements)
     }
 
     /// The label a config tier stamps on its hook names (`{label}:{event}[i].hooks[j]`); `None` for hooks that do not come from a config layer.
@@ -241,7 +235,6 @@ impl HookProvenance {
             Self::SystemManaged => "system_managed",
             Self::Managed => "managed",
             Self::Requirements => "requirements/system",
-            Self::SignedRequirements => "requirements/signed",
             Self::UserRequirements => "requirements/user",
             Self::User => "user",
             Self::File | Self::Plugin | Self::Unknown => return None,
@@ -254,7 +247,6 @@ impl HookProvenance {
             Self::SystemManaged,
             Self::Managed,
             Self::Requirements,
-            Self::SignedRequirements,
             Self::UserRequirements,
             Self::User,
         ]
@@ -269,7 +261,6 @@ impl HookProvenance {
         match self {
             Self::SystemManaged => 7,
             Self::Requirements => 6,
-            Self::SignedRequirements => 5,
             Self::Managed => 4,
             Self::UserRequirements => 3,
             Self::User => 2,
@@ -289,7 +280,6 @@ impl std::str::FromStr for HookProvenance {
             "system_managed" => Self::SystemManaged,
             "managed" => Self::Managed,
             "requirements" => Self::Requirements,
-            "signed_requirements" => Self::SignedRequirements,
             "user_requirements" => Self::UserRequirements,
             "user" => Self::User,
             "file" => Self::File,
@@ -385,48 +375,40 @@ pub fn hook_config_layers_at(
     system_dir: Option<&Path>,
     user_home: Option<&Path>,
 ) -> Vec<HookConfigLayer> {
-    /// One candidate config-hook layer: which directory and filename to read, the provenance to stamp on hooks found there,
-    /// and the provenance it is upgraded to when the file's bytes carry a signed attestation.
+    /// One candidate config-hook layer: which directory and filename to read and the provenance to stamp on hooks found there.
     struct LayerSpec<'a> {
         dir: Option<&'a Path>,
         filename: &'a str,
         provenance: HookProvenance,
-        signed_upgrade: Option<HookProvenance>,
     }
 
     // Highest config authority first, matching `effective_config_base` precedence (requirements > user > managed > system_managed)
     // Byte-identical duplicates resolve by `HookProvenance::authority_rank` regardless of this order; every distinct hook runs regardless
-    // Only the requirements tier is upgraded by signature; `managed_config.toml` is signed too but stays `Managed` (see `is_managed_policy`)
     let specs = [
         LayerSpec {
             dir: system_dir,
             filename: REQUIREMENTS_FILENAME,
             provenance: HookProvenance::Requirements,
-            signed_upgrade: None,
         },
         LayerSpec {
             dir: user_home,
             filename: REQUIREMENTS_FILENAME,
             provenance: HookProvenance::UserRequirements,
-            signed_upgrade: Some(HookProvenance::SignedRequirements),
         },
         LayerSpec {
             dir: user_home,
             filename: USER_CONFIG_FILENAME,
             provenance: HookProvenance::User,
-            signed_upgrade: None,
         },
         LayerSpec {
             dir: user_home,
             filename: MANAGED_CONFIG_FILENAME,
             provenance: HookProvenance::Managed,
-            signed_upgrade: None,
         },
         LayerSpec {
             dir: system_dir,
             filename: MANAGED_CONFIG_FILENAME,
             provenance: HookProvenance::SystemManaged,
-            signed_upgrade: None,
         },
     ];
 
@@ -435,7 +417,6 @@ pub fn hook_config_layers_at(
         dir,
         filename,
         provenance,
-        signed_upgrade,
     } in specs
     {
         let Some(dir) = dir else {
@@ -445,19 +426,12 @@ pub fn hook_config_layers_at(
         if !path.is_file() {
             continue;
         }
-        // One read feeds both the attestation and the parse, so a swap between them cannot stamp user bytes with signed provenance
         let source = match std::fs::read_to_string(&path) {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(path = %path.display(), error = %e, "skipping config layer whose hooks could not be read");
                 continue;
             }
-        };
-        let provenance = match signed_upgrade {
-            Some(upgraded) if crate::signed_policy::signed_requirements_attest(dir, &source) => {
-                upgraded
-            }
-            _ => provenance,
         };
         // The root-owned tiers' exemption rests on OS ownership: a misconfigured system dir would silently create non-disableable hooks, so make it loud; classification stays unchanged (root ownership is the documented requirement, not portably verifiable)
         if matches!(
@@ -660,61 +634,6 @@ mod tests {
         assert_eq!(layer.provenance(), HookProvenance::UserRequirements);
         assert_eq!(layer.source_name(), "requirements/user");
         assert!(!layer.provenance().is_managed_policy());
-    }
-
-    /// The same `$GROK_HOME/requirements.toml` stamps the exempt `SignedRequirements` while its bytes verify against the server's signature, and drops back to `UserRequirements` the moment they differ.
-    #[test]
-    fn signed_requirements_layer_is_managed_policy_until_edited() {
-        use crate::signed_policy::tests::{payload, sign, test_keypair};
-        let home = tempfile::tempdir().unwrap();
-        let requirements = "[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = \"/opt/guard.sh\"\n";
-        write(home.path(), REQUIREMENTS_FILENAME, requirements);
-
-        let (kp, pubkey) = test_keypair();
-        let signed = crate::signed_policy::SignedPayload {
-            requirements: Some(requirements.into()),
-            ..payload()
-        };
-        crate::signed_policy::write_sidecar(home.path(), &sign(&kp, &signed)).unwrap();
-
-        let provenance_of = |layers: Vec<HookConfigLayer>| {
-            let Some(layer) = layers.first() else {
-                panic!("expected one requirements layer: {layers:?}");
-            };
-            assert_eq!(layers.len(), 1);
-            (layer.provenance(), layer.source_name().to_string())
-        };
-        crate::signed_policy::test_seam::with_keys(&[("v1", &pubkey)], || {
-            assert_eq!(
-                provenance_of(hook_config_layers_at(None, Some(home.path()))),
-                (
-                    HookProvenance::SignedRequirements,
-                    "requirements/signed".to_string()
-                )
-            );
-
-            // One appended byte and the file is the user's again
-            write(
-                home.path(),
-                REQUIREMENTS_FILENAME,
-                &format!("{requirements}\n"),
-            );
-            assert_eq!(
-                provenance_of(hook_config_layers_at(None, Some(home.path()))),
-                (
-                    HookProvenance::UserRequirements,
-                    "requirements/user".to_string()
-                )
-            );
-        });
-        // A build without the signing key never grants the exemption
-        write(home.path(), REQUIREMENTS_FILENAME, requirements);
-        crate::signed_policy::test_seam::with_dark(|| {
-            assert_eq!(
-                provenance_of(hook_config_layers_at(None, Some(home.path()))).0,
-                HookProvenance::UserRequirements
-            );
-        });
     }
 
     #[test]

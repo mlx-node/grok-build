@@ -1042,42 +1042,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("expected hooks item 0: {hooks:?}"))
                 .is_managed_policy()
         );
-
-        // The signed cloud cache outranks the user-writable `$GROK_HOME` tiers it shares a directory with, and yields to root-owned policy
-        let registry = registry_from_specs_deduped(vec![
-            spec("managed:pre[0]", HookProvenance::Managed, 1),
-            spec(
-                "requirements/signed:pre[0]",
-                HookProvenance::SignedRequirements,
-                5000,
-            ),
-            spec(
-                "requirements/system:pre[0]",
-                HookProvenance::Requirements,
-                7,
-            ),
-        ]);
-        let hooks = registry.hooks_for(HookEventName::PreToolUse);
-        assert_eq!(hooks.len(), 1);
-        let kept = hooks
-            .first()
-            .unwrap_or_else(|| panic!("expected hooks item 0: {hooks:?}"));
-        assert_eq!(kept.layer, HookProvenance::Requirements);
-        assert_eq!(kept.timeout_ms, 7);
-        let registry = registry_from_specs_deduped(vec![
-            spec("managed:pre[0]", HookProvenance::Managed, 1),
-            spec(
-                "requirements/signed:pre[0]",
-                HookProvenance::SignedRequirements,
-                5000,
-            ),
-        ]);
-        let hooks = registry.hooks_for(HookEventName::PreToolUse);
-        let kept = hooks
-            .first()
-            .unwrap_or_else(|| panic!("expected hooks item 0: {hooks:?}"));
-        assert_eq!(kept.layer, HookProvenance::SignedRequirements);
-        assert!(kept.is_managed_policy());
     }
 
     /// Managed-policy hooks count as enabled for the stop-gate hot-path guard even when their name is in the disabled-hooks state.

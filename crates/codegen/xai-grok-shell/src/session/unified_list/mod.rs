@@ -3,7 +3,6 @@ mod envelope;
 mod facets;
 mod row;
 use crate::agent::session_registry_client::SessionRegistryClient;
-use crate::remote::{ConvError, ConvQuery, ConversationsClient};
 pub use crate::session::merge::CwdScope;
 pub use crate::session::visibility::HeadlessPolicy;
 use agent_client_protocol as acp;
@@ -16,14 +15,11 @@ pub use facets::{
     SOURCE_WORKSPACE_FACET_KEY, STARRED_FACET_KEY, SourceQuery, SourceWorkspaceFacet, StarredFacet,
     WORKSPACE_FACET_KEY, WORKTREE_FACET_KEY, WorkspaceFacet, WorktreeFacet, build_facet_registry,
 };
-pub use row::{
-    ExtSupersetRow, RowMeta, SessionInfo, UnifiedRow, conversation_to_row, merged_session_to_row,
-};
+pub use row::{ExtSupersetRow, RowMeta, SessionInfo, UnifiedRow, merged_session_to_row};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 pub const DEFAULT_LIMIT: usize = 30;
-const CONV_PAGE_HEADROOM: usize = 5;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::AsRefStr, strum::IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 pub enum PartialReason {
@@ -207,7 +203,6 @@ pub(crate) fn force_kind(req: &mut ListReq, kind: SessionKind) {
 }
 pub async fn build_unified_list(
     registry_client: Option<&SessionRegistryClient>,
-    conversations_client: Option<&ConversationsClient>,
     mut req: ListReq,
 ) -> UnifiedListResult {
     if crate::agent::chat_modes::process_chat_mode_enabled() && !client_sent_kind_filter(&req) {
@@ -225,7 +220,6 @@ pub async fn build_unified_list(
     let mut source_query = SourceQuery::default();
     reg.apply_pushdown(&facet_filters, &mut source_query);
     let headless = HeadlessPolicy::from_wire(req.headless.as_deref());
-    let exclude_conversations = excludes_conversations(&facet_filters, headless);
     let exclude_build = excludes_build(&facet_filters);
     let over = crate::session::merge::over_fetch(limit);
     let cwd_scope = req.cwd_scope;
@@ -235,10 +229,12 @@ pub async fn build_unified_list(
         has_cwd: req.cwd.is_some(),
         is_search: query.is_some(),
     });
-    let local_fut = async {
-        if exclude_build {
-            return LocalLane::default();
-        }
+    let LocalLane {
+        rows: local_rows,
+        relax,
+    } = if exclude_build {
+        LocalLane::default()
+    } else {
         let cwd = req.cwd.as_deref();
         if can_relax {
             let lanes = crate::session::merge::fetch_lanes(
@@ -284,57 +280,7 @@ pub async fn build_unified_list(
             }
         }
     };
-    let conv_fut = async {
-        if exclude_conversations {
-            return ConvLane::Skipped;
-        }
-        let Some(client) = conversations_client else {
-            return ConvLane::Skipped;
-        };
-        let q = ConvQuery {
-            page_size: (limit + CONV_PAGE_HEADROOM) as i64,
-            page_token: cursor.conv_page_token.clone(),
-            search_query: query.clone(),
-            workspace_id: source_query.workspace_id.clone(),
-        };
-        match tokio::time::timeout(
-            crate::session::merge::REMOTE_TIMEOUT,
-            client.list_conversations(&q),
-        )
-        .await
-        {
-            Ok(Ok(page)) => {
-                let next_token = page.next_page_token;
-                let rows: Vec<UnifiedRow> = page
-                    .conversations
-                    .into_iter()
-                    .map(|c| conversation_to_row(c, reg))
-                    .collect();
-                let frontier = cursor::conv_frontier(&rows, next_token.is_some());
-                ConvLane::Page {
-                    rows,
-                    next_token,
-                    frontier,
-                }
-            }
-            Ok(Err(ConvError::NoOauth)) => ConvLane::Degraded(PartialReason::NoOauth),
-            Ok(Err(e)) => {
-                tracing::warn!("conversation list failed: {e}");
-                ConvLane::Degraded(PartialReason::Error)
-            }
-            Err(_) => {
-                tracing::warn!("conversation list timed out");
-                ConvLane::Degraded(PartialReason::Timeout)
-            }
-        }
-    };
-    let (
-        LocalLane {
-            rows: local_rows,
-            relax,
-        },
-        conv_lane,
-    ) = tokio::join!(local_fut, conv_fut);
+    let conv_lane = ConvLane::Skipped;
     let (local_rows, scope) = maybe_relax(local_rows, relax, over, reg, headless).await;
     {
         let (conv_lane_status, conv_rows) = match &conv_lane {
@@ -856,110 +802,14 @@ mod tests {
             Some(&vec![serde_json::json!("chat")])
         );
     }
-    fn xai_auth_manager(dir: &std::path::Path) -> std::sync::Arc<xai_grok_login::AuthManager> {
-        let am = std::sync::Arc::new(xai_grok_login::AuthManager::new(
-            dir,
-            xai_grok_login::GrokComConfig::default(),
-        ));
-        am.hot_swap(xai_grok_login::GrokAuth {
-            auth_mode: xai_grok_login::AuthMode::Oidc,
-            oidc_issuer: Some(xai_grok_login::xai_oauth2_issuer().to_owned()),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
-            ..xai_grok_login::GrokAuth::test_default()
-        });
-        am
-    }
-    /// Minimal HTTP/1.1 responder serving `body` as JSON to every request.
-    async fn spawn_conversations_stub(body: String) -> std::net::SocketAddr {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind stub");
-        let addr = listener.local_addr().expect("stub addr");
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let body = body.clone();
-                tokio::spawn(async move {
-                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                    let mut buf = [0u8; 8192];
-                    let _ = sock.read(&mut buf).await;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                });
-            }
-        });
-        addr
-    }
-    /// A client-sent `kind: ["build"]` rewritten by [`force_kind_chat`] yields conversations only.
+    /// Build-mode canary: conversations lane is skipped, not degraded.
     #[tokio::test]
-    #[serial_test::serial]
-    async fn forced_kind_serves_conversations_only() {
-        let addr = spawn_conversations_stub(
-                serde_json::json!({
-                "conversations": [
-                    { "conversationId": "c1", "title": "Hello", "modifyTime": "2026-07-01T00:00:00Z" },
-                    { "conversationId": "c2", "title": "", "modifyTime": "2026-07-02T00:00:00Z" },
-                ],
-            })
-                    .to_string(),
-            )
-            .await;
-        let _env = xai_grok_test_support::EnvGuard::set(
-            "GROK_CONVERSATIONS_BASE_URL",
-            format!("http://{addr}"),
-        );
-        let home = tempfile::tempdir().expect("tempdir");
-        let client = ConversationsClient::new(xai_auth_manager(home.path()));
-        let mut req = ListReq {
-            meta: Some(serde_json::json!({
-                "x.ai/facetFilters": { "kind": ["build"] },
-            })),
-            ..ListReq::default()
-        };
-        force_kind_chat(&mut req);
-        let result = build_unified_list(None, Some(&client), req).await;
-        let ids: Vec<&str> = result
-            .rows
-            .iter()
-            .map(|r| r.legacy.session_id.as_str())
-            .collect();
-        assert_eq!(ids, ["c2", "c1"], "conversations only, newest first");
-        assert!(
-            result
-                .rows
-                .iter()
-                .all(|r| r.legacy.source == "conversation"),
-            "no build row may survive the forced kind filter"
-        );
-        assert_eq!(result.conversations_partial, None);
-    }
-    /// A degraded conversations lane (no OAuth) is reported through `conversations_partial` instead of failing the list.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn degraded_conversations_lane_reports_no_oauth() {
-        let home = tempfile::tempdir().expect("tempdir");
-        let auth = std::sync::Arc::new(xai_grok_login::AuthManager::new(
-            home.path(),
-            xai_grok_login::GrokComConfig::default(),
-        ));
-        let client = ConversationsClient::new(auth);
-        let mut req = ListReq::default();
-        force_kind_chat(&mut req);
-        let result = build_unified_list(None, Some(&client), req).await;
-        assert!(result.rows.is_empty());
-        assert_eq!(result.conversations_partial, Some(PartialReason::NoOauth));
-    }
-    /// Build-mode canary: with no conversations client the lane is skipped, not degraded.
-    #[tokio::test]
-    async fn non_chat_list_without_client_skips_conversations_lane() {
+    async fn non_chat_list_skips_conversations_lane() {
         let req = ListReq {
             cwd: Some("/nonexistent/unified-list-canary".into()),
             ..ListReq::default()
         };
-        let result = build_unified_list(None, None, req).await;
+        let result = build_unified_list(None, req).await;
         assert_eq!(
             result.conversations_partial, None,
             "no client ⇒ lane skipped, never reported as degraded"

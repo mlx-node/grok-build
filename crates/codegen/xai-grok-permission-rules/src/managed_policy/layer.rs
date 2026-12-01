@@ -3,11 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
-/// Trust tier of a policy layer; lower = higher authority (mdm > system > user,
+/// Trust tier of a policy layer; lower = higher authority (system > user,
 /// vendor last); derives authority + ownership; first-wins applies in tier order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum PolicyLayerTier {
-    Mdm,
     SystemRequirements,
     SystemManaged,
     UserRequirements,
@@ -27,12 +26,12 @@ impl PolicyLayerTier {
         }
     }
 
-    /// Who can write the layer: MDM/system TOML and the root-owned vendor
+    /// Who can write the layer: system TOML and the root-owned vendor
     /// file are admin-controlled; `~/.grok` layers are user-writable.
     pub fn ownership(self) -> PolicyLayerOwnership {
         match self {
             Self::UserRequirements | Self::UserManaged => PolicyLayerOwnership::User,
-            Self::Mdm | Self::SystemRequirements | Self::SystemManaged | Self::Vendor => {
+            Self::SystemRequirements | Self::SystemManaged | Self::Vendor => {
                 PolicyLayerOwnership::Admin
             }
         }

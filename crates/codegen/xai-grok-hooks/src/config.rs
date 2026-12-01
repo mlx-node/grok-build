@@ -271,10 +271,8 @@ pub fn hook_origin(spec: &HookSpec) -> HookOrigin {
     match spec.layer {
         HookProvenance::SystemManaged => HookOrigin::SystemManaged,
         HookProvenance::Managed => HookOrigin::Managed,
-        // All requirements tiers display as the requirements origin; only the policy exemption distinguishes root-owned or signed from user-owned
-        HookProvenance::Requirements
-        | HookProvenance::SignedRequirements
-        | HookProvenance::UserRequirements => HookOrigin::Requirements,
+        // All requirements tiers display as the requirements origin; only the policy exemption distinguishes root-owned from user-owned
+        HookProvenance::Requirements | HookProvenance::UserRequirements => HookOrigin::Requirements,
         HookProvenance::User => HookOrigin::UserConfig,
         HookProvenance::Plugin => HookOrigin::Plugin,
         HookProvenance::Unknown => HookOrigin::Unknown,
@@ -730,12 +728,10 @@ mod tests {
 
     // The exhaustive match forces this table to grow with the enum, so a new tier cannot become non-disableable unnoticed
     #[test]
-    fn is_managed_policy_covers_root_owned_and_signed_tiers_only() {
+    fn is_managed_policy_covers_root_owned_tiers_only() {
         fn expected(layer: HookProvenance) -> bool {
             match layer {
-                HookProvenance::SystemManaged
-                | HookProvenance::Requirements
-                | HookProvenance::SignedRequirements => true,
+                HookProvenance::SystemManaged | HookProvenance::Requirements => true,
                 HookProvenance::Managed
                 | HookProvenance::UserRequirements
                 | HookProvenance::User
@@ -748,7 +744,6 @@ mod tests {
             HookProvenance::SystemManaged,
             HookProvenance::Managed,
             HookProvenance::Requirements,
-            HookProvenance::SignedRequirements,
             HookProvenance::UserRequirements,
             HookProvenance::User,
             HookProvenance::File,
@@ -792,10 +787,6 @@ mod tests {
                 "a managed policy hook",
             ),
             (
-                "requirements/signed:pre_tool_use[0].hooks[0]",
-                "a managed policy hook",
-            ),
-            (
                 "system_managed:user_prompt_submit[0].hooks[0]",
                 "a managed policy hook",
             ),
@@ -822,7 +813,6 @@ mod tests {
             (HookProvenance::UserRequirements, "a user hook"),
             (HookProvenance::Managed, "a managed hook"),
             (HookProvenance::Requirements, "a managed policy hook"),
-            (HookProvenance::SignedRequirements, "a managed policy hook"),
             (HookProvenance::SystemManaged, "a managed policy hook"),
         ];
         for (provenance, expected) in tiers {
