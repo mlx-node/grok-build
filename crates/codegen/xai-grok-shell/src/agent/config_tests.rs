@@ -198,10 +198,11 @@ fn subagent_permission_mode_precedence() {
         );
     }
 }
+const XAI_PROD_CLI_CHAT_PROXY_URL: &str = "https://cli-chat-proxy.grok.com/v1";
 #[test]
 fn inject_url_derived_headers_adds_proxy_headers_for_cli_chat_proxy_url() {
     let mut headers = IndexMap::new();
-    inject_url_derived_headers(&mut headers, None, crate::env::PROD_CLI_CHAT_PROXY_BASE_URL);
+    inject_url_derived_headers(&mut headers, None, XAI_PROD_CLI_CHAT_PROXY_URL);
     assert_eq!(
         headers.get("X-XAI-Token-Auth").map(String::as_str),
         Some("xai-grok-cli")
@@ -210,6 +211,19 @@ fn inject_url_derived_headers_adds_proxy_headers_for_cli_chat_proxy_url() {
         headers.get("x-authenticateresponse").map(String::as_str),
         Some("authenticate-response")
     );
+    assert_eq!(
+        headers
+            .get(crate::http::CLIENT_MODE_HEADER)
+            .map(String::as_str),
+        Some(crate::http::process_client_mode())
+    );
+}
+#[test]
+fn inject_url_derived_headers_skips_proxy_headers_for_loopback_mlx_url() {
+    let mut headers = IndexMap::new();
+    inject_url_derived_headers(&mut headers, None, "http://127.0.0.1:8080/v1");
+    assert!(headers.get("X-XAI-Token-Auth").is_none());
+    assert!(headers.get("x-authenticateresponse").is_none());
     assert_eq!(
         headers
             .get(crate::http::CLIENT_MODE_HEADER)
@@ -234,7 +248,7 @@ fn inject_url_derived_headers_skips_proxy_headers_for_external_url() {
 fn inject_url_derived_headers_preserves_caller_extra_headers() {
     let mut headers = IndexMap::new();
     headers.insert("x-custom-byok".to_string(), "value".to_string());
-    inject_url_derived_headers(&mut headers, None, crate::env::PROD_CLI_CHAT_PROXY_BASE_URL);
+    inject_url_derived_headers(&mut headers, None, XAI_PROD_CLI_CHAT_PROXY_URL);
     assert_eq!(
         headers.get("x-custom-byok").map(String::as_str),
         Some("value")
@@ -248,7 +262,7 @@ fn inject_url_derived_headers_preserves_caller_extra_headers() {
 fn inject_url_derived_headers_does_not_overwrite_existing_entries() {
     let mut headers = IndexMap::new();
     headers.insert("X-XAI-Token-Auth".to_string(), "caller-set".to_string());
-    inject_url_derived_headers(&mut headers, None, crate::env::PROD_CLI_CHAT_PROXY_BASE_URL);
+    inject_url_derived_headers(&mut headers, None, XAI_PROD_CLI_CHAT_PROXY_URL);
     assert_eq!(
         headers.get("X-XAI-Token-Auth").map(String::as_str),
         Some("caller-set"),
@@ -445,7 +459,9 @@ fn new_from_toml_cfg_restores_web_search_and_session_summary_models() {
     );
 }
 #[test]
+#[serial]
 fn hidden_default_web_search_resolution_is_explicit_and_messages_only() {
+    let _key = EnvGuard::set("XAI_API_KEY", "env-search-key");
     let endpoints = EndpointsConfig::default();
     let resolved = resolve_web_search_sampling_config(
         crate::models::default_web_search_model(),
@@ -462,8 +478,8 @@ fn hidden_default_web_search_resolution_is_explicit_and_messages_only() {
     assert_eq!(resolved.api_backend, ApiBackend::Messages);
     assert_eq!(
         resolved.api_key.as_deref(),
-        Some("session-token"),
-        "hidden default should still use normal credential resolution"
+        Some("env-search-key"),
+        "MLX build never attaches xAI session tokens; falls back to env API key"
     );
 }
 #[test]
@@ -1206,7 +1222,7 @@ fn sampling_config_scopes_no_inline_citations_include() {
         (
             true,
             ApiBackend::Responses,
-            crate::env::PROD_CLI_CHAT_PROXY_BASE_URL,
+            XAI_PROD_CLI_CHAT_PROXY_URL,
             true,
         ),
         (true, ApiBackend::Responses, "https://api.x.ai/v1", true),
@@ -1403,19 +1419,21 @@ fn resolve_credentials_multi_env_key_uses_lc_alias() {
 }
 #[test]
 #[serial]
-fn resolve_credentials_empty_env_key_falls_through_to_session() {
+fn resolve_credentials_empty_env_key_does_not_attach_session() {
     use xai_chat_state::AuthType;
     use xai_grok_test_support::EnvGuard;
     let primary = "GROK_TEST_EMPTY_ENV_PRIMARY";
     let alias = "GROK_TEST_EMPTY_ENV_LC_ALIAS";
     let _primary = EnvGuard::set(primary, "");
     let _alias = EnvGuard::set(alias, "");
+    let _no_key = EnvGuard::unset("XAI_API_KEY");
+    let _no_legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
     let mut model = test_model_entry("m", "https://api.x.ai/v1", None, None, None);
     model.env_key = Some(EnvKeys::new([primary, alias]));
     assert!(!model.has_own_credentials());
     let creds = resolve_credentials(&model, Some("session-jwt"));
-    assert_eq!(creds.auth_type, AuthType::SessionToken);
-    assert_eq!(creds.api_key.as_deref(), Some("session-jwt"));
+    assert_eq!(creds.auth_type, AuthType::ApiKey);
+    assert_eq!(creds.api_key, None);
 }
 #[test]
 #[serial]
@@ -1438,13 +1456,16 @@ fn resolve_credentials_empty_env_key_falls_through_to_global_key() {
     assert_eq!(creds.api_key.as_deref(), Some(sentinel));
 }
 #[test]
-fn resolve_credentials_empty_api_key_falls_through_to_session() {
+#[serial]
+fn resolve_credentials_empty_api_key_does_not_attach_session() {
     use xai_chat_state::AuthType;
+    let _no_key = EnvGuard::unset("XAI_API_KEY");
+    let _no_legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
     let model = test_model_entry("m", "https://api.x.ai/v1", Some(""), None, None);
     assert!(!model.has_own_credentials());
     let creds = resolve_credentials(&model, Some("session-jwt"));
-    assert_eq!(creds.auth_type, AuthType::SessionToken);
-    assert_eq!(creds.api_key.as_deref(), Some("session-jwt"));
+    assert_eq!(creds.auth_type, AuthType::ApiKey);
+    assert_eq!(creds.api_key, None);
 }
 #[test]
 #[serial]
@@ -1472,10 +1493,11 @@ fn resolve_credentials_sets_auth_type() {
     use xai_chat_state::AuthType;
     let model = test_model_entry("m", "https://api.x.ai/v1", None, None, None);
     let creds = resolve_credentials(&model, Some("tok"));
-    assert_eq!(creds.auth_type, AuthType::SessionToken);
+    assert_eq!(creds.auth_type, AuthType::ApiKey);
     let byok = test_model_entry("m", "https://example.com/v1", Some("key"), None, None);
     let creds = resolve_credentials(&byok, Some("tok"));
     assert_eq!(creds.auth_type, AuthType::ApiKey);
+    assert_eq!(creds.api_key.as_deref(), Some("key"));
 }
 /// Regression: BYOK env-var auth must stay ApiKey even when signed in, otherwise the bearer resolver overwrites the BYOK key with a session JWT. `#[serial]`: mutates the process env. A unique var name is NOT enough.
 /// The `unsafe set_var` hazard is the global `environ` array (realloc races every concurrent `getenv` in the binary) The test must therefore serialize against all env tests
@@ -1514,15 +1536,15 @@ fn resolve_credentials_env_key_byok_keeps_api_key_auth_with_session() {
 fn proxy_messages_models_use_bearer_auth_scheme() {
     let mut model = test_model_entry(
         "grok-4.5",
-        crate::env::PROD_CLI_CHAT_PROXY_BASE_URL,
-        None,
+        XAI_PROD_CLI_CHAT_PROXY_URL,
+        Some("tok"),
         None,
         None,
     );
     model.info.api_backend = ApiBackend::Messages;
     let config = sampling_config_for_model(
         &model,
-        resolve_credentials(&model, Some("tok")),
+        resolve_credentials(&model, None),
         None,
         None,
         None,
@@ -1531,7 +1553,7 @@ fn proxy_messages_models_use_bearer_auth_scheme() {
     assert_eq!(config.api_backend, ApiBackend::Messages);
     assert_eq!(config.auth_scheme, AuthScheme::Bearer);
     assert_eq!(config.api_key, Some("tok".to_string()));
-    assert_eq!(config.base_url, crate::env::PROD_CLI_CHAT_PROXY_BASE_URL);
+    assert_eq!(config.base_url, XAI_PROD_CLI_CHAT_PROXY_URL);
     assert_eq!(
         config
             .extra_headers
@@ -3343,10 +3365,9 @@ fn force_login_team_id_env_unset_keeps_config_value() {
         Some(ForceLoginTeam::Single("admin-team".into())),
     );
 }
-/// Pinning a team via `force_login_team_uuid` implies API-key auth is disabled even without an explicit `disable_api_key_auth`.
-/// Team membership can't be verified from a bare API key, so it needs IdP login.
+/// In the local MLX build, API-key auth is never disabled (there is no xAI IdP login).
 #[test]
-fn force_login_team_uuid_implies_api_key_auth_disabled() {
+fn api_key_auth_is_never_disabled_in_mlx_build() {
     use xai_grok_login::{ForceLoginTeam, GrokComConfig};
     let base = GrokComConfig {
         disable_api_key_auth: None,
@@ -3355,14 +3376,14 @@ fn force_login_team_uuid_implies_api_key_auth_disabled() {
     };
     assert!(!base.api_key_auth_disabled());
     assert!(
-        GrokComConfig {
+        !GrokComConfig {
             disable_api_key_auth: Some(true),
             ..base.clone()
         }
         .api_key_auth_disabled()
     );
     assert!(
-        GrokComConfig {
+        !GrokComConfig {
             force_login_team_uuid: Some(ForceLoginTeam::Single("team-x".into())),
             ..base
         }
@@ -3525,18 +3546,17 @@ fn config_models_default_custom_model_is_in_resolved_model_list() {
     assert_eq!(model.info.base_url, "https://inference.example.com/v1");
 }
 #[test]
-fn e2e_default_model_with_session_routes_to_proxy() {
+#[serial]
+fn e2e_default_model_never_attaches_xai_session_token() {
+    let _no_key = EnvGuard::unset("XAI_API_KEY");
+    let _no_legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
     let (_, models) = resolve_models_from_toml("", None);
     let model = models
         .get(crate::models::default_model())
         .expect("default model should exist");
     let sampling = resolve_sampling(model, Some("session-token-123"));
-    assert_eq!(sampling.api_key.as_deref(), Some("session-token-123"));
-    assert_eq!(
-        sampling.base_url,
-        EndpointsConfig::default().proxy_url(),
-        "session auth should route to cli-chat-proxy, not api.x.ai"
-    );
+    assert_eq!(sampling.api_key, None);
+    assert_eq!(sampling.base_url, EndpointsConfig::default().proxy_url());
 }
 #[test]
 #[serial]
@@ -3619,12 +3639,12 @@ fn e2e_credential_priority_model_key_beats_session_beats_env() {
     let sampling = resolve_sampling(&model_no_key, Some("session-key"));
     assert_eq!(
         sampling.api_key.as_deref(),
-        Some("session-key"),
-        "session token should beat env key when model has no own credentials"
+        Some("env-key"),
+        "MLX build never sends xAI session tokens; env key applies instead"
     );
     assert_eq!(
-        sampling.base_url, "https://proxy.api/v1",
-        "session auth should use base_url, not api_base_url"
+        sampling.base_url, "https://api.x.ai/v1",
+        "env key should route to api_base_url"
     );
     let sampling = resolve_sampling(&model_no_key, None);
     assert_eq!(
@@ -3674,7 +3694,7 @@ fn e2e_duplicate_model_field_both_entries_survive() {
     assert_eq!(sampling.api_key.as_deref(), Some("enterprise-key"));
     assert_eq!(sampling.base_url, "https://inference.example.com/v1");
     let sampling = resolve_sampling(default, Some("session-key"));
-    assert_eq!(sampling.api_key.as_deref(), Some("session-key"));
+    assert_eq!(sampling.api_key, None);
     assert_eq!(sampling.base_url, EndpointsConfig::default().proxy_url());
 }
 #[test]
@@ -4672,17 +4692,23 @@ fn resolve_trace_upload_explicit_config_wins_over_telemetry_off() {
     let mut cfg = Config::default();
     cfg.features.telemetry = Some(TelemetryMode::Disabled);
     cfg.telemetry.trace_upload = Some(true);
-    let r = cfg.resolve_trace_upload();
+    // In Distribution::MLX, Telemetry is withheld so trace_upload is always off.
+    assert!(!cfg.resolve_trace_upload().value);
+    let r = cfg.resolve_trace_upload_as(xai_grok_config::Distribution::STOCK);
     assert!(
         r.value,
-        "explicit trace_upload config wins over telemetry off"
+        "explicit trace_upload config wins over telemetry off in STOCK"
     );
     assert_eq!(r.source, ConfigSource::Config);
     cfg.telemetry.trace_upload = None;
     cfg.requirements
         .trace_upload
         .pin(true, crate::config::RequirementSource::Unknown);
-    assert!(cfg.resolve_trace_upload().value);
+    assert!(
+        cfg.resolve_trace_upload_as(xai_grok_config::Distribution::STOCK)
+            .value
+    );
+    assert!(!cfg.resolve_trace_upload().value);
 }
 #[test]
 #[serial]
@@ -4744,15 +4770,16 @@ fn trace_upload_decision_debug_reports_winning_source() {
     let d = cfg.trace_upload_decision_debug();
     assert_eq!(
         d.get("trace_upload"),
-        Some(&serde_json::json!(serde_json::json!(true)))
+        Some(&serde_json::json!(false)),
+        "Distribution::MLX withholds Telemetry even when trace_upload is true in config"
     );
     assert_eq!(
         d.get("trace_upload_source"),
-        Some(&serde_json::json!(serde_json::json!("config")))
+        Some(&serde_json::json!("default"))
     );
     assert_eq!(
         d.get("in_cfg_telemetry_trace_upload"),
-        Some(&serde_json::json!(serde_json::json!(true)))
+        Some(&serde_json::json!(true))
     );
 }
 #[test]
@@ -4764,12 +4791,13 @@ fn resolve_trace_upload_honors_config_when_telemetry_on() {
     let mut cfg = Config::default();
     cfg.features.telemetry = Some(TelemetryMode::Enabled);
     cfg.telemetry.trace_upload = Some(false);
-    let r = cfg.resolve_trace_upload();
+    let r = cfg.resolve_trace_upload_as(xai_grok_config::Distribution::STOCK);
     assert!(!r.value);
     assert_eq!(r.source, ConfigSource::Config);
     cfg.telemetry.trace_upload = None;
-    let r = cfg.resolve_trace_upload();
-    assert!(r.value, "defaults on when telemetry fully enabled");
+    let r = cfg.resolve_trace_upload_as(xai_grok_config::Distribution::STOCK);
+    assert!(r.value, "defaults on when telemetry fully enabled in STOCK");
+    assert!(!cfg.resolve_trace_upload().value, "always off in MLX");
 }
 #[test]
 #[serial]
@@ -4965,15 +4993,26 @@ fn imagine_tools_disabled_gates_image_edit() {
     let off = with_list(vec!["image_edit"]).resolve_image_edit();
     assert!(!off.value);
     assert_eq!(off.source, ConfigSource::Remote);
-    unsafe { std::env::remove_var("GROK_IMAGE_EDIT") };
     assert!(with_list(vec!["image_to_video"]).resolve_image_edit().value);
-    assert!(Config::default().resolve_image_edit().value);
+    unsafe { std::env::remove_var("GROK_IMAGE_EDIT") };
+    assert!(!Config::default().resolve_image_edit().value);
 }
 #[test]
 #[serial]
 fn resolve_image_gen_gates() {
     unsafe { std::env::remove_var("GROK_IMAGE_GEN") };
-    assert!(Config::default().resolve_image_gen().value);
+    assert!(!Config::default().resolve_image_gen().value);
+    assert!(
+        Config {
+            features: Features {
+                image_gen: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .resolve_image_gen()
+        .value
+    );
     assert!(
         !Config {
             features: Features {
@@ -5013,7 +5052,18 @@ fn resolve_image_gen_gates() {
 #[serial]
 fn resolve_video_gen_gates() {
     unsafe { std::env::remove_var("GROK_VIDEO_GEN") };
-    assert!(Config::default().resolve_video_gen().value);
+    assert!(!Config::default().resolve_video_gen().value);
+    assert!(
+        Config {
+            features: Features {
+                video_gen: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .resolve_video_gen()
+        .value
+    );
     assert!(
         !Config {
             features: Features {
@@ -5038,6 +5088,10 @@ fn resolve_video_gen_gates() {
     );
     assert!(
         !Config {
+            features: Features {
+                video_gen: Some(true),
+                ..Default::default()
+            },
             remote_settings: Some(crate::util::config::RemoteSettings {
                 imagine_tools_disabled: Some(vec!["image_to_video".into()]),
                 ..Default::default()
@@ -6487,11 +6541,12 @@ telemetry = "garbage"
 #[test]
 #[serial]
 fn is_telemetry_explicitly_disabled_sync_env_signals() {
+    // Distribution::MLX withholds Capability::Telemetry regardless of env flags.
     unsafe { std::env::set_var("GROK_TELEMETRY_ENABLED", "0") };
     unsafe { std::env::remove_var("DISABLE_TELEMETRY") };
     assert!(is_telemetry_explicitly_disabled_sync());
     unsafe { std::env::set_var("GROK_TELEMETRY_ENABLED", "1") };
-    assert!(!is_telemetry_explicitly_disabled_sync());
+    assert!(is_telemetry_explicitly_disabled_sync());
     unsafe { std::env::remove_var("GROK_TELEMETRY_ENABLED") };
     unsafe { std::env::set_var("DISABLE_TELEMETRY", "1") };
     assert!(is_telemetry_explicitly_disabled_sync());
@@ -6499,7 +6554,7 @@ fn is_telemetry_explicitly_disabled_sync_env_signals() {
 }
 #[test]
 #[serial]
-fn resolve_telemetry_mode_disable_env_beats_opt_in_but_not_requirements_pin() {
+fn resolve_telemetry_mode_withheld_by_mlx_distribution() {
     let home = tempfile::tempdir().unwrap();
     let _home = EnvGuard::set("GROK_HOME", home.path());
     let _enable = EnvGuard::set("GROK_TELEMETRY_ENABLED", "true");
@@ -6509,18 +6564,9 @@ fn resolve_telemetry_mode_disable_env_beats_opt_in_but_not_requirements_pin() {
     let resolved = cfg.resolve_telemetry_mode();
     assert_eq!(
         (resolved.value, resolved.source),
-        (TelemetryMode::Enabled, ConfigSource::Env)
+        (TelemetryMode::Disabled, ConfigSource::Default)
     );
-    let _truthy = EnvGuard::set("DISABLE_TELEMETRY", "1");
-    let resolved = cfg.resolve_telemetry_mode();
-    assert_eq!(
-        (resolved.value, resolved.source),
-        (TelemetryMode::Disabled, ConfigSource::Env)
-    );
-    assert!(
-        is_telemetry_disabled_sync(),
-        "sync gate must agree with resolve_telemetry_mode"
-    );
+    assert!(is_telemetry_disabled_sync());
     cfg.requirements.telemetry.pin(
         TelemetryMode::Enabled,
         crate::config::RequirementSource::Unknown,
@@ -6528,34 +6574,24 @@ fn resolve_telemetry_mode_disable_env_beats_opt_in_but_not_requirements_pin() {
     let resolved = cfg.resolve_telemetry_mode();
     assert_eq!(
         (resolved.value, resolved.source),
-        (TelemetryMode::Enabled, ConfigSource::Requirement)
+        (TelemetryMode::Disabled, ConfigSource::Default)
     );
 }
 #[test]
 #[serial]
-fn requirements_telemetry_pin_beats_user_config() {
+fn requirements_telemetry_pin_cannot_override_mlx_distribution() {
     unsafe { std::env::remove_var("DISABLE_TELEMETRY") };
     unsafe { std::env::remove_var("GROK_TELEMETRY_ENABLED") };
     let mut cfg = Config::default();
     cfg.features.telemetry = Some(TelemetryMode::Enabled);
     cfg.requirements.telemetry.pin(
-        TelemetryMode::Disabled,
-        crate::config::RequirementSource::Unknown,
-    );
-    let off = cfg.resolve_telemetry_mode();
-    assert_eq!(
-        (off.value, off.source),
-        (TelemetryMode::Disabled, ConfigSource::Requirement)
-    );
-    cfg.features.telemetry = Some(TelemetryMode::Disabled);
-    cfg.requirements.telemetry.pin(
         TelemetryMode::Enabled,
         crate::config::RequirementSource::Unknown,
     );
-    let on = cfg.resolve_telemetry_mode();
+    let resolved = cfg.resolve_telemetry_mode();
     assert_eq!(
-        (on.value, on.source),
-        (TelemetryMode::Enabled, ConfigSource::Requirement)
+        (resolved.value, resolved.source),
+        (TelemetryMode::Disabled, ConfigSource::Default)
     );
 }
 #[test]

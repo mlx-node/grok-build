@@ -72,7 +72,6 @@ members = [
     "crates/codegen/xai-ratatui-inline",
     "crates/codegen/xai-ratatui-textarea",
     "crates/codegen/xai-sqlite-journal",
-    "crates/codegen/xai-system-power",
     "crates/codegen/xai-token-estimation",
     "crates/codegen/xai-tracing-macros",
     "crates/codegen/xai-tty-utils",
@@ -172,7 +171,6 @@ libc = "0.2"
 linkify = "0.10"
 lipsum = "0.9"
 log = { version = "0.4", features = ["kv", "kv_unstable"] }
-loom = "0.7"
 md5 = "0.8"
 mermaid-to-svg = { path = "third_party/mermaid-to-svg" }
 minijinja = "2.9"
@@ -203,7 +201,6 @@ reqwest-middleware = { version = "0.4.1", features = ["json", "multipart"] }
 resvg = { version = "0.47", default-features = false, features = ["text"] }
 rhai = { version = "1.25", features = ["serde"] }
 ring = "0.17"
-rsa = "0.9"
 rstest = "0.25"
 runfiles = "0.1"
 rustc-hash = "2"
@@ -319,14 +316,12 @@ xai-prompt-queue = { path = "crates/codegen/xai-prompt-queue" }
 xai-ratatui-inline = { path = "crates/codegen/xai-ratatui-inline" }
 xai-ratatui-textarea = { path = "crates/codegen/xai-ratatui-textarea" }
 xai-sqlite-journal = { path = "crates/codegen/xai-sqlite-journal" }
-xai-system-power = { path = "crates/codegen/xai-system-power" }
 xai-test-utils = { path = "crates/common/xai-test-utils" }
 xai-token-estimation = { path = "crates/codegen/xai-token-estimation" }
 xai-tool-protocol = { path = "crates/common/xai-tool-protocol" }
 xai-tool-runtime = { path = "crates/common/xai-tool-runtime" }
 xai-tool-types = { path = "crates/common/xai-tool-types" }
 xai-tty-utils = { path = "crates/codegen/xai-tty-utils" }
-zbus = { version = "5" }
 zstd = "0.13"
 
 [profile.release]

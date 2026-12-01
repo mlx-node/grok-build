@@ -1798,125 +1798,6 @@ fn assert_no_update_mcp_servers(cmds: &[SessionCommand]) {
         "mcp/list must not push UpdateMcpServers"
     );
 }
-/// `mcp/list` refresh with two resident sessions: cache=false with a committed catalog fans `RefreshMcpSearchIndex`.
-/// A failed catalog and cache=true do not.
-#[tokio::test(flavor = "current_thread")]
-async fn mcp_list_gateway_refresh_fans_only_on_committed_uncached_catalog() {
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            use crate::session::managed_mcp::GatewayToolCatalogCache;
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            let list_hits = std::sync::Arc::new(AtomicUsize::new(0));
-            let list_hits_route = list_hits.clone();
-            let app = axum::Router::new().route(
-                "/mcp/tools/list",
-                axum::routing::get(move || {
-                    list_hits_route.fetch_add(1, Ordering::SeqCst);
-                    async {
-                        axum::Json(serde_json::json!({
-                            "tools": [{
-                                "connector_id": "gmail",
-                                "connector_name": "Gmail",
-                                "tool_id": "search",
-                                "tool_name": "Search",
-                                "call_id": "gmail_search",
-                                "description": "d",
-                                "json_schema": {"type": "object"}
-                            }],
-                            "total_tools": 1,
-                            "connectors_needing_reauth": []
-                        }))
-                    }
-                }),
-            );
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let proxy_url = format!("http://{}", listener.local_addr().unwrap());
-            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            let (agent, _rx) = build_agent_with_auth_and_proxy(
-                xai_grok_login::GrokAuth {
-                    key: "eligible".into(),
-                    auth_mode: xai_grok_login::AuthMode::WebLogin,
-                    ..xai_grok_login::GrokAuth::test_default()
-                },
-                proxy_url,
-                crate::agent::config::AgentMode::Generic,
-            );
-            agent.cfg.borrow_mut().managed_mcp_gateway_tools_enabled = true;
-            let sid_a = acp::SessionId::new("sess-list-a");
-            let sid_b = acp::SessionId::new("sess-list-b");
-            let (handle_a, _tx_a, mut cmd_rx_a) = make_live_session_handle(&sid_a, None);
-            let (handle_b, _tx_b, mut cmd_rx_b) = make_live_session_handle(&sid_b, None);
-            agent.insert_resident(&sid_a, handle_a);
-            agent.insert_resident(&sid_b, handle_b);
-            {
-                let mut state = agent.managed_mcp_cache.lock().await;
-                state.enable_gateway_tools();
-                let epoch = state.start_gateway_tool_fetch().unwrap();
-                assert!(state.complete_gateway_tool_fetch(epoch, empty_gateway_catalog()));
-            }
-            let cached = agent.fetch_gateway_catalog_for_mcp_list(true).await;
-            let cached = cached.expect("cache=true should hit Ready catalog");
-            assert!(
-                cached.tools.is_empty() && cached.total_tools == 0,
-                "cache=true must return the seeded empty catalog, not a mock refetch"
-            );
-            assert_eq!(
-                list_hits.load(Ordering::SeqCst),
-                0,
-                "cache=true must not hit /mcp/tools/list"
-            );
-            assert!(
-                cmd_rx_a.try_recv().is_err() && cmd_rx_b.try_recv().is_err(),
-                "cache=true must not fan RefreshMcpSearchIndex"
-            );
-            match &agent.managed_mcp_cache.lock().await.gateway_tool_cache {
-                GatewayToolCatalogCache::Ready(catalog) => {
-                    assert!(
-                        catalog.tools.is_empty() && catalog.total_tools == 0,
-                        "in-memory cache must stay the seeded empty Ready catalog"
-                    );
-                }
-                GatewayToolCatalogCache::NotFetched => {
-                    panic!("expected Ready(empty), got NotFetched")
-                }
-                GatewayToolCatalogCache::Fetching(_) => {
-                    panic!("expected Ready(empty), got Fetching")
-                }
-            }
-            agent.cfg.borrow_mut().managed_mcp_gateway_tools_enabled = false;
-            let failed = agent.fetch_gateway_catalog_for_mcp_list(false).await;
-            assert!(failed.is_none(), "gateway off after invalidate is None");
-            assert!(
-                cmd_rx_a.try_recv().is_err() && cmd_rx_b.try_recv().is_err(),
-                "failed catalog must not fan RefreshMcpSearchIndex"
-            );
-            agent.cfg.borrow_mut().managed_mcp_gateway_tools_enabled = true;
-            let fresh = agent.fetch_gateway_catalog_for_mcp_list(false).await;
-            assert!(
-                fresh.is_some_and(|c| !c.tools.is_empty()),
-                "cache=false should refetch a non-empty catalog"
-            );
-            assert!(
-                list_hits.load(Ordering::SeqCst) >= 1,
-                "cache=false refetch must hit /mcp/tools/list"
-            );
-            let cmd_a = tokio::time::timeout(std::time::Duration::from_secs(1), cmd_rx_a.recv())
-                .await
-                .expect("session A RefreshMcpSearchIndex")
-                .expect("channel open");
-            let cmd_b = tokio::time::timeout(std::time::Duration::from_secs(1), cmd_rx_b.recv())
-                .await
-                .expect("session B RefreshMcpSearchIndex")
-                .expect("channel open");
-            assert!(matches!(cmd_a, SessionCommand::RefreshMcpSearchIndex));
-            assert!(matches!(cmd_b, SessionCommand::RefreshMcpSearchIndex));
-            assert_no_update_mcp_servers(&[cmd_a, cmd_b]);
-            assert!(cmd_rx_a.try_recv().is_err() && cmd_rx_b.try_recv().is_err());
-            server.abort();
-        })
-        .await;
-}
 /// mcp/list with gateway off must disable the cache, same as initialize.
 #[tokio::test(flavor = "current_thread")]
 async fn mcp_list_gateway_off_disables_cached_catalog() {
@@ -2989,19 +2870,6 @@ async fn auth_type_xai_api_key_no_current_returns_api_key() {
              behavior to fall back to."
     );
 }
-/// Positive baseline: when both signals agree (session-based method AND a live in-memory token), `SessionToken` is returned.
-/// This is the common case during a healthy session.
-#[tokio::test(flavor = "current_thread")]
-async fn auth_type_session_based_with_current_returns_session_token() {
-    use xai_grok_login::GrokAuth;
-    let agent = build_minimal_agent_for_tests();
-    agent.set_auth_method(acp::AuthMethodId::new(
-        crate::agent::auth_method::OIDC_METHOD_ID,
-    ));
-    agent.auth_manager.hot_swap(GrokAuth::test_default());
-    assert!(agent.auth_manager.current().is_some());
-    assert_eq!(agent.auth_type(), xai_chat_state::AuthType::SessionToken,);
-}
 /// Defensive case: no `auth_method_id` selected yet (pre-`authenticate` state) and no live credential. We default to `ApiKey`. Callers key off this value (e.g. `resolve_chat_state_auth_type` for chat routing).
 /// Any other default would route session-token-shaped traffic through cli-chat-proxy before a method has been chosen.
 #[tokio::test(flavor = "current_thread")]
@@ -3011,18 +2879,7 @@ async fn auth_type_no_method_id_no_current_returns_api_key() {
     assert!(agent.auth_manager.current().is_none());
     assert_eq!(agent.auth_type(), xai_chat_state::AuthType::ApiKey,);
 }
-/// Live credential present but `auth_method_id` is still `None`. The in-memory bearer takes precedence: this is the order observed during `initialize()` silent refresh.
-/// A token is hot-swapped in before `authenticate()` writes the method id. Reporting `SessionToken` here matches pre-fix behavior and keeps logging stable.
-#[tokio::test(flavor = "current_thread")]
-async fn auth_type_no_method_id_with_current_returns_session_token() {
-    use xai_grok_login::GrokAuth;
-    let agent = build_minimal_agent_for_tests();
-    agent.auth_manager.hot_swap(GrokAuth::test_default());
-    assert!(agent.auth_method_id.load().is_none());
-    assert!(agent.auth_manager.current().is_some());
-    assert_eq!(agent.auth_type(), xai_chat_state::AuthType::SessionToken,);
-}
-/// Minimal agent whose `grok_com_config` engages the api-key kill switch (`disable_api_key_auth = true`), mirroring a forced-IdP deployment.
+/// Minimal agent whose `grok_com_config` sets `disable_api_key_auth = true`.
 fn build_agent_with_api_key_auth_disabled() -> MvpAgent {
     use crate::agent::config::Config as AgentConfig;
     use xai_grok_login::{AuthManager, GrokComConfig};
@@ -3056,12 +2913,12 @@ async fn cached_token_fallthrough_prefers_api_key_for_deployment_key() {
          through to xai.api_key on a dead cached_token -- not interactive login",
     );
 }
-/// Forced-IdP deployment: even with `XAI_API_KEY` present, the admin kill switch keeps the fallthrough on interactive `grok.com`.
-/// Api-key auth is neither advertised nor an eligible fallthrough.
+/// In the local MLX build, `api_key_auth_disabled()` is always `false`, so `XAI_API_KEY`
+/// still falls through to `xai.api_key` even if `disable_api_key_auth = true` is present in config.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
-async fn cached_token_fallthrough_respects_kill_switch() {
-    use crate::agent::auth_method::{GROK_COM_METHOD_ID, XAI_API_KEY_ENV_VAR};
+async fn cached_token_fallthrough_keeps_api_key_in_mlx_build() {
+    use crate::agent::auth_method::{XAI_API_KEY_ENV_VAR, XAI_API_KEY_METHOD_ID};
     use xai_grok_test_support::EnvGuard;
     let _lockdown = EnvGuard::unset("GROK_DISABLE_API_KEY_AUTH");
     let _key = EnvGuard::set(XAI_API_KEY_ENV_VAR, "test-deployment-key");
@@ -3071,9 +2928,7 @@ async fn cached_token_fallthrough_respects_kill_switch() {
             .cached_token_fallthrough_method_id()
             .as_ref()
             .map(|id| id.0.as_ref()),
-        Some(GROK_COM_METHOD_ID),
-        "disable_api_key_auth must keep the cached_token fallthrough on \
-         interactive grok.com so XAI_API_KEY can't bypass forced IdP login",
+        Some(XAI_API_KEY_METHOD_ID),
     );
 }
 /// No advertiseable credentials at all (no env key, no kill switch): the user genuinely needs to log in.
@@ -3120,6 +2975,13 @@ async fn prepare_video_gen_config_disabled_when_zdr_flag_set() {
     }
     let agent = build_minimal_agent_for_tests();
     agent.sampling_config.borrow_mut().api_key = Some("test-key".to_string());
+    // Default (local MLX endpoint / feature off): disabled.
+    assert!(matches!(
+        agent.prepare_video_gen_config(),
+        VideoGenConfig::Disabled
+    ));
+    agent.cfg.borrow_mut().endpoints.xai_api_base_url = "https://api.x.ai/v1".to_string();
+    agent.cfg.borrow_mut().features.video_gen = Some(true);
     assert!(matches!(
         agent.prepare_video_gen_config(),
         VideoGenConfig::Enabled { .. }
@@ -3173,6 +3035,13 @@ async fn prepare_video_gen_config_respects_feature_flag() {
     use xai_grok_tools::implementations::grok_build::video_gen::VideoGenConfig;
     let agent = build_minimal_agent_for_tests();
     agent.sampling_config.borrow_mut().api_key = Some("test-key".to_string());
+    // Default (local MLX endpoint / feature off): disabled.
+    assert!(matches!(
+        agent.prepare_video_gen_config(),
+        VideoGenConfig::Disabled
+    ));
+    agent.cfg.borrow_mut().endpoints.xai_api_base_url = "https://api.x.ai/v1".to_string();
+    agent.cfg.borrow_mut().features.video_gen = Some(true);
     assert!(matches!(
         agent.prepare_video_gen_config(),
         VideoGenConfig::Enabled { .. }
@@ -3190,6 +3059,12 @@ async fn prepare_image_gen_config_fails_open_without_auth() {
     use xai_grok_tools::implementations::grok_build::image_gen::ImageGenConfig;
     let agent = build_minimal_agent_for_tests();
     agent.sampling_config.borrow_mut().api_key = Some("test-key".to_string());
+    assert!(matches!(
+        agent.prepare_image_gen_config(),
+        ImageGenConfig::Disabled
+    ));
+    agent.cfg.borrow_mut().endpoints.xai_api_base_url = "https://api.x.ai/v1".to_string();
+    agent.cfg.borrow_mut().features.image_gen = Some(true);
     let ImageGenConfig::Enabled {
         tier_restricted, ..
     } = agent.prepare_image_gen_config()
@@ -3209,6 +3084,8 @@ async fn prepare_image_gen_config_sends_client_identifier_header() {
     use xai_grok_tools::implementations::grok_build::image_gen::ImageGenConfig;
     let agent = build_minimal_agent_for_tests();
     agent.sampling_config.borrow_mut().api_key = Some("test-key".to_string());
+    agent.cfg.borrow_mut().endpoints.xai_api_base_url = "https://api.x.ai/v1".to_string();
+    agent.cfg.borrow_mut().features.image_gen = Some(true);
     let ImageGenConfig::Enabled { extra_headers, .. } = agent.prepare_image_gen_config() else {
         panic!("expected Enabled");
     };
@@ -3227,6 +3104,8 @@ async fn prepare_video_gen_config_sends_client_identifier_header() {
     use xai_grok_tools::implementations::grok_build::video_gen::VideoGenConfig;
     let agent = build_minimal_agent_for_tests();
     agent.sampling_config.borrow_mut().api_key = Some("test-key".to_string());
+    agent.cfg.borrow_mut().endpoints.xai_api_base_url = "https://api.x.ai/v1".to_string();
+    agent.cfg.borrow_mut().features.video_gen = Some(true);
     let VideoGenConfig::Enabled { extra_headers, .. } = agent.prepare_video_gen_config() else {
         panic!("expected Enabled");
     };
@@ -3239,133 +3118,34 @@ async fn prepare_video_gen_config_sends_client_identifier_header() {
          applies the coding ZDR opt-out to Build traffic"
     );
 }
-/// Regression: `x.ai/auth/info` must return profile fields even when the access token is expired.
-/// Profile data does not expire with the token, and hiding it made the desktop render "Signed in" with no identity.
 #[tokio::test]
-async fn auth_info_returns_profile_when_token_expired() {
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
-        email: Some("user@example.com".into()),
-        first_name: Some("Test".into()),
-        refresh_token: Some("rt".into()),
-        expires_at: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
-        ..xai_grok_login::GrokAuth::test_default()
-    });
-    let resp = crate::extensions::auth::handle(
-        &agent,
-        &acp::ExtRequest::new(
-            "x.ai/auth/info",
-            std::sync::Arc::from(serde_json::value::to_raw_value(&serde_json::json!({})).unwrap()),
-        ),
-    )
-    .await
-    .expect("auth/info must succeed with an expired token");
-    let info: serde_json::Value = serde_json::from_str(resp.0.get()).unwrap();
-    assert_eq!(
-        info.get("email").and_then(|v| v.as_str()),
-        Some("user@example.com")
-    );
-    assert_eq!(info.get("firstName").and_then(|v| v.as_str()), Some("Test"));
-}
-#[tokio::test]
-async fn data_collection_enabled_for_normal_user() {
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth::test_default());
-    assert!(
-        !agent.is_data_collection_disabled(),
-        "normal user must have data collection enabled"
-    );
-}
-#[tokio::test]
-async fn data_collection_disabled_for_zdr_team() {
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
-        team_blocked_reasons: vec!["BLOCKED_REASON_NO_LOGS".into()],
-        ..xai_grok_login::GrokAuth::test_default()
-    });
+async fn data_collection_and_analytics_disabled_in_mlx_build() {
+    let agent = build_minimal_agent_for_tests();
+    enable_product_telemetry(&agent);
+    enable_trace_upload_config(&agent);
+    agent.sync_collection_config_gate();
     assert!(
         agent.is_data_collection_disabled(),
-        "ZDR team must have data collection disabled"
+        "MLX build disables data collection unconditionally"
     );
-}
-#[tokio::test]
-async fn data_collection_disabled_for_zdr_moderated_team() {
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
-        team_blocked_reasons: vec!["BLOCKED_REASON_NO_LOGS_MODERATED".into()],
-        ..xai_grok_login::GrokAuth::test_default()
-    });
     assert!(
-        agent.is_data_collection_disabled(),
-        "ZDR-moderated team must have data collection disabled"
+        !agent.product_analytics_enabled(),
+        "MLX build withholds product analytics even if config requests telemetry"
     );
-}
-#[tokio::test]
-async fn data_collection_disabled_for_opted_out_team() {
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
-        coding_data_retention_opt_out: true,
-        ..xai_grok_login::GrokAuth::test_default()
-    });
     assert!(
-        agent.is_data_collection_disabled(),
-        "opted-out team must have data collection disabled"
-    );
-}
-#[tokio::test]
-async fn data_collection_disabled_for_zdr_plus_opt_out() {
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
-        team_blocked_reasons: vec!["BLOCKED_REASON_NO_LOGS".into()],
-        coding_data_retention_opt_out: true,
-        ..xai_grok_login::GrokAuth::test_default()
-    });
-    assert!(
-        agent.is_data_collection_disabled(),
-        "ZDR + opt-out must have data collection disabled"
-    );
-}
-#[tokio::test]
-async fn data_collection_enabled_for_non_zdr_team_with_unrelated_blocks() {
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
-        team_blocked_reasons: vec![
-            "BLOCKED_REASON_BILLING".into(),
-            "BLOCKED_REASON_SUSPENDED".into(),
-        ],
-        ..xai_grok_login::GrokAuth::test_default()
-    });
-    assert!(
-        !agent.is_data_collection_disabled(),
-        "non-ZDR blocked reasons must not disable data collection"
+        !agent
+            .trace_upload_live
+            .load(std::sync::atomic::Ordering::Relaxed),
+        "MLX build keeps trace_upload_live false even if config requests trace upload"
     );
 }
 fn enable_product_telemetry(agent: &MvpAgent) {
     agent.cfg.borrow_mut().features.telemetry = Some(crate::agent::config::TelemetryMode::Enabled);
 }
-/// Enable trace uploads via config so only the auth-level privacy gate can disable collection in the tests below.
 fn enable_trace_upload_config(agent: &MvpAgent) {
     let mut cfg = agent.cfg.borrow_mut();
     cfg.features.telemetry = Some(crate::agent::config::TelemetryMode::Enabled);
     cfg.telemetry.trace_upload = Some(true);
-}
-#[tokio::test]
-async fn product_analytics_enabled_for_normal_user_with_telemetry_on() {
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth::test_default());
-    enable_product_telemetry(&agent);
-    assert!(agent.product_analytics_enabled());
-}
-#[tokio::test]
-async fn product_analytics_enabled_despite_coding_retention_opt_out() {
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
-        coding_data_retention_opt_out: true,
-        ..xai_grok_login::GrokAuth::test_default()
-    });
-    enable_product_telemetry(&agent);
-    assert!(agent.is_data_collection_disabled());
-    assert!(agent.product_analytics_enabled());
-}
-#[tokio::test]
-async fn product_analytics_disabled_for_zdr_team() {
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
-        team_blocked_reasons: vec!["BLOCKED_REASON_NO_LOGS".into()],
-        ..xai_grok_login::GrokAuth::test_default()
-    });
-    enable_product_telemetry(&agent);
-    assert!(!agent.product_analytics_enabled());
 }
 #[tokio::test]
 async fn product_analytics_disabled_when_telemetry_off() {
@@ -3478,33 +3258,6 @@ async fn session_opened_before_the_decision_sees_it_land() {
     assert!(
         matches!(held_by_a_session.decision(), IndexDecision::On(_)),
         "the session indexes as soon as the decision lands"
-    );
-}
-/// The live collection gate reads a `Send` mirror of the config-level trace-upload switch.
-/// `sync_collection_config_gate` must keep that mirror current.
-/// A mid-session remote-settings flip (kill switch) then stops collection without a new session.
-#[tokio::test]
-async fn collection_config_gate_mirror_follows_trace_upload_flip() {
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth::test_default());
-    enable_trace_upload_config(&agent);
-    agent.sync_collection_config_gate();
-    assert!(
-        agent
-            .trace_upload_live
-            .load(std::sync::atomic::Ordering::Relaxed),
-        "precondition: mirror reflects the enabled switch"
-    );
-    {
-        let mut cfg = agent.cfg.borrow_mut();
-        cfg.features.telemetry = Some(crate::agent::config::TelemetryMode::Disabled);
-        cfg.telemetry.trace_upload = Some(false);
-    }
-    agent.sync_collection_config_gate();
-    assert!(
-        !agent
-            .trace_upload_live
-            .load(std::sync::atomic::Ordering::Relaxed),
-        "mirror must follow a mid-session config-level trace-upload flip"
     );
 }
 /// `parse_session_kind` routes `session/load` to the gateway Chat path vs. the disk-backed Build path.
@@ -6033,194 +5786,6 @@ fn supervisor_reaps_panicked_resident_actor() {
         );
     });
 }
-/// The tier re-check work is single-flight across every caller: back-to-back gated initializes run at most one live check.
-/// An awaited authenticate-path check skips (rather than doubles or waits out) a check already wedged on a stalled subscription endpoint. Drives the exact block `initialize` runs when `tier_allowed` is false.
-/// The full `initialize` fires once-per-process GROK_HOME cleanup work that a unit test must not run against the developer's real home.
-#[test]
-fn gated_reconnect_tier_recheck_is_single_flight() {
-    run_local_for_bridge_test(|| async {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        listener
-            .set_nonblocking(true)
-            .expect("nonblocking accept loop");
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let accept_stop = stop.clone();
-        let accept_thread = std::thread::spawn(move || {
-            let mut held = Vec::new();
-            while !accept_stop.load(std::sync::atomic::Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((stream, _)) => held.push(stream),
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        let agent = build_minimal_agent_for_tests();
-        agent.cfg.borrow_mut().endpoints.cli_chat_proxy_base_url =
-            Some(format!("http://{addr}/v1"));
-        agent.cfg.borrow_mut().remote_settings = Some(crate::util::config::RemoteSettings {
-            allow_access: Some(false),
-            ..Default::default()
-        });
-        let auth = xai_grok_login::GrokAuth {
-            key: "gated-user-key".into(),
-            user_id: "user-gated".into(),
-            auth_mode: xai_grok_login::AuthMode::Oidc,
-            oidc_issuer: Some(xai_grok_login::XAI_OAUTH2_ISSUER.to_owned()),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
-            ..xai_grok_login::GrokAuth::test_default()
-        };
-        agent.auth_manager.hot_swap(auth.clone());
-        *agent.allow_access_resolved_for.borrow_mut() = Some(auth.user_id.clone());
-        agent.tier_allowed.set(false);
-        for _ in 0..2 {
-            if !agent.tier_allowed.get() {
-                agent.spawn_tier_recheck();
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        assert_eq!(
-            agent.tier_recheck_run_count.get(),
-            1,
-            "the second spawned check must skip the claimed re-check"
-        );
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            agent.enforce_grok_code_access(&auth),
-        )
-        .await
-        .expect("an awaited check must skip, not wait out, the wedged re-check");
-        assert_eq!(
-            agent.tier_recheck_run_count.get(),
-            1,
-            "the awaited check must not run a second concurrent re-check"
-        );
-        assert!(
-            !agent.tier_allowed.get(),
-            "the gate stays until a re-check resolves"
-        );
-        stop.store(true, std::sync::atomic::Ordering::Release);
-        accept_thread.join().expect("accept loop joins");
-    });
-}
-/// The check's own mint spawns a `/user` enrichment that can rewrite the in-memory user_id to the proxy-canonical value mid-check.
-/// The identity guard must read that normalization as the same account (it is the id the check's own bearer resolved to).
-/// A live id matching neither the started nor the canonical id is a real switch and still discards.
-#[test]
-fn tier_recheck_identity_guard_accepts_enrichment_canonical_user_id() {
-    run_local_for_bridge_test(|| async {
-        let agent = build_minimal_agent_for_tests();
-        let auth = xai_grok_login::GrokAuth {
-            key: "seeded-key".into(),
-            user_id: "canonical-user".into(),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
-            ..xai_grok_login::GrokAuth::test_default()
-        };
-        agent.auth_manager.hot_swap(auth);
-        assert!(!agent.tier_recheck_identity_changed("seeded-user", Some("canonical-user")));
-        assert!(!agent.tier_recheck_identity_changed("canonical-user", None));
-        assert!(!agent.tier_recheck_identity_changed("canonical-user", Some("other-user")));
-        assert!(agent.tier_recheck_identity_changed("seeded-user", Some("other-user")));
-        assert!(agent.tier_recheck_identity_changed("seeded-user", None));
-        assert!(agent.tier_recheck_identity_changed("seeded-user", Some("")));
-    });
-}
-/// The other half of the reconnect paywall flash (the wedged test above locks the "gate holds while the check is in flight" half).
-/// A re-check that confirms a qualifying tier lifts `tier_allowed`, so the flash a subscribed user can see on a gated reconnect clears. Settings stay absent (the mock 404s `/settings`).
-/// That models the remote-fetch-failed / disabled arm where the confirmed tier is the authority for the lift. The bearer's tier claim already matches the live tier, so the post-unblock mint is skipped and no refresher is needed.
-#[test]
-fn gated_reconnect_recheck_lifts_gate_clearing_paywall_flash() {
-    run_local_for_bridge_test(|| async {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        listener
-            .set_nonblocking(true)
-            .expect("nonblocking accept loop");
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let accept_stop = stop.clone();
-        let accept_thread = std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            while !accept_stop.load(std::sync::atomic::Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        // macOS gives an accepted socket the listener's O_NONBLOCK; a read before the request lands would end the head and answer 404.
-                        stream.set_nonblocking(false).expect("blocking stream");
-                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                        let mut head = Vec::new();
-                        let mut byte = [0u8; 1];
-                        while !head.ends_with(b"\r\n\r\n") {
-                            match stream.read(&mut byte) {
-                                Ok(1) => head.push(byte[0]),
-                                _ => break,
-                            }
-                        }
-                        let head = String::from_utf8_lossy(&head);
-                        let response = if head.contains("/user?include=subscription") {
-                            let body =
-                                r#"{"userId":"user-flash","subscriptionTier":"SuperGrokPro"}"#;
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-                                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                body.len()
-                            )
-                        } else {
-                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\
-                             Connection: close\r\n\r\n"
-                                .to_owned()
-                        };
-                        let _ = stream.write_all(response.as_bytes());
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        let temp_dir = tempfile::tempdir().unwrap();
-        let auth_manager = std::sync::Arc::new(xai_grok_login::AuthManager::new(
-            temp_dir.path(),
-            xai_grok_login::GrokComConfig::default(),
-        ));
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let gateway = GatewaySender::new(tx);
-        let cfg = crate::agent::config::Config::default();
-        let agent =
-            MvpAgent::new(gateway, &cfg, auth_manager, None, None).expect("valid test config");
-        agent.cfg.borrow_mut().endpoints.cli_chat_proxy_base_url =
-            Some(format!("http://{addr}/v1"));
-        let auth = xai_grok_login::GrokAuth {
-            key: jwt_with_tier(5),
-            user_id: "user-flash".into(),
-            auth_mode: xai_grok_login::AuthMode::Oidc,
-            oidc_issuer: Some(xai_grok_login::XAI_OAUTH2_ISSUER.to_owned()),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
-            ..xai_grok_login::GrokAuth::test_default()
-        };
-        agent.auth_manager.hot_swap(auth);
-        agent.tier_allowed.set(false);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            agent.retry_subscription_check(),
-        )
-        .await
-        .expect("re-check must finish well inside its bounded awaits");
-        assert!(
-            agent.tier_allowed.get(),
-            "a confirmed qualifying tier must lift the gate — the reconnect paywall flash clears"
-        );
-        assert_eq!(
-            agent.tier_recheck_run_count.get(),
-            1,
-            "the lift came from exactly one claimed re-check"
-        );
-        stop.store(true, std::sync::atomic::Ordering::Release);
-        accept_thread.join().expect("accept loop joins");
-    });
-}
 /// Agent with pre-loaded auth, a gateway receiver (to assert emitted notifications), and the proxy URL pointed at a mock `/v1/settings`.
 pub(super) fn build_agent_with_auth_and_proxy(
     auth: xai_grok_login::GrokAuth,
@@ -6245,285 +5810,6 @@ pub(super) fn build_agent_with_auth_and_proxy(
     cfg.endpoints.cli_chat_proxy_base_url = Some(proxy_url);
     let agent = MvpAgent::new(gateway, &cfg, auth_manager, None, None).expect("valid test config");
     (agent, rx)
-}
-/// The manager's proxy also points at the mock (the `/user` fetch uses it) and the credential is on disk. The `TempDir` must outlive the agent or `auth.json` writes fail.
-async fn build_hydration_agent(
-    proxy_url: &str,
-    auth: xai_grok_login::GrokAuth,
-) -> (MvpAgent, tempfile::TempDir) {
-    use crate::agent::config::{AgentMode, Config as AgentConfig};
-    use xai_grok_login::{AuthManager, GrokComConfig};
-    let temp_dir = tempfile::tempdir().unwrap();
-    let auth_manager = std::sync::Arc::new(
-        AuthManager::new(temp_dir.path(), GrokComConfig::default()).with_proxy_base_url(proxy_url),
-    );
-    auth_manager.save_without_enrichment(auth).await.unwrap();
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut cfg = AgentConfig {
-        mode: AgentMode::Leader,
-        ..Default::default()
-    };
-    cfg.endpoints.cli_chat_proxy_base_url = Some(proxy_url.to_owned());
-    let agent = MvpAgent::new(GatewaySender::new(tx), &cfg, auth_manager, None, None)
-        .expect("valid test config");
-    (agent, temp_dir)
-}
-const USER_A: &str = "a@acme.test";
-const USER_B: &str = "b@acme.test";
-/// A nameless Team principal: the claim lands at login while `team_name` waits on `/user`.
-fn team_auth() -> xai_grok_login::GrokAuth {
-    xai_grok_login::GrokAuth {
-        oidc_issuer: Some(xai_grok_login::XAI_OAUTH2_ISSUER.to_string()),
-        email: Some(USER_A.into()),
-        principal_type: Some(xai_grok_login::model::TEAM_PRINCIPAL_TYPE.into()),
-        team_id: Some("team-a".into()),
-        ..xai_grok_login::GrokAuth::test_default()
-    }
-}
-async fn hydrate(agent: &MvpAgent, email: &str) -> Option<bool> {
-    let req = acp::ExtRequest::new(
-        "x.ai/auth/hydrate_team_capability",
-        serde_json::value::to_raw_value(&serde_json::json!({ "email": email, "teamId": "team-a" }))
-            .unwrap()
-            .into(),
-    );
-    let resp = crate::extensions::auth::handle(agent, &req).await.unwrap();
-    let body: serde_json::Value = serde_json::from_str(resp.0.get()).unwrap();
-    assert!(
-        body.get("canAdministerTeam").is_some() && body.get("codingDataRetentionOptOut").is_none(),
-        "{body}"
-    );
-    body.get("canAdministerTeam").and_then(|v| v.as_bool())
-}
-/// A `/user` answer parked past a Settings opt-out still carries the opted-in value; only the capability may land, and only in memory.
-#[tokio::test]
-async fn hydration_delayed_past_an_opt_out_keeps_the_opt_out() {
-    let server = xai_grok_test_support::MockInferenceServer::start()
-        .await
-        .unwrap();
-    server.set_user_can_administer_team(xai_grok_test_support::MockCanAdministerTeam::Denied);
-    server.set_user_coding_data_retention_opt_out(Some(false));
-    server.hold_user_info();
-    let (agent, _home) = build_hydration_agent(
-        &server.url(),
-        xai_grok_login::GrokAuth {
-            coding_data_retention_opt_out: false,
-            ..team_auth()
-        },
-    )
-    .await;
-    let opt_out_then_release = async {
-        server.user_info_arrived(1).await;
-        let mut opted_out = agent.auth_manager.current().unwrap();
-        opted_out.coding_data_retention_opt_out = true;
-        agent
-            .auth_manager
-            .save_without_enrichment(opted_out)
-            .await
-            .unwrap();
-        server.release_user_info();
-    };
-    let (capability, ()) = tokio::join!(hydrate(&agent, USER_A), opt_out_then_release);
-    assert_eq!(capability, Some(false));
-    let live = agent.auth_manager.current().unwrap();
-    assert_eq!(live.can_administer_team, Some(false));
-    assert!(live.coding_data_retention_opt_out);
-    let disk = xai_grok_login::storage::read_auth_json(agent.auth_manager.auth_json_path())
-        .unwrap()
-        .into_values()
-        .next()
-        .unwrap();
-    assert_eq!(disk.can_administer_team, None);
-    assert!(disk.coding_data_retention_opt_out);
-}
-/// An answer for account A never reaches account B: not a GET parked past the switch, not a request still naming A, and not B's cached value.
-#[tokio::test]
-async fn hydration_is_bound_to_the_account_that_asked() {
-    let server = xai_grok_test_support::MockInferenceServer::start()
-        .await
-        .unwrap();
-    server.set_user_can_administer_team(xai_grok_test_support::MockCanAdministerTeam::Denied);
-    server.hold_user_info();
-    let (agent, _home) = build_hydration_agent(&server.url(), team_auth()).await;
-    let switch_then_release = async {
-        server.user_info_arrived(1).await;
-        agent.auth_manager.hot_swap(xai_grok_login::GrokAuth {
-            key: "key-b".into(),
-            email: Some(USER_B.into()),
-            ..team_auth()
-        });
-        server.release_user_info();
-    };
-    let (late_answer, ()) = tokio::join!(hydrate(&agent, USER_A), switch_then_release);
-    assert_eq!(late_answer, None);
-    assert_eq!(
-        agent.auth_manager.current().unwrap().can_administer_team,
-        None
-    );
-    assert_eq!(hydrate(&agent, USER_A).await, None);
-    assert_eq!(server.request_count_for("/v1/user"), 1);
-    assert_eq!(hydrate(&agent, USER_B).await, Some(false));
-    assert_eq!(hydrate(&agent, USER_A).await, None);
-    assert_eq!(hydrate(&agent, USER_B).await, Some(false));
-    assert_eq!(server.request_count_for("/v1/user"), 2);
-}
-/// A token refresh mid-GET rotates the bearer without changing who asked, so the answer lands; one its enrichment already resolved wins and is what the caller hears; a User principal on the same team is another account.
-#[tokio::test]
-async fn hydration_merges_only_into_the_same_unresolved_principal() {
-    let rotated = || xai_grok_login::GrokAuth {
-        key: "key-rotated".into(),
-        ..team_auth()
-    };
-    for (swapped_in, answer, live_after) in [
-        (rotated(), Some(false), Some(false)),
-        (
-            xai_grok_login::GrokAuth {
-                can_administer_team: Some(true),
-                ..rotated()
-            },
-            Some(true),
-            Some(true),
-        ),
-        (
-            xai_grok_login::GrokAuth {
-                principal_type: Some("User".into()),
-                ..rotated()
-            },
-            None,
-            None,
-        ),
-    ] {
-        let server = xai_grok_test_support::MockInferenceServer::start()
-            .await
-            .unwrap();
-        server.set_user_can_administer_team(xai_grok_test_support::MockCanAdministerTeam::Denied);
-        server.hold_user_info();
-        let (agent, _home) = build_hydration_agent(&server.url(), team_auth()).await;
-        let swap_then_release = async {
-            server.user_info_arrived(1).await;
-            agent.auth_manager.hot_swap(swapped_in);
-            server.release_user_info();
-        };
-        let (capability, ()) = tokio::join!(hydrate(&agent, USER_A), swap_then_release);
-        assert_eq!(capability, answer);
-        assert_eq!(
-            agent.auth_manager.current().unwrap().can_administer_team,
-            live_after
-        );
-    }
-}
-/// Two pagers ask while the cache is unknown; the second answer finds it resolved and must still tell its caller.
-#[tokio::test]
-async fn concurrent_hydrations_both_hear_the_resolved_capability() {
-    let server = xai_grok_test_support::MockInferenceServer::start()
-        .await
-        .unwrap();
-    server.set_user_can_administer_team(xai_grok_test_support::MockCanAdministerTeam::Denied);
-    server.hold_user_info();
-    let (agent, _home) = build_hydration_agent(&server.url(), team_auth()).await;
-    let release = async {
-        server.user_info_arrived(2).await;
-        server.release_user_info();
-    };
-    let (a, b, ()) = tokio::join!(hydrate(&agent, USER_A), hydrate(&agent, USER_A), release);
-    assert_eq!((a, b), (Some(false), Some(false)));
-}
-/// A fetch that fails or answers no capability, null or omitted, leaves the credential exactly as it was.
-#[tokio::test]
-async fn unresolved_or_failed_hydration_changes_nothing() {
-    let opted_out = || xai_grok_login::GrokAuth {
-        coding_data_retention_opt_out: true,
-        ..team_auth()
-    };
-    let untouched = |agent: &MvpAgent| {
-        let live = agent.auth_manager.current().unwrap();
-        (live.can_administer_team, live.coding_data_retention_opt_out)
-    };
-    let server = xai_grok_test_support::MockInferenceServer::start()
-        .await
-        .unwrap();
-    server.set_user_can_administer_team(xai_grok_test_support::MockCanAdministerTeam::Unresolved);
-    server.set_user_coding_data_retention_opt_out(Some(false));
-    let (agent, _home) = build_hydration_agent(&server.url(), opted_out()).await;
-    assert_eq!(hydrate(&agent, USER_A).await, None);
-    assert_eq!(untouched(&agent), (None, true));
-    assert_eq!(server.request_count_for("/v1/user"), 1);
-    server.set_user_can_administer_team(xai_grok_test_support::MockCanAdministerTeam::Omitted);
-    assert_eq!(hydrate(&agent, USER_A).await, None);
-    assert_eq!(untouched(&agent), (None, true));
-    assert_eq!(server.request_count_for("/v1/user"), 2);
-    let (agent, _home) = build_hydration_agent("http://127.0.0.1:1/v1", opted_out()).await;
-    assert_eq!(hydrate(&agent, USER_A).await, None);
-    assert_eq!(untouched(&agent), (None, true));
-}
-/// `/user` never resolves the capability for a User principal, so a personal account is not fetched even though its credential carries a `team_id`.
-#[tokio::test]
-async fn personal_account_does_not_fetch_the_team_capability() {
-    let server = xai_grok_test_support::MockInferenceServer::start()
-        .await
-        .unwrap();
-    server.set_user_can_administer_team(xai_grok_test_support::MockCanAdministerTeam::Denied);
-    let (agent, _home) = build_hydration_agent(
-        &server.url(),
-        xai_grok_login::GrokAuth {
-            principal_type: Some("User".into()),
-            ..team_auth()
-        },
-    )
-    .await;
-    assert_eq!(hydrate(&agent, USER_A).await, None);
-    assert_eq!(server.request_count_for("/v1/user"), 0);
-}
-/// Drain the gateway, returning `true` if any `x.ai/settings/update` notification was emitted (and acking each so the sender doesn't warn).
-fn drained_settings_update(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<xai_acp_lib::AcpClientMessage>,
-) -> bool {
-    let mut found = false;
-    while let Ok(msg) = rx.try_recv() {
-        if let xai_acp_lib::AcpClientMessage::ExtNotification(args) = msg {
-            if &*args.request.method == "x.ai/settings/update" {
-                found = true;
-            }
-            let _ = args.response_tx.send(Ok(()));
-        }
-    }
-    found
-}
-/// Regression: `cfg.remote_settings` is not reset on an account switch, so the access gate must not read a previous identity's cached `allow_access`.
-/// A mismatched identity stays provisionally open (unknown).
-#[tokio::test]
-async fn access_gate_does_not_leak_verdict_across_identities() {
-    use crate::agent::config::AgentMode;
-    use xai_grok_login::{GrokAuth, XAI_OAUTH2_ISSUER};
-    let auth_a = GrokAuth {
-        oidc_issuer: Some(XAI_OAUTH2_ISSUER.to_string()),
-        user_id: "user-a".into(),
-        ..GrokAuth::test_default()
-    };
-    let (agent, _rx) = build_agent_with_auth_and_proxy(
-        auth_a,
-        "http://127.0.0.1:1/".to_string(),
-        AgentMode::Leader,
-    );
-    {
-        let mut cfg = agent.cfg.borrow_mut();
-        cfg.remote_settings = Some(crate::util::config::RemoteSettings {
-            allow_access: Some(false),
-            ..Default::default()
-        });
-    }
-    *agent.allow_access_resolved_for.borrow_mut() = Some("user-a".to_string());
-    let auth_b = GrokAuth {
-        oidc_issuer: Some(XAI_OAUTH2_ISSUER.to_string()),
-        user_id: "user-b".into(),
-        ..GrokAuth::test_default()
-    };
-    assert!(auth_b.is_xai_auth(), "precondition: first-party xAI auth");
-    agent.enforce_grok_code_access(&auth_b).await;
-    assert!(
-        agent.tier_allowed.get(),
-        "identity B must not inherit identity A's denied allow_access verdict",
-    );
 }
 /// `ensure_session_supervisor` is idempotent: calling it repeatedly spawns the sweeper loop exactly once.
 #[test]

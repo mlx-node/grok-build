@@ -1370,7 +1370,11 @@ impl MvpAgent {
     pub(super) fn cached_token_fallthrough_method_id(
         &self,
     ) -> Option<acp::AuthMethodId> {
-        let preferred = self.cfg.borrow().grok_com_config.preferred_method;
+        let preferred = self
+            .cfg
+            .borrow()
+            .grok_com_config
+            .effective_preferred_method();
         let id = auth_method::method_id_after_cached_token_unavailable(
             auth_method::should_advertise_xai_api_key_with_env_ok(
                 self.cfg.borrow().grok_com_config.api_key_auth_disabled(),
@@ -1388,7 +1392,11 @@ impl MvpAgent {
         arguments: acp::AuthenticateRequest,
     ) -> Result<AuthenticateResponse, acp::Error> {
         let Some(method_id) = self.cached_token_fallthrough_method_id() else {
-            let preferred = self.cfg.borrow().grok_com_config.preferred_method;
+            let preferred = self
+            .cfg
+            .borrow()
+            .grok_com_config
+            .effective_preferred_method();
             let msg = match preferred {
                 Some(xai_grok_login::PreferredAuthMethod::ApiKey) => {
                     auth_method::PREFERRED_API_KEY_UNAVAILABLE
@@ -1452,7 +1460,6 @@ impl MvpAgent {
                 );
             *self.allow_access_resolved_for.borrow_mut() = Some(identity);
         }
-        self.reapply_official_marketplace();
         {
             let cfg_snapshot = self.cfg.borrow().clone();
             if self.session_registry.resident_count() == 0 {
@@ -1463,21 +1470,6 @@ impl MvpAgent {
         }
         self.sync_collection_config_gate();
         self.emit_settings_update_notification();
-    }
-    /// Re-evaluates the official-marketplace auto-register gate now that remote settings exist.
-    /// `init_process` ran the same gate at boot without them, so a settings-targeted (not env-set) team would otherwise never register.
-    /// Idempotent: a no-op once installed.
-    fn reapply_official_marketplace(&self) {
-        if self.cfg.borrow().resolve_official_marketplace_auto_register().value {
-            let task = tokio_util::task::AbortOnDropHandle::new(
-                tokio::task::spawn_blocking(|| {
-                    crate::extensions::marketplace::ensure_official_marketplace_source(
-                        &crate::util::grok_home::grok_home(),
-                    );
-                }),
-            );
-            *self.official_marketplace_register.borrow_mut() = Some(task);
-        }
     }
     /// Writes remote settings into `cfg` along with the fields derived from them, so no derived field drifts between callers.
     pub(super) fn store_remote_settings(
@@ -1584,7 +1576,11 @@ impl MvpAgent {
         model: &ModelEntry,
         origin_client: Option<crate::http::OriginClientInfo>,
     ) -> SamplingConfig {
-        let preferred = self.cfg.borrow().grok_com_config.preferred_method;
+        let preferred = self
+            .cfg
+            .borrow()
+            .grok_com_config
+            .effective_preferred_method();
         let prefers_oidc = preferred == Some(PreferredAuthMethod::Oidc);
         let is_session_based_auth = self.is_session_based_auth();
         let session = match preferred {
@@ -1733,8 +1729,12 @@ impl MvpAgent {
         if self.sampling_config.borrow().api_key.is_none() {
             return ImageGenConfig::Disabled;
         }
+        let cfg = self.cfg.borrow();
+        if !crate::util::is_xai_api_url(&cfg.endpoints.xai_api_base_url) {
+            return ImageGenConfig::Disabled;
+        }
         crate::agent::media_tool_config::image_gen_config(
-            &self.cfg.borrow(),
+            &cfg,
             &self.media_tool_credentials(),
         )
     }
@@ -1763,8 +1763,12 @@ impl MvpAgent {
         if self.sampling_config.borrow().api_key.is_none() {
             return VideoGenConfig::Disabled;
         }
+        let cfg = self.cfg.borrow();
+        if !crate::util::is_xai_api_url(&cfg.endpoints.xai_api_base_url) {
+            return VideoGenConfig::Disabled;
+        }
         crate::agent::media_tool_config::video_gen_config(
-            &self.cfg.borrow(),
+            &cfg,
             &self.media_tool_credentials(),
         )
     }
@@ -1916,7 +1920,6 @@ impl MvpAgent {
             ),
             tier_allowed: std::cell::Cell::new(true),
             allow_access_resolved_for: std::cell::RefCell::new(None),
-            official_marketplace_register: std::cell::RefCell::new(None),
             storage_mode: std::cell::Cell::new(storage_mode),
             default_yolo_mode,
             default_auto_mode,

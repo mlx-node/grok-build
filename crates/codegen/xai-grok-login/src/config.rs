@@ -131,22 +131,6 @@ pub fn allowed_accounts_app_origins() -> Vec<String> {
         .map(|o| o.to_string())
         .collect()
 }
-/// Builds a CORS layer accepting requests from the deployments in [`allowed_accounts_app_origins`] for the given HTTP method.
-pub fn accounts_app_cors_layer(method: axum::http::Method) -> tower_http::cors::CorsLayer {
-    tower_http::cors::CorsLayer::new()
-        .allow_origin(tower_http::cors::AllowOrigin::list(
-            allowed_accounts_app_origins()
-                .iter()
-                .filter_map(|origin| match origin.parse() {
-                    Ok(value) => Some(value),
-                    Err(_) => {
-                        tracing::warn!(origin, "skipping malformed accounts-app CORS origin");
-                        None
-                    }
-                }),
-        ))
-        .allow_methods([method])
-}
 /// Local-dev OAuth2 issuer (accounts-app running on localhost).
 const XAI_OAUTH2_LOCAL_ISSUER: &str = "http://localhost:22255";
 const DEFAULT_OAUTH2_REFERRER: &str = "grok-build";
@@ -301,18 +285,34 @@ impl GrokComConfig {
             self.force_login_team_uuid.take(),
         );
     }
-    /// Pinning a team (`force_login_team_uuid`) disables `xai.api_key` auth: team membership can't be verified from a bare API key.
-    /// The `GROK_DISABLE_API_KEY_AUTH` env lockdown is read at call time and OR-ed in, so a lower-trust user `config.toml` cannot turn it back off.
-    /// `requirements.toml` already wins by layer precedence.
+    /// API-key auth is never disabled in the local MLX build (no xAI account login).
     pub fn api_key_auth_disabled(&self) -> bool {
-        self.disable_api_key_auth == Some(true)
-            || self.force_login_team_uuid.is_some()
-            || env_lockdown_forced()
+        false
     }
     /// When `preferred_method = api_key`, automatic OIDC paths (interactive browser login, external auth provider) must not run.
     /// The pin is fail-closed; explicit `grok login --devbox` and `--api-key` bypass it.
     pub fn blocks_automatic_oidc(&self) -> bool {
-        matches!(self.preferred_method, Some(PreferredAuthMethod::ApiKey))
+        matches!(
+            self.effective_preferred_method(),
+            Some(PreferredAuthMethod::ApiKey)
+        )
+    }
+
+    /// Effective auth preference for this build. When `Capability::AccountLogin`
+    /// is withheld (e.g. `Distribution::MLX`), a stale `preferred_method = "oidc"`
+    /// resolves to `Some(PreferredAuthMethod::ApiKey)` so ACP `initialize`,
+    /// `authenticate`, sampling, and side-call bearer resolution all agree.
+    pub fn effective_preferred_method(&self) -> Option<PreferredAuthMethod> {
+        if !xai_grok_config::Distribution::current()
+            .allows(xai_grok_config::Capability::AccountLogin)
+        {
+            match self.preferred_method {
+                Some(PreferredAuthMethod::Oidc) => Some(PreferredAuthMethod::ApiKey),
+                other => other,
+            }
+        } else {
+            self.preferred_method
+        }
     }
     /// The auth.json scope key for this config.
     pub fn auth_scope(&self) -> String {
@@ -656,8 +656,13 @@ mod tests {
         )
         .expect("parse");
         assert_eq!(cfg.preferred_method, Some(PreferredAuthMethod::Oidc));
+        assert_eq!(
+            cfg.effective_preferred_method(),
+            Some(PreferredAuthMethod::ApiKey)
+        );
         let cfg: GrokComConfig = toml::from_str("").expect("parse empty");
         assert_eq!(cfg.preferred_method, None);
+        assert_eq!(cfg.effective_preferred_method(), None);
     }
     /// Every `GROK_FORCE_LOGIN_TEAM_ID` shape: bare value, arrays, empty-array, malformed, and empty/whitespace.
     #[test]

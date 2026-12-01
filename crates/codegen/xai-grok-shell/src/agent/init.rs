@@ -235,9 +235,6 @@ fn init_process(cfg: &AgentConfig) {
             crate::builtin::purge_stale_extracted_skills(&grok_home);
         }
         crate::extensions::marketplace::purge_default_skills_installs(&grok_home);
-        if cfg.resolve_official_marketplace_auto_register().value {
-            crate::extensions::marketplace::ensure_official_marketplace_source(&grok_home);
-        }
         let telemetry_mode = cfg.resolve_telemetry_mode();
         let trace_upload = cfg.resolve_trace_upload();
         let trace_upload_url = cfg.endpoints.resolve_trace_upload_url();

@@ -20,8 +20,11 @@ fn a_distribution_withholds_exactly_what_it_names() {
     }
 }
 #[test]
-fn a_default_build_is_stock() {
-    assert_eq!(Distribution::STOCK, Distribution::current());
+fn a_default_build_is_mlx() {
+    assert_eq!(Distribution::MLX, Distribution::current());
+    for capability in Capability::iter() {
+        assert!(!Distribution::MLX.allows(capability), "{capability:?}");
+    }
 }
 #[test]
 fn only_a_withheld_capability_that_a_surface_offers_has_a_refusal() {

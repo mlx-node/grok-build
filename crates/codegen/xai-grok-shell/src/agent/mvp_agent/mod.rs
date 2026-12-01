@@ -652,11 +652,6 @@ pub struct MvpAgent {
     /// The `user_id` the current `tier_allowed` verdict was resolved for.
     /// `cfg.remote_settings` isn't reset on account switch, so a mismatch means "unknown" (provisional open).
     allow_access_resolved_for: std::cell::RefCell<Option<String>>,
-    /// In-flight official-marketplace auto-register; the agent owns the handle. Replacing the slot
-    /// aborts a still-queued task; a running one finishes its short register-or-no-op.
-    official_marketplace_register: std::cell::RefCell<
-        Option<tokio_util::task::AbortOnDropHandle<()>>,
-    >,
     /// Writeback vs local.
     /// `Cell` so [`Self::reapply_storage_mode`] can upgrade it when remote settings land; persistence reads the live value.
     /// Authoritative post-construction; `Config.storage_mode` is only the boot seed.

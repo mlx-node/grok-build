@@ -20,6 +20,13 @@ pub fn resolve_remote_fetch_enabled() -> bool {
 /// `effective_config_base` puts the user layer over managed config.
 /// Here a deployment's `remote_fetch = false` wins over a user's `remote_fetch = true`.
 pub fn remote_fetch_enabled_from_layers(layers: &crate::ConfigLayers) -> bool {
+    remote_fetch_enabled_from_layers_as(Distribution::current(), layers)
+}
+
+fn remote_fetch_enabled_from_layers_as(
+    distribution: Distribution,
+    layers: &crate::ConfigLayers,
+) -> bool {
     // Each new `ConfigLayers` field must go in the list below or be skipped with `_`
     // `env_overlay` and `campaigns` may not override a `remote_fetch = false` from the user or a deployment
     let crate::ConfigLayers {
@@ -32,7 +39,7 @@ pub fn remote_fetch_enabled_from_layers(layers: &crate::ConfigLayers) -> bool {
         campaigns: _,
     } = layers;
     remote_fetch_enabled_first_match(
-        Distribution::current(),
+        distribution,
         [
             system_requirements.as_ref(),
             user_requirements.as_ref(),
@@ -51,8 +58,22 @@ fn remote_fetch_enabled_from_policy_layers(
     managed: Option<&toml::Value>,
     system_managed: Option<&toml::Value>,
 ) -> bool {
-    remote_fetch_enabled_first_match(
+    remote_fetch_enabled_from_policy_layers_as(
         Distribution::current(),
+        merged_requirements,
+        managed,
+        system_managed,
+    )
+}
+
+fn remote_fetch_enabled_from_policy_layers_as(
+    distribution: Distribution,
+    merged_requirements: Option<&toml::Value>,
+    managed: Option<&toml::Value>,
+    system_managed: Option<&toml::Value>,
+) -> bool {
+    remote_fetch_enabled_first_match(
+        distribution,
         [merged_requirements, managed, system_managed],
     )
 }

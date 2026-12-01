@@ -747,8 +747,9 @@ impl ModelsManager {
         let has_session = self.inner.auth_manager.current_or_expired().is_some();
         let fetch_auth = ModelFetchAuth::resolve(&config.endpoints, has_session);
         *self.inner.fetch_auth.write() = fetch_auth;
-        // No session but the endpoint needs one: a fetch would 401, so skip it and reset to this identity's bundled catalog
-        if !has_session && fetch_auth == ModelFetchAuth::Session {
+        let remote_fetch_enabled = self.is_models_fetch_enabled();
+        // No session for a session-gated endpoint, or remote fetch is disabled: skip fetching and reset to bundled catalog.
+        if (!has_session && fetch_auth == ModelFetchAuth::Session) || !remote_fetch_enabled {
             self.clear();
             self.rebuild_bundled(&config);
             // No fetch is coming; wake parked waiters. Lock and gate like every other outcome publish.
@@ -766,7 +767,6 @@ impl ModelsManager {
             return;
         }
 
-        let remote_fetch_enabled = self.is_models_fetch_enabled();
         self.fetch_and_apply_inner(remote_fetch_enabled).await;
 
         let needs_bundled_fallback = {

@@ -16,14 +16,41 @@ fn credentials(static_bearer: Option<&str>) -> MediaToolCredentials {
 }
 
 #[test]
+fn disabled_by_default_and_for_non_xai_endpoints() {
+    let default_cfg = config("");
+    assert!(matches!(
+        image_gen_config(&default_cfg, &credentials(Some("xai-key"))),
+        ImageGenConfig::Disabled
+    ));
+    assert!(matches!(
+        video_gen_config(&default_cfg, &credentials(Some("xai-key"))),
+        VideoGenConfig::Disabled
+    ));
+
+    let local_opted_in = config(
+        "[endpoints]\nxai_api_base_url = \"http://127.0.0.1:8080/v1\"\n[features]\nimage_gen = true\nvideo_gen = true\n",
+    );
+    assert!(matches!(
+        image_gen_config(&local_opted_in, &credentials(Some("xai-key"))),
+        ImageGenConfig::Disabled
+    ));
+    assert!(matches!(
+        video_gen_config(&local_opted_in, &credentials(Some("xai-key"))),
+        VideoGenConfig::Disabled
+    ));
+}
+
+#[test]
 fn the_static_bearer_is_the_configured_key_and_nothing_else() {
-    let cfg = config("[endpoints]\nxai_api_base_url = \"https://api.x.ai/v1\"\n");
+    let cfg = config(
+        "[endpoints]\nxai_api_base_url = \"https://api.x.ai/v1\"\n[features]\nimage_gen = true\n",
+    );
 
     let ImageGenConfig::Enabled {
         api_key, base_url, ..
     } = image_gen_config(&cfg, &credentials(None))
     else {
-        panic!("image tools are enabled by default");
+        panic!("image tools are enabled when opted in against api.x.ai");
     };
     assert_eq!(None, api_key);
     assert_eq!("https://api.x.ai/v1", base_url);
@@ -31,7 +58,7 @@ fn the_static_bearer_is_the_configured_key_and_nothing_else() {
     let ImageGenConfig::Enabled { api_key, .. } =
         image_gen_config(&cfg, &credentials(Some("xai-key")))
     else {
-        panic!("image tools are enabled by default");
+        panic!("image tools are enabled when opted in against api.x.ai");
     };
     assert_eq!(Some("xai-key".to_owned()), api_key);
 }
@@ -40,7 +67,9 @@ fn the_static_bearer_is_the_configured_key_and_nothing_else() {
 /// video download locally.
 #[test]
 fn a_zdr_config_without_a_bucket_restricts_video_on_every_host() {
-    let cfg = config("[tools]\ndisable_zdr_incompatible_tools = true\n");
+    let cfg = config(
+        "[endpoints]\nxai_api_base_url = \"https://api.x.ai/v1\"\n[features]\nvideo_gen = true\n[tools]\ndisable_zdr_incompatible_tools = true\n",
+    );
 
     let VideoGenConfig::Enabled {
         zdr_restricted,
@@ -61,6 +90,12 @@ fn a_zdr_config_without_a_bucket_restricts_video_on_every_host() {
 fn a_zdr_config_with_s3_bucket_stays_restricted_when_presign_unsupported() {
     let cfg = config(
         r#"
+[endpoints]
+xai_api_base_url = "https://api.x.ai/v1"
+
+[features]
+video_gen = true
+
 [tools]
 disable_zdr_incompatible_tools = true
 
@@ -94,10 +129,12 @@ secret_access_key = "secret"
 
 #[test]
 fn media_headers_identify_build_traffic() {
-    let cfg = config("");
+    let cfg = config(
+        "[endpoints]\nxai_api_base_url = \"https://api.x.ai/v1\"\n[features]\nimage_gen = true\n",
+    );
     let ImageGenConfig::Enabled { extra_headers, .. } = image_gen_config(&cfg, &credentials(None))
     else {
-        panic!("image tools are enabled by default");
+        panic!("image tools are enabled when opted in against api.x.ai");
     };
     assert!(extra_headers.contains_key("x-grok-client-identifier"));
     assert!(extra_headers.contains_key("x-grok-client-version"));

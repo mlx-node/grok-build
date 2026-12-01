@@ -398,16 +398,15 @@ async fn first_catalog_wait_is_bounded() {
 }
 #[tokio::test(start_paused = true)]
 #[serial]
-async fn first_catalog_wait_skips_doomed_signed_out_fetch() {
+async fn first_catalog_wait_skips_when_remote_fetch_disabled_for_xai_endpoint() {
     let _no_key = EnvGuard::unset("XAI_API_KEY");
     let _no_legacy_key = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
-    let mgr = cold_manager(config::Config::default(), Arc::new(HangingEndpoint));
+    let cfg = config_from_toml("[endpoints]\nmodels_base_url = \"https://api.x.ai/v1\"\n");
+    let mgr = cold_manager(cfg, Arc::new(HangingEndpoint));
+    assert!(!mgr.is_models_fetch_enabled());
     let start = tokio::time::Instant::now();
-    mgr.spawn_fetch_inner(None, true);
-    assert!(
-        !mgr.wait_for_first_catalog(/*remote_fetch_enabled*/ true)
-            .await
-    );
+    mgr.spawn_fetch_inner(None, false);
+    assert!(!mgr.wait_for_first_catalog(mgr.is_models_fetch_enabled()).await);
     assert_eq!(start.elapsed(), std::time::Duration::ZERO);
 }
 #[tokio::test(start_paused = true)]
@@ -1039,7 +1038,9 @@ async fn sign_out_clears_catalog_rebuilds_bundled_without_fetching() {
         make_prefetched(&["grok-4", "grok-4.5"]),
         acp::ModelId::new("grok-4.5"),
         auth_manager,
-        config_from_toml("[models]\ndefault = \"grok-4.5\""),
+        config_from_toml(
+            "[models]\ndefault = \"grok-4.5\"\n[endpoints]\ncli_chat_proxy_base_url = \"https://cli-chat-proxy.grok.com/v1\"\nxai_api_base_url = \"https://api.x.ai/v1\"\n",
+        ),
     )
     .endpoint(Arc::new(CountingEndpoint {
         calls: calls.clone(),
@@ -1820,14 +1821,14 @@ fn resolve_api_key_used_when_no_session() {
 }
 #[test]
 #[serial]
-fn resolve_falls_back_to_session_when_nothing_set() {
+fn resolve_falls_back_to_api_key_when_nothing_set_in_mlx_build() {
     let _unset = EnvGuard::unset("XAI_API_KEY");
     let _unset_legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
     let endpoints = config::EndpointsConfig::default();
     assert_eq!(
         ModelFetchAuth::resolve(&endpoints, false),
-        ModelFetchAuth::Session,
-        "should fall back to Session when nothing else is configured",
+        ModelFetchAuth::ApiKey,
+        "MLX build / local endpoint should fall back to ApiKey so /v1/models loads without OAuth",
     );
 }
 #[test]
@@ -1896,15 +1897,17 @@ fn prefetch_env_resolves_when_remote_fetch_enabled() {
         ..config::EndpointsConfig::default()
     };
     assert!(resolve_prefetch_inputs_from_parts(None, endpoints, true).is_some());
-    assert!(
-        resolve_prefetch_inputs_from_parts(None, config::EndpointsConfig::default(), true)
-            .is_none(),
-        "no credentials and no custom endpoint must stay a no-prefetch launch",
+    let default_prefetch =
+        resolve_prefetch_inputs_from_parts(None, config::EndpointsConfig::default(), true);
+    assert_eq!(
+        default_prefetch.map(|p| p.model_fetch_auth),
+        Some(ModelFetchAuth::ApiKey),
+        "MLX default local endpoint must resolve ApiKey prefetch even without XAI_API_KEY",
     );
 }
 #[test]
 #[serial]
-fn external_provider_login_fetches_models_with_remote_fetch_off() {
+fn external_provider_login_and_non_xai_hosts_fetch_models_with_remote_fetch_off() {
     let home = tempfile::TempDir::new().expect("tempdir");
     std::fs::write(
         home.path().join("config.toml"),
@@ -1914,8 +1917,8 @@ fn external_provider_login_fetches_models_with_remote_fetch_off() {
     let _home = EnvGuard::set("GROK_HOME", home.path().to_str().expect("utf-8 temp path"));
     let _no_key = EnvGuard::unset("XAI_API_KEY");
     let _no_legacy_key = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
-    let endpoints = config::EndpointsConfig {
-        models_base_url: Some("https://proxy.example.com/v1".to_owned()),
+    let xai_endpoints = config::EndpointsConfig {
+        models_base_url: Some("https://api.x.ai/v1".to_owned()),
         ..config::EndpointsConfig::default()
     };
     let provider_login = GrokAuth {
@@ -1923,10 +1926,16 @@ fn external_provider_login_fetches_models_with_remote_fetch_off() {
         ..GrokAuth::test_default()
     };
     assert!(!models_fetch_enabled(
-        &endpoints,
+        &xai_endpoints,
         Some(&GrokAuth::test_default())
     ));
-    assert!(models_fetch_enabled(&endpoints, Some(&provider_login)));
+    assert!(models_fetch_enabled(&xai_endpoints, Some(&provider_login)));
+    let lan_endpoints = config::EndpointsConfig {
+        models_base_url: Some("http://192.168.1.50:8080/v1".to_owned()),
+        ..config::EndpointsConfig::default()
+    };
+    assert!(models_fetch_enabled(&lan_endpoints, None));
+    assert!(models_fetch_enabled(&config::EndpointsConfig::default(), None));
 }
 #[tokio::test]
 async fn fetch_and_apply_degrades_offline_when_remote_fetch_disabled() {
@@ -2204,8 +2213,13 @@ const EXTERNAL_AUTH: &str = "[auth]\nauth_provider_command = \"/usr/local/bin/my
 const PROXY_MODELS_BASE_URL: &str =
     "[endpoints]\nmodels_base_url = \"https://proxy.example.com/v1\"\n";
 /// External auth plus a models endpoint, with `extra` appended.
+/// Explicitly installs `auth_provider_command` in-memory to exercise the
+/// `CatalogSource::ModelsEndpoint` logic independently of `Distribution::MLX`
+/// withholding `Capability::AccountLogin` at TOML parse time.
 fn external_auth_config(extra: &str) -> config::Config {
-    config_from_toml(&format!("{EXTERNAL_AUTH}{PROXY_MODELS_BASE_URL}{extra}"))
+    let mut cfg = config_from_toml(&format!("{EXTERNAL_AUTH}{PROXY_MODELS_BASE_URL}{extra}"));
+    cfg.grok_com_config.auth_provider_command = Some("/usr/local/bin/my-auth-provider".to_owned());
+    cfg
 }
 fn catalog_ids(catalog: &IndexMap<String, ModelEntry>) -> BTreeSet<&str> {
     catalog.keys().map(String::as_str).collect()
@@ -2213,14 +2227,28 @@ fn catalog_ids(catalog: &IndexMap<String, ModelEntry>) -> BTreeSet<&str> {
 #[test]
 fn catalog_source_needs_external_auth_and_a_models_endpoint() {
     let list_url = "[endpoints]\nmodels_list_url = \"https://proxy.example.com/v1/models\"\n";
+    let with_cmd = |toml: &str, set_cmd: bool| {
+        let mut cfg = config_from_toml(toml);
+        if set_cmd {
+            cfg.grok_com_config.auth_provider_command =
+                Some("/usr/local/bin/my-auth-provider".to_owned());
+        }
+        CatalogSource::for_config(&cfg)
+    };
+    // Under Distribution::MLX, TOML auth_provider_command is withheld at parse time.
+    assert_eq!(
+        CatalogSource::Standard,
+        CatalogSource::for_config(&config_from_toml(&format!(
+            "{EXTERNAL_AUTH}{PROXY_MODELS_BASE_URL}"
+        )))
+    );
     let sources = [
-        format!("{EXTERNAL_AUTH}{PROXY_MODELS_BASE_URL}"),
-        format!("{EXTERNAL_AUTH}{list_url}"),
-        EXTERNAL_AUTH.to_owned(),
-        PROXY_MODELS_BASE_URL.to_owned(),
-        String::new(),
-    ]
-    .map(|toml| CatalogSource::for_config(&config_from_toml(&toml)));
+        with_cmd(PROXY_MODELS_BASE_URL, true),
+        with_cmd(list_url, true),
+        with_cmd("", true),
+        with_cmd(PROXY_MODELS_BASE_URL, false),
+        with_cmd("", false),
+    ];
     assert_eq!(
         [
             CatalogSource::ModelsEndpoint,

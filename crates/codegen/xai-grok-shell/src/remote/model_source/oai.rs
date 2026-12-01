@@ -6,7 +6,7 @@ use crate::remote::model_source::ModelSource;
 use serde::Deserialize;
 use xai_grok_login::GrokAuth;
 use xai_grok_login::backend::{ActiveAuthBackend, AuthBackend};
-use xai_grok_shell_base::util::is_loopback_url;
+use xai_grok_shell_base::util::is_xai_api_url;
 #[derive(Debug, Deserialize)]
 struct ModelsResponse {
     data: Vec<serde_json::Value>,
@@ -18,9 +18,16 @@ pub(crate) struct OaiModelSource {
 }
 impl OaiModelSource {
     pub(crate) fn new(endpoints: &EndpointsConfig, fetch_auth: ModelFetchAuth) -> Self {
+        let endpoint = ListModelsEndpoint::from_endpoints(endpoints, fetch_auth);
+        let inference_base_url =
+            if !endpoints.has_custom_endpoint() && fetch_auth == ModelFetchAuth::ApiKey {
+                endpoints.xai_api_base_url.clone()
+            } else {
+                endpoints.resolve_inference_base_url()
+            };
         Self {
-            endpoint: ListModelsEndpoint::from_endpoints(endpoints, fetch_auth),
-            inference_base_url: endpoints.resolve_inference_base_url(),
+            endpoint,
+            inference_base_url,
         }
     }
 }
@@ -34,15 +41,14 @@ impl ModelSource for OaiModelSource {
         let mut request = client.get(&self.endpoint.url);
         match self.endpoint.auth {
             EndpointAuth::ApiKey => {
-                // mlx-node fork: a loopback models endpoint (the local
-                // mlx-node host) needs no real credential — send a
-                // placeholder bearer so the catalog loads without
-                // `XAI_API_KEY` or a grok.com session. Non-loopback
-                // endpoints keep the strict requirement.
+                // mlx-node fork: non-xAI endpoints (local loopback, LAN MLX hosts,
+                // Tailscale, etc.) may ignore auth — send a placeholder bearer when
+                // no API key is set so the catalog loads without `XAI_API_KEY` or
+                // OAuth. First-party xAI endpoints keep the strict requirement.
                 let api_key = match list_fetch_api_key(auth) {
                     Ok(key) => key,
                     Err(err) => {
-                        if is_loopback_url(&self.endpoint.url) {
+                        if !is_xai_api_url(&self.endpoint.url) {
                             "mlx-local".to_owned()
                         } else {
                             return Err(err);
@@ -139,22 +145,13 @@ impl ListModelsEndpoint {
             .filter(|base| !base.is_empty())
     }
     fn from_endpoints(endpoints: &EndpointsConfig, fetch_auth: ModelFetchAuth) -> Self {
-        if endpoints.has_custom_endpoint() {
-            Self {
-                url: endpoints.resolve_models_list_url(),
-                auth: EndpointAuth::ApiKey,
-            }
-        } else if fetch_auth == ModelFetchAuth::ApiKey {
-            Self {
-                url: format!("{}/models", endpoints.xai_api_base_url),
-                auth: EndpointAuth::ApiKey,
-            }
+        let url = crate::agent::remote_config::effective_models_list_url(endpoints, fetch_auth);
+        let auth = if endpoints.has_custom_endpoint() || fetch_auth == ModelFetchAuth::ApiKey {
+            EndpointAuth::ApiKey
         } else {
-            Self {
-                url: endpoints.resolve_models_list_url(),
-                auth: EndpointAuth::Session,
-            }
-        }
+            EndpointAuth::Session
+        };
+        Self { url, auth }
     }
 }
 #[cfg(test)]
@@ -232,16 +229,22 @@ mod tests {
         use xai_grok_test_support::EnvGuard;
         let _no_key = EnvGuard::unset("XAI_API_KEY");
         let _no_legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
+        let err = list_fetch_api_key(Some(&GrokAuth::test_default()))
+            .expect_err("a grok login session token must not authenticate a custom endpoint");
+        assert!(
+            matches!(&err, BackendError::Auth(msg) if msg.contains("Set XAI_API_KEY")),
+            "expected the Set XAI_API_KEY auth error, got: {err:?}",
+        );
         let cfg = EndpointsConfig::from_config_value(
             &toml::from_str(
                 r#"[endpoints]
-                    models_base_url = "https://models.acme.com/v1""#,
+                    models_base_url = "https://api.x.ai/v1""#,
             )
-            .expect("parse the custom-endpoint toml"),
+            .expect("parse the xai-endpoint toml"),
         );
         let source = OaiModelSource::new(&cfg, ModelFetchAuth::CustomEndpoint);
         let err = match source.fetch(Some(&GrokAuth::test_default())) {
-            Ok(_) => panic!("fetch must fail when no XAI_API_KEY is set"),
+            Ok(_) => panic!("fetch to xAI endpoint must fail when no XAI_API_KEY is set"),
             Err(err) => err,
         };
         assert!(
@@ -264,5 +267,40 @@ mod tests {
         let bearer = list_fetch_api_key(Some(&xai_issued_external))
             .expect("an external provider token authenticates the list fetch");
         assert_eq!("provider-token", bearer);
+    }
+    #[test]
+    #[serial_test::serial]
+    fn mixed_proxy_and_xai_api_base_policy_matches_effective_url_and_inference_base() {
+        use crate::agent::remote_config::models_fetch_enabled;
+        use xai_grok_test_support::EnvGuard;
+        let _no_proxy = EnvGuard::unset("GROK_CLI_CHAT_PROXY_BASE_URL");
+        let _no_xai = EnvGuard::unset("GROK_XAI_API_BASE_URL");
+        let _no_models = EnvGuard::unset("GROK_MODELS_BASE_URL");
+        let _no_list = EnvGuard::unset("GROK_MODELS_LIST_URL");
+        let _no_remote = EnvGuard::unset("GROK_REMOTE_FETCH");
+
+        // Loopback proxy + xAI API base: effective ApiKey URL is api.x.ai -> blocked under MLX.
+        let xai_cfg = EndpointsConfig::from_config_value(
+            &toml::from_str(
+                r#"[endpoints]
+                    xai_api_base_url = "https://api.x.ai/v1""#,
+            )
+            .unwrap(),
+        );
+        assert!(!models_fetch_enabled(&xai_cfg, None));
+
+        // Prod proxy + LAN API base: effective ApiKey URL is LAN -> allowed, and inference binds to LAN.
+        let lan_cfg = EndpointsConfig::from_config_value(
+            &toml::from_str(
+                r#"[endpoints]
+                    cli_chat_proxy_base_url = "https://cli-chat-proxy.grok.com/v1"
+                    xai_api_base_url = "http://192.168.1.10:8080/v1""#,
+            )
+            .unwrap(),
+        );
+        assert!(models_fetch_enabled(&lan_cfg, None));
+        let source = OaiModelSource::new(&lan_cfg, ModelFetchAuth::ApiKey);
+        assert_eq!(source.endpoint.url, "http://192.168.1.10:8080/v1/models");
+        assert_eq!(source.inference_base_url, "http://192.168.1.10:8080/v1");
     }
 }

@@ -377,12 +377,7 @@ async fn provider_expiry_source_precedence() {
         jwt_with_exp(chrono::Utc::now().timestamp() + 7200)
     }
     fn jwt_with_exp(exp: i64) -> String {
-        jsonwebtoken::encode(
-            &jsonwebtoken::Header::default(),
-            &serde_json::json!({ "exp": exp }),
-            &jsonwebtoken::EncodingKey::from_secret(b"test"),
-        )
-        .unwrap()
+        crate::jwt::build_test_jwt(&format!(r#"{{"exp":{exp}}}"#))
     }
     async fn mints_after_first(
         name: &str,

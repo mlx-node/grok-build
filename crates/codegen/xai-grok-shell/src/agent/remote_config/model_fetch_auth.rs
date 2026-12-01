@@ -14,13 +14,34 @@ pub(crate) fn external_provider_auth(auth: Option<&GrokAuth>) -> Option<&GrokAut
     auth.filter(|a| a.auth_mode == AuthMode::External)
 }
 
+/// Resolve the exact `/models` URL that `OaiModelSource` will request for
+/// `endpoints` and `fetch_auth`. Policy checks and transport share this helper
+/// so they can never disagree on mixed proxy / `xai_api_base_url` configs.
+pub(crate) fn effective_models_list_url(
+    endpoints: &config::EndpointsConfig,
+    fetch_auth: ModelFetchAuth,
+) -> String {
+    if endpoints.has_custom_endpoint() {
+        endpoints.resolve_models_list_url()
+    } else if fetch_auth == ModelFetchAuth::ApiKey {
+        format!("{}/models", endpoints.xai_api_base_url.trim_end_matches('/'))
+    } else {
+        endpoints.resolve_models_list_url()
+    }
+}
+
 /// Whether the models list may be fetched.
-/// `remote_fetch = false` does not stop an external provider login from reading its own custom models endpoint.
+/// Non-xAI endpoints (local MLX, LAN hosts, BYOK) always remain enabled even when
+/// `Distribution::MLX` withholds `Capability::RemoteFetch` for xAI cloud fetches.
+/// `remote_fetch = false` also does not stop an external provider login from reading its own custom models endpoint.
 pub(crate) fn models_fetch_enabled(
     endpoints: &config::EndpointsConfig,
     auth: Option<&GrokAuth>,
 ) -> bool {
-    (endpoints.has_custom_endpoint() && external_provider_auth(auth).is_some())
+    let fetch_auth = ModelFetchAuth::resolve(endpoints, auth.is_some());
+    let effective_url = effective_models_list_url(endpoints, fetch_auth);
+    !crate::util::is_xai_api_url(&effective_url)
+        || (endpoints.has_custom_endpoint() && external_provider_auth(auth).is_some())
         || crate::util::config::resolve_remote_fetch_enabled()
 }
 
@@ -42,7 +63,11 @@ impl ModelFetchAuth {
             Self::Session
         } else if endpoints.deployment_key.is_some() {
             Self::Deployment
-        } else if crate::agent::auth_method::has_xai_api_key_env() {
+        } else if crate::agent::auth_method::has_xai_api_key_env()
+            || !xai_grok_config::Distribution::current()
+                .allows(xai_grok_config::Capability::AccountLogin)
+            || !crate::util::is_xai_api_url(&endpoints.xai_api_base_url)
+        {
             Self::ApiKey
         } else {
             Self::Session

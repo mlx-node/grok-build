@@ -31,7 +31,8 @@ pub(in crate::agent::remote_config) use fetch::fetch_models_uncommitted;
 pub(crate) use fetch::prefetch_models_blocking;
 pub(crate) use manager::ModelsManager;
 pub(crate) use model_fetch_auth::{
-    ModelFetchAuth, external_provider_auth, models_fetch_enabled, task_model_error_for_catalog,
+    ModelFetchAuth, effective_models_list_url, external_provider_auth, models_fetch_enabled,
+    task_model_error_for_catalog,
 };
 pub(in crate::agent::remote_config) use model_fetch_auth::{
     resolve_live_models_cache_scope, resolve_models_cache_scope,

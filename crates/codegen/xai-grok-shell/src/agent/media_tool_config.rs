@@ -57,12 +57,17 @@ pub fn load_media_tool_config(
 
 pub fn image_gen_config(cfg: &Config, credentials: &MediaToolCredentials) -> ImageGenConfig {
     let base_url = cfg.endpoints.xai_api_base_url.clone();
+    let image_gen_enabled = cfg.resolve_image_gen().value;
+    let image_edit_enabled = cfg.resolve_image_edit().value;
+    if !crate::util::is_xai_api_url(&base_url) || (!image_gen_enabled && !image_edit_enabled) {
+        return ImageGenConfig::Disabled;
+    }
     ImageGenConfig::Enabled {
         api_key: credentials.static_bearer.clone(),
         extra_headers: media_headers(cfg, &base_url),
         base_url,
-        image_gen_enabled: cfg.resolve_image_gen().value,
-        image_edit_enabled: cfg.resolve_image_edit().value,
+        image_gen_enabled,
+        image_edit_enabled,
         model_override: cfg.resolve_image_gen_model_override(),
         edit_model_override: cfg.resolve_image_edit_model_override(),
         tier_restricted: credentials.tier_restricted,
@@ -70,7 +75,8 @@ pub fn image_gen_config(cfg: &Config, credentials: &MediaToolCredentials) -> Ima
 }
 
 pub fn video_gen_config(cfg: &Config, credentials: &MediaToolCredentials) -> VideoGenConfig {
-    if !cfg.resolve_video_gen().value {
+    let base_url = cfg.endpoints.xai_api_base_url.clone();
+    if !crate::util::is_xai_api_url(&base_url) || !cfg.resolve_video_gen().value {
         return VideoGenConfig::Disabled;
     }
     let zdr_video_output_s3 = if xai_grok_tools::implementations::grok_build::video_gen::ZDR_S3_PRESIGN_SUPPORTED {
@@ -91,7 +97,6 @@ pub fn video_gen_config(cfg: &Config, credentials: &MediaToolCredentials) -> Vid
     if zdr_restricted {
         tracing::info!("video_gen zdr-restricted by tools.disable_zdr_incompatible_tools");
     }
-    let base_url = cfg.endpoints.xai_api_base_url.clone();
     VideoGenConfig::Enabled {
         api_key: credentials.static_bearer.clone(),
         extra_headers: media_headers(cfg, &base_url),

@@ -40,6 +40,26 @@ macro_rules! spawn_await_step {
         xai_grok_telemetry::startup_step_grouped!("spawn_actor", $step $(, $field = $value)*)
     };
 }
+/// Resolves the embedding credentials for `embed_base_url`, attaching the xAI session credential only to xAI-operated endpoints over `https`.
+fn embedding_session_credentials(
+    embed_base_url: &str,
+    auth_manager: Option<&std::sync::Arc<xai_grok_login::AuthManager>>,
+    api_key_provider: Option<xai_grok_tools::types::SharedApiKeyProvider>,
+) -> xai_grok_memory::EndpointScopedCredentials {
+    let auth_credentials = auth_manager.map(|am| {
+        std::sync::Arc::new(xai_grok_login::credential_provider::ShellAuthCredentialProvider::new(
+            am.clone(),
+            None,
+            None,
+        )) as std::sync::Arc<dyn xai_grok_auth::AuthCredentialProvider>
+    });
+    xai_grok_memory::EndpointScopedCredentials::for_endpoint(
+        embed_base_url,
+        xai_grok_shell_base::util::is_xai_api_bearer_url,
+        auth_credentials,
+        api_key_provider,
+    )
+}
 /// Drop catch-all `--allow` rules (the `--yolo` substitute, see `resolution::is_catchall_allow`) when `policy_block` is set.
 fn drop_cli_catchall_allows(
     rules: Vec<xai_grok_workspace::permission::types::PermissionRule>,
@@ -915,7 +935,7 @@ pub(crate) async fn spawn_session_actor(
         } else {
             None
         };
-        let embed_credentials = xai_grok_login::credential_provider::embedding_session_credentials(
+        let embed_credentials = embedding_session_credentials(
             &embed_base_url,
             auth_manager.as_ref(),
             api_key_provider.clone(),

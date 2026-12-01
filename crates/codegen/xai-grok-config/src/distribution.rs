@@ -31,6 +31,14 @@ impl Capability {
 impl Distribution {
     /// Every capability, subject to config, requirements and the environment.
     pub const STOCK: Self = Self { withheld: 0 };
+    /// The local MLX build: withholds all xAI-hosted cloud capabilities.
+    pub const MLX: Self = Self::withholding(&[
+        Capability::Telemetry,
+        Capability::ErrorReporting,
+        Capability::RemoteFetch,
+        Capability::AccountLogin,
+        Capability::RemoteControl,
+    ]);
     /// A distribution that withholds `capabilities` and allows the rest.
     pub const fn withholding(capabilities: &[Capability]) -> Self {
         let mut withheld = 0;
@@ -43,7 +51,7 @@ impl Distribution {
     }
     /// This build's distribution.
     pub const fn current() -> Self {
-        Self::STOCK
+        Self::MLX
     }
     pub const fn allows(self, capability: Capability) -> bool {
         self.withheld & capability.bit() == 0

@@ -90,10 +90,11 @@ pub fn matches_trusted_base_url(candidate: &str, trusted_base: &str) -> bool {
         && candidate.port_or_known_default() == trusted.port_or_known_default()
         && path_matches
 }
+const XAI_PROD_CLI_CHAT_PROXY_BASE_URL: &str = "https://cli-chat-proxy.grok.com/v1";
 /// Production cli-chat-proxy base only (compiled-in constant). Unlike [`is_cli_chat_proxy_url`], this rejects loopback and staging/dev hosts. Used for security-sensitive remote kill-switches.
 /// Those must not become env toggles via `GROK_CLI_CHAT_PROXY_BASE_URL` (or similar) pointing at an attacker-controlled origin.
 pub fn is_prod_cli_chat_proxy_url(url: &str) -> bool {
-    matches_trusted_base_url(url, crate::env::PROD_CLI_CHAT_PROXY_BASE_URL)
+    matches_trusted_base_url(url, XAI_PROD_CLI_CHAT_PROXY_BASE_URL)
 }
 /// True for configured first-party cli-chat-proxy routes, excluding arbitrary loopback URLs.
 /// Unlike [`is_cli_chat_proxy_url`], this only trusts the exact compiled or environment-selected route.
@@ -104,20 +105,9 @@ pub fn is_trusted_cli_chat_proxy_url(url: &str) -> bool {
     }
     false
 }
-/// True for cli-chat-proxy URLs (production, plus local-dev hosts when the optional non-production feature is enabled).
-/// When that feature is on, runtime env overrides can extend this trust set.
-/// Loopback is always accepted (unit tests and local mock servers on arbitrary ports).
+/// True for cli-chat-proxy URLs (production xAI proxy only; never loopback or local MLX hosts).
 pub fn is_cli_chat_proxy_url(url: &str) -> bool {
-    if is_trusted_cli_chat_proxy_url(url) {
-        return true;
-    }
-    if let Ok(u) = reqwest::Url::parse(url)
-        && let Some(h) = u.host_str()
-        && (h == "localhost" || h == "127.0.0.1" || h == "::1")
-    {
-        return true;
-    }
-    false
+    is_trusted_cli_chat_proxy_url(url)
 }
 /// True for xAI-operated endpoints (`*.x.ai`, cli-chat-proxy, and optional non-production xAI hosts when that feature is enabled). `disable_api_key_auth` refuses keys only for these; other hosts are BYOK and exempt.
 /// Safe against invalid URLs and suffix attacks (`evil-x.ai.example`). Scheme-agnostic so credential *refusal* fails closed. To decide where to *attach* a credential, use [`is_xai_api_bearer_url`].
@@ -428,7 +418,11 @@ mod tests {
         assert!(!is_xai_api_url("not-a-url"));
         assert!(!is_xai_api_url(""));
         assert!(is_xai_api_url("http://api.x.ai/v1"));
-        assert!(is_xai_api_url("http://localhost:11434/v1"));
+        assert!(!is_xai_api_url("http://localhost:11434/v1"));
+        assert!(!is_xai_api_url("http://127.0.0.1:8080/v1"));
+        assert!(!is_cli_chat_proxy_url("http://127.0.0.1:8080/v1"));
+        assert!(!is_cli_chat_proxy_url("http://localhost:8080/v1"));
+        assert!(!is_cli_chat_proxy_url("http://[::1]:8080/v1"));
     }
     #[test]
     fn test_is_xai_api_bearer_url() {

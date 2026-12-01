@@ -1075,12 +1075,15 @@ mod tests {
     }
 
     #[test]
-    fn reauth_required_message_points_at_login() {
+    fn reauth_required_message_points_at_credential_key_in_mlx_build() {
         let msg = SessionEvent::ReAuthRequired.message();
-        assert!(msg.contains("/login"), "must tell the user to run /login");
+        assert!(
+            !msg.contains("/login"),
+            "MLX build withholds AccountLogin and must not point at /login: {msg}"
+        );
         assert!(
             msg.to_lowercase().contains("authentication")
-                || msg.to_lowercase().contains("credentials"),
+                || msg.to_lowercase().contains("credential"),
             "must explain it is an auth problem: {msg}"
         );
     }
