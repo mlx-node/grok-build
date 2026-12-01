@@ -333,6 +333,23 @@ fn prepare_replay_drops_available_commands_update() {
 }
 
 #[test]
+fn prepare_replay_after_compaction_takes_the_compacted_count() {
+    let before = acp_envelope_with_meta(
+        r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"yo"}}"#,
+        r#"{"totalTokens":150000}"#,
+    );
+    let compacted = format!(
+        r#"{{"timestamp":1,"method":"_x.ai/session/update","params":{{"sessionId":"s","update":{{"sessionUpdate":"auto_compact_completed","tokens_before":150000,"tokens_after":12000}},"_meta":{{"totalTokens":12000}}}}}}"#
+    );
+    let turn_end = xai_envelope(
+        r#"{"sessionUpdate":"turn_completed","prompt_id":"p-compact","stop_reason":"end_turn"}"#,
+    );
+    let raw = format!("{before}\n{compacted}\n{turn_end}\n");
+
+    assert_eq!(prepare_replay_lines(&raw, None).last_tokens, 12_000);
+}
+
+#[test]
 fn prepare_replay_scans_last_total_tokens_across_kept_lines() {
     let u = acp_envelope_with_meta(
         r#"{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hi"}}"#,
@@ -692,6 +709,7 @@ fn collect_pairs_a_reconcile_emitted_finish_with_its_spawn() {
             turns: 0,
             duration_ms: 0,
             tokens_used: 0,
+            total_tokens_used: 0,
             output: None,
             will_wake: false,
         },
@@ -1006,6 +1024,7 @@ fn stream_replay_forwards_xai_updates_in_file_order() {
             tokens_after: 100,
             elapsed_ms: Some(5),
             summary_preview: None,
+            summary_tokens: None,
         },
     );
     let msg = acp_envelope(
@@ -1119,6 +1138,7 @@ fn replay_would_emit_requires_an_emitting_acp_line() {
             tokens_after: 100,
             elapsed_ms: Some(5),
             summary_preview: None,
+            summary_tokens: None,
         },
     );
     assert!(

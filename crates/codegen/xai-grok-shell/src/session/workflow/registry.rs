@@ -7,20 +7,26 @@ use xai_workflow::{WorkflowMeta, extract_meta};
 pub(crate) const MAX_WORKFLOW_SOURCE_BYTES: u64 = 1024 * 1024;
 const MAX_WORKFLOW_NAME_BYTES: usize = 64;
 
+/// Compiled into the binary, so there is no file on the user's disk to list or read.
 pub(crate) struct BuiltinWorkflow {
     pub name: &'static str,
     pub script: &'static str,
-    pub path: &'static str,
+    /// The `args` object the script reads, shown in the model-facing listing.
+    pub args_hint: &'static str,
 }
 
 pub(crate) const BUILTIN_WORKFLOWS: &[BuiltinWorkflow] = &[BuiltinWorkflow {
     name: "deep-research",
     script: include_str!("../workflows/deep_research.rhai"),
-    path: concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/src/session/workflows/deep_research.rhai"
-    ),
+    args_hint: r#"{"query": "<research question>", "breadth": <2-6, optional>}"#,
 }];
+
+fn builtin_args_hint(name: &str) -> Option<&'static str> {
+    BUILTIN_WORKFLOWS
+        .iter()
+        .find(|builtin| builtin.name == name)
+        .map(|builtin| builtin.args_hint)
+}
 
 pub(crate) struct ResolvedWorkflow {
     pub meta: WorkflowMeta,
@@ -55,6 +61,8 @@ pub(crate) enum ResolveError {
     FilenameMismatch { filename: String, name: String },
     #[error("failed to read {path}: {error}")]
     Io { path: String, error: String },
+    #[error("no project folder in the home folder: {path}")]
+    NoProjectFolder { path: String },
     #[error("invalid workflow script: {0}")]
     Meta(#[from] xai_workflow::MetaError),
 }
@@ -115,7 +123,7 @@ fn cached_builtin_entries() -> Vec<RegistryEntry> {
             script: builtin.script.to_string(),
             source: WorkflowSource::Builtin,
             source_label: "builtin",
-            path: Some(PathBuf::from(builtin.path)),
+            path: None,
         })
         .collect()
 }
@@ -138,8 +146,9 @@ impl WorkflowRegistry {
         let mut dirs = Vec::new();
         if let Some(cwd) = session_cwd
             && crate::agent::folder_trust::project_scope_allowed(cwd)
+            && let Some(folder) = xai_dirs::project_agent_dir(&project_root(cwd))
         {
-            dirs.push((project_root(cwd).join(".grok").join("workflows"), "project"));
+            dirs.push((folder.join("workflows"), "project"));
         }
         dirs.push((user_workflow_dir(), "user"));
 
@@ -185,6 +194,10 @@ impl WorkflowRegistry {
                     .path
                     .as_ref()
                     .map(|path| path.to_string_lossy().into_owned()),
+                args_hint: (entry.source == WorkflowSource::Builtin)
+                    .then(|| builtin_args_hint(&entry.meta.name))
+                    .flatten()
+                    .map(str::to_string),
             })
             .collect()
     }
@@ -537,7 +550,21 @@ pub(crate) fn save_project_workflow(
         path: root.display().to_string(),
         error: error.to_string(),
     })?;
-    let dir = canonical_root.join(".grok").join("workflows");
+    let folder = match xai_dirs::ensure_project_agent_dir(&canonical_root) {
+        Ok(Some(folder)) => folder,
+        Ok(None) => {
+            return Err(ResolveError::NoProjectFolder {
+                path: canonical_root.display().to_string(),
+            });
+        }
+        Err(error) => {
+            return Err(ResolveError::Io {
+                path: canonical_root.display().to_string(),
+                error: error.to_string(),
+            });
+        }
+    };
+    let dir = folder.join("workflows");
     create_contained_workflow_dir(&canonical_root, &dir)?;
     let canonical_dir = dunce::canonicalize(&dir).map_err(|error| ResolveError::Io {
         path: dir.display().to_string(),
@@ -657,6 +684,8 @@ pub(crate) struct WorkflowListing {
     pub source: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub args_hint: Option<String>,
 }
 
 pub(crate) fn list_workflows(session_cwd: Option<&Path>) -> Vec<WorkflowListing> {
@@ -699,11 +728,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         git2::Repository::init(dir.path()).unwrap();
         let cwd = dir.path().join("nested");
-        let wf_dir = dir.path().join(".grok").join("workflows");
+        let wf_dir = dir.path().join(".mlx-agent").join("workflows");
         std::fs::create_dir_all(&cwd).unwrap();
         std::fs::create_dir_all(&wf_dir).unwrap();
         std::fs::write(wf_dir.join("alpha.rhai"), script("alpha")).unwrap();
         std::fs::write(wf_dir.join("wrong.rhai"), script("other")).unwrap();
+        let grok_dir = dir.path().join(".grok").join("workflows");
+        std::fs::create_dir_all(&grok_dir).unwrap();
+        std::fs::write(grok_dir.join("grokmark.rhai"), script("grokmark")).unwrap();
 
         let registry = WorkflowRegistry::scan(Some(&cwd));
         let project_names: Vec<_> = registry
@@ -712,7 +744,7 @@ mod tests {
             .filter(|entry| entry.source == "project")
             .map(|entry| entry.name)
             .collect();
-        assert_eq!(project_names, ["alpha"]);
+        assert_eq!(project_names, ["alpha"], "a .grok workflow is never read");
         assert_eq!(
             registry.resolve_by_name("alpha").unwrap().meta.name,
             "alpha"
@@ -744,7 +776,7 @@ mod tests {
     fn project_workflows_follow_folder_trust() {
         let dir = tempfile::tempdir().unwrap();
         git2::Repository::init(dir.path()).unwrap();
-        let workflows = dir.path().join(".grok/workflows");
+        let workflows = dir.path().join(".mlx-agent/workflows");
         std::fs::create_dir_all(&workflows).unwrap();
         std::fs::write(workflows.join("project-only.rhai"), script("project-only")).unwrap();
 
@@ -815,6 +847,86 @@ mod tests {
         assert_eq!(hit.source_label, "builtin");
         assert_eq!(hit.source, WorkflowSource::Builtin);
         assert_eq!(hit.meta.description, "from-bundle");
+    }
+
+    #[test]
+    fn compiled_in_listing_has_no_build_path_and_names_query_arg() {
+        let registry = WorkflowRegistry {
+            entries: cached_builtin_entries(),
+            duplicate_names: BTreeMap::new(),
+        };
+        let listings = registry.list();
+        let builtin = listings
+            .iter()
+            .find(|listing| listing.name == "deep-research")
+            .expect("deep-research");
+        assert_eq!(builtin.source, "builtin");
+        assert_eq!(builtin.path, None);
+        assert!(
+            builtin
+                .args_hint
+                .as_deref()
+                .is_some_and(|args| args.contains(r#""query""#)),
+            "{:?}",
+            builtin.args_hint
+        );
+        let text =
+            super::super::listing::format_workflow_listing(std::slice::from_ref(builtin)).unwrap();
+        assert!(!text.contains(env!("CARGO_MANIFEST_DIR")), "{text}");
+        assert!(!text.contains("Absolute path:"), "{text}");
+        assert!(
+            text.contains(r#""name": "deep-research"}, args {"query""#),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn managed_bundled_override_keeps_path_and_gets_args_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("bundled");
+        let workflows = root.join("workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        let path = workflows.join("deep-research.rhai");
+        std::fs::write(
+            &path,
+            "let meta = #{ name: \"deep-research\", description: \"from-bundle\" };\ncomplete(\"ok\");",
+        )
+        .unwrap();
+        let checksum = crate::bundle::checksum_file(&path).unwrap();
+        let manifest = serde_json::json!({
+            "version": "test",
+            "checksums": { "workflows/deep-research.rhai": checksum },
+        });
+        std::fs::write(root.join("manifest.json"), manifest.to_string()).unwrap();
+
+        let registry = WorkflowRegistry {
+            entries: scan_directory(&workflows, "bundled"),
+            duplicate_names: BTreeMap::new(),
+        };
+        let listings = registry.list();
+        let hit = listings
+            .iter()
+            .find(|listing| listing.name == "deep-research")
+            .expect("deep-research");
+        assert_eq!(hit.source, "builtin");
+        assert_eq!(hit.path.as_deref(), Some(path.to_string_lossy().as_ref()));
+        assert!(hit.args_hint.is_some());
+    }
+
+    #[test]
+    fn file_scoped_workflow_has_no_args_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundled = dir.path().join("workflows");
+        std::fs::create_dir_all(&bundled).unwrap();
+        std::fs::write(bundled.join("deep-research.rhai"), script("deep-research")).unwrap();
+        let registry = WorkflowRegistry {
+            entries: scan_directory(&bundled, "user"),
+            duplicate_names: BTreeMap::new(),
+        };
+        let listings = registry.list();
+        assert_eq!(listings[0].source, "user");
+        assert!(listings[0].path.is_some());
+        assert_eq!(listings[0].args_hint, None);
     }
 
     #[test]
@@ -933,7 +1045,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
-        let workflows = project.join(".grok/workflows");
+        let workflows = project.join(".mlx-agent/workflows");
         let target = dir.path().join("linked.rhai");
         std::fs::create_dir_all(&workflows).unwrap();
         std::fs::write(&target, script("linked")).unwrap();
@@ -949,6 +1061,26 @@ mod tests {
             resolve_by_path(&workflows.join("linked.rhai"), &project, None),
             Err(ResolveError::UntrustedPath { .. })
         ));
+    }
+
+    #[test]
+    fn save_creates_the_agent_folder_and_leaves_git_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        crate::agent::folder_trust::record_for_test(dir.path(), true);
+        let path = save_project_workflow(dir.path(), "saved", &script("saved")).unwrap();
+        let folder = dunce::canonicalize(dir.path()).unwrap().join(".mlx-agent");
+        assert_eq!(path, folder.join("workflows").join("saved.rhai"));
+        assert_eq!(
+            std::fs::read_to_string(folder.join(".gitignore")).unwrap(),
+            "*\n"
+        );
+        let mut options = git2::StatusOptions::new();
+        options.include_untracked(true).recurse_untracked_dirs(true);
+        assert!(
+            repo.statuses(Some(&mut options)).unwrap().is_empty(),
+            "the writer leaves git status clean"
+        );
     }
 
     #[test]
@@ -979,7 +1111,9 @@ mod tests {
         let path = save_project_workflow(&linked, "safe", &script("safe")).unwrap();
         assert_eq!(
             dunce::canonicalize(path).unwrap(),
-            project.join(".grok/workflows/safe.rhai")
+            dunce::canonicalize(&project)
+                .unwrap()
+                .join(".mlx-agent/workflows/safe.rhai")
         );
     }
 
@@ -991,9 +1125,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
         let attacker = dir.path().join("attacker");
-        std::fs::create_dir_all(project.join(".grok")).unwrap();
+        std::fs::create_dir_all(project.join(".mlx-agent")).unwrap();
         std::fs::create_dir_all(&attacker).unwrap();
-        symlink(&attacker, project.join(".grok/workflows")).unwrap();
+        symlink(&attacker, project.join(".mlx-agent/workflows")).unwrap();
 
         assert!(matches!(
             save_project_workflow(&project, "safe", &script("safe")),

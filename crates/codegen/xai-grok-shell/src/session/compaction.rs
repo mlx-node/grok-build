@@ -25,11 +25,19 @@ use agent_client_protocol as acp;
 use std::sync::Arc;
 use xai_chat_state::compaction_image_context::CompactionImageContext;
 use xai_chat_state::compaction_utils::{
-    CompactedHistoryInput, CompactionAttempt, build_compacted_history, is_degenerate_summary,
-    prepare_conversation_for_verbatim_summarization, sanitize_compacted_history,
-    validate_compacted_history,
+    CompactedHistoryInput, CompactionAttempt, build_compacted_history, has_signed_reasoning,
+    is_degenerate_summary, prepare_conversation_for_verbatim_summarization,
+    sanitize_compacted_history, validate_compacted_history,
 };
 use xai_grok_sampling_types::{ApiBackend, ConversationItem};
+/// The summary request renders reasoning as the main loop does for this backend, so it shares the main loop's cached prefix.
+/// Only a Messages provider that signs reasoning loses it: it rejects a mutated signed history.
+pub(crate) fn summary_must_strip_reasoning(
+    api_backend: Option<&ApiBackend>,
+    conversation: &[ConversationItem],
+) -> bool {
+    api_backend == Some(&ApiBackend::Messages) && has_signed_reasoning(conversation)
+}
 /// Prefix on the early-guard failure payloads below; the user-facing normalizer strips it (the renderer prepends its own headline).
 const COMPACTION_FAILED_GUARD_PREFIX: &str = "Compaction failed: ";
 /// Human-readable "next fire" for a scheduled loop in the compaction reminder.
@@ -121,6 +129,9 @@ impl From<PrefireOutcome> for PrefirePass1Run {
     }
 }
 #[cfg(test)]
+#[path = "compaction_prefix_alignment_tests.rs"]
+mod prefix_alignment_tests;
+#[cfg(test)]
 #[path = "compaction_two_pass_prefire_helper_tests.rs"]
 mod two_pass_prefire_helper_tests;
 #[cfg(test)]
@@ -165,6 +176,7 @@ impl SessionActor {
             self.inference_idle_timeout,
             wall_clock_budget_secs,
             self.compaction.tool_choice,
+            self.compaction.thinking_budget_tokens,
             &cancel,
         )
         .await
@@ -251,10 +263,10 @@ impl SessionActor {
             return PrefireOutcome::EmptySplit.into();
         }
         let sampling_cfg = self.chat_state_handle.get_sampling_config().await;
-        let strips = sampling_cfg
-            .as_ref()
-            .map(|c| c.api_backend == ApiBackend::Messages)
-            .unwrap_or(false);
+        let strips = summary_must_strip_reasoning(
+            sampling_cfg.as_ref().map(|c| &c.api_backend),
+            &conversation,
+        );
         let model_slug = sampling_cfg
             .as_ref()
             .map(|c| c.model.to_string())
@@ -631,15 +643,47 @@ impl SessionActor {
         let span = tracing::Span::current();
         span.record("post_tokens", tokens_after as i64);
         span.record("success", true);
-        self.send_xai_notification(XaiSessionUpdate::AutoCompactCompleted {
-            tokens_before: Some(total_tokens),
-            tokens_after,
-            elapsed_ms: None,
-            summary_preview: None,
-        })
+        let summary_tokens = self.stored_summary_tokens().await;
+        self.send_xai_notification_with_extra_meta(
+            XaiSessionUpdate::AutoCompactCompleted {
+                tokens_before: Some(total_tokens),
+                tokens_after,
+                elapsed_ms: None,
+                summary_preview: None,
+                summary_tokens,
+            },
+            Self::total_tokens_meta(tokens_after),
+            crate::session::storage::jsonl::AppendDurability::Buffered,
+        )
         .await;
         self.emit_status_snapshot_detached();
         Ok(())
+    }
+    /// Bytes/4 of the newest summary item in the history (clients derive the same number from `chat_history.jsonl`).
+    async fn stored_summary_tokens(&self) -> Option<u64> {
+        let preamble = xai_chat_state::compaction_utils::format_compact_summary_content("");
+        let preamble = preamble.trim_end();
+        self.chat_state_handle
+            .get_conversation()
+            .await
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                ConversationItem::User(user)
+                    if user.synthetic_reason
+                        == xai_grok_sampling_types::SyntheticReason::CompactionMeta =>
+                {
+                    user.content.iter().find_map(|part| match part {
+                        xai_grok_sampling_types::ContentPart::Text { text }
+                            if text.starts_with(preamble) =>
+                        {
+                            Some(xai_token_estimation::estimate_tokens(text))
+                        }
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
     }
     async fn emit_compact_cancelled(&self, auto_trigger: bool) -> Result<(), acp::Error> {
         if auto_trigger {
@@ -952,10 +996,7 @@ impl SessionActor {
             );
             span.record("compaction_trigger", trigger_str);
         }
-        let summary_strips_reasoning = sampling_config
-            .as_ref()
-            .map(|c| c.api_backend == ApiBackend::Messages)
-            .unwrap_or(false);
+        let api_backend = sampling_config.as_ref().map(|c| c.api_backend.clone());
         let model_id = sampling_config.map(|c| c.model).unwrap_or_default();
         let compaction = xai_grok_telemetry::events::CompactionScope::begin(
             xai_grok_telemetry::events::CompactionBeginParams {
@@ -995,6 +1036,8 @@ impl SessionActor {
             self.chat_state_handle.get_system_message(),
             self.chat_state_handle.get_conversation(),
         );
+        let summary_strips_reasoning =
+            summary_must_strip_reasoning(api_backend.as_ref(), &full_conversation);
         let assembly_start = std::time::Instant::now();
         let segment_messages = if self.compaction.compaction_mode.writes_segments() {
             xai_chat_state::compaction_utils::prepare_conversation_for_segment(
@@ -1132,6 +1175,7 @@ impl SessionActor {
             self.inference_idle_timeout,
             wall_clock_budget_secs,
             self.compaction.tool_choice,
+            self.compaction.thinking_budget_tokens,
             cancel.clone(),
         );
         let observer =
@@ -2164,8 +2208,11 @@ impl SessionActor {
             .map(|c| c.model.clone())
             .unwrap_or_default();
         let estimated_total = self.chat_state_handle.get_estimated_total_tokens().await;
-        self.signals_handle()
-            .update_context_usage(estimated_total, cw);
+        self.signals_handle().update_context_usage(
+            estimated_total,
+            cw,
+            self.compaction.threshold_percent.get(),
+        );
         if self.compaction.is_suppressed() {
             return None;
         }
@@ -2352,12 +2399,18 @@ impl SessionActor {
                 let span = tracing::Span::current();
                 span.record("post_tokens", tokens_after as i64);
                 span.record("success", true);
-                self.send_xai_notification(XaiSessionUpdate::AutoCompactCompleted {
-                    tokens_before: Some(trigger_info.tokens_used),
-                    tokens_after,
-                    elapsed_ms: Some(elapsed_ms),
-                    summary_preview: None,
-                })
+                let summary_tokens = self.stored_summary_tokens().await;
+                self.send_xai_notification_with_extra_meta(
+                    XaiSessionUpdate::AutoCompactCompleted {
+                        tokens_before: Some(trigger_info.tokens_used),
+                        tokens_after,
+                        elapsed_ms: Some(elapsed_ms),
+                        summary_preview: None,
+                        summary_tokens,
+                    },
+                    Self::total_tokens_meta(tokens_after),
+                    crate::session::storage::jsonl::AppendDurability::Buffered,
+                )
                 .await;
                 self.emit_status_snapshot_detached();
                 Ok(())

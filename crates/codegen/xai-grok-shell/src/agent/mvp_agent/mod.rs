@@ -353,6 +353,8 @@ fn chat_new_session_model_state(
 }
 /// `initialize` response `_meta` key advertising `pluginDirs` support.
 pub(crate) const SESSION_PLUGIN_DIRS_CAPABILITY_KEY: &str = "x.ai/pluginDirs";
+/// `initialize` response `_meta` key advertising `x.ai/workflows/stop`.
+pub(crate) const WORKFLOW_CONTROL_CAPABILITY_KEY: &str = "x.ai/workflowControl";
 /// Thin chat-kind profile shared by [`MvpAgent::load_chat_session`] and chat-kind `session/new`.
 /// Noop persistence, no MCP, no client FS / terminal / code-nav.
 /// Keeps spawn options from drifting between new and load.
@@ -971,7 +973,8 @@ fn explicit_startup_hints(
 }
 use xai_chat_state::conversation_util::replace_or_insert_system_head;
 use crate::agent::mvp_agent::system_prompt::{
-    build_spawn_system_prompt, system_prompt_override_from_meta,
+    RequestedSystemPrompt, build_spawn_system_prompt, requested_system_prompt,
+    system_prompt_override_from_meta,
 };
 /// How a client's `systemPromptOverride` and `rules` `_meta` keys shape a new session's system prompt.
 pub mod system_prompt {
@@ -994,10 +997,13 @@ pub mod system_prompt {
         match requested_system_prompt(session_meta, init_meta) {
             Some(RequestedSystemPrompt::Override(prompt)) => prompt.to_owned(),
             Some(RequestedSystemPrompt::Rules(rules)) => {
-                format!("{agent_system_prompt}\n\n<human_rules>\n{rules}\n</human_rules>")
+                append_human_rules(agent_system_prompt, rules)
             }
             None => agent_system_prompt.to_owned(),
         }
+    }
+    pub(crate) fn append_human_rules(prompt: &str, rules: &str) -> String {
+        format!("{prompt}\n\n<human_rules>\n{rules}\n</human_rules>")
     }
     /// A non-blank `systemPromptOverride` wins over `rules`. Each key is read from `session_meta` first, then `init_meta`.
     pub fn requested_system_prompt<'a>(
@@ -1417,7 +1423,7 @@ impl MvpAgent {
     }
     /// Extracts initial_total_tokens by scanning only the tail of the updates file.
     /// Avoids loading and deserializing all updates when replay is skipped (noReplay).
-    pub(super) fn extract_initial_tokens_from_updates(
+    pub(crate) fn extract_initial_tokens_from_updates(
         updates_file_path: &Option<PathBuf>,
     ) -> u64 {
         use std::io::{Read, Seek, SeekFrom};
@@ -1441,13 +1447,16 @@ impl MvpAgent {
         if file.read_to_string(&mut buf).is_err() {
             return 0;
         }
+        // A rewind marker carries no count; any count before it belongs to the abandoned branch.
         let result = buf
             .lines()
             .rev()
             .filter(|line| !line.trim().is_empty())
             .find_map(|line| {
-                let value: serde_json::Value = serde_json::from_str(line).ok()?;
-                value.get("params")?.get("meta")?.get("totalTokens")?.as_u64()
+                if crate::session::storage::line_is_rewind_marker(line) {
+                    return Some(0);
+                }
+                crate::session::storage::line_total_tokens(line)
             })
             .unwrap_or(0);
         if result == 0 {
@@ -1956,6 +1965,7 @@ impl MvpAgent {
                 cwd: cwd.as_path(),
                 trust: xai_grok_hooks::trust::Trust::from_verdict(project_trusted),
                 claude_import: crate::claude_import::import_marker(),
+                compat_env: &xai_grok_config::compat::CompatEnv::from_process(),
             });
             let registry = self
                 .plugin_registry_handle

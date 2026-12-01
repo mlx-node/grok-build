@@ -3886,6 +3886,66 @@ async fn bash_turn_sets_committed_flag_before_running_the_command() {
         .await;
 }
 
+/// A terminal whose command prints a large output at once.
+struct LargeOutputTerminal;
+
+#[async_trait::async_trait]
+impl crate::terminal::AsyncTerminalRunner for LargeOutputTerminal {
+    async fn run(
+        &self,
+        _request: crate::terminal::runner::TerminalRunRequest,
+    ) -> Result<crate::terminal::runner::TerminalRunResult, crate::terminal::runner::TerminalError>
+    {
+        Ok(crate::terminal::runner::TerminalRunResult {
+            combined_output: "z".repeat(40_000),
+            exit_code: Some(0),
+            truncated: false,
+            signal: None,
+            timed_out: false,
+        })
+    }
+}
+
+/// A bash-mode turn runs no model, so its reply (and the stamp `handle_completion` takes from it) is the estimated count,
+/// which holds the command output just added; the count from the last response does not.
+#[tokio::test(flavor = "current_thread")]
+async fn bash_turn_replies_with_the_estimated_count() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, gateway_rx) =
+                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+            drain_gateway(gateway_rx);
+            let (persistence_tx, prx) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            drain_persistence(prx);
+            let (actor, _ev) = create_test_actor_with_terminal(
+                0,
+                256_000,
+                85,
+                gateway_tx,
+                persistence_tx,
+                std::sync::Arc::new(LargeOutputTerminal),
+            )
+            .await;
+            actor.chat_state_handle.record_token_usage(100_000);
+
+            let reply = actor
+                .handle_direct_bash_command(
+                    "bash-1",
+                    "cat big".to_string(),
+                    &[acp::ContentBlock::Text(acp::TextContent::new("!cat big"))],
+                )
+                .await
+                .expect("bash turn ends");
+
+            assert_eq!(actor.chat_state_handle.get_total_tokens().await, 100_000);
+            let estimated = actor.chat_state_handle.get_estimated_total_tokens().await;
+            assert!(estimated > 100_000 + 9_000, "{estimated}");
+            assert_eq!(reply.total_tokens, estimated);
+        })
+        .await;
+}
+
 /// Builtin turns carry no user message; they commit at intake so a send-now can cancel a long-running builtin like `/compact`.
 #[tokio::test(flavor = "current_thread")]
 async fn builtin_turn_commits_immediately() {

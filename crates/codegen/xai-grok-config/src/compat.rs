@@ -1,5 +1,5 @@
 //! Vendor compatibility configuration for third-party agent surfaces
-//! (skills, rules, agents, MCPs, hooks, sessions).
+//! (skills, rules, agents, MCPs, hooks, sessions, plugins).
 //!
 //! This module owns the canonical cell registry used by runtime resolution and diagnostics
 //! (env var → config TOML → remote setting → default ON).
@@ -12,6 +12,8 @@
 //!
 //! The session config, `grok inspect`, the session picker, and any other process that loads
 //! vendor settings resolve through this module, one cell at a time.
+
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -33,6 +35,7 @@ pub enum CompatSurface {
     Mcps,
     Hooks,
     Sessions,
+    Plugins,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompatRemoteKey {
@@ -101,7 +104,7 @@ impl CompatCell {
     }
 }
 
-pub const COMPAT_CELLS: [CompatCell; 18] = [
+pub const COMPAT_CELLS: [CompatCell; 19] = [
     CompatCell::new(
         CompatVendor::Cursor,
         CompatSurface::Skills,
@@ -174,6 +177,13 @@ pub const COMPAT_CELLS: [CompatCell; 18] = [
         "GROK_CLAUDE_SESSIONS_ENABLED",
         Some(CompatRemoteKey::ClaudeSessions),
     ),
+    // No remote key: the plugin and agent loaders that read this cell hold no remote settings.
+    CompatCell::new(
+        CompatVendor::Claude,
+        CompatSurface::Plugins,
+        "GROK_CLAUDE_PLUGINS_ENABLED",
+        None,
+    ),
     CompatCell::new(
         CompatVendor::Codex,
         CompatSurface::Skills,
@@ -223,6 +233,7 @@ pub struct VendorCompatToml {
     pub mcps: Option<bool>,
     pub hooks: Option<bool>,
     pub sessions: Option<bool>,
+    pub plugins: Option<bool>,
 }
 
 impl VendorCompatToml {
@@ -234,6 +245,7 @@ impl VendorCompatToml {
             CompatSurface::Mcps => self.mcps,
             CompatSurface::Hooks => self.hooks,
             CompatSurface::Sessions => self.sessions,
+            CompatSurface::Plugins => self.plugins,
         }
     }
 }
@@ -268,6 +280,7 @@ pub struct VendorCompat {
     pub mcps: bool,
     pub hooks: bool,
     pub sessions: bool,
+    pub plugins: bool,
 }
 
 impl VendorCompat {
@@ -279,6 +292,7 @@ impl VendorCompat {
             CompatSurface::Mcps => self.mcps,
             CompatSurface::Hooks => self.hooks,
             CompatSurface::Sessions => self.sessions,
+            CompatSurface::Plugins => self.plugins,
         }
     }
 
@@ -290,6 +304,7 @@ impl VendorCompat {
             CompatSurface::Mcps => self.mcps = value,
             CompatSurface::Hooks => self.hooks = value,
             CompatSurface::Sessions => self.sessions = value,
+            CompatSurface::Plugins => self.plugins = value,
         }
     }
 }
@@ -303,6 +318,7 @@ impl Default for VendorCompat {
             mcps: true,
             hooks: true,
             sessions: true,
+            plugins: true,
         }
     }
 }
@@ -400,10 +416,10 @@ impl CompatConfig {
         }
     }
 
-    /// Config directories that may contain `skills/` subdirectories, in priority order. `.grok` and `.agents` are always included; `.claude` and
-    /// `.cursor` are gated on their respective `skills` cell.
+    /// Vendor config directories that may contain `skills/` subdirectories, in priority order. `.agents` is always included; `.claude` and
+    /// `.cursor` are gated on their respective `skills` cell. A project's own agent folder comes from [`Self::project_skill_roots`].
     pub fn skill_config_dirs(&self) -> Vec<&'static str> {
-        let mut dirs = vec![".grok", ".agents"];
+        let mut dirs = vec![".agents"];
         if self.claude.skills {
             dirs.push(".claude");
         }
@@ -413,10 +429,22 @@ impl CompatConfig {
         dirs
     }
 
-    /// Subdirectories scanned for `*.md` rules files. `.grok/rules` is always included;
-    /// `.claude/rules` and `.cursor/rules` are gated on their respective `rules` cell.
+    /// The skill roots of one project dir in priority order: its agent folder (none in the home folder), then [`Self::skill_config_dirs`].
+    pub fn project_skill_roots(&self, dir: &Path) -> Vec<PathBuf> {
+        xai_dirs::project_agent_dir(dir)
+            .into_iter()
+            .chain(
+                self.skill_config_dirs()
+                    .into_iter()
+                    .map(|name| dir.join(name)),
+            )
+            .collect()
+    }
+
+    /// Vendor subdirectories scanned for `*.md` rules files: `.claude/rules` and `.cursor/rules`, gated on their
+    /// respective `rules` cell. A project's own `rules` folder comes from [`Self::project_rules_dirs`].
     pub fn rules_dirs(&self) -> Vec<&'static str> {
-        let mut dirs = vec![".grok/rules"];
+        let mut dirs = Vec::new();
         if self.claude.rules {
             dirs.push(".claude/rules");
         }
@@ -424,6 +452,15 @@ impl CompatConfig {
             dirs.push(".cursor/rules");
         }
         dirs
+    }
+
+    /// The rules dirs of one project dir in priority order: its agent folder's `rules` (none in the home folder), then [`Self::rules_dirs`].
+    pub fn project_rules_dirs(&self, dir: &Path) -> Vec<PathBuf> {
+        xai_dirs::project_agent_dir(dir)
+            .map(|folder| folder.join("rules"))
+            .into_iter()
+            .chain(self.rules_dirs().into_iter().map(|sub| dir.join(sub)))
+            .collect()
     }
 
     /// Filenames (and relative paths) recognized as project-instruction files. The generic names are always included; the
@@ -618,6 +655,25 @@ pub fn resolve_compat_hooks(
         UnreadableCellPolicy::TreatAsUnset,
     );
     resolve_compat_cells(configured, env, remote).hooks()
+}
+
+/// The Claude plugins cell for a plugin or agent loader; an unreadable cell is treated as unset.
+pub fn resolve_compat_claude_plugins(
+    effective_config: Option<&toml::Value>,
+    env: &CompatEnv,
+) -> bool {
+    let configured = configured_surface(
+        effective_config,
+        CompatSurface::Plugins,
+        UnreadableCellPolicy::TreatAsUnset,
+    );
+    resolve_compat_cells(configured, env, None).claude.plugins
+}
+
+/// [`resolve_compat_claude_plugins`] from the process env and the effective config on disk.
+pub fn claude_plugins_enabled_in_process() -> bool {
+    let effective_config = crate::effective_config::load_effective_config().ok();
+    resolve_compat_claude_plugins(effective_config.as_ref(), &CompatEnv::from_process())
 }
 
 #[cfg(test)]

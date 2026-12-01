@@ -70,6 +70,9 @@ pub(crate) struct FailedServer {
 pub(crate) struct McpAnnounced {
     /// Connected servers already announced, keyed by name; the fingerprint detects tool/description changes that warrant a delta announcement.
     pub(crate) fingerprints: HashMap<String, ServerFingerprint>,
+    /// Prompt turn whose items hold a server's latest announcement; absent when it sits in the preamble or the state predates the field.
+    /// A rewind to that turn or earlier removes the reminder, so the server must be announced again.
+    pub(crate) announced_at_prompt: HashMap<String, usize>,
     /// The entry is removed, allowing a new announcement, only when the server connects or leaves the config.
     /// Background retries (and their reason flip-flops) therefore don't re-announce.
     /// One is escalation to [`AnnouncedFailure::AuthRequired`]: it needs user action and invalidates the announced "retries automatically" hint.
@@ -80,6 +83,11 @@ impl McpAnnounced {
     pub(crate) fn from_persisted(persisted: AnnouncementState) -> Self {
         Self {
             fingerprints: from_persisted_fingerprints(&persisted.mcp_server_fingerprints),
+            announced_at_prompt: persisted
+                .mcp_server_fingerprints
+                .iter()
+                .filter_map(|(name, fp)| Some((name.clone(), fp.announced_at_prompt?)))
+                .collect(),
             failed: persisted
                 .announced_failed_servers
                 .into_iter()
@@ -107,6 +115,43 @@ impl McpAnnounced {
     /// End every failure episode and let the next injection re-announce still-down servers (used when reminders were dropped from context).
     pub(crate) fn rearm_failed(&mut self) {
         self.failed.clear();
+    }
+
+    /// Latch `new` and record that the reminder pushed now announced every server whose fingerprint is new or changed in turn `at`.
+    pub(crate) fn latch_announced(
+        &mut self,
+        new: HashMap<String, ServerFingerprint>,
+        announced: bool,
+        at: Option<usize>,
+    ) {
+        if announced {
+            for (name, fp) in &new {
+                if self.fingerprints.get(name) == Some(fp) {
+                    continue;
+                }
+                match at {
+                    Some(turn) => self.announced_at_prompt.insert(name.clone(), turn),
+                    None => self.announced_at_prompt.remove(name),
+                };
+            }
+        }
+        self.announced_at_prompt
+            .retain(|name, _| new.contains_key(name));
+        self.fingerprints = new;
+    }
+
+    /// Forget connected servers announced in turn `target` or later, which a rewind to `target` removed; returns whether any were.
+    pub(crate) fn forget_announced_from(&mut self, target: usize) -> bool {
+        let before = self.fingerprints.len();
+        let fingerprints = &mut self.fingerprints;
+        self.announced_at_prompt.retain(|name, turn| {
+            let keep = *turn < target;
+            if !keep {
+                fingerprints.remove(name);
+            }
+            keep
+        });
+        self.fingerprints.len() != before
     }
 
     /// One reconcile pass of the failure-episode state machine (the rules live on [`Self::failed`]).
@@ -156,10 +201,14 @@ pub struct McpServerFingerprint {
     pub tool_count: usize,
     pub description_hash: u64,
     pub tool_names_hash: u64,
+    /// Prompt turn holding the server's latest announcement (`McpAnnounced::announced_at_prompt`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announced_at_prompt: Option<usize>,
 }
 
 pub(crate) fn to_persisted_fingerprints(
     in_memory: &HashMap<String, ServerFingerprint>,
+    announced_at_prompt: &HashMap<String, usize>,
 ) -> HashMap<String, McpServerFingerprint> {
     in_memory
         .iter()
@@ -170,6 +219,7 @@ pub(crate) fn to_persisted_fingerprints(
                     tool_count: tc,
                     description_hash: dh,
                     tool_names_hash: tnh,
+                    announced_at_prompt: announced_at_prompt.get(name).copied(),
                 },
             )
         })
@@ -213,6 +263,7 @@ mod tests {
                     tool_count: 5,
                     description_hash: 12345678,
                     tool_names_hash: 87654321,
+                    announced_at_prompt: None,
                 },
             )]),
             announced_skill_names: HashSet::from(["commit".to_string(), "review".to_string()]),
@@ -263,7 +314,7 @@ mod tests {
     fn fingerprint_conversion_round_trip() {
         let in_memory: HashMap<String, ServerFingerprint> =
             HashMap::from([("srv".to_string(), (3, 111, 222))]);
-        let persisted = to_persisted_fingerprints(&in_memory);
+        let persisted = to_persisted_fingerprints(&in_memory, &HashMap::new());
         let back = from_persisted_fingerprints(&persisted);
         assert_eq!(in_memory, back);
     }
@@ -271,10 +322,10 @@ mod tests {
     #[test]
     fn mcp_announced_from_persisted_restores_both_halves() {
         let state = AnnouncementState {
-            mcp_server_fingerprints: to_persisted_fingerprints(&HashMap::from([(
-                "srv".to_string(),
-                (3, 111, 222),
-            )])),
+            mcp_server_fingerprints: to_persisted_fingerprints(
+                &HashMap::from([("srv".to_string(), (3, 111, 222))]),
+                &HashMap::new(),
+            ),
             announced_skill_names: HashSet::new(),
             announced_failed_servers: HashMap::from([(
                 "dead".to_string(),
@@ -290,6 +341,57 @@ mod tests {
                 config_identity: None,
             })
         );
+    }
+
+    #[test]
+    fn announced_at_prompt_round_trips_and_old_state_loads_without_it() {
+        let old: AnnouncementState = serde_json::from_str(
+            r#"{"mcp_server_fingerprints":{"srv":{"tool_count":1,"description_hash":2,"tool_names_hash":3}}}"#,
+        )
+        .unwrap();
+        let mut announced = McpAnnounced::from_persisted(old);
+        assert!(announced.announced_at_prompt.is_empty());
+        assert!(
+            !announced.forget_announced_from(0),
+            "old state keeps today's latch"
+        );
+        assert_eq!(announced.fingerprints.get("srv"), Some(&(1, 2, 3)));
+
+        let persisted = to_persisted_fingerprints(
+            &HashMap::from([("srv".to_string(), (1, 2, 3))]),
+            &HashMap::from([("srv".to_string(), 4)]),
+        );
+        let json = serde_json::to_string(&persisted).unwrap();
+        assert!(json.contains(r#""announced_at_prompt":4"#), "{json}");
+        let back: HashMap<String, McpServerFingerprint> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back["srv"].announced_at_prompt, Some(4));
+        let none = to_persisted_fingerprints(
+            &HashMap::from([("srv".to_string(), (1, 2, 3))]),
+            &HashMap::new(),
+        );
+        assert!(
+            !serde_json::to_string(&none)
+                .unwrap()
+                .contains("announced_at_prompt")
+        );
+    }
+
+    #[test]
+    fn latch_records_changed_servers_and_rewind_forgets_from_target() {
+        let mut announced = McpAnnounced::default();
+        announced.latch_announced(HashMap::from([("a".to_string(), (1, 1, 1))]), true, None);
+        announced.latch_announced(
+            HashMap::from([("a".to_string(), (1, 1, 1)), ("b".to_string(), (2, 2, 2))]),
+            true,
+            Some(3),
+        );
+        assert_eq!(announced.announced_at_prompt.get("a"), None);
+        assert_eq!(announced.announced_at_prompt.get("b"), Some(&3));
+        assert!(!announced.forget_announced_from(4));
+        assert!(announced.forget_announced_from(3));
+        assert_eq!(announced.fingerprints.len(), 1);
+        assert!(announced.fingerprints.contains_key("a"));
+        assert!(announced.announced_at_prompt.is_empty());
     }
 
     #[test]

@@ -444,7 +444,7 @@ pub(crate) fn line_is_dropped_on_replay(line: &str) -> bool {
 }
 
 /// Extract `_meta.totalTokens` from a persisted update line without allocating a `serde_json::Value`.
-fn line_total_tokens(line: &str) -> Option<u64> {
+pub(crate) fn line_total_tokens(line: &str) -> Option<u64> {
     if !line.contains(TOTAL_TOKENS_KEY) {
         return None;
     }

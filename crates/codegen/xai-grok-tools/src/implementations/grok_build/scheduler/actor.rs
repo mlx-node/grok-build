@@ -898,6 +898,18 @@ impl SchedulerActor {
                 }
                 let mut reservation = self.clock.prepare_transition(1);
                 state.tasks.push(task.clone());
+                drop(res);
+                if let Err(error) = self.persist_resources().await {
+                    let mut res = self.resources.lock().await;
+                    let state = res.get_or_default::<State<SchedulerState>>();
+                    state.tasks.retain(|existing| existing.id != task.id);
+                    // A timed-out write can still land; the rollback must be the very next write, not a debounced save.
+                    let _ = self
+                        .resources_persistence
+                        .enqueue_save_and_flush(res.serialize());
+                    let _ = reply.send(Err(error));
+                    return;
+                }
                 let commit = reservation.commit_next(&mut self.clock);
                 log_rollover("create", Some(&task.id), commit.rollover);
                 self.notification_handle
@@ -926,6 +938,7 @@ impl SchedulerActor {
                     let _ = reply.send(Err(SchedulerError::TaskNotFound(id)));
                     return;
                 };
+                let previous = task.clone();
                 if let Some(prompt) = prompt {
                     // A new prompt is a new job: the next fire starts a fresh transcript. The
                     // anchor is kept (not cleared) so the in-flight guard still sees a running old
@@ -944,6 +957,19 @@ impl SchedulerActor {
                 }
                 let updated = task.clone();
                 drop(res);
+                if let Err(error) = self.persist_resources().await {
+                    let mut res = self.resources.lock().await;
+                    let state = res.get_or_default::<State<SchedulerState>>();
+                    if let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) {
+                        *task = previous;
+                    }
+                    // A timed-out write can still land; the rollback must be the very next write, not a debounced save.
+                    let _ = self
+                        .resources_persistence
+                        .enqueue_save_and_flush(res.serialize());
+                    let _ = reply.send(Err(error));
+                    return;
+                }
 
                 let commit = reservation.commit_next(&mut self.clock);
                 log_rollover("update", Some(&id), commit.rollover);
@@ -2789,6 +2815,215 @@ mod tests {
         cancel.cancel();
     }
 
+    async fn send_create(
+        handle: &SchedulerHandle,
+        task: ScheduledTask,
+    ) -> Result<ScheduledTask, SchedulerError> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        handle
+            .0
+            .send(SchedulerCommand::Create { task, reply })
+            .unwrap();
+        response.await.unwrap()
+    }
+
+    async fn send_update_prompt(
+        handle: &SchedulerHandle,
+        id: &str,
+        prompt: &str,
+    ) -> Result<ScheduledTask, SchedulerError> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        handle
+            .0
+            .send(SchedulerCommand::Update {
+                id: id.into(),
+                prompt: Some(prompt.into()),
+                interval_secs: None,
+                reply,
+            })
+            .unwrap();
+        response.await.unwrap()
+    }
+
+    async fn list(handle: &SchedulerHandle) -> SchedulerSnapshot {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        handle.0.send(SchedulerCommand::List { reply }).unwrap();
+        response.await.unwrap()
+    }
+
+    fn persisted_tasks(path: &std::path::Path) -> serde_json::Value {
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        json_at(&persisted, &["state", "grok_build.Scheduler", "tasks"]).clone()
+    }
+
+    fn persistence_code(error: SchedulerError) -> Option<String> {
+        scheduler_tool_error(error)
+            .details
+            .as_ref()
+            .and_then(|d| d.get("code"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+    }
+
+    #[tokio::test]
+    async fn create_and_update_are_on_disk_when_they_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resources_state.json");
+        let persistence = Arc::new(crate::persistence::ResourcesPersistence::new(path.clone()));
+        let (handle, cancel, _notifications, _resources) =
+            make_durable_actor(Vec::new(), persistence);
+
+        let created = send_create(
+            &handle,
+            ScheduledTask::new(300, "first prompt".into(), true, false),
+        )
+        .await
+        .unwrap();
+        let tasks = persisted_tasks(&path);
+        assert_eq!(
+            tasks.get(0).and_then(|task| task.get("id")),
+            Some(&serde_json::json!(created.id))
+        );
+
+        send_update_prompt(&handle, &created.id, "second prompt")
+            .await
+            .unwrap();
+        let tasks = persisted_tasks(&path);
+        assert_eq!(
+            tasks.as_array().map(|tasks| tasks.len()),
+            Some(1),
+            "{tasks}"
+        );
+        assert_eq!(
+            tasks.get(0).and_then(|task| task.get("prompt")),
+            Some(&serde_json::json!("second prompt"))
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn create_persistence_failure_rolls_back_without_notification() {
+        let dir = tempfile::tempdir().unwrap();
+        let persistence = Arc::new(crate::persistence::ResourcesPersistence::new(
+            dir.path().join("missing").join("resources_state.json"),
+        ));
+        let (handle, cancel, mut notifications, _resources) =
+            make_durable_actor(Vec::new(), persistence);
+
+        let error = send_create(&handle, ScheduledTask::new(300, "lost".into(), true, false))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            persistence_code(error).as_deref(),
+            Some("scheduler_persistence")
+        );
+        let snapshot = list(&handle).await;
+        assert!(snapshot.tasks.is_empty());
+        assert_eq!(snapshot.version.revision(), 0);
+        assert!(notifications.try_recv().is_err());
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn update_persistence_failure_restores_the_old_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let persistence = Arc::new(crate::persistence::ResourcesPersistence::new(
+            dir.path().join("missing").join("resources_state.json"),
+        ));
+        let mut task = ScheduledTask::new(300, "old prompt".into(), true, false);
+        task.id = "kept".into();
+        let (handle, cancel, mut notifications, _resources) =
+            make_durable_actor(vec![task.clone()], persistence);
+        let _ = next_acknowledged(&mut notifications).await;
+
+        let error = send_update_prompt(&handle, "kept", "new prompt")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            persistence_code(error).as_deref(),
+            Some("scheduler_persistence")
+        );
+        let snapshot = list(&handle).await;
+        let kept = first_task(&snapshot.tasks);
+        assert_eq!(
+            (kept.prompt.as_str(), kept.chain_reset_pending),
+            ("old prompt", task.chain_reset_pending)
+        );
+        assert_eq!(snapshot.version.revision(), 0);
+        assert!(notifications.try_recv().is_err());
+        cancel.cancel();
+    }
+
+    fn snapshot_tasks(snapshot: &serde_json::Value) -> &Vec<serde_json::Value> {
+        let Some(tasks) = json_at(snapshot, &["state", "grok_build.Scheduler", "tasks"]).as_array()
+        else {
+            panic!("tasks is not an array in {snapshot}");
+        };
+        tasks
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_create_writes_the_rollback_next() {
+        let (persistence, mut saves) = crate::persistence::ResourcesPersistence::controlled();
+        let (handle, cancel, _notifications, _resources) =
+            make_durable_actor(Vec::new(), Arc::new(persistence));
+
+        let create = tokio::spawn({
+            let handle = handle.clone();
+            async move {
+                send_create(&handle, ScheduledTask::new(300, "late".into(), true, false)).await
+            }
+        });
+        let (first, _held) = next_event(&mut saves).await;
+        assert_eq!(snapshot_tasks(&first).len(), 1);
+        tokio::time::advance(DURABILITY_BARRIER_TIMEOUT).await;
+        let error = create.await.unwrap().unwrap_err();
+        assert_eq!(
+            persistence_code(error).as_deref(),
+            Some("scheduler_timeout")
+        );
+
+        let (rollback, _) = next_event(&mut saves).await;
+        assert!(snapshot_tasks(&rollback).is_empty(), "{rollback}");
+        cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_update_writes_the_rollback_next() {
+        let (persistence, mut saves) = crate::persistence::ResourcesPersistence::controlled();
+        let mut task = ScheduledTask::new(300, "old prompt".into(), true, false);
+        task.id = "kept".into();
+        let (handle, cancel, mut notifications, _resources) =
+            make_durable_actor(vec![task], Arc::new(persistence));
+        let _ = next_acknowledged(&mut notifications).await;
+
+        let update = tokio::spawn({
+            let handle = handle.clone();
+            async move { send_update_prompt(&handle, "kept", "new prompt").await }
+        });
+        let (first, _held) = next_event(&mut saves).await;
+        assert_eq!(
+            snapshot_tasks(&first)[0].get("prompt"),
+            Some(&serde_json::json!("new prompt"))
+        );
+        tokio::time::advance(DURABILITY_BARRIER_TIMEOUT).await;
+        let error = update.await.unwrap().unwrap_err();
+        assert_eq!(
+            persistence_code(error).as_deref(),
+            Some("scheduler_timeout")
+        );
+
+        let (rollback, _) = next_event(&mut saves).await;
+        let tasks = snapshot_tasks(&rollback);
+        assert_eq!(tasks.len(), 1, "{rollback}");
+        assert_eq!(
+            tasks[0].get("prompt"),
+            Some(&serde_json::json!("old prompt"))
+        );
+        cancel.cancel();
+    }
+
     #[tokio::test]
     async fn nondurable_explicit_delete_retries_same_tombstone() {
         let mut task = ScheduledTask::new(300, "retry ack".into(), true, false);
@@ -2886,6 +3121,8 @@ mod tests {
             .await;
         assert!(!response.await.unwrap().unwrap());
 
+        // Create and Update write before they reply.
+        std::fs::create_dir(&parent).unwrap();
         let mut replacement = ScheduledTask::new(300, "replacement".into(), true, true);
         replacement.id = "replacement".into();
         let (reply, response) = tokio::sync::oneshot::channel();

@@ -86,7 +86,11 @@ pub struct GrepSearchInput {
         description = "Number of lines to show before each match (rg -B)."
     )]
     #[serde(rename = "-B")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::types::schema::deserialize_lenient_option_usize",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub before_context: Option<usize>,
 
     #[schemars(
@@ -95,7 +99,11 @@ pub struct GrepSearchInput {
         description = "Number of lines to show after each match (rg -A)."
     )]
     #[serde(rename = "-A")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::types::schema::deserialize_lenient_option_usize",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub after_context: Option<usize>,
 
     #[schemars(
@@ -104,7 +112,11 @@ pub struct GrepSearchInput {
         description = "Number of lines to show before and after each match (rg -C)."
     )]
     #[serde(rename = "-C")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::types::schema::deserialize_lenient_option_usize",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub context: Option<usize>,
 
     #[schemars(rename = "-i", description = "Case insensitive search (rg -i).")]
@@ -124,7 +136,11 @@ pub struct GrepSearchInput {
         with = "GrokIntegerSchema",
         description = "Limit output to first N lines/entries, equivalent to \"| head -N\". Defaults to 200 lines or 500 entries."
     )]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::types::schema::deserialize_lenient_option_usize",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub head_limit: Option<usize>,
 
     #[schemars(
@@ -253,7 +269,8 @@ impl crate::types::tool_metadata::ToolMetadata for GrepTool {
 - Pass ${{ params.search.pattern }} as a raw regex string — no surrounding quotes.
 - Respects .gitignore unless you pass a broad glob like '--glob *'.
 - Only filter by '${{ params.search.type }}' or '${{ params.search.glob }}' when you are sure of the file type; import paths may not match source file types (.js vs .ts).
-- Output is ripgrep-style: ':' marks match lines, '-' marks context lines, grouped by file. Large results are capped and report "at least" counts."#
+- Output is ripgrep-style: ':' marks match lines, '-' marks context lines, grouped by file. Large results are capped and report "at least" counts.
+- Files over 5 MiB are skipped when searching a folder; search those with `rg` in the shell."#
     }
 }
 
@@ -918,6 +935,48 @@ mod tests {
             !rendered.contains("'type'") && !rendered.contains("'glob'"),
             "canonical search param names must not remain after rename:\n{rendered}"
         );
+    }
+
+    #[test]
+    fn description_names_the_folder_walk_size_skip() {
+        assert!(
+            crate::types::tool_metadata::ToolMetadata::description_template(&GrepTool).contains(
+                "- Files over 5 MiB are skipped when searching a folder; search those with `rg` in the shell."
+            )
+        );
+    }
+
+    /// `--max-filesize` skips a big file in a folder walk; an explicit file root is still searched.
+    #[tokio::test]
+    async fn tool_grep_skips_big_files_only_in_a_folder_walk() {
+        let tmp = TempDir::new().unwrap();
+        let big = [vec![b'x'; 6 * 1024 * 1024], b"\nneedle\n".to_vec()].concat();
+        fs::write(tmp.path().join("big.txt"), big).unwrap();
+        fs::write(tmp.path().join("small.txt"), "needle\n").unwrap();
+        let search = |path: Option<&str>| {
+            let mut resources = Resources::new();
+            resources.insert(Cwd(tmp.path().to_path_buf()));
+            let mut input = make_grep_input("needle");
+            input.path = path.map(str::to_string);
+            input.output_mode = Some(OutputMode::FilesWithMatches);
+            async move {
+                let output = xai_tool_runtime::Tool::run(
+                    &GrepTool,
+                    test_ctx(resources.into_shared()),
+                    input,
+                )
+                .await
+                .unwrap();
+                String::from_utf8_lossy(&output.stdout).into_owned()
+            }
+        };
+        let folder = search(None).await;
+        assert!(
+            folder.contains("small.txt") && !folder.contains("big.txt"),
+            "{folder}"
+        );
+        let named = search(Some("big.txt")).await;
+        assert!(named.contains("big.txt"), "{named}");
     }
 
     #[tokio::test]

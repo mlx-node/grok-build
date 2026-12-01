@@ -452,6 +452,7 @@ fn base_meta() -> SubagentMeta {
         worktree_path: None,
         snapshot_ref: None,
         effective_model_id: None,
+        total_tokens_used: None,
     }
 }
 /// Minimal completed-status meta for the snapshot-ref persistence tests.
@@ -1474,6 +1475,54 @@ async fn reconcile_orphan_skips_shared_actor_live_child() {
         .unwrap();
     assert_eq!(reread.status, "running");
 }
+/// A rewound finish whose terminal meta survived reports the stored billed total; an older meta without it reports 0.
+#[tokio::test]
+async fn reconcile_rewound_terminal_meta_reports_stored_billed_tokens() {
+    let session_dir = tempfile::TempDir::new().unwrap();
+    let ids = ["sa-billed", "sa-old-meta"];
+    for (id, total) in ids.into_iter().zip([Some(4321), None]) {
+        let meta = SubagentMeta {
+            status: "completed".into(),
+            completed_at: Some(chrono::Utc::now()),
+            total_tokens_used: total,
+            ..running_test_meta(id, "parent-x")
+        };
+        write_subagent_meta(&session_dir.path().join("subagents").join(id), &meta);
+    }
+    let unfinished: Vec<UnfinishedSubagent> = ids
+        .iter()
+        .map(|id| UnfinishedSubagent {
+            subagent_id: id.to_string(),
+            attempt_id: None,
+            child_session_id: format!("child-{id}"),
+        })
+        .collect();
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    reconcile_with_inspections(
+            &unfinished,
+            ids.iter().map(|id| (id.to_string(), None)).collect(),
+            session_dir.path(),
+            &test_gateway(),
+            Some(&cmd_tx),
+        )
+        .await;
+    let finishes: HashMap<String, u64> = std::iter::from_fn(|| cmd_rx.try_recv().ok())
+        .filter_map(|command| {
+            let SessionCommand::XaiSessionNotification { notification } = command else {
+                return None;
+            };
+            let SessionUpdate::SubagentFinished { subagent_id, total_tokens_used, .. } = notification
+                .update else {
+                return None;
+            };
+            Some((subagent_id, total_tokens_used))
+        })
+        .collect();
+    assert_eq!(
+            finishes,
+            HashMap::from([("sa-billed".to_string(), 4321), ("sa-old-meta".to_string(), 0)])
+        );
+}
 #[tokio::test]
 async fn reconcile_reemits_shared_actor_terminal_outcome() {
     let session_dir = tempfile::TempDir::new().unwrap();
@@ -2037,6 +2086,7 @@ fn notification_subagent_spawned_includes_resumed_from() {
         model: None,
         resumed_from: Some("prev-agent-id".into()),
         workflow_run_id: None,
+        retry_of: None,
         agent_address: None,
     };
     let json = serde_json::to_value(&notification).unwrap();
@@ -2066,6 +2116,7 @@ fn notification_subagent_spawned_includes_resumed_from() {
         model: None,
         resumed_from: None,
         workflow_run_id: None,
+        retry_of: None,
         agent_address: None,
     };
     let json = serde_json::to_value(&fresh).unwrap();
@@ -2197,6 +2248,33 @@ async fn read_parent_sampling_config_keeps_auto_when_catalog_has_slug_key_only()
     assert!(config.supports_backend_search);
     assert_eq!(config.extra_response_includes, ["no_inline_citations"]);
     assert_eq!(config.request_compression, xai_grok_sampler::RequestCompression::Zstd);
+}
+#[tokio::test]
+async fn read_parent_sampling_config_asks_the_catalog_for_the_extra_body_capability() {
+    let base_url = test_sampling_config("qwen").base_url;
+    for mlx in [false, true] {
+        let mut entry = test_model_entry("qwen");
+        entry.info.api_backend = crate::sampling::ApiBackend::Messages;
+        entry.info.base_url = base_url.clone();
+        entry.info.extra_body_reasoning_effort = mlx;
+        entry.info.discovery_base_url = Some(base_url.clone());
+        let mut models = indexmap::IndexMap::new();
+        models.insert("qwen".to_string(), entry);
+        let ctx = ctx_with_parent_chat_state("qwen", "qwen", "qwen", models);
+        ctx.parent_chat_state
+            .as_ref()
+            .unwrap()
+            .update_sampling_config(xai_grok_sampling_types::SamplingConfig {
+                api_backend: crate::sampling::ApiBackend::Messages,
+                ..test_sampling_config("qwen")
+            });
+        let (config, _) = read_parent_sampling_config(&ctx).await;
+        let gate = config
+            .extra_body_effort_gate
+            .expect("the inherited config carries the gate");
+        assert_eq!(gate.reads_extra_body_effort(&config.model, &config.base_url), mlx);
+        assert!(!gate.reads_extra_body_effort(&config.model, "https://elsewhere.test/v1"));
+    }
 }
 #[tokio::test]
 async fn read_parent_sampling_config_fallback_uses_session_model_id() {
@@ -3263,6 +3341,7 @@ fn goal_tick_cmd_tx_gates_on_goal_enabled() {
 }
 /// Producer side of the goal live-token wiring.
 /// A publisher tick must land on the parent command channel as a `SubagentProgress` notification carrying the child's signal values.
+/// Mutations that turn it red: send `error_count` or 0 as `tool_failure_count`, and stop counting a tool failure in `error_count`.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn progress_publisher_delivers_ticks_to_parent_cmd_channel() {
     use crate::session::signals::SessionSignalsHandle;
@@ -3273,6 +3352,8 @@ async fn progress_publisher_delivers_ticks_to_parent_cmd_channel() {
             let signals = SessionSignalsHandle::new();
             signals.increment_turn();
             signals.record_tool_call("bash");
+            signals.record_tool_failure("read_file");
+            signals.record_error();
             tokio::task::yield_now().await;
             let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SessionCommand>();
             let cancel = tokio_util::sync::CancellationToken::new();
@@ -3286,6 +3367,7 @@ async fn progress_publisher_delivers_ticks_to_parent_cmd_channel() {
                 std::time::Instant::now(),
                 cancel.clone(),
                 Some(cmd_tx),
+                (0, 0),
             );
             let cmd = tokio::time::timeout(
                     std::time::Duration::from_secs(30),
@@ -3303,6 +3385,8 @@ async fn progress_publisher_delivers_ticks_to_parent_cmd_channel() {
                 parent_session_id,
                 turn_count,
                 tool_call_count,
+                error_count,
+                tool_failure_count,
                 ..
             } = notification.update else {
                 panic!("expected SubagentProgress, got {:?}", notification.update);
@@ -3311,6 +3395,56 @@ async fn progress_publisher_delivers_ticks_to_parent_cmd_channel() {
             assert_eq!(parent_session_id, "parent-1");
             assert_eq!(turn_count, 1);
             assert_eq!(tool_call_count, 1);
+            assert_eq!(error_count, 2);
+            assert_eq!(tool_failure_count, 1);
+        })
+        .await;
+}
+/// A resumed child's signals start from the seed; its ticks count from the attempt's start.
+/// Mutations that turn it red: send the raw counts (turn 4, tool calls 10), and swap the `(tool calls, turns)` order (turn 0, tool calls 7).
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn progress_ticks_count_from_attempt_start() {
+    use crate::session::signals::SessionSignalsHandle;
+    use crate::test_support::lsp_runtime::test_gateway;
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let signals = SessionSignalsHandle::new();
+            signals.seed_counts(3, 0, 9, vec!["bash".to_owned()], Vec::new());
+            signals.increment_turn();
+            signals.record_tool_call("bash");
+            tokio::task::yield_now().await;
+            let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SessionCommand>();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let _publisher = spawn_progress_publisher(
+                signals,
+                test_gateway(),
+                "parent-1".to_string(),
+                "sub-1".to_string(),
+                None,
+                "child-1".to_string(),
+                std::time::Instant::now(),
+                cancel.clone(),
+                Some(cmd_tx),
+                (9, 3),
+            );
+            let cmd = tokio::time::timeout(std::time::Duration::from_secs(30), cmd_rx.recv())
+                .await
+                .expect("a tick must arrive within the publish interval")
+                .expect("channel open");
+            cancel.cancel();
+            let SessionCommand::XaiSessionNotification { notification } = cmd else {
+                panic!("expected XaiSessionNotification");
+            };
+            let SessionUpdate::SubagentProgress {
+                turn_count,
+                tool_call_count,
+                ..
+            } = notification.update
+            else {
+                panic!("expected SubagentProgress, got {:?}", notification.update);
+            };
+            assert_eq!((turn_count, tool_call_count), (1, 1));
         })
         .await;
 }

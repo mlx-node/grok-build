@@ -838,6 +838,7 @@ mod live_orphan_hook_tests {
             worktree_path: None,
             snapshot_ref: None,
             effective_model_id: None,
+            total_tokens_used: None,
         }
     }
 

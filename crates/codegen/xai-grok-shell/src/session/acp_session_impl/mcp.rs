@@ -655,6 +655,7 @@ impl SessionActor {
             (
                 crate::session::announcement_state::to_persisted_fingerprints(
                     &announced.fingerprints,
+                    &announced.announced_at_prompt,
                 ),
                 announced.persisted_failed(),
             )
@@ -735,12 +736,14 @@ impl SessionActor {
             classify_failed_servers(&mcp_state, &connected_names)
         };
         let hint = self.rendered_mcp_hint().await;
+        let announced_at = self.mcp_reminder_turn().await;
         let announcements_changed = self.latch_and_push_mcp_reminder(
             &server_summaries,
             new_fingerprints,
             currently_failed,
             &unconnected_configured,
             hint.as_deref(),
+            announced_at,
         );
         rearm_on_drop.0 = None;
         if announcements_changed {
@@ -760,6 +763,7 @@ impl SessionActor {
         currently_failed: Vec<crate::session::announcement_state::FailedServer>,
         unconnected_configured: &std::collections::HashSet<String>,
         hint: Option<&str>,
+        announced_at: Option<usize>,
     ) -> bool {
         use xai_grok_tools::implementations::search_tool::{
             build_delta_reminder, build_server_reminder,
@@ -782,7 +786,7 @@ impl SessionActor {
             };
             let fingerprints_changed = announced.fingerprints != new_fingerprints;
             if fingerprints_changed {
-                announced.fingerprints = new_fingerprints;
+                announced.latch_announced(new_fingerprints, text.is_some(), announced_at);
             }
             let (to_announce, failed_changed) =
                 announced.note_failures(currently_failed, unconnected_configured);
@@ -798,7 +802,7 @@ impl SessionActor {
             text.push_str(hint);
         }
         if let Some(text) = reminder_text {
-            self.push_system_reminder_with_tag(&text, self.reminder_wrapper_tag());
+            self.push_system_reminder_before_current_prompt(&text, self.reminder_wrapper_tag());
             tracing::info!(
                 servers = server_summaries.len(),
                 has_failed,
@@ -812,6 +816,32 @@ impl SessionActor {
             );
         }
         announcements_changed
+    }
+    /// Prompt turn a reminder pushed now lands in, mirroring `push_user_message_before_current_prompt`.
+    /// Before the current prompt it belongs to the previous turn (`None` before prompt 0); appended, to the current one.
+    pub(super) async fn mcp_reminder_turn(&self) -> Option<usize> {
+        let consumed = self.chat_state_handle.get_prompt_index().await;
+        let last = match self
+            .chat_state_handle
+            .get_conversation_len()
+            .await
+            .checked_sub(1)
+        {
+            Some(i) => self.chat_state_handle.get_conversation_item_at(i).await,
+            None => None,
+        };
+        let prompt_is_last = matches!(
+            last,
+            Some(ConversationItem::User(u)) if u.prompt_index.is_some_and(|i| i + 1 == consumed)
+        );
+        consumed.checked_sub(if prompt_is_last { 2 } else { 1 })
+    }
+    /// A rewind to `target` removed the reminders of turns `target..`: forget the servers they announced so the next injection announces them again.
+    pub(crate) fn forget_rewound_mcp_announcements(&self, target: usize) {
+        if self.mcp_announcements.lock().forget_announced_from(target) {
+            self.mcp_reminder_dirty
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     /// Clears the announced episodes and marks the reminder dirty so the next injection re-announces servers that are still down.
     /// Persists the cleared tracking so a resume starts from it.
@@ -1050,7 +1080,7 @@ impl SessionActor {
         self.mcp_connecting_reminder_injected.set(true);
         let delivery_tools = self.delivery_tools.borrow().clone();
         let text = format_mcp_connecting_reminder(&connecting, &delivery_tools);
-        self.push_system_reminder(&text);
+        self.push_system_reminder_before_current_prompt(&text, "system-reminder");
         tracing::info!(
             servers = ?connecting,
             ?delivery_tools,
@@ -1559,4 +1589,146 @@ pub(super) fn format_mcp_connecting_reminder(
         ));
     }
     text
+}
+#[cfg(test)]
+mod rewind_announcement_tests {
+    use super::super::support::*;
+    use super::*;
+    use crate::session::{RewindMode, RewindRequest};
+
+    fn connect(a: &SessionActor, servers: &[&str]) {
+        let mut snapshot = a.tool_metadata_snapshot.lock().unwrap();
+        snapshot.tools = servers
+            .iter()
+            .map(|s| crate::session::tool_index::ToolMetadata {
+                qualified_name: format!("{s}__echo"),
+                server_name: s.to_string(),
+                tool_name: "echo".to_string(),
+                description: "echo".to_string(),
+                parameters: vec![],
+                input_schema: serde_json::json!({"type": "object"}),
+            })
+            .collect();
+        snapshot.servers = servers
+            .iter()
+            .map(|s| crate::session::tool_index::ServerMetadata {
+                name: s.to_string(),
+                description: None,
+            })
+            .collect();
+        snapshot.mcp_initialized = true;
+    }
+
+    async fn inject(a: &SessionActor) {
+        a.mcp_reminder_dirty
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        a.maybe_inject_mcp_reminder().await;
+    }
+
+    async fn mentions(a: &SessionActor, server: &str) -> usize {
+        a.chat_state_handle
+            .get_conversation()
+            .await
+            .iter()
+            .filter(|item| {
+                item.synthetic_reason()
+                    == Some(&xai_grok_sampling_types::SyntheticReason::SystemReminder)
+                    && item.text_content().contains(server)
+            })
+            .count()
+    }
+
+    fn prompt(text: &str, index: usize) -> ConversationItem {
+        let mut item = ConversationItem::user(text);
+        item.set_prompt_index(index);
+        item
+    }
+
+    /// Turn 0 lists `linsrv` before its prompt; `websrv` connects after turn 0's tool round; turn 1 follows.
+    async fn two_turns() -> (
+        SessionActor,
+        tokio::sync::mpsc::UnboundedReceiver<PersistenceMsg>,
+    ) {
+        let (gateway_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (persistence_tx, persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut a = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+        a.mcp_reminder_mode = McpReminderMode::Delta;
+        let mut snap = a.chat_state_handle.snapshot().await.expect("snapshot");
+        snap.conversation = vec![
+            ConversationItem::system("SYS"),
+            ConversationItem::session_prefix("<user_info/>"),
+            prompt("P0", 0),
+        ];
+        snap.prompt_index = 1;
+        snap.prompt_texts = vec!["P0".into()];
+        snap.last_compaction_prompt_index = None;
+        a.chat_state_handle.restore_snapshot(snap);
+        connect(&a, &["linsrv"]);
+        inject(&a).await;
+        a.chat_state_handle
+            .push_assistant_response(ConversationItem::assistant("A0"));
+        connect(&a, &["linsrv", "websrv"]);
+        inject(&a).await;
+        a.chat_state_handle.increment_prompt_index();
+        a.chat_state_handle.push_user_message(prompt("P1", 1));
+        a.chat_state_handle
+            .push_assistant_response(ConversationItem::assistant("A1"));
+        assert_eq!(
+            (mentions(&a, "linsrv").await, mentions(&a, "websrv").await),
+            (1, 1)
+        );
+        let announced = a.mcp_announcements.lock().clone();
+        assert_eq!(announced.announced_at_prompt.get("linsrv"), None);
+        assert_eq!(announced.announced_at_prompt.get("websrv"), Some(&0));
+        (a, persistence_rx)
+    }
+
+    async fn rewind_and_start_next_turn(a: &SessionActor, target: usize) {
+        let resp = a
+            .handle_rewind(RewindRequest {
+                target_prompt_index: target,
+                force: true,
+                mode: RewindMode::ConversationOnly,
+            })
+            .await
+            .expect("handle_rewind ok");
+        assert!(resp.success, "{resp:?}");
+        a.chat_state_handle.increment_prompt_index();
+        a.chat_state_handle
+            .push_user_message(prompt("again", target));
+        a.maybe_inject_mcp_reminder().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rewinding_the_turn_that_announced_a_server_announces_it_once_more() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (a, mut persisted) = two_turns().await;
+                rewind_and_start_next_turn(&a, 0).await;
+                assert_eq!(mentions(&a, "websrv").await, 1, "re-announced once");
+                assert_eq!(mentions(&a, "linsrv").await, 1, "kept listing not repeated");
+                let mut last = None;
+                while let Ok(msg) = persisted.try_recv() {
+                    if let PersistenceMsg::AnnouncementState(state) = msg {
+                        last = Some(state);
+                    }
+                }
+                let last = last.expect("announcement state persisted");
+                let web = &last.mcp_server_fingerprints["websrv"];
+                assert_eq!(web.announced_at_prompt, None, "now sits before prompt 0");
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rewinding_past_turns_whose_announcements_stay_announces_nothing() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (a, _persisted) = two_turns().await;
+                rewind_and_start_next_turn(&a, 1).await;
+                assert_eq!(mentions(&a, "websrv").await, 1);
+                assert_eq!(mentions(&a, "linsrv").await, 1);
+            })
+            .await;
+    }
 }

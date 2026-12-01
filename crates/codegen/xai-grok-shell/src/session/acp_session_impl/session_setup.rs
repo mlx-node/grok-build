@@ -15,9 +15,9 @@ impl SessionActor {
             let method_guard = self.auth_method_id.load();
             let method = method_guard.as_deref();
             let msg = if method.is_some_and(crate::agent::auth_method::is_session_based_method) {
-                crate::agent::auth_method::AUTH_ERROR_SESSION_EXPIRED
+                crate::agent::auth_method::AUTH_ERROR_SESSION_EXPIRED.to_owned()
             } else {
-                crate::agent::auth_method::AUTH_ERROR_API_KEY
+                crate::agent::auth_method::auth_error_api_key()
             };
             xai_grok_telemetry::unified_log::error(
                 "sampling auth error",
@@ -48,6 +48,20 @@ impl SessionActor {
         self.chat_state_handle
             .replace_conversation(messages.clone());
         persist_chat_history_jsonl_sync(&self.session_info, &messages);
+    }
+    /// A fresh workflow child gets the skills listing `initialize` gives a main session.
+    /// The clear is required: the tool registry's finalize already took the seed's pending listing.
+    pub(super) async fn start_workflow_child(&self) {
+        let bridge = self.agent.borrow().tool_bridge().clone();
+        bridge.on_skill_discovery_clear().await;
+        if let Some(item) = bridge
+            .apply_pending_skill_update()
+            .await
+            .and_then(|effects| self.wrap_skill_reminder(&effects))
+        {
+            self.chat_state_handle.push_user_message(item);
+            self.persist_announcement_state().await;
+        }
     }
     /// Idempotent: strips any existing baseline skill reminder before injecting.
     /// `rewrite_zero_turn_prefix` keeps the inherited reminder unless the target renders inline.
@@ -160,7 +174,7 @@ impl SessionActor {
         };
         let mut conversation = self.chat_state_handle.get_conversation().await;
         let insert_at = conversation.len().min(1);
-        conversation.insert(insert_at, ConversationItem::user(prefix));
+        conversation.insert(insert_at, ConversationItem::session_prefix(prefix));
         if !self.startup_hints.preserve_inherited_system
             && !conversation_has_project_instructions(&conversation)
             && let Some(agents_md_reminder) = self.agent.borrow().agents_md_user_reminder()
@@ -178,7 +192,7 @@ impl SessionActor {
                     conversation
                         .iter()
                         .position(|item| {
-                            matches!(item, ConversationItem::User(u) if u.synthetic_reason.is_human())
+                            matches!(item, ConversationItem::User(u) if u.synthetic_reason.may_be_session_prefix())
                         })
                         .unwrap_or(conversation.len()),
                 );
@@ -619,7 +633,7 @@ impl SessionActor {
         let model_metadata = self.chat_state_handle.get_last_model_metadata().await;
         let total_tokens = self.chat_state_handle.get_estimated_total_tokens().await;
         let counts = self.chat_state_handle.get_conversation_counts().await;
-        let turns = counts.user;
+        let turns = counts.prompts;
         let turn_index = self.chat_state_handle.get_prompt_index().await as u64;
         tracing::info!(turn_index, turns, resolved_model_id = ?model_metadata.resolved_model_id, model_fingerprint = ?model_metadata.model_fingerprint, "build_session_info");
         let model_fingerprint = model_metadata.model_fingerprint;
@@ -725,5 +739,85 @@ impl SessionActor {
             &agent.agents_md_section()?,
             file_count,
         ))
+    }
+}
+#[cfg(test)]
+mod session_prefix_tests {
+    use super::super::support::*;
+    use super::*;
+    use xai_grok_sampling_types::{ChatCompletionRequest, SyntheticReason, rs};
+
+    fn wire(req: &xai_grok_sampling_types::ConversationRequest) -> [String; 3] {
+        [
+            serde_json::to_string(&ChatCompletionRequest::from(req.clone())).unwrap(),
+            serde_json::to_string(&xai_grok_sampling_types::build_messages_request(req, false))
+                .unwrap(),
+            serde_json::to_string(&rs::CreateResponse::from(req)).unwrap(),
+        ]
+    }
+
+    async fn turn_one_request(
+        a: &SessionActor,
+        conversation: Option<Vec<ConversationItem>>,
+    ) -> xai_grok_sampling_types::ConversationRequest {
+        if let Some(items) = conversation {
+            a.chat_state_handle.replace_conversation(items);
+        }
+        a.chat_state_handle
+            .build_request(vec![], None, false, None, "conv".into(), "req".into())
+            .await
+            .expect("request")
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn new_session_tags_the_prefix_and_turn_one_bytes_match_the_untagged_form() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let a = plain_actor().await;
+                a.chat_state_handle
+                    .replace_conversation(vec![ConversationItem::system("SYSTEM")]);
+                let prefix = a.build_user_message_prefix().await;
+                let text = prefix.clone();
+                a.deferred_prefix
+                    .arm(tokio::task::spawn_local(async move { text }), false);
+                a.ensure_prefix_ready().await;
+                let mut prompt = ConversationItem::user("<user_query>hi</user_query>");
+                prompt.set_prompt_index(0);
+                a.chat_state_handle.increment_prompt_index();
+                a.chat_state_handle.push_user_message(prompt);
+                let stored = a.chat_state_handle.get_conversation().await;
+
+                let ConversationItem::User(slot) = &stored[1] else {
+                    panic!("prefix slot: {:?}", stored[1]);
+                };
+                assert_eq!(slot.synthetic_reason, SyntheticReason::SessionPrefix);
+                assert_eq!(slot.prompt_index, None);
+                let line = serde_json::to_value(&stored[1]).unwrap();
+                assert_eq!(line["synthetic_reason"], "session_prefix");
+                assert!(line.get("prompt_index").is_none(), "{line}");
+                let reasons: Vec<_> = stored
+                    .iter()
+                    .map(|i| i.synthetic_reason().cloned())
+                    .collect();
+                let mut want = vec![
+                    Some(SyntheticReason::Primary),
+                    Some(SyntheticReason::SessionPrefix),
+                ];
+                if a.agent.borrow().agents_md_user_reminder().is_some() {
+                    want.push(Some(SyntheticReason::ProjectInstructions));
+                }
+                want.push(Some(SyntheticReason::Human));
+                assert_eq!(reasons, want);
+
+                // v0.3.8 wrote the same text as an untagged `ConversationItem::user` in the same slot.
+                let mut legacy = stored.clone();
+                legacy[1] = ConversationItem::user(prefix);
+                let b = plain_actor().await;
+                b.chat_state_handle.increment_prompt_index();
+                let before = wire(&turn_one_request(&b, Some(legacy)).await);
+                let after = wire(&turn_one_request(&a, None).await);
+                assert_eq!(before, after);
+            })
+            .await;
     }
 }

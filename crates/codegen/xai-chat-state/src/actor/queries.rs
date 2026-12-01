@@ -275,9 +275,28 @@ impl ChatStateActor {
             total: self.state.conversation.len(),
             ..Default::default()
         };
+        let mut seen_marker = false;
+        let mut seen_prefix = false;
         for item in &self.state.conversation {
             match item {
-                xai_grok_sampling_types::ConversationItem::User(_) => counts.user += 1,
+                xai_grok_sampling_types::ConversationItem::User(u) => {
+                    counts.user += 1;
+                    if u.prompt_index.is_some() {
+                        seen_marker = true;
+                        counts.prompts += 1;
+                    } else if !seen_marker {
+                        // A compacted history opens with a CompactionMeta prefix, then its unmarked Human last query.
+                        if !seen_prefix
+                            && (u.synthetic_reason.may_be_session_prefix()
+                                || u.synthetic_reason
+                                    == xai_grok_sampling_types::SyntheticReason::CompactionMeta)
+                        {
+                            seen_prefix = true;
+                        } else if u.synthetic_reason.starts_prompt_turn() {
+                            counts.prompts += 1;
+                        }
+                    }
+                }
                 xai_grok_sampling_types::ConversationItem::Assistant(_) => {
                     counts.assistant += 1;
                 }

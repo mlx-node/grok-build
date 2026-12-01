@@ -5,6 +5,11 @@ use crate::session::feedback::FeedbackRequest as FeedbackRequestData;
 
 pub use crate::extensions::background_task::{BackgroundTaskRow, BackgroundTaskStatus};
 pub use crate::session::goal_tracker::GoalClassifierVerdict;
+// mlx-node fork: the session-update wire shape carries per-response perf counters;
+// clients (the pager) name the type through this crate.
+pub use xai_grok_sampling_types::TurnPerf;
+// mlx-node fork: live prefill/decode progress from the local MLX server's keepalive ping.
+pub use xai_grok_sampling_types::{StreamProgress, StreamProgressPhase};
 
 /// Retained for wire backwards compatibility; always empty in the simplified goal model (no deliverables).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -255,6 +260,9 @@ pub struct ResponseUsage {
     pub cache_creation_input_tokens: u64,
     #[serde(default)]
     pub reasoning_tokens: u64,
+    /// mlx-node fork: perf counters this response reported (MLX server extension). `None` on other backends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perf: Option<xai_grok_sampling_types::TurnPerf>,
 }
 
 impl From<&xai_grok_sampling_types::TokenUsage> for ResponseUsage {
@@ -269,6 +277,8 @@ impl From<&xai_grok_sampling_types::TokenUsage> for ResponseUsage {
             cache_read_input_tokens: u64::from(u.cached_prompt_tokens),
             cache_creation_input_tokens: u64::from(u.cache_creation_prompt_tokens),
             reasoning_tokens: u64::from(u.reasoning_tokens),
+            // `TokenUsage` carries no perf; `response_completed_update` stamps it from `ConversationResponse::perf`.
+            perf: None,
         }
     }
 }
@@ -545,6 +555,9 @@ pub enum SessionUpdate {
         elapsed_ms: Option<i64>,
         /// Summary preview (first ~100 chars of summary)
         summary_preview: Option<String>,
+        /// Bytes/4 estimate of the summary item stored in the history.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary_tokens: Option<u64>,
     },
     /// Auto-compact failed
     AutoCompactFailed {
@@ -775,6 +788,9 @@ pub enum SessionUpdate {
         resumed_from: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workflow_run_id: Option<String>,
+        /// On a workflow agent's output-contract retry: the attempt it retries (the child it resumes).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_of: Option<String>,
         /// Live-only opaque child address. Wire key is `agentAddress`; omitted from `updates.jsonl`.
         #[serde(
             default,
@@ -811,6 +827,8 @@ pub enum SessionUpdate {
         tools_used: Vec<String>,
         /// Number of errors encountered so far.
         error_count: u32,
+        /// Failed tool calls so far; each is also in error_count.
+        tool_failure_count: u32,
     },
     /// A subagent session has finished (success, failure, or cancellation).
     ///
@@ -833,9 +851,12 @@ pub enum SessionUpdate {
         turns: u32,
         /// Total wall-clock duration in milliseconds.
         duration_ms: u64,
-        /// Total tokens consumed by the subagent's context window.
+        /// Context size at the end of this attempt.
         #[serde(default)]
         tokens_used: u64,
+        /// Input plus output tokens of this attempt's model calls; the roster sums it over attempts.
+        #[serde(default)]
+        total_tokens_used: u64,
         /// Final output text from the subagent (if completed).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<String>,
@@ -1142,6 +1163,9 @@ pub enum SessionUpdate {
         /// Wall-clock turn duration in milliseconds. `None` on old files.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         elapsed_ms: Option<u64>,
+        /// mlx-node fork: perf counters totalled over every model call of the turn (prefill/decode tok/s, cache share). Files written before the totals carry the last call's values; `None` on older files and other backends.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        perf: Option<xai_grok_sampling_types::TurnPerf>,
     },
     /// One model response opened (Messages `message_start`), carrying the real message id, model, and input-side token counts. Rides the buffered chunk rail so it is ordered AHEAD of this response's agent chunks.
     /// Headless partial-mode framing consumes it to emit the real `message_start` id and input usage. Without it, framing synthesizes a placeholder id and zero-seeded usage.
@@ -1158,6 +1182,9 @@ pub enum SessionUpdate {
         #[serde(default)]
         cache_creation_input_tokens: u64,
     },
+    /// mlx-node fork: live prefill/decode progress the local MLX server rides on the keepalive ping (~10 s cadence).
+    /// Rides the buffered chunk rail so it stays ordered with this response's chunks; never persisted.
+    StreamProgress { progress: StreamProgress },
     /// This response's reasoning (thinking) block finished; carries its encrypted signature. Rides the buffered chunk rail so it is ordered right AFTER this response's thought chunks (and before its text).
     /// Headless partial-mode framing consumes it to emit `signature_delta` before the thinking block's `content_block_stop`, in order. Messages backend only.
     ReasoningCompleted {
@@ -1684,6 +1711,7 @@ mod tests {
             context_usage_pct: 35,
             tools_used: vec!["bash".into(), "grep".into()],
             error_count: 1,
+            tool_failure_count: 1,
         };
         let json = serde_json::to_value(&update).unwrap();
         assert_eq!(
@@ -1714,6 +1742,7 @@ mod tests {
             Some(&serde_json::json!(["bash", "grep"]))
         );
         assert_eq!(json.get("error_count"), Some(&serde_json::json!(1)));
+        assert_eq!(json.get("tool_failure_count"), Some(&serde_json::json!(1)));
     }
 
     #[test]
@@ -1731,6 +1760,7 @@ mod tests {
             context_usage_pct: 1,
             tools_used: vec![],
             error_count: 0,
+            tool_failure_count: 0,
         };
         let json_str = serde_json::to_string(&update).unwrap();
         let parsed: SessionUpdate = serde_json::from_str(&json_str).unwrap();
@@ -1757,6 +1787,7 @@ mod tests {
             model: None,
             resumed_from: None,
             workflow_run_id: None,
+            retry_of: None,
             agent_address: None,
         })
         .unwrap();
@@ -1773,6 +1804,7 @@ mod tests {
             context_usage_pct: 0,
             tools_used: vec![],
             error_count: 0,
+            tool_failure_count: 0,
         })
         .unwrap();
         let finished = serde_json::to_value(SessionUpdate::SubagentFinished {
@@ -1785,6 +1817,7 @@ mod tests {
             turns: 1,
             duration_ms: 200,
             tokens_used: 50_000,
+            total_tokens_used: 0,
             output: None,
             will_wake: false,
         })
@@ -1822,6 +1855,7 @@ mod tests {
             model: None,
             resumed_from: None,
             workflow_run_id: None,
+            retry_of: None,
             agent_address: Some("opaque-address".into()),
         };
         let json = serde_json::to_value(&update).unwrap();
@@ -1870,6 +1904,35 @@ mod tests {
     }
 
     #[test]
+    fn subagent_spawned_retry_of_is_omitted_when_none() {
+        let spawned = |retry_of: Option<&str>| SessionUpdate::SubagentSpawned {
+            attempt_id: None,
+            subagent_id: "s".into(),
+            parent_session_id: "p".into(),
+            parent_prompt_id: None,
+            child_session_id: "c".into(),
+            subagent_type: "general-purpose".into(),
+            description: "d".into(),
+            effective_context_source: Some("resumed".into()),
+            context_normalized: false,
+            capability_mode: None,
+            persona: None,
+            role: None,
+            model: None,
+            resumed_from: Some("a1".into()),
+            workflow_run_id: Some("wf".into()),
+            retry_of: retry_of.map(str::to_owned),
+            agent_address: None,
+        };
+        let retry = serde_json::to_value(spawned(Some("a1"))).unwrap();
+        assert_eq!(retry.get("retry_of"), Some(&serde_json::json!("a1")));
+        let plain = serde_json::to_value(spawned(None)).unwrap();
+        assert!(plain.get("retry_of").is_none(), "{plain}");
+        let parsed: SessionUpdate = serde_json::from_value(plain).unwrap();
+        assert_eq!(parsed, spawned(None));
+    }
+
+    #[test]
     fn subagent_finished_without_tokens_used_backward_compat() {
         // Old JSONL entries written before the tokens_used field was added must deserialize with tokens_used defaulting to 0
         // modelUsage on older wire is ignored (billing is RecordSubagentUsage only).
@@ -1888,11 +1951,13 @@ mod tests {
             SessionUpdate::SubagentFinished {
                 subagent_id,
                 tokens_used,
+                total_tokens_used,
                 output,
                 ..
             } => {
                 assert_eq!(subagent_id, "sa-old");
                 assert_eq!(tokens_used, 0, "missing field must default to 0");
+                assert_eq!(total_tokens_used, 0, "missing field must default to 0");
                 assert_eq!(output, None);
             }
             other => panic!("expected SubagentFinished, got {other:?}"),
@@ -1911,6 +1976,7 @@ mod tests {
             turns: 2,
             duration_ms: 10_000,
             tokens_used: 75_000,
+            total_tokens_used: 120_000,
             output: Some("done".into()),
             will_wake: false,
         };
@@ -1920,6 +1986,10 @@ mod tests {
 
         let json = serde_json::to_value(&update).unwrap();
         assert_eq!(json.get("tokens_used"), Some(&serde_json::json!(75_000)));
+        assert_eq!(
+            json.get("total_tokens_used"),
+            Some(&serde_json::json!(120_000))
+        );
     }
 
     #[test]
@@ -2696,6 +2766,7 @@ mod tests {
             error_kind: Some("max_tokens_truncation".into()),
             usage: None,
             elapsed_ms: None,
+            perf: None,
         };
         let json = serde_json::to_value(&update).unwrap();
         assert_eq!(
@@ -2723,6 +2794,7 @@ mod tests {
             error_kind: None,
             usage: None,
             elapsed_ms: None,
+            perf: None,
         };
         let json = serde_json::to_value(&update).unwrap();
         assert_eq!(
@@ -2744,6 +2816,7 @@ mod tests {
                 error_kind: Some("max_tokens_truncation".into()),
                 usage: None,
                 elapsed_ms: Some(1234),
+                perf: None,
             },
             SessionUpdate::TurnCompleted {
                 prompt_id: "p-min".into(),
@@ -2752,6 +2825,7 @@ mod tests {
                 error_kind: None,
                 usage: None,
                 elapsed_ms: None,
+                perf: None,
             },
         ] {
             let json_str = serde_json::to_string(&update).unwrap();
@@ -2774,6 +2848,7 @@ mod tests {
                 error_kind: None,
                 usage: None,
                 elapsed_ms: None,
+                perf: None,
             }
         );
     }
@@ -2787,6 +2862,7 @@ mod tests {
             error_kind: None,
             usage: None,
             elapsed_ms: Some(1234),
+            perf: None,
         };
         let json = serde_json::to_value(&update).unwrap();
         assert_eq!(json.get("elapsed_ms"), Some(&serde_json::json!(1234)));
@@ -3018,5 +3094,46 @@ mod tests {
         assert!(serde_json::from_str::<SessionUpdate>(missing_prompt_id).is_err());
         let missing_stop_reason = r#"{"sessionUpdate": "turn_completed", "prompt_id": "p-1"}"#;
         assert!(serde_json::from_str::<SessionUpdate>(missing_stop_reason).is_err());
+    }
+
+    #[test]
+    fn auto_compact_completed_summary_tokens_serde() {
+        let with = SessionUpdate::AutoCompactCompleted {
+            tokens_before: Some(90_000),
+            tokens_after: 12_000,
+            elapsed_ms: Some(800),
+            summary_preview: None,
+            summary_tokens: Some(2_345),
+        };
+        let v = serde_json::to_value(&with).unwrap();
+        assert_eq!(v["sessionUpdate"], "auto_compact_completed");
+        assert_eq!(v["summary_tokens"], 2_345);
+        let back: SessionUpdate = serde_json::from_value(v).unwrap();
+        assert!(matches!(
+            back,
+            SessionUpdate::AutoCompactCompleted {
+                summary_tokens: Some(2_345),
+                ..
+            }
+        ));
+
+        let without = SessionUpdate::AutoCompactCompleted {
+            tokens_before: None,
+            tokens_after: 1,
+            elapsed_ms: None,
+            summary_preview: None,
+            summary_tokens: None,
+        };
+        let v = serde_json::to_value(&without).unwrap();
+        assert!(v.get("summary_tokens").is_none());
+
+        let old = r#"{"sessionUpdate":"auto_compact_completed","tokens_before":5,"tokens_after":3,"summary_preview":null}"#;
+        assert!(matches!(
+            serde_json::from_str::<SessionUpdate>(old).unwrap(),
+            SessionUpdate::AutoCompactCompleted {
+                summary_tokens: None,
+                ..
+            }
+        ));
     }
 }

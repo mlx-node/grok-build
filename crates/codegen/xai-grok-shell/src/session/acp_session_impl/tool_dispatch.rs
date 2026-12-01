@@ -345,7 +345,8 @@ impl SessionActor {
         let flush_error = self.flush_to_disk().await.err();
         self.disk_full_acp_error(flush_error.as_ref())?;
 
-        let total_tokens = self.chat_state_handle.get_total_tokens().await;
+        // No model answer ran: the count from the last response misses the output just added, and a noReplay restart seeds from this stamp.
+        let total_tokens = self.chat_state_handle.get_estimated_total_tokens().await;
         ok_end_turn(total_tokens, None)
     }
 }

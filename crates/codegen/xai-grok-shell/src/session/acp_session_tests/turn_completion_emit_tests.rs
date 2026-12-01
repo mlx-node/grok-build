@@ -984,6 +984,57 @@ async fn no_output_rewind_cancel_emits_no_turn_completed() {
         .await;
 }
 
+/// Both rewind replies keep the measured count (as in v0.3.9), not the estimate that counts the rewound prompt's items.
+#[tokio::test(flavor = "current_thread")]
+async fn rewind_replies_keep_the_measured_count() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            for named in [false, true] {
+                let (gateway_tx, _gateway_rx) =
+                    mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+                let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel::<PersistenceMsg>();
+                let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+                actor.chat_state_handle.record_token_usage(100_000);
+                actor.chat_state_handle.push_user_message(
+                    xai_grok_sampling_types::ConversationItem::user("y".repeat(40_000)),
+                );
+                assert!(actor.chat_state_handle.get_estimated_total_tokens().await > 109_000);
+
+                *actor
+                    .current_prompt_id
+                    .lock()
+                    .expect("current_prompt_id mutex poisoned") = Some("rw".to_string());
+                let (item, rx) = pending_input("rw");
+                {
+                    let mut state = actor.state.lock().await;
+                    state.rewindable = true;
+                    state.running_task = Some(running_task_stub("rw"));
+                    state.pending_inputs.push_back(item);
+                }
+                let _ = actor
+                    .cancel_running_task(crate::session::CancelOptions {
+                        history: crate::session::CancelHistoryDisposition::RewindIfNoOutput {
+                            prompt_id: named.then(|| "rw".to_string()),
+                        },
+                        user_initiated: true,
+                        ..Default::default()
+                    })
+                    .await;
+                let reply = rx
+                    .await
+                    .expect("rewound RPC resolves")
+                    .expect("a rewind replies Ok");
+                assert!(
+                    matches!(reply.completion_kind, PromptCompletionKind::Rewound),
+                    "named={named}: {reply:?}"
+                );
+                assert_eq!(reply.total_tokens, 100_000, "named={named}");
+            }
+        })
+        .await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn removed_from_queue_completion_emits_no_turn_completed() {
     let local = tokio::task::LocalSet::new();
@@ -1384,6 +1435,199 @@ fn every_terminal_posts_one_delta_with_the_settled_outcome() {
                 );
             }
             assert_no_turn_delta(&mut delta_rx, "one row per turn").await;
+        });
+    });
+}
+
+/// A turn that stops without a model answer (max turns, after a tool result) replies and stamps the estimated count, which holds
+/// that result; an answered turn replies and stamps the measured count.
+#[test]
+fn unanswered_turn_end_replies_and_stamps_the_estimated_count() {
+    use super::disk_full_tests::{
+        TODO_ARGS, actor_with_mock_sampler_configured, block_on_session, current_thread_local,
+    };
+    use xai_grok_test_support::sse::{
+        responses_api_reasoning_then_tool_call_events, responses_api_script_exact,
+    };
+    use xai_grok_test_support::{MockInferenceServer, ScriptedResponse};
+
+    block_on_session(|| {
+        current_thread_local(async {
+            let server = MockInferenceServer::start().await.expect("mock server");
+            server.enqueue_response(
+                "/v1/responses",
+                ScriptedResponse::sse(responses_api_script_exact("done", "test")),
+            );
+            server.enqueue_response(
+                "/v1/responses",
+                ScriptedResponse::sse(responses_api_reasoning_then_tool_call_events(
+                    "poll",
+                    "max-turns-call",
+                    "todo_write",
+                    TODO_ARGS,
+                    "test",
+                )),
+            );
+            let (gateway_tx, gateway_rx) = mpsc::unbounded_channel();
+            drain_gateway(gateway_rx);
+            let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel::<PersistenceMsg>();
+            let stamps = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Option<u64>>::new()));
+            let sink = stamps.clone();
+            tokio::task::spawn_local(async move {
+                while let Some(msg) = persistence_rx.recv().await {
+                    match msg {
+                        PersistenceMsg::FlushAndAck { respond_to } => {
+                            let _ = respond_to.send(Ok(()));
+                        }
+                        PersistenceMsg::AppendUpdateDurablyAndAck {
+                            update: crate::session::storage::SessionUpdate::Xai(n),
+                            ..
+                        } if matches!(n.update, XaiSessionUpdate::TurnCompleted { .. }) => {
+                            sink.borrow_mut().push(
+                                n.meta
+                                    .as_ref()
+                                    .and_then(|m| m.get("totalTokens"))
+                                    .and_then(|v| v.as_u64()),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let actor = actor_with_mock_sampler_configured(
+                &server,
+                persistence_tx,
+                gateway_tx,
+                Some(1),
+                |_| {},
+            )
+            .await;
+            let (completion_tx, mut completion_rx) = mpsc::unbounded_channel();
+
+            for (prompt_id, answered) in [("p-answered", true), ("p-max-turns", false)] {
+                let rx = promote_prompt(&actor, prompt_id, &completion_tx).await;
+                let msg = next_completion(&mut completion_rx).await;
+                let measured = actor.chat_state_handle.get_total_tokens().await;
+                let estimated = actor.chat_state_handle.get_estimated_total_tokens().await;
+                assert!(settle(&actor, msg).await, "{prompt_id}");
+                let reply = rx
+                    .await
+                    .expect("the terminal resolves the RPC")
+                    .expect("the turn ends without an error");
+                let expected = if answered {
+                    assert!(
+                        matches!(reply.completion_kind, PromptCompletionKind::Completed),
+                        "{prompt_id}: {reply:?}"
+                    );
+                    measured
+                } else {
+                    assert!(
+                        matches!(
+                            reply.completion_kind,
+                            PromptCompletionKind::MaxTurnsReached { .. }
+                        ),
+                        "{prompt_id}: {reply:?}"
+                    );
+                    assert!(
+                        estimated > measured,
+                        "{prompt_id}: {estimated} vs {measured}"
+                    );
+                    estimated
+                };
+                assert_eq!(reply.total_tokens, expected, "{prompt_id}");
+                tokio::task::yield_now().await;
+                assert_eq!(
+                    stamps.borrow().last().copied().flatten(),
+                    Some(expected),
+                    "{prompt_id}"
+                );
+            }
+        });
+    });
+}
+
+/// A stationarity stop ends the turn before sampling again, after the repeated call's tool result, so it replies and stamps the
+/// estimated count; its wire stop reason stays `end_turn`.
+#[test]
+fn stationarity_stop_replies_and_stamps_the_estimated_count() {
+    use super::disk_full_tests::{
+        TODO_ARGS, actor_with_mock_sampler_configured, block_on_session, current_thread_local,
+    };
+    use xai_grok_test_support::sse::responses_api_reasoning_then_tool_call_events;
+    use xai_grok_test_support::{MockInferenceServer, ScriptedResponse};
+
+    block_on_session(|| {
+        current_thread_local(async {
+            let server = MockInferenceServer::start().await.expect("mock server");
+            for i in 0..12 {
+                server.enqueue_response(
+                    "/v1/responses",
+                    ScriptedResponse::sse(responses_api_reasoning_then_tool_call_events(
+                        "poll",
+                        &format!("repeat-call-{i}"),
+                        "todo_write",
+                        TODO_ARGS,
+                        "test",
+                    )),
+                );
+            }
+            let (gateway_tx, gateway_rx) = mpsc::unbounded_channel();
+            drain_gateway(gateway_rx);
+            let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel::<PersistenceMsg>();
+            let stamps = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Option<u64>>::new()));
+            let sink = stamps.clone();
+            tokio::task::spawn_local(async move {
+                while let Some(msg) = persistence_rx.recv().await {
+                    match msg {
+                        PersistenceMsg::FlushAndAck { respond_to } => {
+                            let _ = respond_to.send(Ok(()));
+                        }
+                        PersistenceMsg::AppendUpdateDurablyAndAck {
+                            update: crate::session::storage::SessionUpdate::Xai(n),
+                            ..
+                        } if matches!(n.update, XaiSessionUpdate::TurnCompleted { .. }) => {
+                            sink.borrow_mut().push(
+                                n.meta
+                                    .as_ref()
+                                    .and_then(|m| m.get("totalTokens"))
+                                    .and_then(|v| v.as_u64()),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let actor = actor_with_mock_sampler_configured(
+                &server,
+                persistence_tx,
+                gateway_tx,
+                None,
+                |_| {},
+            )
+            .await;
+            let (completion_tx, mut completion_rx) = mpsc::unbounded_channel();
+
+            let rx = promote_prompt(&actor, "p-stationary", &completion_tx).await;
+            let msg = next_completion(&mut completion_rx).await;
+            let measured = actor.chat_state_handle.get_total_tokens().await;
+            let estimated = actor.chat_state_handle.get_estimated_total_tokens().await;
+            assert!(settle(&actor, msg).await);
+            let reply = rx
+                .await
+                .expect("the terminal resolves the RPC")
+                .expect("the turn ends without an error");
+            assert!(
+                matches!(
+                    reply.completion_kind,
+                    PromptCompletionKind::StationarityEnded
+                ),
+                "{reply:?}"
+            );
+            assert_eq!(reply.stop_reason, acp::StopReason::EndTurn);
+            assert!(estimated > measured, "{estimated} vs {measured}");
+            assert_eq!(reply.total_tokens, estimated);
+            tokio::task::yield_now().await;
+            assert_eq!(stamps.borrow().last().copied().flatten(), Some(estimated));
         });
     });
 }

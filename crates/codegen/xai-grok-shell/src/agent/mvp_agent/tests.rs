@@ -1,5 +1,6 @@
 use super::system_prompt::{
-    RequestedSystemPrompt, read_session_or_init_meta_str, requested_system_prompt,
+    RequestedSystemPrompt, append_human_rules, read_session_or_init_meta_str,
+    requested_system_prompt,
 };
 use super::test_hooks::{AttachPause, with_pause_at};
 use super::*;
@@ -853,7 +854,7 @@ fn resolve_agent_definition_agent_profile_with_model_override() {
         std::env::remove_var("GROK_AGENT");
     }
     let tmp = tempfile::tempdir().unwrap();
-    let agents_dir = tmp.path().join(".grok").join("agents");
+    let agents_dir = tmp.path().join(".mlx-agent").join("agents");
     std::fs::create_dir_all(&agents_dir).unwrap();
     std::fs::write(
             agents_dir.join("test-architect.md"),
@@ -983,6 +984,20 @@ fn startup_hints_from_meta_adopts_session_traceparent_only() {
     );
 }
 #[test]
+fn startup_hints_from_meta_reads_skip_turn_summary() {
+    let one_shot = serde_json::json!({
+        "startupHints": { "nonInteractive": true, "skipTurnSummary": true }
+    });
+    assert!(startup_hints_from_meta(None, one_shot.as_object()).skip_turn_summary);
+    let attached = serde_json::json!({ "startupHints": { "nonInteractive": true } });
+    let hints = startup_hints_from_meta(None, attached.as_object());
+    assert!(
+        hints.non_interactive,
+        "a hint object without the key still parses"
+    );
+    assert!(!hints.skip_turn_summary);
+}
+#[test]
 fn startup_hints_from_meta_unparseable_falls_through_then_defaults() {
     let bad = serde_json::json!({ "startupHints": "yes" });
     let init = serde_json::json!({ "startupHints": { "nonInteractive": true } });
@@ -1041,6 +1056,18 @@ fn blank_override_is_no_override() {
     for (init, expected) in cases {
         assert_eq!(expected, requested_system_prompt(None, init.as_object()));
     }
+}
+#[test]
+fn append_human_rules_wraps_the_rules_block() {
+    assert_eq!(
+        append_human_rules("A", "r"),
+        "A\n\n<human_rules>\nr\n</human_rules>"
+    );
+    let init = serde_json::json!({ "rules": "r" });
+    assert_eq!(
+        build_spawn_system_prompt(None, init.as_object(), "A"),
+        append_human_rules("A", "r")
+    );
 }
 #[test]
 fn enqueue_replace_system_prompt_override_sends_when_present() {
@@ -1285,6 +1312,9 @@ pub(super) fn make_test_handle(
         session_default_agent_profile: None,
         allowed_subagent_types: None,
         hook_registry: None,
+        plugin_registry: None,
+        human_rules: None,
+        workflow_launch_tx: tokio::sync::mpsc::unbounded_channel().0,
         workspace_ops: xai_grok_workspace::WorkspaceOps::for_test(),
         terminal_backend: None,
         tools_notification_handle: None,
@@ -2379,6 +2409,91 @@ async fn session_usage_unknown_session_is_resource_not_found() {
     );
 }
 #[tokio::test(flavor = "current_thread")]
+async fn workflows_stop_route_stops_the_run_through_the_sessions_request_service() {
+    use crate::session::workflow::manager::WorkflowManager;
+    use crate::session::workflow::request_service::{RequestServiceOptions, spawn_request_service};
+    use crate::session::workflow::tracker::WorkflowRunStatus;
+    let agent = build_minimal_agent_for_tests();
+    let (manager, tracker) = WorkflowManager::test_bundle();
+    tracker.lock().start_run(
+        "wf_route".to_owned(),
+        "deep-research".into(),
+        "obj".into(),
+        Vec::new(),
+        None,
+        None,
+    );
+    let (_done_tx, done_rx) = tokio::sync::oneshot::channel();
+    manager
+        .lock()
+        .await
+        .test_insert_active_run("wf_route".to_owned(), done_rx);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    spawn_request_service(
+        rx,
+        RequestServiceOptions {
+            manager,
+            cwd: std::env::temp_dir(),
+            session_dir: std::env::temp_dir(),
+            enabled: true,
+        },
+    );
+    let sid = acp::SessionId::new("wf-stop-sess");
+    let mut handle = make_test_handle("test-model", false, None);
+    handle.info.id = sid.clone();
+    handle.workflow_launch_tx = tx;
+    agent.insert_resident(&sid, handle);
+    let stop = |session_id: &str| {
+        acp::ExtRequest::new(
+            "x.ai/workflows/stop",
+            serde_json::value::to_raw_value(
+                &serde_json::json!({ "sessionId": session_id, "runId": "wf_route" }),
+            )
+            .unwrap()
+            .into(),
+        )
+    };
+    let resp = acp::Agent::ext_method(&agent, stop("wf-stop-sess"))
+        .await
+        .expect("stop answers with a JSON-RPC success");
+    let answer: serde_json::Value = serde_json::from_str(resp.0.get()).unwrap();
+    assert_eq!(
+        answer,
+        serde_json::json!({ "outcome": "stopped", "runId": "wf_route", "name": "deep-research" })
+    );
+    assert_eq!(
+        tracker.lock().get("wf_route").unwrap().status,
+        WorkflowRunStatus::Cancelled
+    );
+    let err = acp::Agent::ext_method(&agent, stop("no-such-session"))
+        .await
+        .expect_err("unknown session is a JSON-RPC error");
+    assert_eq!(err.code, acp::Error::invalid_params().code);
+}
+#[test]
+#[serial_test::serial]
+fn initialize_advertises_plugin_dirs_and_workflow_control() {
+    let grok_home = tempfile::tempdir().unwrap();
+    let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", grok_home.path());
+    run_local_for_bridge_test(|| async {
+        let agent = build_minimal_agent_for_tests();
+        let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+            acp::ClientCapabilities::new()
+                .fs(acp::FileSystemCapabilities::new())
+                .terminal(false),
+        );
+        let resp = acp::Agent::initialize(&agent, init)
+            .await
+            .expect("initialize succeeds");
+        let meta = resp.meta.expect("initialize result carries _meta");
+        assert_eq!(meta.get("x.ai/pluginDirs"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            meta.get("x.ai/workflowControl"),
+            Some(&serde_json::json!(true))
+        );
+    });
+}
+#[tokio::test(flavor = "current_thread")]
 async fn session_usage_dead_chat_state_actor_fails_closed() {
     let agent = build_minimal_agent_for_tests();
     let sid = acp::SessionId::new("usage-dead-actor-sess");
@@ -3075,7 +3190,7 @@ async fn ensure_plugin_registry_lazily_populates_snapshot() {
 /// session-less `x.ai/plugins/list` / `x.ai/skills/list` callers until restart, while per-session
 /// registries, which read disk, were right. The shared rebuild must read disk too.
 ///
-/// Exercised through a project `.grok/config.toml` (merged by `resolve_effective_plugins_config` for
+/// Exercised through a project `.mlx-agent/config.toml` (merged by `resolve_effective_plugins_config` for
 /// the given cwd): `grok_home()` is a process-wide `OnceLock`, so the user layer cannot be isolated
 /// per test.
 #[tokio::test]
@@ -3090,7 +3205,7 @@ async fn shared_plugin_registry_snapshot_reads_plugins_config_from_disk() {
     .unwrap();
     let repo = tempfile::tempdir().unwrap();
     git2::Repository::init(repo.path()).unwrap();
-    let project_config_dir = repo.path().join(".grok");
+    let project_config_dir = repo.path().join(".mlx-agent");
     std::fs::create_dir_all(&project_config_dir).unwrap();
     let auth_home = tempfile::tempdir().unwrap();
     let auth_manager =
@@ -3196,9 +3311,9 @@ async fn plugins_reload_resolves_real_remote_trust_before_reading_disk_config() 
     git2::Repository::init(repo.path()).unwrap();
     let proj_plugin = repo.path().join("proj-plugin");
     write_plugin_manifest(&proj_plugin, "regr-killswitch-proj");
-    std::fs::create_dir_all(repo.path().join(".grok")).unwrap();
+    std::fs::create_dir_all(repo.path().join(".mlx-agent")).unwrap();
     std::fs::write(
-        repo.path().join(".grok").join("config.toml"),
+        repo.path().join(".mlx-agent").join("config.toml"),
         format!("[plugins]\npaths = ['{}']\n", proj_plugin.display()),
     )
     .unwrap();
@@ -3243,7 +3358,7 @@ async fn plugins_reload_rechecks_launch_dir_trust() {
     write_plugin_manifest(
         &repo
             .path()
-            .join(".grok")
+            .join(".mlx-agent")
             .join("plugins")
             .join("regr-late-proj"),
         "regr-late-proj",
@@ -3298,7 +3413,7 @@ async fn lazy_registry_build_resolves_real_remote_trust_before_reading_disk_conf
     write_plugin_manifest(
         &repo
             .path()
-            .join(".grok")
+            .join(".mlx-agent")
             .join("plugins")
             .join("regr-lazy-killswitch"),
         "regr-lazy-killswitch",
@@ -5047,7 +5162,8 @@ fn shutdown_generation_invalidates_stale_restart() {
         );
     });
 }
-/// `spawn_gateway_bridge` uses `tokio::task::spawn_local`.
+/// `spawn_gateway_bridge` uses `tokio::task::spawn_local`. The body is boxed: on the test thread's stack the
+/// session load futures overflow it in debug builds.
 fn run_local_for_bridge_test<F, Fut, T>(body: F) -> T
 where
     F: FnOnce() -> Fut,
@@ -5058,7 +5174,7 @@ where
         .build()
         .expect("test runtime must build");
     let local = tokio::task::LocalSet::new();
-    local.block_on(&rt, body())
+    local.block_on(&rt, Box::pin(body()))
 }
 #[test]
 fn chat_session_spawn_options_matches_thin_profile() {
@@ -5277,6 +5393,18 @@ fn cold_load_stamps_identity_exactly_once() {
         agent.remove_session(&sid);
     });
 }
+/// A rollback waits out the withdrawn actor's thread only for `DRAIN_OLD_THREAD_WAIT`; the thread holds the
+/// actor's toolset until its teardown ends, and that teardown (an FSEvents stream stop on macOS) can take longer under load.
+async fn assert_toolset_released(
+    toolset: &std::sync::Weak<xai_grok_tools::registry::types::FinalizedToolset>,
+    message: &str,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while toolset.strong_count() > 0 {
+        assert!(std::time::Instant::now() < deadline, "{message}");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
 #[test]
 fn failed_identity_stamp_fails_the_cold_load_closed() {
     run_local_for_bridge_test(|| async {
@@ -5317,10 +5445,11 @@ fn failed_identity_stamp_fails_the_cold_load_closed() {
             workspace_session_count(&agent),
             "the failed install must release its workspace binding"
         );
-        assert!(
-            toolset.upgrade().is_none(),
-            "nothing may keep the failed install's toolset alive"
-        );
+        assert_toolset_released(
+            &toolset,
+            "nothing may keep the failed install's toolset alive",
+        )
+        .await;
     });
 }
 /// The binding follows the registry's decision: an install the registry refuses never touches the
@@ -5533,10 +5662,11 @@ fn stamp_rollback_leaves_a_binding_taken_during_the_stamp_intact() {
             std::sync::Arc::ptr_eq(&newer_toolset, &workspace_toolset(&agent, &sid)),
             "the newer binding stays in place"
         );
-        assert!(
-            installed_toolset.upgrade().is_none(),
-            "nothing may keep the withdrawn install's toolset alive"
-        );
+        assert_toolset_released(
+            &installed_toolset,
+            "nothing may keep the withdrawn install's toolset alive",
+        )
+        .await;
     });
 }
 /// Nothing of a withdrawn install may survive: no resident, no directory row, no workspace binding.
@@ -5841,6 +5971,20 @@ fn a_cancelled_installer_retires_its_thread_when_a_reinstall_takes_the_slot() {
             crate::agent::mvp_agent::session_lifecycle::CloseOutcome::Closed,
             agent.close_active_session(&sid).await
         );
+        // Close waits out the actor's thread only for `DRAIN_OLD_THREAD_WAIT`; under load its teardown outlasts that,
+        // and the install below would retire it beside the two threads counted later.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            agent.sweep_dead_sessions();
+            if agent.session_registry.counts().session_threads == 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the closed session's thread must exit"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         crate::session::persistence::STAMPS_SERVED.set(0);
         let (_installer_attach, installer_waiter) = agent.session_registry.begin_attach(&sid);
         let (handle, _cmd_tx, mut cmd_rx) = make_live_session_handle(&sid, None);
@@ -5965,6 +6109,80 @@ async fn spawn_seeds_root_conversation_group_in_turn_config() {
                 )),
             );
             agent.remove_session(&session_id);
+        })
+        .await;
+}
+/// The active-session lease lives exactly as long as the actor: spawn takes it, close (Shutdown)
+/// releases it once the actor drains, and a reload of the same id takes it again.
+#[tokio::test(flavor = "current_thread")]
+async fn active_session_lease_follows_actor_lifetime() {
+    async fn wait_released(agent: &MvpAgent, sid: &acp::SessionId) -> bool {
+        for _ in 0..500 {
+            agent.sweep_dead_sessions();
+            if !xai_grok_active_sessions::is_held(sid) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    }
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let agent = build_minimal_agent_for_tests();
+            agent.set_auth_method(acp::AuthMethodId::new("cached_token"));
+            let temp_dir = tempfile::tempdir().expect("temp session cwd");
+            let cwd = xai_grok_paths::AbsPathBuf::new(temp_dir.path().to_path_buf())
+                .expect("absolute temp session cwd");
+            let session_id = acp::SessionId::new(format!("active-lease-{}", uuid::Uuid::new_v4()));
+            let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+                acp::ClientCapabilities::new()
+                    .fs(acp::FileSystemCapabilities::new())
+                    .terminal(false),
+            );
+            for round in ["spawn", "reload"] {
+                let session_info = SessionInfo {
+                    id: session_id.clone(),
+                    cwd: cwd.as_str().to_owned(),
+                };
+                let model_id = agent.models_manager.current_model_id();
+                let mut options = chat_session_spawn_options(
+                    session_info,
+                    cwd.clone(),
+                    None,
+                    None,
+                    model_id,
+                    false,
+                );
+                options.is_chat_kind = false;
+                agent
+                    .spawn_and_register_session(&init, options, None)
+                    .await
+                    .expect("session spawns");
+                assert!(
+                    xai_grok_active_sessions::is_held(&session_id),
+                    "{round}: a resident actor holds its lease"
+                );
+                let root = xai_grok_active_sessions::global_root();
+                assert_ne!(xai_grok_config::grok_home(), root, "tests never touch the real home");
+                assert!(xai_grok_active_sessions::wait_synced(std::time::Duration::from_secs(5)));
+                assert!(
+                    xai_grok_active_sessions::list_in(&root)
+                        .expect("registry readable")
+                        .iter()
+                        .any(|s| s.session_id == session_id
+                            && s.holder == xai_grok_active_sessions::Holder::Agent),
+                    "{round}: the agent entry lands in the redirected registry"
+                );
+                assert_eq!(
+                    crate::agent::mvp_agent::session_lifecycle::CloseOutcome::Closed,
+                    agent.close_active_session(&session_id).await
+                );
+                assert!(
+                    wait_released(&agent, &session_id).await,
+                    "{round}: the lease must drop once the closed actor exits"
+                );
+            }
         })
         .await;
 }
@@ -7269,6 +7487,8 @@ fn gated_reconnect_recheck_lifts_gate_clearing_paywall_flash() {
             while !accept_stop.load(std::sync::atomic::Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // macOS gives an accepted socket the listener's O_NONBLOCK; a read before the request lands would end the head and answer 404.
+                        stream.set_nonblocking(false).expect("blocking stream");
                         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
                         let mut head = Vec::new();
                         let mut byte = [0u8; 1];
@@ -7944,8 +8164,8 @@ fn repo_with_project_mcp_server() -> tempfile::TempDir {
     tmp
 }
 fn write_project_subagent_definitions(cwd: &std::path::Path) {
-    let roles = cwd.join(".grok/roles");
-    let personas = cwd.join(".grok/personas");
+    let roles = cwd.join(".mlx-agent/roles");
+    let personas = cwd.join(".mlx-agent/personas");
     std::fs::create_dir_all(&roles).unwrap();
     std::fs::create_dir_all(&personas).unwrap();
     std::fs::write(roles.join("probe.toml"), "description = \"Project role\"").unwrap();
@@ -8022,7 +8242,7 @@ fn subagent_spawn_context_reloads_project_definitions_after_trust_changes() {
         assert!(!revoked.subagent_personas.contains_key("probe"));
     });
 }
-/// End-to-end gate wiring: project `.grok/roles` / `personas` alone must drive the real `resolve_and_record` untrusted.
+/// End-to-end gate wiring: project `.mlx-agent/roles` / `personas` alone must drive the real `resolve_and_record` untrusted.
 /// No forced `record_for_test` verdict.
 /// Project defs stay out of Task spawn context, then are re-admitted after grant.
 #[test]

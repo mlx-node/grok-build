@@ -177,33 +177,33 @@ async fn test_context_window_usage() {
     let (handle, actor) = SessionSignalsActor::new();
     let actor_handle = tokio::spawn(actor.run());
 
-    handle.update_context_usage(50000, 100000);
+    handle.update_context_usage(50000, 100000, 85);
     let snapshot = handle.snapshot().await.unwrap();
     assert_eq!(snapshot.context_window_usage, 50);
     assert_eq!(snapshot.context_tokens_used, 50000);
     assert_eq!(snapshot.context_window_tokens, 100000);
 
-    handle.update_context_usage(80000, 100000);
+    handle.update_context_usage(80000, 100000, 85);
     let snapshot = handle.snapshot().await.unwrap();
     assert_eq!(snapshot.context_window_usage, 80);
     assert_eq!(snapshot.context_tokens_used, 80000);
     assert_eq!(snapshot.context_window_tokens, 100000);
 
     // Test edge cases
-    handle.update_context_usage(0, 100000);
+    handle.update_context_usage(0, 100000, 85);
     let snapshot = handle.snapshot().await.unwrap();
     assert_eq!(snapshot.context_window_usage, 0);
     assert_eq!(snapshot.context_tokens_used, 0);
     assert_eq!(snapshot.context_window_tokens, 100000);
 
-    handle.update_context_usage(100000, 100000);
+    handle.update_context_usage(100000, 100000, 85);
     let snapshot = handle.snapshot().await.unwrap();
     assert_eq!(snapshot.context_window_usage, 100);
     assert_eq!(snapshot.context_tokens_used, 100000);
     assert_eq!(snapshot.context_window_tokens, 100000);
 
     // Over 100% should clamp to 100
-    handle.update_context_usage(150000, 100000);
+    handle.update_context_usage(150000, 100000, 85);
     let snapshot = handle.snapshot().await.unwrap();
     assert_eq!(snapshot.context_window_usage, 100);
     assert_eq!(snapshot.context_tokens_used, 150000);
@@ -1351,4 +1351,36 @@ async fn record_tool_duration_includes_call_id_in_turn_delta() {
 
     handle.shutdown();
     actor_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn context_usage_records_resolved_auto_compact_threshold() {
+    let (handle, actor) = SessionSignalsActor::new();
+    let actor_handle = tokio::spawn(actor.run());
+
+    let fresh = handle.snapshot().await.unwrap();
+    assert_eq!(fresh.auto_compact_threshold_percent, None);
+    let json = serde_json::to_value(&fresh).unwrap();
+    assert!(json.get("autoCompactThresholdPercent").is_none());
+
+    handle.update_context_usage(50_000, 100_000, 90);
+    let snapshot = handle.snapshot().await.unwrap();
+    assert_eq!(snapshot.auto_compact_threshold_percent, Some(90));
+    let json = serde_json::to_value(&snapshot).unwrap();
+    assert_eq!(json["autoCompactThresholdPercent"], 90);
+
+    handle.update_context_usage(50_000, 100_000, 70);
+    let snapshot = handle.snapshot().await.unwrap();
+    assert_eq!(snapshot.auto_compact_threshold_percent, Some(70));
+
+    handle.shutdown();
+    actor_handle.await.unwrap();
+}
+
+#[test]
+fn signals_json_without_threshold_parses() {
+    let old = r#"{"turnCount":3,"contextWindowUsage":40,"contextTokensUsed":40000,"contextWindowTokens":100000}"#;
+    let parsed: SessionSignals = serde_json::from_str(old).unwrap();
+    assert_eq!(parsed.turn_count, 3);
+    assert_eq!(parsed.auto_compact_threshold_percent, None);
 }

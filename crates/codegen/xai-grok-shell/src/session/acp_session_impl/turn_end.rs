@@ -353,6 +353,10 @@ impl SessionActor {
                 .as_ref()
                 .ok()
                 .and_then(|ok| ok.completion_kind.cancellation_context_meta());
+            let total_tokens = match &result {
+                Ok(ok) => ok.total_tokens,
+                Err(_) => self.chat_state_handle.get_estimated_total_tokens().await,
+            };
             self.emit_turn_completed(
                 prompt_id.clone(),
                 &mapped,
@@ -368,6 +372,7 @@ impl SessionActor {
                     .as_ref()
                     .ok()
                     .and_then(|ok| ok.turn_snapshot.as_ref()),
+                Some(total_tokens),
             )
             .await;
         }
@@ -384,6 +389,8 @@ impl SessionActor {
     /// Emit the durable, replayable `TurnCompleted` terminal, the single path shared by `handle_completion` and `cancel_running_task`.
     /// `(stop_reason, agent_result)` come from `prompt_complete_fields`, the same source as `prompt_complete`, so the two signals never disagree.
     /// `cancel_trigger` (when `Some`) rides the `_meta` as `cancelTrigger`; `"send_now"` marks a cancel-and-send end (marker suppressed).
+    /// `total_tokens` > 0 rides the `_meta` as `totalTokens`, the count the `session/prompt` reply carries (noReplay restarts seed from it).
+    /// An answered end passes the measured count; a cancelled or failed end the estimated one, which counts the items since the last response.
     pub(super) async fn emit_turn_completed(
         &self,
         prompt_id: String,
@@ -394,14 +401,18 @@ impl SessionActor {
         cancellation_context: Option<serde_json::Value>,
         elapsed_ms: Option<u64>,
         snapshot: Option<&TurnDeltaSnapshot>,
+        total_tokens: Option<u64>,
     ) {
         let (stop_reason, agent_result, error_kind) =
             crate::sampling::error::prompt_complete_fields(mapped);
-        let extra = crate::session::commands::cancellation_meta(
+        let mut extra = crate::session::commands::cancellation_meta(
             cancel_trigger,
             cancellation_category,
             cancellation_context,
         );
+        if let Some(n) = total_tokens.filter(|&n| n > 0) {
+            extra.insert("totalTokens".to_string(), n.into());
+        }
         let extra_meta = (!extra.is_empty()).then_some(extra);
         self.send_xai_notification_with_extra_meta(
             crate::session::turn_completion::build_turn_completed(
@@ -411,6 +422,8 @@ impl SessionActor {
                 error_kind,
                 usage,
                 elapsed_ms,
+                // mlx-node fork: the turn-end snapshot carries the turn's summed perf counters.
+                snapshot.and_then(|s| s.turn_perf),
             ),
             extra_meta,
             crate::session::storage::jsonl::AppendDurability::Durable,
@@ -638,5 +651,282 @@ mod turn_error_fields_tests {
             let (_c, _code, detail) = SessionActor::turn_error_fields(&err);
             assert!(detail.is_none(), "status {status} must not ship a detail");
         }
+    }
+}
+
+#[cfg(test)]
+mod turn_completed_total_tokens_tests {
+    use super::super::support::{completion_identity, create_test_actor, running_task_stub};
+    use super::super::turn_completion_emit_tests::pending_input;
+    use super::*;
+    use tokio::sync::mpsc;
+
+    fn stored_turn_completed(
+        rx: &mut mpsc::UnboundedReceiver<PersistenceMsg>,
+    ) -> crate::session::storage::SessionUpdate {
+        while let Ok(msg) = rx.try_recv() {
+            if let PersistenceMsg::AppendUpdateDurablyAndAck { update, .. } = msg
+                && let crate::session::storage::SessionUpdate::Xai(n) = &update
+                && matches!(n.update, XaiSessionUpdate::TurnCompleted { .. })
+            {
+                return update;
+            }
+        }
+        panic!("no durable TurnCompleted was persisted");
+    }
+
+    fn meta_total_tokens(update: &crate::session::storage::SessionUpdate) -> Option<u64> {
+        let crate::session::storage::SessionUpdate::Xai(n) = update else {
+            return None;
+        };
+        n.meta.as_ref()?.get("totalTokens")?.as_u64()
+    }
+
+    async fn actor_with_running_turn(
+        actor_tokens: u64,
+        prompt_id: &str,
+    ) -> (
+        SessionActor,
+        mpsc::UnboundedReceiver<PersistenceMsg>,
+        tokio::sync::oneshot::Receiver<PromptTurnResult>,
+    ) {
+        let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+        let (persistence_tx, persistence_rx) = mpsc::unbounded_channel::<PersistenceMsg>();
+        let actor = create_test_actor(actor_tokens, 256_000, 85, gateway_tx, persistence_tx).await;
+        *actor
+            .current_prompt_id
+            .lock()
+            .expect("current_prompt_id mutex poisoned") = Some(prompt_id.to_string());
+        let (item, rx) = pending_input(prompt_id);
+        {
+            let mut state = actor.state.lock().await;
+            state.running_task = Some(running_task_stub(prompt_id));
+            state.pending_inputs.push_back(item);
+        }
+        (actor, persistence_rx, rx)
+    }
+
+    fn ok_turn(total_tokens: u64) -> PromptTurnResult {
+        Ok(PromptTurnOk {
+            stop_reason: acp::StopReason::EndTurn,
+            total_tokens,
+            turn_snapshot: None,
+            completion_kind: PromptCompletionKind::Completed,
+            structured_output: None,
+            usage: None,
+            tool_overrides: None,
+        })
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn finished_turn_stamps_the_reply_total_tokens() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                // The actor's count differs, so the stamp must come from the reply.
+                let (actor, mut prx, rx) = actor_with_running_turn(5, "p1").await;
+                actor
+                    .handle_completion(
+                        "p1".to_string(),
+                        TurnEpoch::default(),
+                        &completion_identity(&actor),
+                        ok_turn(48_213),
+                        Some(0),
+                    )
+                    .await;
+                let update = stored_turn_completed(&mut prx);
+                assert_eq!(meta_total_tokens(&update), Some(48_213));
+                let reply = rx.await.expect("completion resolves the RPC");
+                assert_eq!(reply.map(|ok| ok.total_tokens).ok(), Some(48_213));
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_turn_stamps_the_actor_count() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, mut prx, _rx) = actor_with_running_turn(9_001, "p-err").await;
+                actor
+                    .handle_completion(
+                        "p-err".to_string(),
+                        TurnEpoch::default(),
+                        &completion_identity(&actor),
+                        Err(acp::Error::internal_error().data("boom")),
+                        Some(0),
+                    )
+                    .await;
+                let update = stored_turn_completed(&mut prx);
+                assert_eq!(meta_total_tokens(&update), Some(9_001));
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_turn_stamps_the_actor_count_and_reply_agrees() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, mut prx, rx) = actor_with_running_turn(31_337, "running").await;
+                let _ = actor
+                    .cancel_running_task(crate::session::CancelOptions {
+                        cancel_subagents: true,
+                        trigger: Some(crate::session::CancelTrigger::CtrlC),
+                        user_initiated: true,
+                        ..Default::default()
+                    })
+                    .await;
+                let update = stored_turn_completed(&mut prx);
+                assert_eq!(meta_total_tokens(&update), Some(31_337));
+                let reply = rx.await.expect("cancelled RPC resolves");
+                assert_eq!(reply.map(|ok| ok.total_tokens).ok(), Some(31_337));
+            })
+            .await;
+    }
+
+    /// A measured response, then a large tool result the count from that response does not hold.
+    async fn tool_result_after_the_last_response(actor: &SessionActor, measured: u64) {
+        actor.chat_state_handle.push_assistant_response(
+            xai_grok_sampling_types::ConversationItem::assistant_tool_calls(vec![
+                xai_grok_sampling_types::ToolCall {
+                    id: "call-big".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                },
+            ]),
+        );
+        actor.chat_state_handle.record_token_usage(measured);
+        actor.chat_state_handle.push_tool_result(
+            xai_grok_sampling_types::ConversationItem::tool_result("call-big", "y".repeat(132_000)),
+        );
+        assert_eq!(actor.chat_state_handle.get_total_tokens().await, measured);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_turn_after_a_tool_result_stamps_the_estimated_count() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, mut prx, rx) = actor_with_running_turn(0, "running").await;
+                tool_result_after_the_last_response(&actor, 100_000).await;
+                let _ = actor
+                    .cancel_running_task(crate::session::CancelOptions {
+                        cancel_subagents: true,
+                        trigger: Some(crate::session::CancelTrigger::Esc),
+                        user_initiated: true,
+                        ..Default::default()
+                    })
+                    .await;
+                let estimated = actor.chat_state_handle.get_estimated_total_tokens().await;
+                assert!(estimated > 100_000 + 30_000, "{estimated}");
+                let update = stored_turn_completed(&mut prx);
+                assert_eq!(meta_total_tokens(&update), Some(estimated));
+                let reply = rx.await.expect("cancelled RPC resolves");
+                assert_eq!(reply.map(|ok| ok.total_tokens).ok(), Some(estimated));
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_turn_after_a_tool_result_stamps_the_estimated_count() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, mut prx, _rx) = actor_with_running_turn(0, "p-err").await;
+                tool_result_after_the_last_response(&actor, 100_000).await;
+                actor
+                    .handle_completion(
+                        "p-err".to_string(),
+                        TurnEpoch::default(),
+                        &completion_identity(&actor),
+                        Err(acp::Error::internal_error().data("boom")),
+                        Some(0),
+                    )
+                    .await;
+                let estimated = actor.chat_state_handle.get_estimated_total_tokens().await;
+                assert!(estimated > 100_000 + 30_000, "{estimated}");
+                let update = stored_turn_completed(&mut prx);
+                assert_eq!(meta_total_tokens(&update), Some(estimated));
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn answered_turn_after_a_tool_result_keeps_the_measured_count() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, mut prx, rx) = actor_with_running_turn(0, "p1").await;
+                tool_result_after_the_last_response(&actor, 100_000).await;
+                actor
+                    .handle_completion(
+                        "p1".to_string(),
+                        TurnEpoch::default(),
+                        &completion_identity(&actor),
+                        ok_turn(100_000),
+                        Some(0),
+                    )
+                    .await;
+                let update = stored_turn_completed(&mut prx);
+                assert_eq!(meta_total_tokens(&update), Some(100_000));
+                let reply = rx.await.expect("completion resolves the RPC");
+                assert_eq!(reply.map(|ok| ok.total_tokens).ok(), Some(100_000));
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn zero_count_stamps_nothing() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, mut prx, _rx) = actor_with_running_turn(0, "p0").await;
+                actor
+                    .handle_completion(
+                        "p0".to_string(),
+                        TurnEpoch::default(),
+                        &completion_identity(&actor),
+                        ok_turn(0),
+                        Some(0),
+                    )
+                    .await;
+                let update = stored_turn_completed(&mut prx);
+                assert_eq!(meta_total_tokens(&update), None);
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stored_count_is_what_replay_and_no_replay_restart_read() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, mut prx, _rx) = actor_with_running_turn(5, "p1").await;
+                actor
+                    .handle_completion(
+                        "p1".to_string(),
+                        TurnEpoch::default(),
+                        &completion_identity(&actor),
+                        ok_turn(70_500),
+                        Some(0),
+                    )
+                    .await;
+                let update = stored_turn_completed(&mut prx);
+                let stored = serde_json::to_string(
+                    &crate::session::storage::SessionUpdateEnvelope::from_update(&update)
+                        .expect("envelope"),
+                )
+                .expect("line");
+                // An earlier estimate line, as every ACP update carries one.
+                let estimate = r#"{"timestamp":1,"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"x"}},"_meta":{"totalTokens":60000}}}"#;
+                let contents = format!("{estimate}\n{stored}\n");
+
+                let prepared = crate::session::storage::prepare_replay_lines(&contents, None);
+                assert_eq!(prepared.last_tokens, 70_500);
+
+                let dir = tempfile::tempdir().expect("tempdir");
+                let path = dir.path().join("updates.jsonl");
+                std::fs::write(&path, &contents).expect("write updates");
+                assert_eq!(
+                    crate::agent::mvp_agent::MvpAgent::extract_initial_tokens_from_updates(&Some(
+                        path
+                    )),
+                    70_500
+                );
+            })
+            .await;
     }
 }

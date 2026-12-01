@@ -92,6 +92,7 @@
             tokens_after: 4_000,
             elapsed_ms: Some(1_500),
             summary_preview: None,
+            summary_tokens: None,
         };
         assert!(apply_child_view_session_event(&mut agent, &completed, false));
         assert!(
@@ -176,6 +177,7 @@
             tokens_after: 4_000,
             elapsed_ms: Some(1_500),
             summary_preview: None,
+            summary_tokens: None,
         };
         assert!(apply_child_view_session_event(&mut agent, &completed, false));
         assert!(
@@ -883,6 +885,7 @@
             tokens_after: 66_000,
             elapsed_ms: Some(500),
             summary_preview: None,
+            summary_tokens: None,
         };
         assert!(apply_session_event(&update, &mut session, &mut scrollback, false));
         assert_eq!(
@@ -920,6 +923,7 @@
             tokens_after: 20_000,
             elapsed_ms: Some(500),
             summary_preview: None,
+            summary_tokens: None,
         };
         assert!(apply_session_event(&update, &mut session, &mut scrollback, false));
         session.finish_turn(&mut scrollback,
@@ -945,6 +949,7 @@
             tokens_after: 20_000,
             elapsed_ms: Some(500),
             summary_preview: None,
+            summary_tokens: None,
         };
         assert!(apply_session_event(&update, &mut session, &mut scrollback, false));
         match last_session_event(&scrollback) {
@@ -970,6 +975,7 @@
             tokens_after: 66_000,
             elapsed_ms: Some(500),
             summary_preview: None,
+            summary_tokens: None,
         };
         assert!(apply_session_event(
             &update,
@@ -1015,6 +1021,7 @@
             tokens_after: 21_502,
             elapsed_ms: Some(500),
             summary_preview: None,
+            summary_tokens: None,
         };
         assert_eq!(compaction_context_refresh(&completed), Some(21_502));
         let failed = XaiSessionUpdate::AutoCompactFailed { error: "e".into() };
@@ -1126,6 +1133,7 @@
             tokens_after: 25000,
             elapsed_ms: Some(300),
             summary_preview: None,
+            summary_tokens: None,
         };
         let changed = handle_child_session_notification(update, child_sid, &mut agent, false, None);
         assert!(changed);
@@ -1201,6 +1209,7 @@
             tokens_after: 25000,
             elapsed_ms: Some(300),
             summary_preview: None,
+            summary_tokens: None,
         };
         let changed = handle_child_session_notification(update, child_sid, &mut agent, false, None);
         // No child_view means nothing visible changed, so it must not trigger a redraw
@@ -1242,6 +1251,53 @@
             panic!("expected WritingToolCall activity");
         };
         assert_eq!(writing.label(), "Writing subagent prompt…");
+    }
+
+    // mlx-node fork: live `mlx_progress` ticks on the root session.
+    fn prefill_stream_progress() -> XaiSessionUpdate {
+        use xai_grok_shell::extensions::notification::{StreamProgress, StreamProgressPhase};
+        XaiSessionUpdate::StreamProgress {
+            progress: StreamProgress {
+                phase: Some(StreamProgressPhase::Prefill),
+                prefill_done: Some(12_300),
+                prefill_total: Some(20_700),
+                prefill_tokens_per_second: Some(571.2),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn stream_progress_sets_root_label_while_turn_runs() {
+        use crate::acp::tracker::StreamProgressLabel;
+        let mut app = make_app_with_agent("sess-1");
+        app.agents.get_mut(&AgentId(0)).unwrap().session.state = AgentState::TurnRunning;
+
+        let changed = handle(make_ext_session_notification("sess-1", prefill_stream_progress()), &mut app);
+        assert!(changed, "a progress tick must redraw");
+        let agent = app.agents.get(&AgentId(0)).unwrap();
+        assert_eq!(
+            agent.session.tracker.stream_progress_short_label(),
+            Some(StreamProgressLabel::Replace("Prefill 12.3k/20.7k · 571 tok/s".into()))
+        );
+    }
+
+    #[test]
+    fn stream_progress_ignored_when_idle_or_reloading() {
+        for reloading in [false, true] {
+            let mut app = make_app_with_agent("sess-1");
+            {
+                let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+                if reloading {
+                    agent.session.state = AgentState::TurnRunning;
+                    agent.session.loading_replay = true;
+                }
+            }
+            let changed = handle(make_ext_session_notification("sess-1", prefill_stream_progress()), &mut app);
+            assert!(!changed, "reloading={reloading}");
+            let agent = app.agents.get(&AgentId(0)).unwrap();
+            assert_eq!(agent.session.tracker.stream_progress_short_label(), None, "reloading={reloading}");
+        }
     }
 
     /// A delta-first turn still counts as first activity: the rewind stash drops and the TTFA timestamp is stamped.

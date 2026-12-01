@@ -148,6 +148,92 @@ async fn push_user_messages_batch_appends_and_persists_in_order() {
     );
 }
 
+fn prompt(text: &str, prompt_index: usize) -> ConversationItem {
+    let mut item = ConversationItem::user(text);
+    item.set_prompt_index(prompt_index);
+    item
+}
+
+fn texts(items: &[ConversationItem]) -> Vec<String> {
+    items.iter().map(ConversationItem::text_content).collect()
+}
+
+#[tokio::test]
+async fn push_before_current_prompt_lands_ahead_of_it_in_memory_and_on_disk() {
+    let mut h = TestHarness::with_conversation(vec![ConversationItem::user("prefix")]);
+    h.handle.increment_prompt_index();
+    h.handle.push_user_message(prompt("query", 0));
+    let before = h.handle.get_estimated_total_tokens().await;
+    h.drain_persistence();
+
+    let reminder = ConversationItem::system_reminder("reminder");
+    let added = super::state::estimate_item_tokens(&reminder);
+    h.handle.push_user_message_before_current_prompt(reminder);
+
+    let conversation = h.handle.get_conversation().await;
+    assert_eq!(texts(&conversation), ["prefix", "reminder", "query"]);
+    let records = h.drain_persistence();
+    let [PersistenceRecord::ReplaceHistory(stored)] = records.as_slice() else {
+        panic!("expected one history rewrite: {records:?}");
+    };
+    assert_eq!(texts(stored), ["prefix", "reminder", "query"]);
+    assert_eq!(h.handle.get_estimated_total_tokens().await, before + added);
+}
+
+#[tokio::test]
+async fn push_before_current_prompt_appends_unless_the_current_prompt_is_last() {
+    let call = xai_grok_sampling_types::ToolCall {
+        id: "call-1".into(),
+        name: "read_file".to_string(),
+        arguments: "{}".into(),
+    };
+    let cases = [
+        (
+            "a tool round answers the prompt",
+            vec![
+                prompt("query", 0),
+                ConversationItem::assistant_tool_calls(vec![call]),
+                ConversationItem::tool_result("call-1", "result"),
+            ],
+            1,
+        ),
+        (
+            "a reminder follows the prompt",
+            vec![
+                prompt("query", 0),
+                ConversationItem::system_reminder("note"),
+            ],
+            1,
+        ),
+        (
+            "the last prompt is an earlier turn's",
+            vec![prompt("query", 0)],
+            2,
+        ),
+    ];
+    for (case, items, prompts_started) in cases {
+        let mut h = TestHarness::with_conversation(items.clone());
+        for _ in 0..prompts_started {
+            h.handle.increment_prompt_index();
+        }
+        h.handle
+            .push_user_message_before_current_prompt(ConversationItem::system_reminder("reminder"));
+
+        let mut expected = texts(&items);
+        expected.push("reminder".to_string());
+        assert_eq!(
+            texts(&h.handle.get_conversation().await),
+            expected,
+            "{case}"
+        );
+        let records = h.drain_persistence();
+        assert!(
+            matches!(records.as_slice(), [PersistenceRecord::Message(item)] if item.text_content() == "reminder"),
+            "{case}: {records:?}"
+        );
+    }
+}
+
 #[test]
 fn user_messages_batch_uses_one_command() {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
@@ -5557,4 +5643,97 @@ async fn restore_snapshot_restores_all_fields() {
     assert_eq!(idx, 1);
     let tokens = h.handle.get_total_tokens().await;
     assert_eq!(tokens, 500);
+}
+
+fn user_with(reason: SyntheticReason, text: &str, prompt_index: Option<usize>) -> ConversationItem {
+    use xai_grok_sampling_types::{ContentPart, UserItem};
+    ConversationItem::User(UserItem {
+        content: vec![ContentPart::Text { text: text.into() }],
+        synthetic_reason: reason,
+        prompt_index,
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn get_conversation_counts_prompts_counts_real_prompt_turns_only() {
+    let h = TestHarness::new();
+    h.handle.push_user_message(ConversationItem::system("sys"));
+    h.handle
+        .push_user_message(ConversationItem::session_prefix("<user_info/>"));
+    h.handle
+        .push_user_message(ConversationItem::project_instructions("agents"));
+    h.handle
+        .push_user_message(ConversationItem::system_reminder("skills"));
+    h.handle
+        .push_user_message(user_with(SyntheticReason::Human, "q", Some(0)));
+    h.handle
+        .push_assistant_response(ConversationItem::assistant("a"));
+    let counts = h.handle.get_conversation_counts().await;
+    assert_eq!((counts.user, counts.prompts), (4, 1));
+
+    h.handle
+        .push_user_message(user_with(SyntheticReason::TaskCompleted, "wake", Some(1)));
+    h.handle
+        .push_user_message(user_with(SyntheticReason::Interjection, "steer", None));
+    let counts = h.handle.get_conversation_counts().await;
+    assert_eq!((counts.user, counts.prompts), (6, 2));
+}
+
+#[tokio::test]
+async fn get_conversation_counts_prompts_reads_unmarked_sessions_by_position() {
+    let h = TestHarness::new();
+    h.handle.push_user_message(ConversationItem::system("sys"));
+    h.handle
+        .push_user_message(ConversationItem::user("<user_info/>"));
+    h.handle
+        .push_user_message(ConversationItem::project_instructions("agents"));
+    h.handle.push_user_message(ConversationItem::user("q"));
+    h.handle
+        .push_assistant_response(ConversationItem::assistant("a"));
+    h.handle
+        .push_user_message(user_with(SyntheticReason::TaskCompleted, "wake", None));
+    h.handle
+        .push_user_message(user_with(SyntheticReason::Interjection, "steer", None));
+    let counts = h.handle.get_conversation_counts().await;
+    assert_eq!((counts.user, counts.prompts), (5, 2));
+}
+
+#[tokio::test]
+async fn get_conversation_counts_prompts_counts_the_last_query_after_compaction() {
+    use crate::compaction_utils::{
+        CompactedHistoryInput, CompactionInputs, CompactionStateContext, build_compacted_history,
+    };
+    let conversation = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::session_prefix("<user_info/>"),
+        user_with(
+            SyntheticReason::Human,
+            "<user_query>\nq\n</user_query>",
+            Some(0),
+        ),
+        ConversationItem::assistant("a"),
+    ];
+    let state_context =
+        CompactionStateContext::build(&conversation, CompactionInputs::default()).await;
+    assert_eq!(state_context.last_user_query.as_deref(), Some("q"));
+    let compacted = build_compacted_history(CompactedHistoryInput {
+        system_message: ConversationItem::system("sys"),
+        user_message_prefix: "<user_info/>".to_string(),
+        agents_md_reminder: None,
+        state_context: &state_context,
+        compaction_summary: "Summary.".to_string(),
+        system_reminder: None,
+        summary_before_recent: false,
+        transcript_hint: None,
+        summary_count: 1,
+    });
+
+    let h = TestHarness::new();
+    h.handle.replace_conversation(compacted);
+    assert_eq!(h.handle.get_conversation_counts().await.prompts, 1);
+
+    h.handle
+        .push_user_message(user_with(SyntheticReason::Human, "next", Some(1)));
+    assert_eq!(h.handle.get_conversation_counts().await.prompts, 2);
 }

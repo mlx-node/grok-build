@@ -495,7 +495,7 @@ impl SessionActor {
             }
         }
 
-        let total_tokens = self.chat_state_handle.get_total_tokens().await;
+        let rewind_total_tokens = self.chat_state_handle.get_total_tokens().await;
         let (
             cancelled_prompt_id,
             pending_inputs,
@@ -862,6 +862,8 @@ impl SessionActor {
             },
             CancelFinalization::Rewind => None,
         };
+        // Estimated, after the dangling-call repair: the count from the last response misses the tool results since, and a noReplay restart seeds from this stamp.
+        let total_tokens = self.chat_state_handle.get_estimated_total_tokens().await;
         if rewound_input.is_none()
             && let Some(prompt_id) = cancelled_prompt_id.or(no_task_pinned_prompt_id)
         {
@@ -886,6 +888,7 @@ impl SessionActor {
                 None,
                 cancel_elapsed_ms,
                 None,
+                Some(total_tokens),
             )
             .await;
         }
@@ -896,7 +899,7 @@ impl SessionActor {
             self.cancel_pending_image_strips_for_rewind();
             let result = Ok(PromptTurnOk {
                 stop_reason: acp::StopReason::Cancelled,
-                total_tokens,
+                total_tokens: rewind_total_tokens,
                 turn_snapshot: None,
                 completion_kind: PromptCompletionKind::Rewound,
                 structured_output: None,
@@ -905,7 +908,7 @@ impl SessionActor {
             });
             Self::settle_parent_message_completions(message_completions, &result);
             return self
-                .finish_rewound_cancel(input, None, total_tokens, turn_stopped)
+                .finish_rewound_cancel(input, None, rewind_total_tokens, turn_stopped)
                 .await;
         }
 

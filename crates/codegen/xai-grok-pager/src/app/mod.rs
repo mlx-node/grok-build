@@ -1281,6 +1281,10 @@ pub async fn run(
 /// Best-effort: closed-pane EIO/BrokenPipe must not panic (`panic = "abort"`).
 /// TODO: extend beyond --minimal by rebuilding resume argv from launch flags (see screen_mode_relaunch)
 fn print_exit_resume_hint(info: &ExitInfo, max_width: usize, w: &mut impl Write) {
+    write_exit_resume_hint(info, max_width, &screen_mode_relaunch::resume_command(), w);
+}
+
+fn write_exit_resume_hint(info: &ExitInfo, max_width: usize, command: &str, w: &mut impl Write) {
     use crate::render::line_utils::truncate_str;
     let _ = writeln!(w);
     if let Some(summary) = &info.summary {
@@ -1299,9 +1303,9 @@ fn print_exit_resume_hint(info: &ExitInfo, max_width: usize, w: &mut impl Write)
     }
     let _ = writeln!(w, "Resume this session with:");
     if info.minimal {
-        let _ = writeln!(w, "  grok --minimal --resume {}", info.session_id);
+        let _ = writeln!(w, "  {command} --minimal --resume {}", info.session_id);
     } else {
-        let _ = writeln!(w, "  grok --resume {}", info.session_id);
+        let _ = writeln!(w, "  {command} --resume {}", info.session_id);
     }
 }
 /// Screen-mode relaunch failure fallback (same quit tail as plain resume).
@@ -1715,10 +1719,10 @@ pub(crate) fn set_terminal_title(title: &str) {
 fn terminal_title_string(title: &str) -> String {
     let sanitized: String = title.chars().filter(|c| !c.is_control()).collect();
     if sanitized.is_empty() {
-        "grok".into()
+        "mlx-agent".into()
     } else {
-        let truncated: String = sanitized.chars().take(80 - 6).collect();
-        format!("{} - grok", truncated)
+        let truncated: String = sanitized.chars().take(80 - 11).collect();
+        format!("{} - mlx-agent", truncated)
     }
 }
 #[cfg(test)]
@@ -1768,11 +1772,11 @@ mod tests {
     fn terminal_title_strips_control_characters() {
         assert_eq!(
             terminal_title_string("evil\x07\x1b]52;c;payload\x07title"),
-            "evil]52;c;payloadtitle - grok"
+            "evil]52;c;payloadtitle - mlx-agent"
         );
-        assert_eq!(terminal_title_string("\x07\x1b\x00"), "grok");
-        assert_eq!(terminal_title_string(""), "grok");
-        assert_eq!(terminal_title_string("My chat"), "My chat - grok");
+        assert_eq!(terminal_title_string("\x07\x1b\x00"), "mlx-agent");
+        assert_eq!(terminal_title_string(""), "mlx-agent");
+        assert_eq!(terminal_title_string("My chat"), "My chat - mlx-agent");
     }
     #[test]
     fn hunk_tracker_mode_nothing_set_is_none() {
@@ -2291,7 +2295,7 @@ mod tests {
     #[test]
     fn cli_command_name_is_grok() {
         use clap::CommandFactory;
-        assert_eq!(PagerArgs::command().get_name(), "grok");
+        assert_eq!(PagerArgs::command().get_name(), "mlx-agent");
     }
     #[test]
     fn cli_help_output_header() {
@@ -2301,9 +2305,9 @@ mod tests {
         assert_eq!(
             first_5,
             vec![
-                "Grok Build TUI",
+                "MLX Agent TUI",
                 "",
-                "Usage: grok [OPTIONS] [PROMPT] [COMMAND]",
+                "Usage: mlx-agent [OPTIONS] [PROMPT] [COMMAND]",
                 "",
                 "Arguments:",
             ]
@@ -2350,6 +2354,15 @@ mod tests {
         assert_eq!(
             String::from_utf8(buf).unwrap(),
             "\nResume this session with:\n  grok --resume sess-abc\n"
+        );
+    }
+    #[test]
+    fn exit_resume_hint_prints_the_launcher_command() {
+        let mut buf = Vec::new();
+        write_exit_resume_hint(&bare_exit_info("sess-abc", true), 80, "mlx agent", &mut buf);
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "\nResume this session with:\n  mlx agent --minimal --resume sess-abc\n"
         );
     }
     #[test]

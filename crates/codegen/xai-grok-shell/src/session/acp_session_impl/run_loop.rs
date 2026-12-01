@@ -11,6 +11,26 @@ pub(super) fn yolo_toggle_report(was: bool, actual: bool) -> Option<bool> {
     (was != actual).then_some(actual)
 }
 #[cfg(test)]
+mod session_prefix_turn_tests {
+    use super::{slash_feedback_last_turn, turn_texts_for_feedback};
+    use xai_grok_sampling_types::ConversationItem;
+    #[test]
+    fn unmarked_turns_after_a_tagged_prefix_count_from_the_first_prompt() {
+        let conv = vec![
+            ConversationItem::system("s"),
+            ConversationItem::session_prefix("<user_info>x</user_info>"),
+            ConversationItem::user("first"),
+            ConversationItem::assistant("a1"),
+            ConversationItem::user("second"),
+            ConversationItem::assistant("a2"),
+        ];
+        assert_eq!(slash_feedback_last_turn(&conv), Some(1));
+        let first = turn_texts_for_feedback(&conv, 0);
+        assert_eq!(first.user_text.as_deref(), Some("first"));
+        assert_eq!(first.assistant_text.as_deref(), Some("a1"));
+    }
+}
+#[cfg(test)]
 mod yolo_toggle_report_tests {
     use super::yolo_toggle_report;
     /// A pin-clamped enable (requested ON but actual stays OFF) reports no change, so no spurious "turned on" event/telemetry is emitted.
@@ -384,12 +404,14 @@ pub(super) async fn run_session(
     let _workflow_watch = crate::config::watcher::ProjectDiscoveryWatcher::start(
         std::path::Path::new(session.session_info.cwd.as_str()),
         &crate::util::grok_home::grok_home(),
+        // A child runs on the parent's skill list: a reload from its own cwd drops the parent's project skills
+        !session.startup_hints.is_subagent,
     )
-    .map(|(mut watcher, mut changes)| {
+    .map(|(watcher, mut changes)| {
         let session = session.clone();
         tokio::task::spawn_local(async move {
+            let _watcher = watcher;
             while let Some(change) = changes.recv().await {
-                watcher.refresh_new_dirs();
                 match change {
                     crate::config::watcher::DiscoveryChange::Skills => {
                         session.reload_skills_from_disk().await;
@@ -2439,7 +2461,7 @@ pub(super) fn slash_feedback_last_turn(
         let ConversationItem::User(u) = item else {
             continue;
         };
-        if u.synthetic_reason.is_human() && !seen_unmarked_preamble {
+        if u.synthetic_reason.may_be_session_prefix() && !seen_unmarked_preamble {
             seen_unmarked_preamble = true;
             continue;
         }
@@ -2489,7 +2511,7 @@ pub(super) fn turn_texts_for_feedback(
             if u.prompt_index.is_some() {
                 break;
             }
-            if u.synthetic_reason.is_human() && !seen_unmarked_preamble {
+            if u.synthetic_reason.may_be_session_prefix() && !seen_unmarked_preamble {
                 seen_unmarked_preamble = true;
                 continue;
             }

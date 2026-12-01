@@ -16,7 +16,7 @@ use super::attempt_runner::{
 use super::handle_request::{
     CHILD_ACTOR_ACK_TIMEOUT, PARENT_ACK_TIMEOUT, TaskModelAdmissionError,
     admit_explicit_tool_model, agent_memory_scope_for_mode, child_actor_query,
-    explicit_tool_model, mark_child_usage_not_applied_with_fallback,
+    explicit_tool_model, inherit_parent_skills, mark_child_usage_not_applied_with_fallback,
     reparent_surviving_child_tasks, resolve_child_model, take_child_streaming_partial,
     take_child_turn_messages,
 };
@@ -283,6 +283,9 @@ fn wedged_child_handle() -> (
         session_default_agent_profile: None,
         allowed_subagent_types: None,
         hook_registry: None,
+        plugin_registry: None,
+        human_rules: None,
+        workflow_launch_tx: tokio::sync::mpsc::unbounded_channel().0,
         workspace_ops: xai_grok_workspace::WorkspaceOps::for_test(),
         terminal_backend: None,
         tools_notification_handle: None,
@@ -624,6 +627,7 @@ async fn emit_subagent_notification_stamps_one_event_id_on_both_paths() {
             turns: 0,
             duration_ms: 5,
             tokens_used: 0,
+            total_tokens_used: 0,
             output: None,
             will_wake: false,
         },
@@ -1924,6 +1928,16 @@ async fn copy_session_data_preserves_parent_chat_history() {
             "child should have inherited parent chat history"
         );
 }
+/// Mutation that turns it red: drop `copy_events` from the resume options.
+#[test]
+fn resume_copy_options_copy_the_events_log() {
+    let options = resume_copy_options("source-child", "test-model", Some("prompt-1".into()));
+    assert!(options.copy_events);
+    assert!(!options.fork_filter);
+    assert_eq!(options.target_prompt_index, None);
+    assert_eq!(options.session_kind.as_deref(), Some("subagent_resume"));
+    assert_eq!(options.parent_session_id.as_deref(), Some("source-child"));
+}
 fn make_validation_ctx(toggle: HashMap<String, bool>) -> SubagentValidationContext {
     SubagentValidationContext {
         parent_cwd: PathBuf::from("/tmp"),
@@ -2062,12 +2076,7 @@ fn validate_subagent_type_accepts_plugin_types_and_lists_them_when_unknown() {
     let registry = SharedPluginRegistryHandle::new(None, Vec::new())
         .build_for_cwd(
             workdir.path(),
-            &DiscoveryConfig {
-                cli_plugin_dirs: Vec::new(),
-                config_paths: Vec::new(),
-                disabled: Vec::new(),
-                enabled: Vec::new(),
-            },
+            &DiscoveryConfig::default(),
             &[plugin_dir],
             false,
         );
@@ -2848,4 +2857,55 @@ async fn join_worker_task_drop_aborts_worker() {
         .await
         .expect("abort must reach the worker task")
         .expect("drop probe fires on abort");
+}
+#[tokio::test]
+async fn workflow_children_list_skills_from_the_parent_session_registry() {
+    use xai_grok_agent::plugins::SharedPluginRegistryHandle;
+    use xai_grok_agent::plugins::discovery::DiscoveryConfig;
+    let workdir = tempfile::tempdir().expect("workdir");
+    let plugin_dir = workdir.path().join("probe-plugin");
+    let skill_dir = plugin_dir.join("skills").join("probe-web");
+    std::fs::create_dir_all(&skill_dir).expect("plugin skill dir");
+    std::fs::write(plugin_dir.join("plugin.json"), r#"{"name":"probe-plugin"}"#)
+        .expect("plugin manifest");
+    std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: probe-web\ndescription: Searches the web.\n---\n\nRun the search.\n",
+        )
+        .expect("plugin skill");
+    let parent_registry = SharedPluginRegistryHandle::new(None, Vec::new())
+        .build_for_cwd(
+            workdir.path(),
+            &DiscoveryConfig::default(),
+            &[plugin_dir],
+            false,
+        );
+    assert!(parent_registry.is_some(), "session plugin dir must build a registry");
+    let has_probe_skill = |ctx: &SubagentSpawnContext| {
+        ctx.parent_skills
+            .as_ref()
+            .expect("skills listed")
+            .iter()
+            .any(|skill| {
+                skill.name == "probe-web"
+                    && skill.plugin_name.as_deref() == Some("probe-plugin")
+            })
+    };
+    let child_ctx = || {
+        let mut ctx = ctx_with_toggle(HashMap::new());
+        ctx.parent_cwd = workdir.path().to_path_buf();
+        ctx.parent_plugin_registry = parent_registry.clone();
+        ctx
+    };
+
+    let mut workflow_request = auto_wake_test_request("wf-child");
+    workflow_request.owner = SubagentOwner::workflow("wf_t");
+    let mut ctx = child_ctx();
+    inherit_parent_skills(&mut ctx, &workflow_request, true).await;
+    assert!(has_probe_skill(&ctx), "a workflow child must list the parent's session plugin skill");
+
+    let task_request = auto_wake_test_request("task-child");
+    let mut ctx = child_ctx();
+    inherit_parent_skills(&mut ctx, &task_request, true).await;
+    assert!(!has_probe_skill(&ctx), "a task child keeps the process plugin snapshot");
 }

@@ -74,8 +74,11 @@ pub(super) struct OneTurnUsageInput<'a> {
     pub child_handle: &'a SessionHandle,
     pub task_budget_usage: Option<(u64, bool)>,
     pub cancellation_may_hide_usage: bool,
-    pub parent_cmd_tx: Option<&'a mpsc::UnboundedSender<SessionCommand>>,
-    pub parent_prompt_id: Option<&'a str>,
+}
+/// The child's usage as read by [`capture_one_turn_usage`], for [`record_subagent_usage`].
+pub(super) struct CapturedOneTurnUsage {
+    pub by_model: Option<Vec<(String, xai_chat_state::UsageTotals)>>,
+    pub incomplete: bool,
 }
 #[tracing::instrument(skip_all)]
 pub(super) async fn run_one_turn_attempt(
@@ -321,10 +324,10 @@ pub(super) async fn record_subagent_usage(
         }
     }
 }
-pub(super) async fn capture_and_fold_one_turn_usage(
+pub(super) async fn capture_one_turn_usage(
     result: &mut SubagentResult,
     input: OneTurnUsageInput<'_>,
-) -> bool {
+) -> CapturedOneTurnUsage {
     let (by_model, incomplete, output_tokens, total_tokens) =
         match super::handle_request::child_actor_query(
             "session_usage",
@@ -355,13 +358,10 @@ pub(super) async fn capture_and_fold_one_turn_usage(
         result.output_tokens_used = output_tokens.unwrap_or(0);
         result.output_usage_incomplete = incomplete || output_tokens.is_none();
     }
-    record_subagent_usage(
-        input.parent_cmd_tx,
+    CapturedOneTurnUsage {
         by_model,
-        input.parent_prompt_id.map(str::to_owned),
         incomplete,
-    )
-    .await
+    }
 }
 #[cfg(test)]
 mod trace_turn_tests {
