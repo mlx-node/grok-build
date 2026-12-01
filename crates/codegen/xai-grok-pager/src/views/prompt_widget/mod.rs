@@ -391,47 +391,6 @@ impl Drop for StashedPrompt {
     }
 }
 
-/// Feedback attachments in transit between the composer, the trace-consent card, and the send dispatch.
-///
-/// Owns its staged temp files: dropping without transferring them deletes them.
-#[derive(Debug, Default)]
-pub struct FeedbackImages(Vec<PastedImage>);
-
-impl From<Vec<PastedImage>> for FeedbackImages {
-    fn from(images: Vec<PastedImage>) -> Self {
-        Self(images)
-    }
-}
-
-impl Drop for FeedbackImages {
-    fn drop(&mut self) {
-        crate::prompt_images::drain_and_cleanup(
-            crate::prompt_images::SessionPathPolicy::Delete,
-            &mut self.0,
-        );
-    }
-}
-
-impl FeedbackImages {
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Read access for encoding; cleanup stays with this owner.
-    pub fn as_slice(&self) -> &[PastedImage] {
-        &self.0
-    }
-
-    /// Hand the records to a consumer that takes over cleanup (the prompt widget adopting them as live chips).
-    pub fn take(&mut self) -> Vec<PastedImage> {
-        std::mem::take(&mut self.0)
-    }
-}
-
 impl StashedPrompt {
     pub(crate) fn from_submission(
         text: String,
@@ -2717,31 +2676,6 @@ impl PromptWidget {
                 })
                 .map(|e| (e.range.clone(), e.kind, e.display.clone())),
         );
-    }
-
-    /// Reconcile modal-owned images with live chips, deleting removed session copies.
-    pub(crate) fn reconcile_feedback_images_on_teardown(&mut self) {
-        let live_ids: std::collections::HashSet<_> = self
-            .textarea
-            .elements()
-            .iter()
-            .filter(|element| element.kind == KIND_IMAGE)
-            .map(|element| element.id)
-            .collect();
-        crate::prompt_images::reconcile(
-            crate::prompt_images::SessionPathPolicy::Delete,
-            &mut self.images,
-            &live_ids,
-        );
-    }
-
-    /// Keep disk-backed sources whose off-thread rehydration has not completed.
-    pub(crate) fn preserve_pending_feedback_image_sources(&mut self) {
-        for image in self.images.iter_mut().chain(&mut self.image_undo_stash) {
-            if image.encoded_bytes.is_none() {
-                image.session_image_path = None;
-            }
-        }
     }
 
     /// Drain and delete every image this composer still owns (live chips and undo stash).

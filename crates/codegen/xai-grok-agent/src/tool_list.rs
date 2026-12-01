@@ -10,6 +10,15 @@ use crate::config::{AGENT_TASK_CLASSIFIER_RE, short_tool_name, tool_id_eq, tool_
 /// An `Agent` or `Task` allowlist entry keeps the task tool and its lifecycle companions.
 const TASK_DEPS: &[&str] = &["task", "get_task_output", "kill_task", "wait_tasks"];
 
+/// Tools that existed in older versions and have been retired. Treating them as
+/// known-unavailable prevents legacy allowlists from falling back to the full
+/// toolset and prevents saved inline profiles from failing to load.
+pub(crate) const RETIRED_TOOL_IDS: &[&str] = &["GrokBuild:send_feedback"];
+
+pub(crate) fn is_retired_tool_id(name: &str) -> bool {
+    RETIRED_TOOL_IDS.iter().any(|id| tool_id_eq(name, id))
+}
+
 /// The Grok [`ToolKind`] a vendor-compat `tools:` allowlist entry resolves to, so a plugin's upstream allowlist still binds.
 /// Backed by the shared vendor-to-Grok tool registry in `xai-grok-tools` (also used by the hook matcher).
 fn claude_tool_kind(name: &str) -> Option<ToolKind> {
@@ -88,7 +97,9 @@ pub fn listed_tools<'a>(
                         allow_kinds.insert(kind);
                     }
                     Some(_) => unmatched.push(name),
-                    None if known_tool_ids.iter().any(|id| tool_id_eq(name, id)) => {
+                    None if known_tool_ids.iter().any(|id| tool_id_eq(name, id))
+                        || is_retired_tool_id(name) =>
+                    {
                         unmatched.push(name);
                     }
                     None => unknown.push(name),

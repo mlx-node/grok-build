@@ -263,10 +263,6 @@ pub struct SessionContext {
     /// per-request from this provider instead of using the key baked into their config at
     /// construction time. Prevents 401 failures when a session outlives the initial token lifetime.
     pub api_key_provider: Option<crate::types::SharedApiKeyProvider>,
-    /// Auth provider which returns a xai_computer_hub_sdk::AuthCredential. Can be used by tools
-    /// that need to authenticate with services. Not to be confused with the api_key_provider, which
-    /// is a legacy provider used by the shell's auth manager.
-    pub auth_provider: Option<xai_computer_hub_sdk::SharedAuthProvider>,
     /// Optional 401-attribution callback for tool HTTP clients. When set, a 401 from `image_gen` / `video_gen` /
     /// `web_search` emits an `auth_401_attribution` event via this hook. Hosts can wire this to the same attribution sink
     /// used for inference-side 401s so tool and chat auth failures share one telemetry path.
@@ -342,7 +338,7 @@ type OutputConverter =
 /// so none of this is held across `.await`.
 struct DispatchParts {
     /// Resolved `LocalRegistry` handle to dispatch through.
-    lr_handle: Arc<dyn xai_computer_hub_core::ToolHandle>,
+    lr_handle: xai_tool_runtime::ArcTool,
     /// Runtime context built for the call (resources, renderer, cwd,
     /// behavior version, inner-dispatch).
     ctx: xai_tool_runtime::ToolCallContext,
@@ -383,7 +379,7 @@ struct ToolEntry {
     >,
     /// Registers this tool into a `LocalRegistry` using the concrete type.
     /// Captured at `register::<T>()` time when T is known.
-    register_in_local: Box<dyn Fn(&xai_computer_hub_sdk::LocalRegistry) + Send + Sync>,
+    register_in_local: Box<dyn Fn(&xai_tool_runtime::LocalRegistry) + Send + Sync>,
 }
 /// Per-reminder metadata stored in the builder.
 struct ReminderEntry {
@@ -442,7 +438,7 @@ pub struct FinalizedToolset {
     scheduler_cancel: Option<tokio_util::sync::CancellationToken>,
     /// Shared local registry for in-process dispatch.
     /// Contains only config-enabled tools. Can be shared with ToolHarness.
-    local_registry: xai_computer_hub_sdk::LocalRegistry,
+    local_registry: xai_tool_runtime::LocalRegistry,
     /// Lock-free access to the template renderer for tool name/param resolution.
     /// Cloned into `ToolCallContext::extensions` on each `call()` so tools
     /// can resolve names without acquiring the `resources` mutex.
@@ -511,7 +507,7 @@ impl RequirementError {
 pub struct ToolRegistryBuilder {
     tools: HashMap<String, ToolEntry>,
     reminders: Vec<ReminderEntry>,
-    shared_local_registry: Option<xai_computer_hub_sdk::LocalRegistry>,
+    shared_local_registry: Option<xai_tool_runtime::LocalRegistry>,
     /// Whether the client delivers system reminders (completion notifications for backgrounded commands/subagents) to the
     /// model. Exposed to description templates as `system_reminders_enabled` so "you are notified on completion" promises
     /// are only rendered when the client actually delivers them.
@@ -608,7 +604,7 @@ impl ToolRegistryBuilder {
                     let typed = serde_json::from_value::<T::Args>(json)?;
                     Ok(typed.into())
                 }),
-                register_in_local: Box::new(|lr: &xai_computer_hub_sdk::LocalRegistry| {
+                register_in_local: Box::new(|lr: &xai_tool_runtime::LocalRegistry| {
                     lr.register(T::default());
                 }),
             },
@@ -722,7 +718,6 @@ impl ToolRegistryBuilder {
         b.register::<grok_build::WaitTasksTool>();
         b.register_with_params::<grok_build::TaskTool, grok_build::task::TaskParams>();
         b.register::<grok_build::SendSubagentMessageTool>();
-        b.register::<grok_build::SendFeedbackTool>();
         b.register::<grok_build::WebSearchTool>();
         b.register_with_params::<grok_build::WebFetchTool, grok_build::web_fetch::WebFetchParams>();
         b.register::<grok_build::LspTool>();
@@ -791,7 +786,7 @@ impl ToolRegistryBuilder {
         }
         b
     }
-    pub fn with_local_registry(mut self, registry: xai_computer_hub_sdk::LocalRegistry) -> Self {
+    pub fn with_local_registry(mut self, registry: xai_tool_runtime::LocalRegistry) -> Self {
         self.shared_local_registry = Some(registry);
         self
     }
@@ -1095,9 +1090,6 @@ impl ToolRegistryBuilder {
         }
         if let Some(memory_backend) = ctx.memory_backend {
             resources.insert(memory_backend);
-        }
-        if let Some(auth_provider) = ctx.auth_provider.clone() {
-            resources.insert(auth_provider);
         }
         if let Ok(client) = crate::implementations::web_search::client::WebSearchClient::new(
             &ctx.web_search_config,
@@ -1430,7 +1422,7 @@ impl FinalizedToolset {
             )),
             resources_persistence: Arc::new(ResourcesPersistence::noop()),
             scheduler_cancel: None,
-            local_registry: xai_computer_hub_sdk::LocalRegistry::new(),
+            local_registry: xai_tool_runtime::LocalRegistry::new(),
             renderer: Arc::new(TemplateRenderer::new(
                 std::collections::HashMap::new(),
                 std::collections::HashMap::new(),
@@ -1439,7 +1431,7 @@ impl FinalizedToolset {
             workspace_viewer_ctx: None,
         }
     }
-    pub fn local_registry(&self) -> &xai_computer_hub_sdk::LocalRegistry {
+    pub fn local_registry(&self) -> &xai_tool_runtime::LocalRegistry {
         &self.local_registry
     }
     /// Whether the server must await this tool's in-process cancellation cleanup.
@@ -2397,7 +2389,6 @@ mod tests {
             app_builder_deployer_config:
                 crate::implementations::grok_build::app_builder::AppBuilderDeployerConfig::default(),
             api_key_provider: None,
-            auth_provider: None,
             attribution_callback: None,
             system_reminder_tag: crate::reminders::DEFAULT_REMINDER_TAG,
         }
@@ -2765,10 +2756,6 @@ mod tests {
             .filter(|id| id.starts_with(&grok_build_prefix))
             .collect();
         ids.sort();
-        assert!(
-            ids.contains(&ToolConfig::for_tool::<grok_build::SendFeedbackTool>().id),
-            "{ids:?}"
-        );
         let config = ToolServerConfig {
             tools: ids.into_iter().map(ToolConfig::from_id).collect(),
             behavior_preset: None,
@@ -2798,7 +2785,6 @@ mod tests {
             serde_json::to_string_pretty(&definitions).unwrap()
         };
         let first = render("session-a");
-        assert!(first.contains("\"name\": \"send_feedback\""), "{first}");
         pretty_assertions::assert_eq!(first, render("session-b"));
     }
     #[tokio::test]
@@ -2932,7 +2918,7 @@ mod tests {
             .tools
             .iter()
             .filter_map(|(name, entry)| {
-                let lr = xai_computer_hub_sdk::LocalRegistry::new();
+                let lr = xai_tool_runtime::LocalRegistry::new();
                 (entry.register_in_local)(&lr);
                 let id = xai_tool_protocol::ToolId::new(&entry.id)
                     .unwrap_or_else(|_| panic!("{name}: invalid tool id {:?}", entry.id));

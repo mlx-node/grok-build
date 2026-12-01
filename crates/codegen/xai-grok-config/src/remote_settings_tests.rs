@@ -189,55 +189,6 @@ fn remote_settings_prompt_suggestion_model_round_trip() {
     assert_eq!(s3.prompt_suggestion_model, None);
 }
 #[test]
-fn remote_settings_announcements_absent() {
-    let json = r#"{}"#;
-    let settings: RemoteSettings = serde_json::from_str(json).unwrap();
-    assert_eq!(settings.announcements, None);
-}
-#[test]
-fn remote_settings_announcements_populated() {
-    let json = r#"{"announcements": [{"id": "a", "message": "m"}]}"#;
-    let settings: RemoteSettings = serde_json::from_str(json).unwrap();
-    assert_eq!(
-        settings.announcements,
-        Some(vec![RemoteAnnouncement {
-            id: Some("a".to_string()),
-            message: Some("m".to_string()),
-            severity: None,
-            title: None,
-            cta: None,
-            updated_at: None,
-            expires_at: None,
-            dismissible: None,
-            persistent: None,
-        }])
-    );
-}
-#[test]
-fn remote_settings_announcements_one_bad_item_does_not_poison() {
-    let json = r#"{
-        "announcements": [
-            {"id": "good", "message": "ok"},
-            {"id": 999, "message": "bad-id-type"}
-        ]
-    }"#;
-    let settings: RemoteSettings = serde_json::from_str(json).unwrap();
-    assert_eq!(
-        settings.announcements,
-        Some(vec![RemoteAnnouncement {
-            id: Some("good".to_string()),
-            message: Some("ok".to_string()),
-            severity: None,
-            title: None,
-            cta: None,
-            updated_at: None,
-            expires_at: None,
-            dismissible: None,
-            persistent: None,
-        }])
-    );
-}
-#[test]
 fn remote_settings_consent_gate_round_trip() {
     let json = r#"{
         "consent_gate": {

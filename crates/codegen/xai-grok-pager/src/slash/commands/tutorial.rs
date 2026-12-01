@@ -31,19 +31,8 @@ impl SlashCommand for TutorialCommand {
 mod tests {
     use super::*;
     use crate::acp::model_state::ModelState;
-    use crate::app::bundle::BundleState;
     use crate::settings::PagerLocalSnapshot;
 
-    static DEFAULT_BUNDLE_STATE: BundleState = BundleState {
-        has_cache: false,
-        version: String::new(),
-        personas: Vec::new(),
-        roles: Vec::new(),
-        agents: Vec::new(),
-        skills: Vec::new(),
-        persona_details: Vec::new(),
-        role_details: Vec::new(),
-    };
 
     #[test]
     fn dispatches_open_tutorial() {
@@ -51,7 +40,6 @@ mod tests {
         let mut ctx = CommandExecCtx {
             models: &models,
             session_id: None,
-            bundle_state: &DEFAULT_BUNDLE_STATE,
             screen_mode: crate::app::ScreenMode::Fullscreen,
             billing_surface_visible: true,
             usage_command_visible: true,

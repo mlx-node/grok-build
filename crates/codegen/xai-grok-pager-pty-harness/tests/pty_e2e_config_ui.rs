@@ -17,8 +17,6 @@ mod agent_type_mismatch_yes_starts_new_session;
 mod campaign_nudges_default_until_dismissed_by_model_pick;
 #[path = "pty_e2e/campaign_remote_settings_nudge_and_dismiss.rs"]
 mod campaign_remote_settings_nudge_and_dismiss;
-#[path = "pty_e2e/critical_announcement_session_banner_pty.rs"]
-mod critical_announcement_session_banner_pty;
 #[path = "pty_e2e/dashboard_overlay_tab_esc_backout_and_ctrl_backslash.rs"]
 mod dashboard_overlay_tab_esc_backout_and_ctrl_backslash;
 #[path = "pty_e2e/dashboard_preview_setting.rs"]
@@ -27,10 +25,6 @@ mod dashboard_preview_setting;
 mod extensions_modal_copy_hints_pty;
 #[path = "pty_e2e/extensions_modal_workflows_tab_pty.rs"]
 mod extensions_modal_workflows_tab_pty;
-#[path = "pty_e2e/feedback_draft_send_pty.rs"]
-mod feedback_draft_send_pty;
-#[path = "pty_e2e/feedback_modal_pty.rs"]
-mod feedback_modal_pty;
 #[path = "pty_e2e/iterm_readline_editing.rs"]
 mod iterm_readline_editing;
 #[path = "pty_e2e/prompt_suggestion_ghost_tab_accepts.rs"]

@@ -37,15 +37,13 @@ impl SlashCommand for CdCommand {
 mod tests {
     use super::*;
     use crate::acp::model_state::ModelState;
-    use crate::app::bundle::BundleState;
 
     /// Build a throwaway exec ctx over the given borrows.
     /// It mirrors the inline ctx construction in `dashboard.rs`'s command tests.
-    fn ctx<'a>(models: &'a ModelState, bundle: &'a BundleState) -> CommandExecCtx<'a> {
+    fn ctx<'a>(models: &'a ModelState) -> CommandExecCtx<'a> {
         CommandExecCtx {
             models,
             session_id: None,
-            bundle_state: bundle,
             screen_mode: crate::app::ScreenMode::Inline,
             billing_surface_visible: true,
             usage_command_visible: true,
@@ -59,8 +57,8 @@ mod tests {
 
     #[test]
     fn no_args_opens_location_picker() {
-        let (models, bundle) = (ModelState::default(), BundleState::default());
-        let mut c = ctx(&models, &bundle);
+        let models = ModelState::default();
+        let mut c = ctx(&models);
         assert!(matches!(
             CdCommand.run(&mut c, ""),
             CommandResult::Action(Action::DashboardOpenLocationPicker)
@@ -69,8 +67,8 @@ mod tests {
 
     #[test]
     fn whitespace_only_opens_location_picker() {
-        let (models, bundle) = (ModelState::default(), BundleState::default());
-        let mut c = ctx(&models, &bundle);
+        let models = ModelState::default();
+        let mut c = ctx(&models);
         assert!(matches!(
             CdCommand.run(&mut c, "   "),
             CommandResult::Action(Action::DashboardOpenLocationPicker)
@@ -79,8 +77,8 @@ mod tests {
 
     #[test]
     fn path_arg_changes_location() {
-        let (models, bundle) = (ModelState::default(), BundleState::default());
-        let mut c = ctx(&models, &bundle);
+        let models = ModelState::default();
+        let mut c = ctx(&models);
         match CdCommand.run(&mut c, "  ~/projects/foo  ") {
             CommandResult::Action(Action::DashboardChangeLocation { input }) => {
                 assert_eq!(input, "~/projects/foo");

@@ -184,47 +184,10 @@ fn default_btw_attempts() -> u32 {
     1
 }
 
-// Local feedback persistence types
-
-/// A feedback entry persisted to `~/.grok/sessions/.../feedback.jsonl`.
-///
-/// Uses a tagged enum so different feedback types are self-describing in the JSONL file (currently only `UserFeedback`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum LocalFeedbackEntry {
-    /// Regular user feedback (spontaneous or solicited via heuristics)
-    UserFeedback(UserFeedbackEntry),
-}
-
-/// A user feedback entry (thumbs, stars, text, or dismiss).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UserFeedbackEntry {
-    pub submitted_at: DateTime<Utc>,
-    pub session_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub turn_number: Option<i64>,
-    /// Whether this was a response to a server-initiated FeedbackRequest
-    pub solicited: bool,
-    /// The feedback request ID (only set for solicited feedback)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<String>,
-    /// True if the user dismissed the feedback request without responding
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub dismissed: bool,
-    /// The full submission payload (omitted when dismissed)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub submission: Option<prod_mc_cli_chat_proxy_types::feedback_types::FeedbackSubmission>,
-}
-
 /// Helper for `#[serde(skip_serializing_if)]` on bool fields.
 pub(crate) fn is_false(v: &bool) -> bool {
     !v
 }
-
-#[cfg(test)]
-#[path = "persistence_feedback_tests.rs"]
-mod feedback_tests;
 
 #[derive(Debug, Clone)]
 pub struct CopiedSessionFile {
@@ -337,7 +300,6 @@ pub enum PersistenceMsg {
         respond_to: tokio::sync::oneshot::Sender<io::Result<()>>,
     },
     DeleteWorkflowRunState(String),
-    Feedback(LocalFeedbackEntry),
     /// Persist a /btw side question entry
     Btw(BtwEntry),
     /// Persist updated HEAD commit and branch to summary.
@@ -2582,11 +2544,6 @@ impl SessionPersistence {
                         tracing::warn!(?e, "failed to write announcement state");
                     }
                 }
-                PersistenceMsg::Feedback(entry) => {
-                    if let Err(e) = self.storage.append_feedback(&self.info, &entry).await {
-                        tracing::warn!(?e, "failed to write feedback entry");
-                    }
-                }
                 PersistenceMsg::Btw(entry) => {
                     if let Err(e) = self.storage.append_btw(&self.info, &entry).await {
                         tracing::warn!(?e, "failed to write btw entry");
@@ -2724,17 +2681,11 @@ fn collect_mcp_stderr_logs(files: &mut Vec<CopiedSessionFile>) {
 /// Recursively collect all files from `dir` into `files`, using paths relative to `base`.
 /// This captures subdirectories like `prompts/` which contain large-prompt files referenced by truncated chat history entries.
 fn collect_session_files_recursive(base: &Path, dir: &Path, files: &mut Vec<CopiedSessionFile>) {
-    let artifacts = xai_grok_feedback::FeedbackDraftArtifactSet::for_session(base);
-    collect_session_files_recursive_with_artifacts(base, dir, files, &artifacts);
-    archive_logs::collect_terminal_logs(base, files, &artifacts);
+    collect_session_files_inner(base, dir, files);
+    archive_logs::collect_terminal_logs(base, files);
 }
 
-fn collect_session_files_recursive_with_artifacts(
-    base: &Path,
-    dir: &Path,
-    files: &mut Vec<CopiedSessionFile>,
-    artifacts: &xai_grok_feedback::FeedbackDraftArtifactSet,
-) {
+fn collect_session_files_inner(base: &Path, dir: &Path, files: &mut Vec<CopiedSessionFile>) {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
@@ -2745,9 +2696,6 @@ fn collect_session_files_recursive_with_artifacts(
     };
 
     for entry in entries.flatten() {
-        if xai_grok_feedback::is_feedback_draft_artifact_name(&entry.file_name()) {
-            continue;
-        }
         let path = entry.path();
         let Ok(file_type) = entry.file_type() else {
             continue;
@@ -2760,7 +2708,7 @@ fn collect_session_files_recursive_with_artifacts(
             let Some(name) = rel_path.to_str() else {
                 continue;
             };
-            let Ok(Some(mut file)) = artifacts.open_non_artifact(&path) else {
+            let Ok(mut file) = std::fs::File::open(&path) else {
                 continue;
             };
             let mut data = Vec::new();
@@ -2773,7 +2721,7 @@ fn collect_session_files_recursive_with_artifacts(
                 data,
             });
         } else if file_type.is_dir() && path != base.join(archive_logs::TERMINAL_DIR) {
-            collect_session_files_recursive_with_artifacts(base, &path, files, artifacts);
+            collect_session_files_inner(base, &path, files);
         }
     }
 }

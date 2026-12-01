@@ -168,7 +168,6 @@ mod tests {
             let ctx = AppCtx {
                 models: &models,
                 cwd: std::path::Path::new("."),
-                has_session_announcements: false,
                 billing_surface_visible: true,
                 usage_command_visible: true,
                 workflows_available: true,
@@ -197,7 +196,6 @@ mod tests {
             let ctx = AppCtx {
                 models: &models,
                 cwd: std::path::Path::new("."),
-                has_session_announcements: false,
                 billing_surface_visible: true,
                 usage_command_visible: true,
                 workflows_available: true,
@@ -227,7 +225,6 @@ mod tests {
             let ctx = AppCtx {
                 models: &models,
                 cwd: std::path::Path::new("."),
-                has_session_announcements: false,
                 billing_surface_visible: true,
                 usage_command_visible: true,
                 workflows_available: true,
@@ -258,7 +255,6 @@ mod tests {
             let ctx = AppCtx {
                 models: &models,
                 cwd: std::path::Path::new("."),
-                has_session_announcements: false,
                 billing_surface_visible: true,
                 usage_command_visible: true,
                 workflows_available: true,
@@ -290,7 +286,6 @@ mod tests {
             let ctx = AppCtx {
                 models: &models,
                 cwd: std::path::Path::new("."),
-                has_session_announcements: false,
                 billing_surface_visible: true,
                 usage_command_visible: true,
                 workflows_available: true,
@@ -320,7 +315,6 @@ mod tests {
             let ctx = AppCtx {
                 models: &models,
                 cwd: std::path::Path::new("."),
-                has_session_announcements: false,
                 billing_surface_visible: true,
                 usage_command_visible: true,
                 workflows_available: true,
@@ -356,11 +350,9 @@ mod tests {
         with_test_env(|| {
             let cmd = ThemeCommand;
             let models = crate::acp::model_state::ModelState::default();
-            let bundle = crate::app::bundle::BundleState::default();
             let mut ctx = CommandExecCtx {
                 models: &models,
                 session_id: None,
-                bundle_state: &bundle,
                 screen_mode: crate::app::ScreenMode::Inline,
                 billing_surface_visible: true,
                 usage_command_visible: true,
@@ -387,11 +379,9 @@ mod tests {
             theme_cache::set_terminal_theme_enabled(false);
             let cmd = ThemeCommand;
             let models = crate::acp::model_state::ModelState::default();
-            let bundle = crate::app::bundle::BundleState::default();
             let mut ctx = CommandExecCtx {
                 models: &models,
                 session_id: None,
-                bundle_state: &bundle,
                 screen_mode: crate::app::ScreenMode::Inline,
                 billing_surface_visible: true,
                 usage_command_visible: true,
@@ -414,7 +404,6 @@ mod tests {
             let app_ctx = AppCtx {
                 models: &models,
                 cwd: std::path::Path::new("."),
-                has_session_announcements: false,
                 billing_surface_visible: true,
                 usage_command_visible: true,
                 workflows_available: true,
@@ -452,11 +441,9 @@ mod tests {
             );
             let cmd = ThemeCommand;
             let models = crate::acp::model_state::ModelState::default();
-            let bundle = crate::app::bundle::BundleState::default();
             let mut ctx = CommandExecCtx {
                 models: &models,
                 session_id: None,
-                bundle_state: &bundle,
                 screen_mode: crate::app::ScreenMode::Inline,
                 billing_surface_visible: true,
                 usage_command_visible: true,
@@ -486,11 +473,9 @@ mod tests {
         with_test_env(|| {
             let cmd = ThemeCommand;
             let models = crate::acp::model_state::ModelState::default();
-            let bundle = crate::app::bundle::BundleState::default();
             let mut ctx = CommandExecCtx {
                 models: &models,
                 session_id: None,
-                bundle_state: &bundle,
                 screen_mode: crate::app::ScreenMode::Inline,
                 billing_surface_visible: true,
                 usage_command_visible: true,
@@ -516,11 +501,9 @@ mod tests {
         with_test_env(|| {
             let cmd = ThemeCommand;
             let models = crate::acp::model_state::ModelState::default();
-            let bundle = crate::app::bundle::BundleState::default();
             let mut ctx = CommandExecCtx {
                 models: &models,
                 session_id: None,
-                bundle_state: &bundle,
                 screen_mode: crate::app::ScreenMode::Inline,
                 billing_surface_visible: true,
                 usage_command_visible: true,
@@ -620,11 +603,9 @@ mod tests {
         with_test_env(|| {
             let cmd = ThemeCommand;
             let models = crate::acp::model_state::ModelState::default();
-            let bundle = crate::app::bundle::BundleState::default();
             let mut ctx = CommandExecCtx {
                 models: &models,
                 session_id: None,
-                bundle_state: &bundle,
                 screen_mode: crate::app::ScreenMode::Inline,
                 billing_surface_visible: true,
                 usage_command_visible: true,
@@ -648,11 +629,9 @@ mod tests {
         with_test_env(|| {
             let cmd = ThemeCommand;
             let models = crate::acp::model_state::ModelState::default();
-            let bundle = crate::app::bundle::BundleState::default();
             let mut ctx = CommandExecCtx {
                 models: &models,
                 session_id: None,
-                bundle_state: &bundle,
                 screen_mode: crate::app::ScreenMode::Inline,
                 billing_surface_visible: true,
                 usage_command_visible: true,

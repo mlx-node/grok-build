@@ -225,34 +225,7 @@ fn bash_while_running_is_server_authoritative() {
 }
 
 #[test]
-fn auth_complete_triggers_bundle_status_fetch() {
-    let mut app = test_app();
-    app.auth_state = AuthState::Authenticating {
-        request_seq: 1,
-        handle: None,
-        auth_url: None,
-        mode: AuthMode::Pending,
-    };
-
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::AuthComplete {
-            request_seq: 1,
-            meta: None,
-        }),
-        &mut app,
-    );
-
-    assert!(matches!(app.auth_state, AuthState::Done));
-    // The pager only refreshes the on-disk catalog snapshot; the bundle download runs inside the shell after auth
-    assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::FetchBundleStatus))
-    );
-}
-
-#[test]
-fn auth_complete_with_deferred_load_also_fetches_status() {
+fn auth_complete_with_deferred_load_emits_load_session() {
     let mut app = test_app();
     app.auth_state = AuthState::Authenticating {
         request_seq: 1,
@@ -275,11 +248,7 @@ fn auth_complete_with_deferred_load_also_fetches_status() {
         &mut app,
     );
 
-    assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::FetchBundleStatus))
-    );
+    assert!(matches!(app.auth_state, AuthState::Done));
     assert!(
         effects
             .iter()

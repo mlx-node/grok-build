@@ -46,11 +46,6 @@ pub use session::{file_state, git, jj};
 pub use workspace_ops::{WorkspaceOp, WorkspaceOps};
 pub use xai_grok_workspace_types::WorkspaceEvent;
 pub use xai_hunk_tracker::HunkTrackerHandle;
-/// Zero-init every workspace metric family so idle panels render a `0` baseline instead of "No data".
-pub fn init_metrics() {
-    handle::init_metrics();
-    session::swap_policy::init_metrics();
-}
 /// Crate-wide lock serializing every test that mutates the process-global environment (`GROK_HOME`, `HOME`, …).
 /// nextest isolates each test in its own process, but `cargo test --lib` shares ONE process across threads.
 /// A per-module lock can't stop a peer test in another module clobbering `GROK_HOME` mid-test, so every env-mutating test module uses this one.
@@ -160,30 +155,4 @@ pub(crate) fn capturing_warn_logs<T>(f: impl Fn() -> T) -> (T, String) {
     });
     let logs = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
     (value, logs)
-}
-#[cfg(test)]
-mod init_metrics_tests {
-    #[test]
-    fn init_metrics_is_idempotent_and_registers_baselines() {
-        super::init_metrics();
-        super::init_metrics();
-        let families = prometheus::gather();
-        let has = |name: &str, want: &[(&str, &str)]| {
-            families
-                .iter()
-                .filter(|mf| mf.name() == name)
-                .flat_map(|mf| mf.get_metric())
-                .any(|m| {
-                    want.iter().all(|(k, v)| {
-                        m.get_label()
-                            .iter()
-                            .any(|l| l.name() == *k && l.value() == *v)
-                    })
-                })
-        };
-        assert!(has(
-            "grok_workspace_toolset_swap_rejected_total",
-            &[("reason", "turn_active"), ("trigger", "update_tool_config")]
-        ));
-    }
 }

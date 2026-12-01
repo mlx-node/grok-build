@@ -1,6 +1,6 @@
 //! Remote settings fetched from cli-chat-proxy `GET /v1/settings`, and the value types its fields
 //! share with local config tables.
-use crate::{DisplayRefreshSettings, MemoryV2Settings, RemoteAnnouncement};
+use crate::{DisplayRefreshSettings, MemoryV2Settings};
 use serde::{Deserialize, Serialize};
 /// A remote `campaigns[]` entry: an `id` gate plus a flattened patch that can set any config key.
 /// It is the JSON sibling of a `[[campaigns]]` TOML override.
@@ -591,10 +591,6 @@ pub struct RemoteSettings {
     /// `Some(true)` enables, `Some(false)` is a kill-switch, `None` falls back to env/default (off).
     #[serde(default)]
     pub plugin_cta: Option<bool>,
-    /// Remote announcements list from proxy. Malformed items are skipped entirely.
-    /// `None` or `[]` displays no announcements.
-    #[serde(default, deserialize_with = "deserialize_tolerant_announcements")]
-    pub announcements: Option<Vec<RemoteAnnouncement>>,
     #[serde(default)]
     pub web_search_model: Option<String>,
     #[serde(default)]
@@ -968,37 +964,6 @@ pub struct ContextualHintsRemote {
     /// SSH wrap session-load tip (recommend `grok wrap ssh` for remote sessions).
     #[serde(default)]
     pub ssh_wrap: Option<bool>,
-}
-/// Tolerant deserializer for `Option<Vec<RemoteAnnouncement>>`.
-/// Parses as Vec<Value>, tries each as RemoteAnnouncement, and drops failures with a warning.
-/// One bad item cannot poison the whole RemoteSettings.
-fn deserialize_tolerant_announcements<'de, D>(
-    deserializer: D,
-) -> Result<Option<Vec<RemoteAnnouncement>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let opt: Option<serde_json::Value> = serde::Deserialize::deserialize(deserializer)?;
-    match opt {
-        None => Ok(None),
-        Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::Array(arr)) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                match serde_json::from_value::<RemoteAnnouncement>(item) {
-                    Ok(a) => out.push(a),
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            "remote settings announcements: dropped malformed item"
-                        );
-                    }
-                }
-            }
-            Ok(Some(out))
-        }
-        Some(_) => Ok(None),
-    }
 }
 /// Parse one JSON value as a [`GoalRoleModel`], returning `None` (with a `tracing::warn!`) instead of erroring when the value is malformed.
 /// The tolerant deserializers for the single-pair role fields and the skeptic pool share it.

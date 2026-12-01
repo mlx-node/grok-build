@@ -1,38 +1,5 @@
 use super::*;
-use crate::session::events::ToolOutcome;
-use xai_tool_protocol::session_event::ToolCallOutcome;
 use xai_tool_protocol::turn_hook::TurnHookOutcome;
-#[test]
-fn map_tool_outcome_success() {
-    assert_eq!(
-        map_tool_outcome(ToolOutcome::Success),
-        ToolCallOutcome::Success
-    );
-}
-#[test]
-fn map_tool_outcome_errors() {
-    assert_eq!(map_tool_outcome(ToolOutcome::Error), ToolCallOutcome::Error);
-    assert_eq!(
-        map_tool_outcome(ToolOutcome::InvalidTool),
-        ToolCallOutcome::Error
-    );
-}
-#[test]
-fn map_tool_outcome_cancellations() {
-    for variant in [
-        ToolOutcome::PermissionRejected,
-        ToolOutcome::PermissionCancelled,
-        ToolOutcome::Followup,
-        ToolOutcome::HookDenied,
-        ToolOutcome::Cancelled,
-    ] {
-        assert_eq!(
-            map_tool_outcome(variant),
-            ToolCallOutcome::Cancelled,
-            "expected Cancelled for {variant:?}",
-        );
-    }
-}
 #[test]
 fn turn_result_completed() {
     let result: Result<TurnOutcome, acp::Error> = Ok(TurnOutcome::Completed {

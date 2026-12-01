@@ -6,164 +6,14 @@ use crate::config::{
 };
 use crate::error::{WorkspaceError, WorkspaceResult};
 use crate::identity::WorkspaceIdentity;
-use crate::session::swap_policy::record_toolset_swap;
 use crate::session::tool_config::resolve_session_toolset;
 use crate::session::{WorkspaceSession, WorkspaceShared};
-use prometheus::{
-    HistogramVec, IntCounterVec, register_histogram_vec, register_int_counter_vec,
-};
 use std::path::PathBuf;
 use std::sync::Arc;
 use xai_grok_session_events::types::CancellationCategory;
 use xai_grok_session_events::{Event, SessionRelationship, TurnOutcomeLabel};
 use xai_hunk_tracker::{HunkTrackerActor, HunkTrackerHandle, TrackingMode};
 use xai_tool_protocol::turn_hook::TurnHookOutcome;
-
-/// Per-domain checkpoint captures, by domain and turn outcome.
-pub(crate) static REWIND_CHECKPOINT_CAPTURE_TOTAL: std::sync::LazyLock<IntCounterVec> =
-    std::sync::LazyLock::new(|| {
-        register_int_counter_vec!(
-            "grok_workspace_rewind_checkpoint_capture_total",
-            "Total rewind-checkpoint domain captures",
-            &["domain", "outcome"]
-        )
-        .unwrap()
-    });
-
-/// Checkpoint finalizes, by turn outcome.
-pub(crate) static REWIND_CHECKPOINT_FINALIZE_TOTAL: std::sync::LazyLock<IntCounterVec> =
-    std::sync::LazyLock::new(|| {
-        register_int_counter_vec!(
-            "grok_workspace_rewind_checkpoint_finalize_total",
-            "Total rewind-checkpoint finalizes",
-            &["outcome"]
-        )
-        .unwrap()
-    });
-
-/// Per-domain restores (the user-initiated `rewind_to` path), by domain and result.
-pub(crate) static REWIND_RESTORE_TOTAL: std::sync::LazyLock<IntCounterVec> =
-    std::sync::LazyLock::new(|| {
-        register_int_counter_vec!(
-            "grok_workspace_rewind_restore_total",
-            "Total rewind-checkpoint domain restores",
-            &["domain", "result"]
-        )
-        .unwrap()
-    });
-
-/// Duration of per-domain capture operations.
-pub(crate) static REWIND_CHECKPOINT_DURATION: std::sync::LazyLock<HistogramVec> =
-    std::sync::LazyLock::new(|| {
-        register_histogram_vec!(
-            "grok_workspace_rewind_checkpoint_duration_seconds",
-            "Duration of rewind-checkpoint per-domain capture operations",
-            &["domain"],
-            vec![0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0]
-        )
-        .unwrap()
-    });
-
-/// Correctness canary: non-`Completed` `after_turn` boundaries that produced a rewind finalize.
-/// Stays 0 unless `workspace_rewind_all_outcomes` is on.
-pub(crate) static REWIND_NON_COMPLETED_FINALIZE_TOTAL: std::sync::LazyLock<IntCounterVec> =
-    std::sync::LazyLock::new(|| {
-        register_int_counter_vec!(
-            "grok_workspace_rewind_non_completed_finalize_total",
-            "Non-Completed after_turn boundaries that produced a rewind finalize",
-            &["outcome"]
-        )
-        .unwrap()
-    });
-
-/// `domain` label for the rewind metrics.
-/// Typed so the closed fs/hunk/git vocabulary can't be mistyped at a call site.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::AsRefStr, strum::IntoStaticStr)]
-#[strum(serialize_all = "snake_case")]
-pub(crate) enum RewindDomain {
-    Fs,
-    Hunk,
-    Git,
-}
-
-/// Map a turn outcome to a stable, bounded `outcome` metric label.
-/// The catch-all keeps label cardinality bounded (`TurnHookOutcome` is `#[non_exhaustive]`).
-pub(crate) fn rewind_outcome_label(outcome: TurnHookOutcome) -> &'static str {
-    match outcome {
-        TurnHookOutcome::Completed => "completed",
-        TurnHookOutcome::Cancelled => "cancelled",
-        TurnHookOutcome::Error => "error",
-        _ => "other",
-    }
-}
-
-/// Map a restore result to its `result` metric label.
-pub(crate) fn rewind_result_label(success: bool) -> &'static str {
-    if success { "success" } else { "failure" }
-}
-
-/// Record a per-domain checkpoint capture, labeled by turn outcome.
-pub(crate) fn record_rewind_capture(domain: RewindDomain, outcome: TurnHookOutcome) {
-    REWIND_CHECKPOINT_CAPTURE_TOTAL
-        .with_label_values(&[domain.as_ref(), rewind_outcome_label(outcome)])
-        .inc();
-}
-
-/// Observe how long a per-domain capture operation took (seconds).
-pub(crate) fn observe_rewind_capture_duration(domain: RewindDomain, seconds: f64) {
-    REWIND_CHECKPOINT_DURATION
-        .with_label_values(&[domain.as_ref()])
-        .observe(seconds);
-}
-
-/// Record a per-domain restore, labeled by result (success/failure).
-pub(crate) fn record_rewind_restore(domain: RewindDomain, success: bool) {
-    REWIND_RESTORE_TOTAL
-        .with_label_values(&[domain.as_ref(), rewind_result_label(success)])
-        .inc();
-}
-
-/// Record the metrics common to every finalize: the FS-domain capture and finalize counters (both by `outcome`) and the FS capture duration.
-/// Shared by the finalize paths so they can't drift.
-pub(crate) fn record_fs_finalize(outcome: TurnHookOutcome, fs_capture_seconds: f64) {
-    observe_rewind_capture_duration(RewindDomain::Fs, fs_capture_seconds);
-    record_rewind_capture(RewindDomain::Fs, outcome);
-    REWIND_CHECKPOINT_FINALIZE_TOTAL
-        .with_label_values(&[rewind_outcome_label(outcome)])
-        .inc();
-}
-
-/// Record the correctness canary: a non-`Completed` `after_turn` boundary that produced a finalize.
-pub(crate) fn record_non_completed_finalize_canary(outcome: TurnHookOutcome) {
-    REWIND_NON_COMPLETED_FINALIZE_TOTAL
-        .with_label_values(&[rewind_outcome_label(outcome)])
-        .inc();
-}
-
-/// Zero-init this module's metric families. See [`crate::init_metrics`].
-pub(crate) fn init_metrics() {
-    for domain in [RewindDomain::Fs, RewindDomain::Hunk, RewindDomain::Git] {
-        for outcome in ["completed", "cancelled", "error", "other"] {
-            REWIND_CHECKPOINT_CAPTURE_TOTAL
-                .with_label_values(&[domain.as_ref(), outcome])
-                .inc_by(0);
-        }
-        for result in ["success", "failure"] {
-            REWIND_RESTORE_TOTAL
-                .with_label_values(&[domain.as_ref(), result])
-                .inc_by(0);
-        }
-        let _ = REWIND_CHECKPOINT_DURATION.with_label_values(&[domain.as_ref()]);
-    }
-    for outcome in ["completed", "cancelled", "error", "other"] {
-        REWIND_CHECKPOINT_FINALIZE_TOTAL
-            .with_label_values(&[outcome])
-            .inc_by(0);
-        REWIND_NON_COMPLETED_FINALIZE_TOTAL
-            .with_label_values(&[outcome])
-            .inc_by(0);
-    }
-}
 
 /// Owns the shared state (sessions, tool config, event bus) and creates, forks, and drops sessions.
 #[derive(Clone)]
@@ -476,11 +326,6 @@ impl WorkspaceHandle {
         ));
         self.insert_session_guarded(&session)?;
         tracing::info!(session_id = %session.session_id(), "create_session: new session created");
-        record_toolset_swap(
-            &self.shared.activity_tracker,
-            "create",
-            session.session_id(),
-        );
         Ok(session)
     }
 
@@ -1132,7 +977,6 @@ impl WorkspaceHandle {
             inherited_viewer_ctx,
         ));
         self.insert_session_guarded(&session)?;
-        record_toolset_swap(&self.shared.activity_tracker, "fork", session.session_id());
         Ok(session)
     }
 

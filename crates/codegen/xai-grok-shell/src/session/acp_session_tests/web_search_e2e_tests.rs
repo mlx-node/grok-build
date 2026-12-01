@@ -117,7 +117,6 @@ async fn web_search_uses_model_override_from_config_end_to_end() {
         video_gen_config: Default::default(),
         app_builder_deployer_config: Default::default(),
         api_key_provider: None,
-        auth_provider: None,
         attribution_callback: None,
         system_reminder_tag: xai_grok_tools::reminders::DEFAULT_REMINDER_TAG,
     };
@@ -187,7 +186,6 @@ async fn web_search_errors_when_configured_model_cannot_be_resolved() {
         video_gen_config: Default::default(),
         app_builder_deployer_config: Default::default(),
         api_key_provider: None,
-        auth_provider: None,
         attribution_callback: None,
         system_reminder_tag: xai_grok_tools::reminders::DEFAULT_REMINDER_TAG,
     };

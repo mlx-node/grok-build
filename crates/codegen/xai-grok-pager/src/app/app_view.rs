@@ -102,20 +102,6 @@ impl NewWorktreeDialogState {
         }
     }
 }
-/// Per-visit announcement UI state on the welcome screen.
-/// Reset on every return-to-welcome transition (see `show_welcome`) so a previously expanded announcement can't leak into a freshly shown screen.
-/// The non-`expanded` fields are recomputed each frame, so resetting them is harmless.
-#[derive(Debug, Default)]
-pub struct WelcomeAnnouncementState {
-    /// Whether a long announcement is expanded inline (default: 2 lines with a trailing `…`).
-    pub expanded: bool,
-    /// Mouse last over the announcement block (drives hover color and redraws).
-    pub on_cta: bool,
-    /// Whether the announcement overflowed (the "expandable" signal).
-    pub truncated: bool,
-    /// Hit-test rect for the full announcement block (click anywhere to toggle).
-    pub rect: Option<ratatui::layout::Rect>,
-}
 /// Outcome of handling input in the new-worktree dialog.
 #[derive(Debug)]
 pub enum NewWorktreeDialogOutcome {
@@ -198,7 +184,6 @@ use super::PagerTerminal;
 use super::actions::Action;
 use super::agent::AgentId;
 use super::agent_view::{AgentView, AppRenderParams};
-use super::bundle::BundleState;
 /// Which view is currently displayed.
 /// `AgentDashboard` does not carry state directly because `DashboardState` is not `Copy`.
 /// The dashboard view-state lives on `AppView::dashboard` and is only "active" when `active_view == AgentDashboard`.
@@ -521,8 +506,6 @@ pub struct AppView {
     pub cwd_has_git_ancestor: bool,
     /// ACP channel for sending requests (shared resource, cloned into agents).
     pub acp_tx: AcpAgentTx,
-    /// Local cache of bundle sync/status state from the shell.
-    pub(crate) bundle_state: BundleState,
     /// Reusable scratch buffer for rendering.
     pub scratch: ScratchBuffer,
     /// Cursor state for blink-preserving cursor management.
@@ -562,13 +545,6 @@ pub struct AppView {
     pub scroll_debug_hud: crate::views::scroll_debug_hud::ScrollDebugHud,
     /// Release-safe FPS HUD (`/debug fps`; `GROK_FPS` env on release builds, where the dev overlay is compiled out); see the module doc.
     pub fps_hud: crate::views::fps_hud::FpsHud,
-    pub active_announcements: Vec<xai_grok_announcements::RemoteAnnouncement>,
-    /// Persisted hide keys, filtered at the banner selection gate.
-    /// Hiding one critical reveals the next unhidden one, and a NEW id shows the banner again.
-    pub hidden_announcement_ids: std::collections::BTreeSet<String>,
-    pub announcements_last_gen: u64,
-    /// Selected welcome announcement for this pager launch.
-    pub announcement: Option<xai_grok_announcements::RemoteAnnouncement>,
     /// Cached changelog markdown (for `/release-notes`).
     /// Populated by `FetchChangelog` at startup; `None` until the fetch completes.
     pub changelog_markdown: Option<String>,
@@ -649,11 +625,6 @@ pub struct AppView {
     /// Resolved by the shell and advertised on ACP initialize (`sessionRecap`).
     /// When false, the pager must not request recaps (zero `x.ai/recap` traffic).
     pub session_recap_available: bool,
-    /// Shell-advertised eligibility for the `/feedback` trace-upload offer, exactly as received (initialize meta / auth-meta refreshes).
-    /// Read it through [`Self::feedback_trace_offer`], which subtracts the latch.
-    pub shell_feedback_trace_offer: bool,
-    /// A persisted card answer was made this session; keeps auth-meta refreshes from re-offering before the async config write lands.
-    pub feedback_trace_choice_latched: bool,
     /// Stateful prompt widget rendered on the welcome screen (persists input across frames).
     pub welcome_prompt: PromptWidget,
     /// The single slash-command MRU/recency store.
@@ -720,8 +691,6 @@ pub struct AppView {
     pub welcome_on_auth_url: bool,
     /// Mouse last over the changelog block (drives hover color and redraws).
     pub welcome_on_changelog_cta: bool,
-    /// Per-visit announcement UI state on the welcome screen (expansion, hover, overflow flag, hit-rect).
-    pub welcome_announcement: WelcomeAnnouncementState,
     /// Hit-test rect for the "show full URL" fallback link.
     pub welcome_auth_fallback_rect: Option<ratatui::layout::Rect>,
     /// Hit-test rect for the "[Refresh]" button on the paywall tier line.
@@ -734,8 +703,6 @@ pub struct AppView {
     pub welcome_consent_hover_link: Option<usize>,
     /// The disk write is a spawned task, so a settings refresh that lands first would otherwise re-show a notice the user has already accepted.
     pub consent_answered: Option<(String, i32)>,
-    /// Hit-test rect for the welcome hero upgrade CTA `[label]` button (click dispatches `AnnouncementsOpenCta(Welcome)`).
-    pub welcome_upgrade_cta_rect: Option<ratatui::layout::Rect>,
     pub welcome_privacy_banner_opt_in_rect: Option<ratatui::layout::Rect>,
     pub welcome_privacy_banner_opt_out_rect: Option<ratatui::layout::Rect>,
     pub welcome_privacy_banner_terms_rect: Option<ratatui::layout::Rect>,
@@ -757,8 +724,6 @@ pub struct AppView {
     pub pending_image_notices: Vec<String>,
     /// Sticky hover flag for the privacy banner buttons (redraw on enter/leave).
     pub welcome_on_privacy_banner: bool,
-    /// Sticky hover flag for the welcome upgrade CTA (redraw on enter/leave).
-    pub welcome_on_upgrade_cta: bool,
     /// Hit-test rect for the clickable changelog info block (opens release notes).
     pub welcome_changelog_cta_rect: Option<ratatui::layout::Rect>,
     /// Show the raw auth URL with mouse capture disabled for manual copy.
@@ -1111,11 +1076,6 @@ impl AppView {
     pub fn is_access_blocked(&self) -> bool {
         !self.has_access() || self.is_zdr_blocked()
     }
-    /// Whether `/feedback` may offer the trace-consent question: the shell advertised the offer and no card answer latched it off this session.
-    /// Derived so no code path can fabricate an offer the shell never made.
-    pub fn feedback_trace_offer(&self) -> bool {
-        self.shell_feedback_trace_offer && !self.feedback_trace_choice_latched
-    }
     /// A cached team credential from before `canAdministerTeam` reads unknown and nothing refetches `/user` at startup; a personal account (which also carries a `team_id`) reads unknown on every call and is not asked.
     pub fn needs_team_capability_hydration(&self) -> bool {
         self.is_team_principal
@@ -1224,7 +1184,6 @@ impl AppView {
         }
         self.can_administer_team = meta.can_administer_team;
         self.coding_data_retention_opt_out = meta.coding_data_retention_opt_out;
-        self.shell_feedback_trace_offer = meta.feedback_trace_offer;
         self.gate = meta.gate.clone();
         if was_gated && self.gate.is_none() {
             self.paywall_check_started = None;
@@ -1302,7 +1261,6 @@ impl AppView {
                 .ok()
                 .is_some_and(|c| c.ancestors().any(|p| p.join(".git").exists())),
             acp_tx,
-            bundle_state: BundleState::default(),
             scratch: ScratchBuffer::new(),
             cursor: CursorState::new(),
             pending_action: None,
@@ -1321,10 +1279,6 @@ impl AppView {
             tracing_rx: None,
             scroll_debug_hud: crate::views::scroll_debug_hud::ScrollDebugHud::new(),
             fps_hud: crate::views::fps_hud::FpsHud::new(),
-            active_announcements: Vec::new(),
-            hidden_announcement_ids: Default::default(),
-            announcements_last_gen: 0,
-            announcement: None,
             changelog_markdown: None,
             changelog_bullets: Vec::new(),
             tips: Vec::new(),
@@ -1352,14 +1306,12 @@ impl AppView {
             welcome_auth_url_rect: None,
             welcome_on_auth_url: false,
             welcome_on_changelog_cta: false,
-            welcome_announcement: WelcomeAnnouncementState::default(),
             welcome_auth_fallback_rect: None,
             welcome_refresh_rect: None,
             welcome_gate_url_rect: None,
             welcome_consent_link_rects: Vec::new(),
             welcome_consent_hover_link: None,
             consent_answered: None,
-            welcome_upgrade_cta_rect: None,
             welcome_privacy_banner_opt_in_rect: None,
             welcome_privacy_banner_opt_out_rect: None,
             welcome_privacy_banner_terms_rect: None,
@@ -1372,7 +1324,6 @@ impl AppView {
             dispatch_depth: 0,
             pending_image_notices: Vec::new(),
             welcome_on_privacy_banner: false,
-            welcome_on_upgrade_cta: false,
             welcome_changelog_cta_rect: None,
             auth_show_raw_url: false,
             native_select_hold: false,
@@ -1518,8 +1469,6 @@ impl AppView {
             session_picker_grouped: false,
             cancel_rewind_enabled: true,
             session_recap_available: false,
-            shell_feedback_trace_offer: false,
-            feedback_trace_choice_latched: false,
             tutorial: None,
             dashboard: None,
             dashboard_return: None,
@@ -1578,34 +1527,6 @@ impl AppView {
     /// A personal subscription login. API keys, external auth providers, and backend-billed accounts carry no subscription tier
     pub(super) fn consumer_account(&self) -> bool {
         !self.backend_billed && !self.is_api_key_auth && !self.has_external_auth_provider
-    }
-    /// Draw-time expiry can flip the live-announcement predicate between pushes.
-    /// Resync the slash gate only when it diverges from the stored flags (checked per frame, fan-out runs only on change).
-    pub fn resync_announcement_slash_gate_on_divergence(&mut self) {
-        let has =
-            crate::views::announcements::has_session_announcements(&self.active_announcements);
-        if self
-            .agents
-            .values()
-            .any(|a| a.prompt.slash_controller.has_session_announcements() != has)
-        {
-            self.sync_session_announcement_slash_gate();
-        }
-    }
-    /// Offer `/announcements` only when session items (critical or promo) exist.
-    /// Even hidden items count; the user may still run `/announcements show`.
-    pub fn sync_session_announcement_slash_gate(&mut self) {
-        let has =
-            crate::views::announcements::has_session_announcements(&self.active_announcements);
-        for agent in self.agents.values_mut() {
-            agent
-                .prompt
-                .slash_controller
-                .set_has_session_announcements(has);
-            for child in agent.subagent_views.values_mut() {
-                child.set_has_session_announcements(has);
-            }
-        }
     }
     /// The agent tab on screen.
     /// Always the root agent, even when a subagent view is focused within the tab.
@@ -2101,11 +2022,6 @@ impl AppView {
         }
         let zdr_blocked = self.is_zdr_blocked();
         let has_access = self.has_access();
-        let welcome_pinned_upgrade_cta = crate::views::announcements::promo_cta(
-            &self.active_announcements,
-            &self.hidden_announcement_ids,
-        )
-        .is_some_and(|(owner, _, _)| !crate::views::announcements::is_dismissible(owner));
         let has_foreign_resume = self.foreign_resume_hint().is_some();
         let sp_loading = crate::views::session_picker::loading_spinner_active(
             self.session_picker_entries.as_deref(),
@@ -2150,20 +2066,13 @@ impl AppView {
                     auth_fallback_rect: self.welcome_auth_fallback_rect.as_ref(),
                     refresh_rect: self.welcome_refresh_rect.as_ref(),
                     gate_url_rect: self.welcome_gate_url_rect.as_ref(),
-                    upgrade_cta_rect: self.welcome_upgrade_cta_rect.as_ref(),
                     privacy_banner_opt_in_rect: self.welcome_privacy_banner_opt_in_rect.as_ref(),
                     privacy_banner_opt_out_rect: self.welcome_privacy_banner_opt_out_rect.as_ref(),
                     privacy_banner_terms_rect: self.welcome_privacy_banner_terms_rect.as_ref(),
                     privacy_banner_policy_rect: self.welcome_privacy_banner_policy_rect.as_ref(),
                     on_privacy_banner: &mut self.welcome_on_privacy_banner,
-                    on_upgrade_cta: &mut self.welcome_on_upgrade_cta,
-                    upgrade_cta_keyboard: welcome_pinned_upgrade_cta,
                     changelog_cta_rect: self.welcome_changelog_cta_rect.as_ref(),
                     on_changelog_cta: &mut self.welcome_on_changelog_cta,
-                    announcement_truncated: self.welcome_announcement.truncated,
-                    announcement_rect: self.welcome_announcement.rect.as_ref(),
-                    on_announcement_cta: &mut self.welcome_announcement.on_cta,
-                    announcement_expanded: &mut self.welcome_announcement.expanded,
                     show_raw_url: &mut self.auth_show_raw_url,
                     has_access,
                     is_zdr_blocked: zdr_blocked,
@@ -2775,30 +2684,16 @@ struct WelcomeInputCtx<'a> {
     auth_fallback_rect: Option<&'a ratatui::layout::Rect>,
     refresh_rect: Option<&'a ratatui::layout::Rect>,
     gate_url_rect: Option<&'a ratatui::layout::Rect>,
-    /// Hit-test rect for the welcome hero upgrade CTA `[label]` button (click opens the promo url).
-    upgrade_cta_rect: Option<&'a ratatui::layout::Rect>,
     privacy_banner_opt_in_rect: Option<&'a ratatui::layout::Rect>,
     privacy_banner_opt_out_rect: Option<&'a ratatui::layout::Rect>,
     privacy_banner_terms_rect: Option<&'a ratatui::layout::Rect>,
     privacy_banner_policy_rect: Option<&'a ratatui::layout::Rect>,
     /// Sticky hover flag for the privacy banner buttons (redraw on enter/leave/crossing so they brighten/dim).
     on_privacy_banner: &'a mut bool,
-    /// Sticky hover flag for the upgrade CTA (redraw on enter/leave so the button brightens/dims).
-    on_upgrade_cta: &'a mut bool,
-    /// A pinned (non-dismissible) promo CTA is live, so `Ctrl+O` opens it (the welcome screen has no YOLO toggle to preserve).
-    upgrade_cta_keyboard: bool,
     /// Hit-test rect for the clickable changelog info block (opens release notes).
     changelog_cta_rect: Option<&'a ratatui::layout::Rect>,
     /// Sticky hover flag for the changelog block (redraw on enter/leave).
     on_changelog_cta: &'a mut bool,
-    /// Whether the announcement overflowed: the "expandable" signal for click-to-toggle.
-    announcement_truncated: bool,
-    /// Hit-test rect for the full announcement block (click anywhere to toggle).
-    announcement_rect: Option<&'a ratatui::layout::Rect>,
-    /// Sticky hover flag for the announcement block (redraw on enter/leave).
-    on_announcement_cta: &'a mut bool,
-    /// Whether the long announcement is currently expanded inline.
-    announcement_expanded: &'a mut bool,
     show_raw_url: &'a mut bool,
     has_access: bool,
     is_zdr_blocked: bool,
@@ -3359,9 +3254,6 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
             return InputOutcome::Action(Action::SendPrompt(text));
         }
         if matches!(ctx.auth_state, AuthState::Done) {
-            if ctx.upgrade_cta_keyboard && key!('o', CONTROL).matches(key) {
-                return InputOutcome::Action(Action::AnnouncementsOpenCta);
-            }
             if key!('w', CONTROL).matches(key) && ctx.cwd_has_git_ancestor {
                 return InputOutcome::Action(Action::OpenNewWorktreeDialog);
             }
@@ -3574,11 +3466,6 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
                 {
                     return InputOutcome::Action(Action::OpenSupergrokUrl);
                 }
-                if let Some(rect) = ctx.upgrade_cta_rect
-                    && rect.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
-                {
-                    return InputOutcome::Action(Action::AnnouncementsOpenCta);
-                }
                 if let Some(rect) = ctx.privacy_banner_opt_in_rect
                     && rect.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
                 {
@@ -3611,13 +3498,6 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
                         title: "Release Notes".to_string(),
                         content: md.trim().to_string(),
                     });
-                }
-                if let Some(rect) = ctx.announcement_rect
-                    && (ctx.announcement_truncated || *ctx.announcement_expanded)
-                    && rect.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
-                {
-                    *ctx.announcement_expanded = !*ctx.announcement_expanded;
-                    return InputOutcome::Changed;
                 }
                 if let Some(rect) = ctx.auth_url_rect
                     && matches!(ctx.auth_state, AuthState::Authenticating { .. })
@@ -3676,11 +3556,6 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
                     *ctx.on_changelog_cta = over_cta;
                     return InputOutcome::Changed;
                 }
-                let over_upgrade = ctx.upgrade_cta_rect.is_some_and(|r| r.contains(pos));
-                if over_upgrade != *ctx.on_upgrade_cta {
-                    *ctx.on_upgrade_cta = over_upgrade;
-                    return InputOutcome::Changed;
-                }
                 #[cfg(feature = "local-workspace")]
                 {
                     let over_ws = ctx
@@ -3709,12 +3584,6 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
                         .is_some_and(|r| r.contains(pos));
                 if over_banner || *ctx.on_privacy_banner {
                     *ctx.on_privacy_banner = over_banner;
-                    return InputOutcome::Changed;
-                }
-                let over_ann = (ctx.announcement_truncated || *ctx.announcement_expanded)
-                    && ctx.announcement_rect.is_some_and(|r| r.contains(pos));
-                if over_ann != *ctx.on_announcement_cta {
-                    *ctx.on_announcement_cta = over_ann;
                     return InputOutcome::Changed;
                 }
                 if matches!(ctx.auth_state, AuthState::Authenticating { .. })
@@ -3989,7 +3858,6 @@ impl AppView {
         crate::memory_release::run_deferred_release();
     }
     fn draw_inner(&mut self, terminal: &mut PagerTerminal) {
-        self.resync_announcement_slash_gate_on_divergence();
         if self.screen_mode.is_minimal() {
             if let Some(hooks) = crate::minimal_hook::hooks() {
                 (hooks.draw)(self, terminal);
@@ -4028,11 +3896,7 @@ impl AppView {
         let dev_fps_rows = self.dev_fps_rows();
         let fps_overlay = self.fps_hud.overlay(dev_fps_rows);
         let foreign_resume_hint = self.foreign_resume_hint().cloned();
-        let privacy_banner_agent = self.privacy_banner_should_show()
-            && !crate::views::announcements::has_critical_session_announcement(
-                &self.active_announcements,
-                &self.hidden_announcement_ids,
-            );
+        let privacy_banner_agent = self.privacy_banner_should_show();
         let agent_mouse_pos = self.last_mouse_pos;
         let status_line_frame = self.status_line_frame();
         let welcome_mode = self.home_session().map(|home| {
@@ -4148,19 +4012,6 @@ impl AppView {
                                 None => model_name_base,
                             };
                             let model_notice = self.models.current_notice();
-                            let hero_cta = crate::views::announcements::promo_cta(
-                                &self.active_announcements,
-                                &self.hidden_announcement_ids,
-                            );
-                            let hero_announcement = hero_cta
-                                .map(|(owner, _, _)| owner)
-                                .or_else(|| {
-                                    crate::views::announcements::first_session_announcement(
-                                        &self.active_announcements,
-                                        &self.hidden_announcement_ids,
-                                    )
-                                })
-                                .or(self.announcement.as_ref());
                             let welcome_params = crate::views::welcome::WelcomeRenderParams {
                                 prompt_focus: if self.welcome_prompt_focused {
                                     WelcomePromptFocus::Focused
@@ -4177,7 +4028,6 @@ impl AppView {
                                 auth_code_cursor_byte: self.auth_code_input.cursor_byte(),
                                 clipboard_delivery: self.auth_clipboard_delivery,
                                 show_raw_url: self.auth_show_raw_url,
-                                announcement: hero_announcement,
                                 tip,
                                 model_name: &model_name,
                                 model_notice: model_notice.as_ref(),
@@ -4222,8 +4072,6 @@ impl AppView {
                                 is_api_key_auth: self.is_api_key_auth,
                                 changelog_bullets: &self.changelog_bullets,
                                 changelog_has_full_notes: self.changelog_markdown.is_some(),
-                                welcome_announcement_expanded: self.welcome_announcement.expanded,
-                                upgrade_cta: hero_cta.map(|(_owner, label, _)| label),
                                 privacy_banner,
                                 #[cfg(feature = "local-workspace")]
                                 workspace_mode: self.welcome_workspace_mode,
@@ -4256,7 +4104,6 @@ impl AppView {
                                 &mut self.consent_state,
                                 result.consent_legibility,
                             );
-                            self.welcome_upgrade_cta_rect = result.upgrade_cta_rect;
                             self.welcome_privacy_banner_opt_in_rect =
                                 result.privacy_banner_opt_in_rect;
                             self.welcome_privacy_banner_opt_out_rect =
@@ -4278,8 +4125,6 @@ impl AppView {
                                     self.welcome_prompt_rect,
                                 );
                             }
-                            self.welcome_announcement.truncated = result.announcement_truncated;
-                            self.welcome_announcement.rect = result.announcement_rect;
                             self.session_picker_state.hit_areas = result.session_picker_hit_areas;
                             if let Some(modal) = self.import_claude_modal.as_mut() {
                                 let theme = crate::theme::Theme::current();
@@ -4409,11 +4254,6 @@ impl AppView {
                                 d.restore_peek_viewport(agents);
                             }
                             if let Some(agent) = agents.get_mut(&id) {
-                                let announcement_banner_h =
-                                    crate::views::announcements::session_banner_height(
-                                        &self.active_announcements,
-                                        &self.hidden_announcement_ids,
-                                    );
                                 let privacy_banner = privacy_banner_agent;
                                 let show_session_tip = !privacy_banner
                                     && self.tip.is_some()
@@ -4423,8 +4263,6 @@ impl AppView {
                                     crate::views::privacy_banner::MIN_HEIGHT
                                 } else if has_mode_banner {
                                     1
-                                } else if announcement_banner_h > 0 {
-                                    announcement_banner_h
                                 } else if show_session_tip {
                                     1
                                 } else {
@@ -4439,8 +4277,6 @@ impl AppView {
                                     overlay_focused,
                                     crate::app::agent_view::BannerSlotParams {
                                         height: banner_height,
-                                        announcements: &self.active_announcements,
-                                        hidden_ids: &self.hidden_announcement_ids,
                                         privacy_banner,
                                         mouse_pos: agent_mouse_pos,
                                         tip: if show_session_tip {
@@ -4521,19 +4357,6 @@ impl AppView {
                                     } else {
                                         &self.dashboard_local_sessions
                                     };
-                                let dash_upgrade_cta = crate::views::announcements::promo_cta(
-                                    &self.active_announcements,
-                                    &self.hidden_announcement_ids,
-                                )
-                                .map(|(owner, label, _)| {
-                                    crate::views::dashboard::HeaderUpgradeCta {
-                                        label,
-                                        pinned: !crate::views::announcements::is_dismissible(owner),
-                                        caption: crate::views::announcements::usable_cta_caption(
-                                            owner,
-                                        ),
-                                    }
-                                });
                                 let workspace_rows =
                                     crate::app::workspace_sync::WorkspaceRowSource::capture(
                                         agents,
@@ -4553,7 +4376,6 @@ impl AppView {
                                     workspace_rows.inputs(),
                                     self.dashboard_session_picker.as_mut(),
                                     self.dashboard_sessions_loading,
-                                    dash_upgrade_cta,
                                     self.credit_balance.as_ref(),
                                 );
                                 let (popup_cursor, popup_post_flush, drawn_popup_agent) =

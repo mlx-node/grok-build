@@ -961,8 +961,7 @@ fn test_mcp_erased_tool_id_is_qualified() {
 
 #[test]
 fn test_same_raw_name_different_servers_no_local_registry_collision() {
-    use xai_computer_hub_sdk::LocalRegistry;
-    use xai_tool_runtime::Tool;
+    use xai_tool_runtime::{LocalRegistry, Tool};
 
     let mcp_state = Arc::new(Mutex::new(McpState::new(vec![])));
     let registry = LocalRegistry::new();

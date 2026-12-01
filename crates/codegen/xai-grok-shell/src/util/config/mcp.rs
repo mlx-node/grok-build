@@ -64,10 +64,7 @@ pub struct TelemetryPersistConfig {
 
 /// Unmodeled keys under `[features]` are preserved by the deep merge in `save_config_locked`.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub struct FeaturesPersistConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub feedback_trace_card: Option<bool>,
-}
+pub struct FeaturesPersistConfig {}
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct PrivacyConfig {

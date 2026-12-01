@@ -513,10 +513,10 @@ pub fn app_modal_active(agent: &AgentView) -> bool {
     agent.active_modal.is_some()
 }
 
-/// Whether a modal owns the whole live band (a centered app-modal or the feedback form), so no `insert_before` may run under it.
+/// Whether a modal owns the whole live band (a centered app-modal), so no `insert_before` may run under it.
 /// The extensions modal shares the band size (see `compute_target`) but is not held here.
 pub fn is_live_region_modal_active(agent: &AgentView) -> bool {
-    app_modal_active(agent) || minimal_api::feedback_modal(agent).is_some()
+    app_modal_active(agent)
 }
 
 /// Render the active centered app-modal into `area`.
@@ -947,19 +947,9 @@ mod tests {
     /// Prompt-replacing modals are sized by `modal_target`; only band-owning modals may hold commits.
     #[test]
     fn is_live_region_modal_active_ignores_prompt_modals() {
-        use xai_grok_pager::views::feedback_modal::{FeedbackModalState, OpenFeedbackModal};
-
-        let mut agent = question_input_agent("answer");
+        let agent = question_input_agent("answer");
         assert_eq!(active_modal(&agent), Some(Modal::Question));
         assert!(!is_live_region_modal_active(&agent));
-
-        minimal_api::set_question_view(&mut agent, None);
-        minimal_api::set_feedback_modal(
-            &mut agent,
-            Some(FeedbackModalState::new(OpenFeedbackModal::default())),
-        );
-        assert!(!app_modal_active(&agent));
-        assert!(is_live_region_modal_active(&agent));
     }
 
     #[test]

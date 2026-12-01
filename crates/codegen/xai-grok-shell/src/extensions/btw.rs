@@ -44,7 +44,7 @@ pub fn side_question_omit_notice(omitted: usize) -> String {
 }
 
 /// Handle `x.ai/btw`, a side question that doesn't interrupt the current turn.
-pub(super) async fn handle_btw(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
+pub async fn handle_btw(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct BtwRequest {

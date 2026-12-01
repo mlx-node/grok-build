@@ -27,7 +27,6 @@ use crate::sampling::{
     SyntheticReason, ToolSpec, conversation_truncate_for_prompt,
 };
 use crate::session::ClientFsConfig;
-use crate::session::feedback_manager::{FeedbackManager, FeedbackManagerConfig};
 use crate::session::fs_watch::{self, git_head_dedup_key};
 use crate::session::info::Info as SessionInfo;
 use crate::session::mcp_servers::McpInitStrategy;
@@ -897,10 +896,8 @@ pub(crate) struct SessionActor {
     pub(crate) client_identifier: Option<String>,
     /// Origin client for User-Agent on sampling requests.
     pub(crate) origin_client: Option<crate::http::OriginClientInfo>,
-    /// Feedback manager for signal tracking and feedback request heuristics
-    pub(crate) feedback_manager: Arc<FeedbackManager>,
-    /// Cancellation token for the feedback sync loop (None if no feedback client)
-    pub(crate) sync_loop_cancel: Option<tokio_util::sync::CancellationToken>,
+    /// Handle to the session's signal tracking actor.
+    pub(crate) signals_handle: SessionSignalsHandle,
     /// The fully-built Agent: owns the ToolBridge, system prompt, policies, and the AgentDefinition.
     /// Replaces the old `tool_bridge` and `agent_definition` fields.
     /// Wrapped in `RefCell` for mid-session mutation (skill refresh, prompt regen).
@@ -1099,10 +1096,7 @@ pub(crate) struct SessionActor {
     pub(crate) plugin_registry_handle: Option<xai_grok_agent::plugins::SharedPluginRegistryHandle>,
     /// Centralized event tracking: event log, turn-end guard, active tool, doom loop terminate flag.
     pub(crate) events: crate::session::events::EventTracker,
-    /// Optional hub-side session event emitter (always constructed without a harness client in the agent; methods no-op with `None` transport).
-    pub(crate) observability_bridge: xai_computer_hub_sdk::ObservabilityBridge,
     /// Turn number captured at the start of each turn (before prompt index increment).
-    /// Used by `ToolCallStarted` bridge emissions so they report the same turn number as `TurnStarted` / `TurnEnded`.
     pub(crate) current_turn_number: std::cell::Cell<u64>,
     pub(crate) turn_phases: std::sync::Arc<xai_grok_telemetry::turn_phases::TurnPhaseProfile>,
     /// Recap rate-limit watermark (`main_turns` of last finished recap; `0` means none).
@@ -1193,7 +1187,7 @@ pub(crate) struct SessionActor {
 }
 impl SessionActor {
     fn signals_handle(&self) -> SessionSignalsHandle {
-        self.feedback_manager.signals_handle()
+        self.signals_handle.clone()
     }
     fn emit_event(&self, event: crate::session::events::Event) {
         self.events.emit(event);
@@ -1303,7 +1297,7 @@ impl SessionActor {
             goal_slash_and_harness_available(self.goal_enabled, tool_names)
         };
         slash_commands::CommandAvailability {
-            feedback: self.feedback_manager.is_enabled(),
+            feedback: true,
             memory: self.memory.is_enabled() && can_read_memory,
             memory_configured: !self.memory.process_disabled
                 && (self.memory.backend_params.is_some()
@@ -1384,10 +1378,6 @@ impl SessionActor {
         if let Err(e) = crate::session::replay_events::flush_replay_actor(&self.event_tx).await {
             tracing::warn!(?e, "flush_replay_actor failed");
         }
-    }
-    async fn send_feedback_notification(&self, request: crate::session::feedback::FeedbackRequest) {
-        self.send_xai_notification(XaiSessionUpdate::FeedbackRequest(request.into()))
-            .await;
     }
 }
 impl SessionActor {
@@ -1987,9 +1977,6 @@ mod chat_history_integrity_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/turn/disk_full_tests.rs"]
 mod disk_full_tests;
-#[cfg(test)]
-#[path = "acp_session_tests/feedback_turn_lookup_tests.rs"]
-mod feedback_turn_lookup_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/idle_resume_tests.rs"]
 mod idle_resume_tests;

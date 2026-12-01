@@ -38,7 +38,6 @@ use tokio::sync::oneshot;
 use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
 use crate::agent::auth_method;
 use crate::agent::config::{self, Config as AgentConfig, ModelEntry, resolve_credentials};
-use crate::agent::feedback_client::FeedbackClient;
 use crate::agent::folder_trust;
 use crate::agent::remote_config::{
     resolve_catalog_key, selectable_catalog_key_for_persisted,
@@ -527,7 +526,6 @@ struct SettingsUpdateNotification {
     session_picker_grouped: Option<bool>,
     tips: Option<Vec<String>>,
     slash_command_tags: Option<std::collections::BTreeMap<String, String>>,
-    announcements: Option<Vec<xai_grok_announcements::RemoteAnnouncement>>,
     /// Remote campaigns snapshot for the client's process-global campaign cache. `Some` whenever settings exist (empty means campaigns were withdrawn).
     /// `None` when the agent has no settings yet, which clients treat as "leave the cache alone". In leader mode this push is the only path that seeds the TUI process.
     /// So a `/model` pick can record a remote campaign's dismissal even when the TUI's own startup prefetch missed.
@@ -552,44 +550,10 @@ struct SettingsUpdateNotification {
     #[serde(skip_serializing_if = "Option::is_none")]
     subagent_model_inheritance_enabled: Option<Option<bool>>,
 }
-/// When the announcements push gate emits despite an unchanged visible list.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum AnnouncementsPushMode {
-    /// Push only when the visible list differs from the last emitted one (pollers and background settings refreshers).
-    IfChanged,
-    /// Also re-push an unchanged non-empty list: a freshly attached client (watermark 0) has no other way to learn it (per-client initialize).
-    SeedNewClient,
-    /// Always push, even unchanged or empty.
-    /// The pager re-merges its local config-layer (requirements/user/managed TOML) announcements only on an accepted push.
-    /// So `/new` uses this to show mid-session local edits.
-    Force,
-}
-/// Pure decision half of the announcements push gate. Compares the visible (expiry-filtered at `now`) stored list with the last list actually emitted to clients.
-/// `Some(list)` means push `list` and make it the new baseline (the baseline advances only once the push is accepted).
-/// Diffing against the last-EMITTED list (not against storage at the same instant) lets every baseline writer share one gate. An item that was live at the last emit and has since passed `expires_at` shrinks `current` vs the baseline, so clients get one clearing push. An addition that is already expired on arrival never enters `current` and stays silent.
-fn announcements_push_payload(
-    stored: Option<&[xai_grok_announcements::RemoteAnnouncement]>,
-    last_emitted: &[xai_grok_announcements::RemoteAnnouncement],
-    now: chrono::DateTime<chrono::Utc>,
-    mode: AnnouncementsPushMode,
-) -> Option<Vec<xai_grok_announcements::RemoteAnnouncement>> {
-    let current = xai_grok_announcements::filter_expired_at(
-        stored.map(|s| s.to_vec()).unwrap_or_default(),
-        now,
-    );
-    let push = match mode {
-        AnnouncementsPushMode::IfChanged => current.as_slice() != last_emitted,
-        AnnouncementsPushMode::SeedNewClient => {
-            current.as_slice() != last_emitted || !current.is_empty()
-        }
-        AnnouncementsPushMode::Force => true,
-    };
-    push.then_some(current)
-}
-/// Override with `GROK_ANNOUNCEMENTS_REFRESH_INTERVAL_SECS`.
+/// Override with `GROK_SETTINGS_REFRESH_INTERVAL_SECS`.
 /// Clamped to at least 1s: `tokio::time::interval` panics on a zero period.
-fn announcements_refresh_interval() -> std::time::Duration {
-    if let Ok(s) = std::env::var("GROK_ANNOUNCEMENTS_REFRESH_INTERVAL_SECS")
+fn settings_refresh_interval() -> std::time::Duration {
+    if let Ok(s) = std::env::var("GROK_SETTINGS_REFRESH_INTERVAL_SECS")
         && let Ok(secs) = s.parse::<u64>()
     {
         return std::time::Duration::from_secs(secs.max(1));
@@ -770,10 +734,6 @@ pub struct MvpAgent {
     /// The walk (cwd to git root, plus user and marketplace dirs) stalled grok-desktop's first `initialize`.
     /// It is built once on the first session-creating call via [`Self::ensure_plugin_registry`]; this flag keeps that to a single discovery walk.
     plugin_registry_initialized: std::cell::Cell<bool>,
-    /// Single-flight guard for the proactive bundle sync background task. `maybe_sync_bundle_in_background` is invoked from each post-auth path (initialize, cached-token reauth, oidc).
-    /// A rapid reconnect can fire all three within the TTL window. The non-atomic per-file writes and prunes in `bundle::extract_bundle_archive` make that race observable as a partially-written cache.
-    /// We use an `Arc<AtomicBool>` so the spawned task can clear the flag on completion without re-borrowing `&self`. `Send` is required because the inner `sync_bundle_to_root` now uses `spawn_blocking`.
-    bundle_sync_in_flight: Arc<std::sync::atomic::AtomicBool>,
     /// Single-flight guard for [`spawn_post_unblock_jwt_and_catalog_retry`]. After a free-to-paid unblock the JWT may still lack a `tier` claim for several seconds.
     /// Overlapping `CheckSubscription` RPCs come from the watch debounce, paywall ticks, and concurrent in-flight checks.
     /// Each would otherwise spawn another five-attempt `refresh_chain` backoff loop, multiplying IdP traffic and redundant catalog work. Cleared by [`PostUnblockJwtRetryInFlightGuard`] on task exit (including panic/abort), not only on the normal post-backoff path.
@@ -817,15 +777,9 @@ pub struct MvpAgent {
     /// An in-flight reapply then can't coalesce away a freshly authenticated identity's gate and settings resolution.
     post_auth_settings_in_flight: std::rc::Rc<std::cell::Cell<bool>>,
     settings_refresh: crate::agent::remote_config::SettingsRefresh,
-    /// Last value handed out by `next_announcements_gen` (single-threaded LocalSet, so a plain `Cell` suffices).
-    /// LEADER-SAFE(shared): one agent-wide push stream.
-    announcements_gen: std::cell::Cell<u64>,
-    /// Announcements list last actually emitted via `x.ai/announcements/update` (expiry-filtered), the diff baseline for `emit_announcements`.
-    /// Owned by the emit gate: full-settings refreshes move `remote_settings` without touching this. So their changes still get pushed on the next gate call. LEADER-SAFE(shared): one agent-wide push stream.
-    last_emitted_announcements: RefCell<Vec<xai_grok_announcements::RemoteAnnouncement>>,
-    /// Idempotency guard: the periodic announcements refresh task is spawned at most once (on the first `initialize`).
-    /// See `spawn_announcements_refresh`.
-    announcements_refresh_started: std::cell::Cell<bool>,
+    /// Idempotency guard: the periodic settings refresh task is spawned at most once (on the first `initialize`).
+    /// See `spawn_settings_refresh`.
+    settings_refresh_started: std::cell::Cell<bool>,
     /// Test-only spy recording every session id whose cloud replica was finalized via `finalize_session_replica`.
     /// Lets the no-evict tests assert that `finalize()` does NOT fire on a mere client disconnect (only on a terminal/explicit close).
     #[cfg(test)]
@@ -1726,7 +1680,7 @@ impl MvpAgent {
                     show_resolved_model,
                     gate,
                     subscription_tier,
-                    feedback_trace_offer: self.feedback_trace_offer(),
+                    feedback_trace_offer: false,
                     backend_billed: !xai_grok_login::backend::ActiveAuthBackend::default()
                         .is_xai_authority(),
                 };
@@ -1847,7 +1801,6 @@ impl MvpAgent {
                 session_picker_grouped: rs.and_then(|s| s.session_picker_grouped),
                 tips: rs.and_then(|s| s.tips.clone()),
                 slash_command_tags: rs.and_then(|s| s.slash_command_tags.clone()),
-                announcements: rs.and_then(|s| s.announcements.clone()),
                 campaigns: rs.map(|s| s.campaigns.clone()),
                 gate_message: rs.and_then(|s| s.gate_message.clone()),
                 gate_url: rs.and_then(|s| s.gate_url.clone()),
@@ -1982,67 +1935,6 @@ impl MvpAgent {
                 return;
             };
             agent_ref.get().enforce_grok_code_access(&auth).await;
-        });
-    }
-    /// Spawn a best-effort bundle sync. Re-fires on every call site (init, cached_token, grok.com/oidc); the cheap pre-checks below absorb repeats so reconnects are cheap.
-    /// Pre-spawn gating order (cheapest first, all synchronous): Auth gate: avoid spawning a no-op task on every init.
-    /// Single-flight guard: if a previous sync is still in flight (e.g., initialize, cached_token, and oidc fired in quick succession before the first sync's tar extract finished), drop this call to avoid racing concurrent extracts that would interleave per-file writes against `~/.grok/bundled/` and the manifest.
-    pub(crate) fn maybe_sync_bundle_in_background(&self, force: bool) {
-        use crate::extensions::bundle::{
-            BUNDLE_SYNC_TTL, bundle_cache_is_fresh, has_bundle_credentials,
-            maybe_sync_bundle_to_root,
-        };
-        use std::sync::atomic::Ordering;
-        let am = self.auth_manager.clone();
-        let deployment_key = self.deployment_key();
-        if !has_bundle_credentials(Some(&am), deployment_key.as_deref()) {
-            return;
-        }
-        let root = crate::bundle::bundled_root();
-        if !force && bundle_cache_is_fresh(&root, BUNDLE_SYNC_TTL) {
-            tracing::debug!("proactive bundle sync skipped pre-spawn: cache is fresh");
-            return;
-        }
-        let in_flight = self.bundle_sync_in_flight.clone();
-        if in_flight
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            tracing::debug!("proactive bundle sync skipped: another sync is already in flight");
-            return;
-        }
-        let proxy_base_url = self.cli_chat_proxy_base_url();
-        let alpha_test_key = self.alpha_test_key();
-        let senders = self.resident_cmd_txs();
-        tokio::task::spawn_local(async move {
-            let result = maybe_sync_bundle_to_root(
-                    &root,
-                    &proxy_base_url,
-                    Some(&am),
-                    deployment_key.as_deref(),
-                    alpha_test_key.as_deref(),
-                    force,
-                    BUNDLE_SYNC_TTL,
-                )
-                .await;
-            in_flight.store(false, Ordering::Release);
-            match result {
-                Ok(Some(res)) => {
-                    tracing::info!(
-                        version = %res.version,
-                        personas = res.personas_count,
-                        roles = res.roles_count,
-                        agents = res.agents_count,
-                        skills = res.skills_count,
-                        "proactive bundle sync complete"
-                    );
-                    Self::broadcast_refresh_skill_baseline(senders);
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::warn!(error = %err, "proactive bundle sync failed");
-                }
-            }
         });
     }
 }

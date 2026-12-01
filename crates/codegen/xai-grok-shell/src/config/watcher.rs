@@ -434,8 +434,7 @@ const VENDOR_CONFIG_ROOT_NAMES: &[&str] =
 /// The vendor roots a project dir has beside its own agent folder.
 const PROJECT_VENDOR_ROOT_NAMES: &[&str] = &[".agents", ".claude", ".cursor"];
 
-/// `bundled` is the synced bundle root in grok home, so its appearance means skills changed.
-const SKILL_DISCOVERY_BASENAMES: &[&str] = &["skills", "commands", "SKILL.md", "bundled"];
+const SKILL_DISCOVERY_BASENAMES: &[&str] = &["skills", "commands", "SKILL.md"];
 
 /// Vendor roots (by name or `grok_home`) must use scoped watches; they can contain large non-skill trees (`worktrees/`, etc.).
 fn is_vendor_config_root(dir: &Path, grok_home: &Path) -> bool {
@@ -769,15 +768,6 @@ impl SkillsFileWatcher {
         let project_root = cwd.map(crate::session::workflow::registry::project_root);
         let (mut watcher, rx) =
             Self::start_with_dirs(&dirs_to_watch, &grok_home, project_root.as_deref())?;
-        // In-process bundle sync re-advertises itself; this catches a sync by another grok process
-        // The `bundled` basename rule sees the root appear; the root watch sees its subdirs appear
-        let bundled_root = crate::bundle::bundled_root();
-        watcher
-            .refresh_dirs
-            .extend(vendor_skill_refresh_dirs(&bundled_root));
-        watcher
-            .refresh_dirs
-            .push((bundled_root, RecursiveMode::NonRecursive));
         watcher.refresh_new_discovery_dirs();
         Some((watcher, rx))
     }
@@ -1439,14 +1429,6 @@ mod tests {
             discovery_change_for_path(&grok.join("skills/review/SKILL.md")),
             Some(DiscoveryChange::Skills)
         );
-        assert_eq!(
-            discovery_change_for_path(&grok.join("bundled")),
-            Some(DiscoveryChange::Skills)
-        );
-        assert_eq!(
-            discovery_change_for_path(&grok.join("bundled/manifest.json")),
-            None
-        );
     }
 
     #[test]
@@ -1761,7 +1743,7 @@ mod tests {
             refresh_dirs: vendor_skill_refresh_dirs(&vendor).to_vec(),
             refreshed_dirs: HashSet::new(),
         };
-        arm_parent_watch(&vendor.join("bundled"), &mut rx);
+        arm_parent_watch(&vendor.join("SKILL.md"), &mut rx);
 
         fs::create_dir_all(skills.join("alpha")).unwrap();
         assert!(

@@ -125,28 +125,8 @@ fn telemetry_merge_writes_trace_upload_without_splatting_section() {
         "all-None must leave the existing section untouched"
     );
 }
-/// The `[features]` write merges only `feedback_trace_card`.
-/// Hand-written sibling feature keys survive, and an all-None config leaves the section alone.
 #[test]
-fn features_merge_writes_feedback_trace_card_without_splatting_section() {
-    let root_val: TomlValue = toml::from_str("[features]\nweb_fetch = true\n").unwrap();
-    let mut root = root_val.as_table().unwrap().clone();
-    let features = super::super::mcp::FeaturesPersistConfig {
-        feedback_trace_card: Some(false),
-    };
-    merge_section(&mut root, "features", &features);
-    let section = root.get("features").and_then(|v| v.as_table()).unwrap();
-    assert_eq!(
-        section.get("feedback_trace_card").and_then(|v| v.as_bool()),
-        Some(false)
-    );
-    assert_eq!(
-        section.get("web_fetch").and_then(|v| v.as_bool()),
-        Some(true),
-        "hand-written sibling keys must survive the merge"
-    );
-    let reparsed = load_config_from_toml(&TomlValue::Table(root.clone()));
-    assert_eq!(reparsed.features.feedback_trace_card, Some(false));
+fn features_merge_leaves_existing_keys_untouched() {
     let untouched_val: TomlValue = toml::from_str("[features]\nvoice_mode = false\n").unwrap();
     let mut untouched = untouched_val.as_table().unwrap().clone();
     merge_section(

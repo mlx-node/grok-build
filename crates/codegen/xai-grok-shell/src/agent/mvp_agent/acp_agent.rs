@@ -198,7 +198,6 @@ impl acp::Agent for MvpAgent {
         if !self.tier_allowed.get() {
             self.spawn_tier_recheck();
         }
-        self.maybe_sync_bundle_in_background(false);
         let mut client_type = arguments
             .meta
             .as_ref()
@@ -518,14 +517,7 @@ impl acp::Agent for MvpAgent {
         let mcp_servers: Vec<crate::extensions::mcp::McpServerEntry> = Vec::new();
         self.spawn_initialize_launch_mcp_setup();
         self.spawn_managed_gateway_tool_catalog_fetch();
-        {
-            let agent_ref = LocalRef::new(self);
-            tokio::task::spawn_local(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                agent_ref.get().emit_announcements(AnnouncementsPushMode::SeedNewClient);
-            });
-        }
-        self.spawn_announcements_refresh();
+        self.spawn_settings_refresh();
         let init_model_state = {
             let _t = xai_grok_telemetry::instrumentation::timer(
                 "startup.acp_initialize.model_state",
@@ -609,7 +601,6 @@ impl acp::Agent for MvpAgent {
                     // The client gates BOTH its automatic away-recap poll and the manual `/recap` on this
                     // A disabled feature produces zero `x.ai/recap` traffic
                     "sessionRecap": self.cfg.borrow().is_session_recap_enabled(),
-                    "feedbackTraceOffer": self.feedback_trace_offer(),
                 })
                         .as_object()
                         .cloned()
@@ -785,7 +776,6 @@ impl acp::Agent for MvpAgent {
                         .await;
                 }
                 self.enforce_grok_code_access(&auth).await;
-                self.maybe_sync_bundle_in_background(false);
                 let auth_for_settings = auth.clone();
                 {
                     let mut sampling_config = self.sampling_config.borrow_mut();
@@ -931,7 +921,6 @@ impl acp::Agent for MvpAgent {
                 }
                 self.auth_manager.hot_swap(auth.clone());
                 self.enforce_grok_code_access(&auth).await;
-                self.maybe_sync_bundle_in_background(false);
                 tokio::task::spawn_local(
                     xai_grok_cloud_config::managed_config::post_login_sync(
                         Some(auth.clone()),
@@ -1699,10 +1688,7 @@ impl acp::Agent for MvpAgent {
                 )
             }
             "x.ai/interject" => crate::extensions::interject::handle(self, &args).await,
-            "x.ai/feedback" | "x.ai/feedback/dismiss" | "x.ai/feedback/drafts/list"
-            | "x.ai/feedback/drafts/get" | "x.ai/feedback/drafts/delete"
-            | "x.ai/feedback/drafts/update" | "x.ai/feedback/upload-trace"
-            | "x.ai/btw" => crate::extensions::feedback::handle(self, &args).await,
+            "x.ai/btw" => crate::extensions::btw::handle_btw(self, &args).await,
             "x.ai/recap" => crate::extensions::recap::handle(self, &args).await,
             "x.ai/cloud/terminate" => {
                 crate::extensions::auth_gate::require_xai_auth(
@@ -1916,9 +1902,6 @@ impl acp::Agent for MvpAgent {
             "x.ai/consent/record" => {
                 crate::extensions::consent::handle(self, &args).await
             }
-            "x.ai/rollout/survey" => {
-                crate::extensions::rollout::handle(self, &args).await
-            }
             "x.ai/prompt_history" => {
                 crate::extensions::prompt_history::handle(self, &args).await
             }
@@ -1978,9 +1961,6 @@ impl acp::Agent for MvpAgent {
             s if s.starts_with("x.ai/search/") => {
                 crate::extensions::search::handle(self, &args).await
             }
-            s if s.starts_with("x.ai/bundle/") => {
-                crate::extensions::bundle::handle(self, &args).await
-            }
             crate::extensions::workflows::WORKFLOWS_STOP_METHOD => {
                 crate::extensions::workflows::handle(self, &args).await
             }
@@ -1995,9 +1975,6 @@ impl acp::Agent for MvpAgent {
                         compat,
                     )
                     .await
-            }
-            s if s.starts_with("x.ai/review") => {
-                crate::extensions::feedback::handle(self, &args).await
             }
             s if s.starts_with("x.ai/debug/") => {
                 crate::extensions::debug::handle(self, &args).await

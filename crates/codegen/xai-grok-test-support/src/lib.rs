@@ -63,7 +63,6 @@ pub mod counting_server;
 pub mod env;
 mod envelope_sink;
 mod failure;
-mod feedback_endpoint;
 mod gated_upload_proxy;
 pub mod headless;
 mod inference_override;
@@ -129,7 +128,7 @@ pub use inference_request::{DEFAULT_MODEL, InferenceEndpoint};
 #[cfg(unix)]
 pub use leader::LeaderFixture;
 pub use mock_server::{
-    FeedbackPost, GatedUploadProxy, ManagedGatewayCall, MockCanAdministerTeam, MockInferenceServer,
+    GatedUploadProxy, ManagedGatewayCall, MockCanAdministerTeam, MockInferenceServer,
     MockModelEntry, MockUserTeam, ScriptedResponse, SseEvent, StorageUpload,
 };
 pub use model_reply::{

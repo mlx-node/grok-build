@@ -421,7 +421,7 @@ macro_rules! builtin_inputs {
 fn every_scalar_tool_argument_accepts_its_string_form() {
     use crate::implementations::grok_build::{
         ask_user_question, enter_plan_mode, exit_plan_mode, grep, image_edit, image_gen, list_dir,
-        monitor, read_file, scheduler, search_replace, send_feedback, send_subagent_message, todo,
+        monitor, read_file, scheduler, search_replace, send_subagent_message, todo,
         update_goal, video_gen, web_fetch, web_search, workflow,
     };
     use crate::implementations::{codex, grok_build_hashline, lsp, memory, opencode};
@@ -458,7 +458,6 @@ fn every_scalar_tool_argument_accepts_its_string_form() {
         ExitPlanMode => exit_plan_mode::ExitPlanModeInput,
         AskUserQuestion => ask_user_question::AskUserQuestionInput,
         SendSubagentMessage => send_subagent_message::SendSubagentMessageInput,
-        SendFeedback => send_feedback::SendFeedbackInput,
         Lsp => lsp::LspToolInput,
         Monitor => monitor::types::MonitorInput,
         SchedulerCreate => scheduler::create::SchedulerCreateInput,

@@ -108,20 +108,6 @@ impl WorkspaceSession {
             .insert(prompt_index, delta);
         true
     }
-    /// Record the metrics shared by both finalize paths: the FS capture and finalize counters and the FS capture duration.
-    /// The git-domain capture is also counted here when git state was recorded at begin: capture happens before `outcome` is known.
-    /// The hunk capture is recorded by the caller on whichever finalize path captured it.
-    async fn record_finalize_metrics(
-        &self,
-        prompt_index: usize,
-        outcome: TurnHookOutcome,
-        fs_capture_seconds: f64,
-    ) {
-        crate::handle::record_fs_finalize(outcome, fs_capture_seconds);
-        if git::git_rewind_enabled() && self.git_checkpoints().contains(prompt_index).await {
-            crate::handle::record_rewind_capture(crate::handle::RewindDomain::Git, outcome);
-        }
-    }
     /// Re-seed the hunk tracker to the start of `target_prompt_index`. Deltas `< target` compose (last write per path wins); `>= target` are dropped.
     /// No-op if the store cannot rebuild that start (flag enabled mid-session), so live hunks are not wiped. `target == 0` re-seeds to empty.
     pub(crate) async fn restore_hunk_checkpoints(&self, target_prompt_index: usize) {
@@ -213,15 +199,10 @@ impl WorkspaceHandle {
             } => {
                 if let Some(session) = self.session(session_id) {
                     session.file_state_tracker().begin_prompt(idx).await;
-                    if git::git_rewind_enabled() {
-                        let started = std::time::Instant::now();
-                        if let Some(state) = git::capture_git_state(session.cwd()).await {
-                            session.git_checkpoints().record(idx, state).await;
-                            crate::handle::observe_rewind_capture_duration(
-                                crate::handle::RewindDomain::Git,
-                                started.elapsed().as_secs_f64(),
-                            );
-                        }
+                    if git::git_rewind_enabled()
+                        && let Some(state) = git::capture_git_state(session.cwd()).await
+                    {
+                        session.git_checkpoints().record(idx, state).await;
                     }
                 }
             }
@@ -235,39 +216,16 @@ impl WorkspaceHandle {
             }
             TurnBoundary::End {
                 prompt_index: Some(idx),
-                outcome,
                 ..
             } => {
                 if let Some(session) = self.session(session_id) {
                     let tracker = session.file_state_tracker();
-                    let finalized = tracker.current_prompt_index().await == Some(idx);
-                    let fs_started = std::time::Instant::now();
                     tracker.end_prompt(session.async_fs(), idx).await;
-                    let fs_elapsed = fs_started.elapsed().as_secs_f64();
-                    let mut hunk_captured = false;
-                    let mut hunk_capture_secs = 0.0_f64;
                     if rewind_hunks_enabled() {
-                        let hunk_started = std::time::Instant::now();
-                        hunk_captured = session.capture_hunk_delta(idx).await;
-                        hunk_capture_secs = hunk_started.elapsed().as_secs_f64();
+                        session.capture_hunk_delta(idx).await;
                     }
                     if rewind_durable_enabled() {
                         session.persist_checkpoint(idx).await;
-                    }
-                    if finalized {
-                        session
-                            .record_finalize_metrics(idx, outcome, fs_elapsed)
-                            .await;
-                        if hunk_captured {
-                            crate::handle::observe_rewind_capture_duration(
-                                crate::handle::RewindDomain::Hunk,
-                                hunk_capture_secs,
-                            );
-                            crate::handle::record_rewind_capture(
-                                crate::handle::RewindDomain::Hunk,
-                                outcome,
-                            );
-                        }
                     }
                 }
             }
@@ -302,33 +260,13 @@ impl WorkspaceHandle {
                 {
                     let tracker = session.file_state_tracker();
                     if let Some(idx) = tracker.current_prompt_index().await {
-                        let fs_started = std::time::Instant::now();
                         tracker.end_prompt(session.async_fs(), idx).await;
-                        let fs_elapsed = fs_started.elapsed().as_secs_f64();
-                        let mut hunk_captured = false;
-                        let mut hunk_capture_secs = 0.0_f64;
                         if rewind_hunks_enabled() {
-                            let hunk_started = std::time::Instant::now();
-                            hunk_captured = session.capture_hunk_delta(idx).await;
-                            hunk_capture_secs = hunk_started.elapsed().as_secs_f64();
+                            session.capture_hunk_delta(idx).await;
                         }
                         if rewind_durable_enabled() {
                             session.persist_checkpoint(idx).await;
                         }
-                        session
-                            .record_finalize_metrics(idx, outcome, fs_elapsed)
-                            .await;
-                        if hunk_captured {
-                            crate::handle::observe_rewind_capture_duration(
-                                crate::handle::RewindDomain::Hunk,
-                                hunk_capture_secs,
-                            );
-                            crate::handle::record_rewind_capture(
-                                crate::handle::RewindDomain::Hunk,
-                                outcome,
-                            );
-                        }
-                        crate::handle::record_non_completed_finalize_canary(outcome);
                     }
                 }
             }
@@ -356,7 +294,6 @@ impl WorkspaceHandle {
             .await;
         if let Some((git_outcome, _)) = git_restore.as_ref() {
             if !git_outcome.restored {
-                crate::handle::record_rewind_restore(crate::handle::RewindDomain::Git, false);
                 tracing::warn!(
                     session_id,
                     target_prompt_index,
@@ -378,16 +315,11 @@ impl WorkspaceHandle {
             target_prompt_index,
         )
         .await;
-        crate::handle::record_rewind_restore(crate::handle::RewindDomain::Fs, response.success);
         if response.success {
             if let Some((git_outcome, git_state)) = git_restore.as_ref()
                 && git_outcome.restored
             {
-                let restaged = git::restage_git_paths(session.cwd(), git_state, session_id).await;
-                crate::handle::record_rewind_restore(
-                    crate::handle::RewindDomain::Git,
-                    git_outcome.index_reset && restaged,
-                );
+                let _ = git::restage_git_paths(session.cwd(), git_state, session_id).await;
                 session
                     .git_checkpoints()
                     .truncate_from(target_prompt_index)
@@ -404,7 +336,6 @@ impl WorkspaceHandle {
             }
             if rewind_hunks_enabled() {
                 session.restore_hunk_checkpoints(target_prompt_index).await;
-                crate::handle::record_rewind_restore(crate::handle::RewindDomain::Hunk, true);
             }
         }
         if response.success && rewind_durable_enabled() {
@@ -586,51 +517,6 @@ mod tests {
             tracker.current_prompt_index().await,
             Some(5),
             "Completed turn-ends are finalized by the RPC path, not the hook path"
-        );
-    }
-    /// The non-Completed canary advances when a non-`Completed` turn-end finalizes an open FS checkpoint (flag on).
-    /// Counters are monotonic, so `after > before` is robust.
-    #[tokio::test]
-    async fn canary_counts_non_completed_finalize() {
-        let label = crate::handle::rewind_outcome_label(TurnHookOutcome::Error);
-        let before = crate::handle::REWIND_NON_COMPLETED_FINALIZE_TOTAL
-            .with_label_values(&[label])
-            .get();
-        let handle = make_handle_with_rewind_all_outcomes(true);
-        open_checkpoint_with_touched_file(&handle, 11).await;
-        handle
-            .on_turn_boundary(
-                "main",
-                TurnBoundary::turn_end(11, 0, TurnHookOutcome::Error, Vec::new()),
-            )
-            .await;
-        let after = crate::handle::REWIND_NON_COMPLETED_FINALIZE_TOTAL
-            .with_label_values(&[label])
-            .get();
-        assert!(
-            after > before,
-            "canary must advance on a non-Completed finalize (before={before}, after={after})"
-        );
-    }
-    /// A `Completed` turn-end never feeds the canary: the `completed` label must stay zero, guarding the `outcome != Completed` gate.
-    #[tokio::test]
-    async fn canary_never_labeled_completed() {
-        let handle = make_handle_with_rewind_all_outcomes(true);
-        open_checkpoint_with_touched_file(&handle, 12).await;
-        handle
-            .on_turn_boundary(
-                "main",
-                TurnBoundary::turn_end(12, 0, TurnHookOutcome::Completed, Vec::new()),
-            )
-            .await;
-        assert_eq!(
-            crate::handle::REWIND_NON_COMPLETED_FINALIZE_TOTAL
-                .with_label_values(&[crate::handle::rewind_outcome_label(
-                    TurnHookOutcome::Completed
-                )])
-                .get(),
-            0,
-            "Completed turns must never increment the non-Completed finalize canary"
         );
     }
     /// Capture two turns, then rewind: the earlier turn survives; the target and later turns are dropped and truncated.

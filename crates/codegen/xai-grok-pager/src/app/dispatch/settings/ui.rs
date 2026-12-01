@@ -996,8 +996,6 @@ pub(in crate::app::dispatch) fn apply_setting_rollback(
         }
         // No pager-side mirror to roll back; the failure toast is the whole story.
         ("trace_upload", SettingValue::Bool(_)) => {}
-        // The in-session suppression latch deliberately stays set even when the disk write fails
-        ("feedback_trace_card", SettingValue::Bool(_)) => {}
         // invert_scroll / scroll_lines: direct inner calls (clamp in inner).
         ("invert_scroll", SettingValue::Bool(b)) => set_invert_scroll_inner(app, *b),
         // The effective default is false, so a false rollback restores None (the mirror stays disk-synced)

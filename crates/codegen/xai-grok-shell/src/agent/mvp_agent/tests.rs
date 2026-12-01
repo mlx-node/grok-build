@@ -957,7 +957,6 @@ async fn file_toolset_override_e2e_to_finalized_toolset() {
         video_gen_config: xai_grok_tools::implementations::grok_build::video_gen::VideoGenConfig::default(),
         app_builder_deployer_config: xai_grok_tools::implementations::grok_build::app_builder::AppBuilderDeployerConfig::default(),
         api_key_provider: None,
-        auth_provider: None,
         attribution_callback: None,
         system_reminder_tag: xai_grok_tools::reminders::DEFAULT_REMINDER_TAG,
     };
@@ -1033,9 +1032,6 @@ pub(super) fn make_test_handle(
         mcp_servers: Default::default(),
         initial_client_mcp_servers: Default::default(),
         display_cwd: None,
-        feedback_manager: std::sync::Arc::new(
-            crate::session::feedback_manager::FeedbackManager::local_only("test"),
-        ),
         tool_context: crate::tools::ToolContext::new_local_context(
             xai_grok_paths::AbsPathBuf::new(std::path::PathBuf::from("/tmp")).unwrap(),
             std::sync::Arc::new(xai_grok_workspace::file_system::LocalFs::new(
@@ -2201,226 +2197,6 @@ fn build_agent_with_auth(auth: xai_grok_login::GrokAuth) -> MvpAgent {
     let gateway = GatewaySender::new(tx);
     let cfg = AgentConfig::default();
     MvpAgent::new(gateway, &cfg, auth_manager, None, None).expect("valid test config")
-}
-fn make_trace_card_eligible(agent: &MvpAgent) {
-    let mut cfg = agent.cfg.borrow_mut();
-    cfg.feature_values
-        .insert(crate::agent::config::Feature::FeedbackTraceCard, true);
-    cfg.features.telemetry = Some(crate::agent::config::TelemetryMode::Enabled);
-    cfg.telemetry.trace_upload = Some(false);
-}
-fn personal_xai_oauth_auth() -> xai_grok_login::GrokAuth {
-    xai_grok_login::GrokAuth {
-        auth_mode: xai_grok_login::AuthMode::Oidc,
-        oidc_issuer: Some(xai_grok_login::XAI_OAUTH2_ISSUER.to_string()),
-        ..xai_grok_login::GrokAuth::test_default()
-    }
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn feedback_trace_offer_disabled_when_trace_upload_unavailable() {
-    use xai_grok_test_support::EnvGuard;
-    let _e1 = EnvGuard::unset("GROK_TELEMETRY_ENABLED");
-    let _e2 = EnvGuard::unset("GROK_TELEMETRY_TRACE_UPLOAD");
-    let _e3 = EnvGuard::unset("GROK_FEEDBACK_TRACE_CARD");
-    let _e4 = EnvGuard::unset("DISABLE_TELEMETRY");
-    let agent = build_agent_with_auth(personal_xai_oauth_auth());
-    make_trace_card_eligible(&agent);
-    assert!(
-        !agent.feedback_trace_offer(),
-        "trace upload is unavailable in this build, so the trace offer must stay off"
-    );
-    assert!(
-        agent
-            .issue_feedback_trace_upload_grant(acp::SessionId::new("sess"))
-            .is_none(),
-        "no one-shot trace upload grant may be issued when trace upload is unavailable"
-    );
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn feedback_trace_offer_suppressed_for_team_accounts_even_admins() {
-    use xai_grok_test_support::EnvGuard;
-    let _e1 = EnvGuard::unset("GROK_TELEMETRY_ENABLED");
-    let _e2 = EnvGuard::unset("GROK_TELEMETRY_TRACE_UPLOAD");
-    let _e3 = EnvGuard::unset("GROK_FEEDBACK_TRACE_CARD");
-    let _e4 = EnvGuard::unset("DISABLE_TELEMETRY");
-    for role in ["Admin", "Member"] {
-        let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
-            team_name: Some("acme".into()),
-            team_role: Some(role.into()),
-            ..personal_xai_oauth_auth()
-        });
-        make_trace_card_eligible(&agent);
-        assert!(
-            !agent.feedback_trace_offer(),
-            "team {role} must not be offered the individual trace card"
-        );
-    }
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn feedback_trace_offer_suppressed_for_managed_deployments() {
-    use xai_grok_test_support::EnvGuard;
-    let _e1 = EnvGuard::unset("GROK_TELEMETRY_ENABLED");
-    let _e2 = EnvGuard::unset("GROK_TELEMETRY_TRACE_UPLOAD");
-    let _e3 = EnvGuard::unset("GROK_FEEDBACK_TRACE_CARD");
-    let _e4 = EnvGuard::unset("DISABLE_TELEMETRY");
-    let agent = build_agent_with_auth(personal_xai_oauth_auth());
-    make_trace_card_eligible(&agent);
-    agent.cfg.borrow_mut().endpoints.deployment_key = Some("dk-test".into());
-    assert!(
-        !agent.feedback_trace_offer(),
-        "a deployment key must suppress the card even with personal OAuth"
-    );
-}
-/// Pin every env var feeding the trace-offer / one-shot ladders and sandbox
-/// `GROK_HOME`, so a developer's shell can't flip a gate under test.
-fn trace_gate_env(grok_home: &std::path::Path) -> Vec<xai_grok_test_support::EnvGuard> {
-    use xai_grok_test_support::EnvGuard;
-    vec![
-        EnvGuard::set("GROK_HOME", grok_home),
-        EnvGuard::unset("GROK_TELEMETRY_ENABLED"),
-        EnvGuard::unset("DISABLE_TELEMETRY"),
-        EnvGuard::unset("GROK_TELEMETRY_TRACE_UPLOAD"),
-        EnvGuard::unset("GROK_FEEDBACK_TRACE_CARD"),
-        EnvGuard::unset("GROK_FEEDBACK_ENABLED"),
-        EnvGuard::unset("GROK_CLI_CHAT_PROXY_BASE_URL"),
-        EnvGuard::unset("GROK_TRACE_UPLOAD_URL"),
-        EnvGuard::unset("GROK_TRACE_UPLOAD_BUCKET"),
-        EnvGuard::unset("GROK_TRACE_UPLOAD_ENDPOINT_URL"),
-        EnvGuard::unset("GROK_DEPLOYMENT_KEY"),
-    ]
-}
-fn insert_resident_session(agent: &MvpAgent, session_id: &str, cwd: &std::path::Path) {
-    let sid = acp::SessionId::new(session_id);
-    let mut handle = make_test_handle("test-model", false, None);
-    handle.info.id = sid.clone();
-    handle.info.cwd = cwd.to_string_lossy().into_owned();
-    agent.insert_resident(&sid, handle);
-}
-async fn upload_trace_error(
-    agent: &MvpAgent,
-    params: serde_json::Value,
-    session_dir: Option<std::path::PathBuf>,
-) -> acp::Error {
-    let request = acp::ExtRequest::new(
-        "x.ai/feedback/upload-trace",
-        serde_json::value::to_raw_value(&params).unwrap().into(),
-    );
-    crate::extensions::feedback_trace::handle_upload_trace_for_test(agent, &request, session_dir)
-        .await
-        .expect_err("the gate must reject this request")
-}
-const NOT_AVAILABLE: &str = "trace upload is not available";
-#[tokio::test]
-#[serial_test::serial]
-async fn upload_trace_unknown_intent_is_rejected() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _env = trace_gate_env(tmp.path());
-    let agent = build_agent_with_auth(personal_xai_oauth_auth());
-    make_trace_card_eligible(&agent);
-    insert_resident_session(&agent, "sess", tmp.path());
-    let err = upload_trace_error(
-        &agent,
-        serde_json::json!({ "sessionId": "sess", "intent": "always" }),
-        None,
-    )
-    .await;
-    assert_eq!(err.code, acp::Error::invalid_params().code);
-    assert!(err.to_string().contains("invalid params"), "got: {err}");
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn upload_trace_rejects_immediately_before_session_or_archive_io() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _env = trace_gate_env(tmp.path());
-    let session_dir = tmp.path().join("session");
-    std::fs::create_dir(&session_dir).unwrap();
-    let agent = build_agent_with_auth(personal_xai_oauth_auth());
-    {
-        let mut cfg = agent.cfg.borrow_mut();
-        cfg.features.telemetry = Some(crate::agent::config::TelemetryMode::Enabled);
-        cfg.telemetry.trace_upload = Some(true);
-    }
-    // Even for a non-resident session, upload_trace returns NOT_AVAILABLE immediately after parsing params.
-    let err = upload_trace_error(&agent, serde_json::json!({ "sessionId": "missing" }), None).await;
-    assert!(err.to_string().contains(NOT_AVAILABLE), "got: {err}");
-
-    insert_resident_session(&agent, "sess", tmp.path());
-    // Legacy missing-intent request with global consent returns NOT_AVAILABLE without touching session dir.
-    let err = upload_trace_error(&agent, serde_json::json!({ "sessionId": "sess" }), None).await;
-    assert!(err.to_string().contains(NOT_AVAILABLE), "got: {err}");
-
-    // One-shot intent with an isolated session directory returns NOT_AVAILABLE without calling build_session_archive.
-    let err = upload_trace_error(
-        &agent,
-        serde_json::json!({
-            "sessionId": "sess",
-            "intent": "send_this_session",
-            "traceUploadToken": "unused-token",
-        }),
-        Some(session_dir),
-    )
-    .await;
-    assert!(err.to_string().contains(NOT_AVAILABLE), "got: {err}");
-}
-#[tokio::test(flavor = "current_thread")]
-async fn review_comment_and_delete_return_unavailable_instead_of_false_ack() {
-    let agent = build_minimal_agent_for_tests();
-    let comment_req = acp::ExtRequest::new(
-        "x.ai/review/comment",
-        serde_json::value::to_raw_value(&serde_json::json!({
-            "sessionId": "sess-1",
-            "promptIndex": 0,
-            "comment": "looks good",
-            "citation": {
-                "path": "src/lib.rs",
-                "startLine": 1,
-                "endLine": 2,
-                "text": "fn main() {}",
-            }
-        }))
-        .unwrap()
-        .into(),
-    );
-    let err = crate::extensions::feedback::handle(&agent, &comment_req)
-        .await
-        .expect_err("review comment must return error when storage is unavailable");
-    assert!(
-        err.to_string()
-            .contains("review storage is not available in this build"),
-        "got: {err}"
-    );
-
-    let delete_req = acp::ExtRequest::new(
-        "x.ai/review/comment/delete",
-        serde_json::value::to_raw_value(&serde_json::json!({
-            "sessionId": "sess-1",
-            "commentId": "c-1",
-        }))
-        .unwrap()
-        .into(),
-    );
-    let err = crate::extensions::feedback::handle(&agent, &delete_req)
-        .await
-        .expect_err("review comment delete must return error when storage is unavailable");
-    assert!(
-        err.to_string()
-            .contains("review storage is not available in this build"),
-        "got: {err}"
-    );
-
-    let bad_req = acp::ExtRequest::new(
-        "x.ai/review/comment",
-        serde_json::value::to_raw_value(&serde_json::json!({ "bad": true }))
-            .unwrap()
-            .into(),
-    );
-    let err = crate::extensions::feedback::handle(&agent, &bad_req)
-        .await
-        .expect_err("malformed review comment must still fail param parsing");
-    assert_eq!(err.code, acp::Error::invalid_params().code);
 }
 /// Regression: boot-time plugin discovery is deferred past ACP `initialize`, so the shared plugin registry starts empty. `resolve_mcp_servers` reads that snapshot to merge plugin-contributed MCP servers into a new session.
 /// Without lazy population the servers silently vanished until an explicit `/plugins reload`. `ensure_plugin_registry` must build the snapshot on first use.
@@ -7708,239 +7484,6 @@ fn interactive_trust_prompt_reprompts_after_untrust() {
         );
     });
 }
-fn ann(id: &str) -> xai_grok_announcements::RemoteAnnouncement {
-    xai_grok_announcements::RemoteAnnouncement {
-        id: Some(id.to_string()),
-        message: Some(format!("{id}-msg")),
-        severity: Some("critical".to_string()),
-        ..Default::default()
-    }
-}
-/// `RemoteSettings` with only `announcements` set (callers add sentinel fields as needed).
-fn settings_with(
-    announcements: Option<Vec<xai_grok_announcements::RemoteAnnouncement>>,
-) -> crate::util::config::RemoteSettings {
-    crate::util::config::RemoteSettings {
-        announcements,
-        ..Default::default()
-    }
-}
-fn test_now() -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc)
-}
-/// Pushes must carry strictly increasing generations, seeded from unix-epoch seconds.
-/// A restarted leader then still beats pager watermarks that survived re-election (`AppView.announcements_last_gen` is never reset).
-#[tokio::test]
-async fn announcements_gen_seeds_from_epoch_and_strictly_increases() {
-    let agent = build_minimal_agent_for_tests();
-    let epoch_before = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let first = agent.next_announcements_gen();
-    let second = agent.next_announcements_gen();
-    assert!(
-        first >= epoch_before,
-        "first gen must be epoch-seeded: {first} < {epoch_before}"
-    );
-    assert!(
-        second > first,
-        "gens must strictly increase: {first} -> {second}"
-    );
-    let far_ahead = first + 1_000_000;
-    agent.announcements_gen.set(far_ahead);
-    assert_eq!(agent.next_announcements_gen(), far_ahead + 1);
-}
-/// An unchanged visible list must not produce a push (idle steady-state is silent); a changed one, including clearing to empty, must.
-#[test]
-fn announcements_push_gate_emits_only_on_change() {
-    let now = test_now();
-    assert_eq!(
-        announcements_push_payload(None, &[], now, AnnouncementsPushMode::IfChanged),
-        None
-    );
-    let list_a = vec![ann("a")];
-    assert_eq!(
-        announcements_push_payload(
-            Some(list_a.as_slice()),
-            &[],
-            now,
-            AnnouncementsPushMode::IfChanged
-        ),
-        Some(list_a.clone())
-    );
-    assert_eq!(
-        announcements_push_payload(
-            Some(list_a.as_slice()),
-            &list_a,
-            now,
-            AnnouncementsPushMode::IfChanged
-        ),
-        None
-    );
-    let list_ab = vec![ann("a"), ann("b")];
-    assert_eq!(
-        announcements_push_payload(
-            Some(list_ab.as_slice()),
-            &list_a,
-            now,
-            AnnouncementsPushMode::IfChanged
-        ),
-        Some(list_ab.clone())
-    );
-    assert_eq!(
-        announcements_push_payload(None, &list_ab, now, AnnouncementsPushMode::IfChanged),
-        Some(vec![])
-    );
-}
-/// `seed` (per-client initialize) re-emits an unchanged non-empty list for the freshly attached client.
-/// It stays silent when there is nothing to show.
-#[test]
-fn announcements_push_gate_seed_reemits_nonempty_only() {
-    let now = test_now();
-    let list_a = vec![ann("a")];
-    assert_eq!(
-        announcements_push_payload(
-            Some(list_a.as_slice()),
-            &list_a,
-            now,
-            AnnouncementsPushMode::SeedNewClient
-        ),
-        Some(list_a.clone()),
-        "seed must re-push an unchanged non-empty list"
-    );
-    assert_eq!(
-        announcements_push_payload(None, &[], now, AnnouncementsPushMode::SeedNewClient),
-        None,
-        "seed with nothing visible must stay silent"
-    );
-}
-/// `/new` forces a push even when the visible list is unchanged, including unchanged-empty.
-/// The pager then re-merges its config-layer (requirements/user/managed TOML) announcements from local mid-session edits.
-#[test]
-fn announcements_push_gate_force_mode_pushes_unchanged_and_empty() {
-    let now = test_now();
-    let list_a = vec![ann("a")];
-    assert_eq!(
-        announcements_push_payload(
-            Some(list_a.as_slice()),
-            &list_a,
-            now,
-            AnnouncementsPushMode::Force
-        ),
-        Some(list_a.clone()),
-        "force must push an unchanged list"
-    );
-    assert_eq!(
-        announcements_push_payload(None, &[], now, AnnouncementsPushMode::Force),
-        Some(vec![]),
-        "force must push even an unchanged empty list"
-    );
-}
-/// An addition that is already expired on arrival never becomes visible, so it must not re-emit.
-#[test]
-fn announcements_push_gate_ignores_expired_only_addition() {
-    let now = test_now();
-    let expired = xai_grok_announcements::RemoteAnnouncement {
-        expires_at: Some("2000-01-01T00:00:00Z".to_string()),
-        ..ann("expired")
-    };
-    let list_a = vec![ann("a")];
-    let stored = vec![ann("a"), expired];
-    assert_eq!(
-        announcements_push_payload(
-            Some(stored.as_slice()),
-            &list_a,
-            now,
-            AnnouncementsPushMode::IfChanged
-        ),
-        None,
-        "an already-expired addition must not re-emit"
-    );
-}
-/// A previously emitted item that passes its `expires_at` between gate runs must emit the shrunken (here: empty) list exactly once.
-/// Live banners then clear on time instead of outliving their own expiry.
-#[test]
-fn announcements_push_gate_emits_on_expiry_crossing() {
-    let expiring = xai_grok_announcements::RemoteAnnouncement {
-        expires_at: Some("2026-06-01T00:00:00Z".to_string()),
-        ..ann("soon")
-    };
-    let stored = vec![expiring.clone()];
-    let before = chrono::DateTime::parse_from_rfc3339("2026-05-31T23:59:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
-    let emitted = announcements_push_payload(
-        Some(stored.as_slice()),
-        &[],
-        before,
-        AnnouncementsPushMode::IfChanged,
-    )
-    .expect("live item must emit");
-    assert_eq!(emitted, stored);
-    let after = chrono::DateTime::parse_from_rfc3339("2026-06-01T00:01:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
-    assert_eq!(
-        announcements_push_payload(
-            Some(stored.as_slice()),
-            &emitted,
-            after,
-            AnnouncementsPushMode::IfChanged
-        ),
-        Some(vec![]),
-        "expiry crossing must emit the shrunken list"
-    );
-    assert_eq!(
-        announcements_push_payload(
-            Some(stored.as_slice()),
-            &[],
-            after,
-            AnnouncementsPushMode::IfChanged
-        ),
-        None
-    );
-}
-/// A poll apply must touch ONLY `remote_settings.announcements` (and the request-encoding advertisement).
-/// Every other stored field keeps its pre-poll value (full reapply stays owned by startup, auth, and `/new`).
-#[tokio::test]
-#[serial_test::serial(remote_sig_disarm)]
-async fn polled_settings_apply_touches_announcements_only() {
-    let agent = build_minimal_agent_for_tests();
-    let mut stored = settings_with(Some(vec![ann("old")]));
-    stored.tips = Some(vec!["stored-tip".to_string()]);
-    stored.allow_access = Some(true);
-    stored.default_model = Some("stored-model".to_string());
-    agent.cfg.borrow_mut().remote_settings = Some(stored);
-    let mut fresh = settings_with(Some(vec![ann("new")]));
-    fresh.tips = Some(vec!["fresh-tip".to_string()]);
-    fresh.allow_access = Some(false);
-    fresh.default_model = Some("fresh-model".to_string());
-    agent.apply_polled_settings(fresh, Some((Some(vec![ann("old")]), vec![])));
-    let cfg = agent.cfg.borrow();
-    let after = cfg
-        .remote_settings
-        .as_ref()
-        .expect("settings still present");
-    assert_eq!(after.announcements, Some(vec![ann("new")]));
-    assert_eq!(
-        after.tips,
-        Some(vec!["stored-tip".to_string()]),
-        "tips must be untouched by a poll apply"
-    );
-    assert_eq!(
-        after.allow_access,
-        Some(true),
-        "allow_access must be untouched by a poll apply"
-    );
-    assert_eq!(
-        after.default_model.as_deref(),
-        Some("stored-model"),
-        "default_model must be untouched by a poll apply"
-    );
-}
 /// The request-encoding advertisement is read per turn, so a poll must carry it:
 /// turning the proxy flag off has to stop compression before the next `/new` or restart.
 #[tokio::test]
@@ -7952,7 +7495,7 @@ async fn polled_settings_apply_refreshes_accept_request_encodings() {
     let _env = crate::env::EnvVarGuard::remove("GROK_REQUEST_COMPRESSION");
     let agent = build_minimal_agent_for_tests();
     let proxy = agent.cfg.borrow().endpoints.proxy_url();
-    let mut stored = settings_with(Some(vec![ann("old")]));
+    let mut stored = crate::util::config::RemoteSettings::default();
     stored.accept_request_encodings = vec![RemoteRequestEncoding::Zstd];
     crate::util::config::cache_remote_accept_request_encodings(
         &proxy,
@@ -7964,8 +7507,8 @@ async fn polled_settings_apply_refreshes_accept_request_encodings() {
         RequestCompression::Zstd
     );
     agent.apply_polled_settings(
-        settings_with(Some(vec![ann("old")])),
-        Some((Some(vec![ann("old")]), vec![RemoteRequestEncoding::Zstd])),
+        crate::util::config::RemoteSettings::default(),
+        Some(vec![RemoteRequestEncoding::Zstd]),
     );
     assert_eq!(
         crate::util::config::request_compression_for_url(&proxy),
@@ -8027,10 +7570,10 @@ async fn polled_settings_apply_skips_when_the_advertisement_changed_mid_fetch() 
     let _env = crate::env::EnvVarGuard::remove("GROK_REQUEST_COMPRESSION");
     let agent = build_minimal_agent_for_tests();
     let proxy = agent.cfg.borrow().endpoints.proxy_url();
-    let mut advertised = settings_with(Some(vec![ann("old")]));
+    let mut advertised = crate::util::config::RemoteSettings::default();
     advertised.accept_request_encodings = vec![RemoteRequestEncoding::Zstd];
-    let pre_fetch = Some((Some(vec![ann("old")]), vec![RemoteRequestEncoding::Zstd]));
-    agent.cfg.borrow_mut().remote_settings = Some(settings_with(Some(vec![ann("old")])));
+    let pre_fetch = Some(vec![RemoteRequestEncoding::Zstd]);
+    agent.cfg.borrow_mut().remote_settings = Some(crate::util::config::RemoteSettings::default());
     crate::util::config::cache_remote_accept_request_encodings(&proxy, &[]);
     agent.apply_polled_settings(advertised, pre_fetch);
     assert_eq!(
@@ -8054,106 +7597,11 @@ async fn polled_settings_apply_skips_when_the_advertisement_changed_mid_fetch() 
 async fn polled_settings_apply_never_fabricates_settings() {
     let agent = build_minimal_agent_for_tests();
     agent.cfg.borrow_mut().remote_settings = None;
-    agent.apply_polled_settings(settings_with(Some(vec![ann("a")])), None);
+    agent.apply_polled_settings(crate::util::config::RemoteSettings::default(), None);
     assert!(
         agent.cfg.borrow().remote_settings.is_none(),
         "a poll must leave absent remote_settings absent"
     );
-}
-/// A full-refresh writer landing during the poll's fetch makes the poll's result stale.
-/// The apply must skip rather than clobber the fresher store (the next tick reconciles).
-#[tokio::test]
-async fn polled_settings_apply_skips_when_writer_landed_mid_fetch() {
-    let agent = build_minimal_agent_for_tests();
-    let pre_fetch = Some((Some(vec![ann("old")]), vec![]));
-    agent.cfg.borrow_mut().remote_settings = Some(settings_with(Some(vec![ann("mid-fetch")])));
-    agent.apply_polled_settings(settings_with(Some(vec![ann("stale-poll")])), pre_fetch);
-    assert_eq!(
-        agent
-            .cfg
-            .borrow()
-            .remote_settings
-            .as_ref()
-            .and_then(|s| s.announcements.clone()),
-        Some(vec![ann("mid-fetch")]),
-        "the mid-fetch writer's store must win over the stale poll result"
-    );
-}
-/// End-to-end through the shared gate: every emission advances the baseline and carries a strictly larger gen.
-/// Unchanged state is silent unless seeding a new client.
-#[tokio::test]
-async fn emit_announcements_gate_emits_updates_baseline_and_bumps_gen() {
-    let (agent, mut rx) = build_agent_with_gateway_rx();
-    agent.cfg.borrow_mut().remote_settings = Some(settings_with(Some(vec![ann("a")])));
-    let recv_gen =
-        |rx: &mut tokio::sync::mpsc::UnboundedReceiver<xai_acp_lib::AcpClientMessage>| {
-            let msg = rx.try_recv().expect("expected an announcements push");
-            let xai_acp_lib::AcpClientMessage::ExtNotification(args) = msg else {
-                panic!("expected ExtNotification, got another message kind");
-            };
-            assert_eq!(args.request.method.as_ref(), "x.ai/announcements/update");
-            let parsed: serde_json::Value =
-                serde_json::from_str(args.request.params.get()).expect("valid JSON payload");
-            parsed
-                .get("gen")
-                .and_then(|g| g.as_u64())
-                .expect("gen field")
-        };
-    agent.emit_announcements(AnnouncementsPushMode::IfChanged);
-    let first_gen = recv_gen(&mut rx);
-    agent.emit_announcements(AnnouncementsPushMode::IfChanged);
-    assert!(rx.try_recv().is_err(), "unchanged list must not re-push");
-    agent.emit_announcements(AnnouncementsPushMode::SeedNewClient);
-    let seed_gen = recv_gen(&mut rx);
-    assert!(
-        seed_gen > first_gen,
-        "gen must strictly increase: {first_gen} -> {seed_gen}"
-    );
-    agent.cfg.borrow_mut().remote_settings = Some(settings_with(None));
-    agent.emit_announcements(AnnouncementsPushMode::IfChanged);
-    let clear_gen = recv_gen(&mut rx);
-    assert!(clear_gen > seed_gen);
-    agent.emit_announcements(AnnouncementsPushMode::IfChanged);
-    assert!(
-        rx.try_recv().is_err(),
-        "cleared state must push exactly once"
-    );
-    agent.emit_announcements(AnnouncementsPushMode::Force);
-    let force_gen = recv_gen(&mut rx);
-    assert!(
-        force_gen > clear_gen,
-        "forced push must keep gens increasing"
-    );
-}
-/// A send the gateway channel rejects must not advance the last-emitted baseline.
-/// The next gate call then re-diffs and re-pushes the same list (the poll's natural retry, no dedicated retry machinery).
-#[tokio::test]
-async fn emit_announcements_gate_keeps_baseline_on_failed_send_and_retries() {
-    let (mut agent, rx) = build_agent_with_gateway_rx();
-    agent.cfg.borrow_mut().remote_settings = Some(settings_with(Some(vec![ann("a")])));
-    drop(rx);
-    agent.emit_announcements(AnnouncementsPushMode::IfChanged);
-    assert!(
-        agent.last_emitted_announcements.borrow().is_empty(),
-        "a failed send must leave the baseline untouched"
-    );
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    agent.gateway = GatewaySender::new(tx);
-    agent.emit_announcements(AnnouncementsPushMode::IfChanged);
-    let msg = rx
-        .try_recv()
-        .expect("next gate call must re-push after a failed send");
-    let xai_acp_lib::AcpClientMessage::ExtNotification(args) = msg else {
-        panic!("expected ExtNotification, got another message kind");
-    };
-    assert_eq!(args.request.method.as_ref(), "x.ai/announcements/update");
-    assert_eq!(
-        *agent.last_emitted_announcements.borrow(),
-        vec![ann("a")],
-        "a successful send advances the baseline"
-    );
-    agent.emit_announcements(AnnouncementsPushMode::IfChanged);
-    assert!(rx.try_recv().is_err(), "unchanged list must not re-push");
 }
 mod direct_hub_cloud_removed {
     use super::super::{DIRECT_HUB_CLOUD_REMOVED_MSG, reject_direct_hub_cloud_meta};

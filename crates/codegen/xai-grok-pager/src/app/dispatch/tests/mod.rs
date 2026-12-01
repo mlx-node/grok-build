@@ -71,7 +71,6 @@ use crate::app::agent::{AgentId, AgentSession, AgentState};
 use crate::app::agent_view::{ActivePane, AgentView, PromptMode};
 use crate::app::app_view::{
     ActiveView, AppView, AuthMode, AuthState, PendingCodingDataWrite, TrustState,
-    WelcomeAnnouncementState,
 };
 use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::{SessionEvent, ToolCallBlock};
@@ -113,10 +112,6 @@ fn test_app() -> AppView {
         escape_writer: crate::render::draw::EscapeWriter::disconnected(),
         deferred_notification: None,
         tracing_rx: None,
-        active_announcements: vec![],
-        hidden_announcement_ids: Default::default(),
-        announcements_last_gen: 0,
-        announcement: None,
         changelog_markdown: None,
         changelog_bullets: Vec::new(),
         tips: Vec::new(),
@@ -211,7 +206,6 @@ fn test_app() -> AppView {
         subscription_watch_interval_secs: None,
         pending_gate_verification: None,
         gate_verify_gen: 0,
-        bundle_state: crate::app::bundle::BundleState::default(),
         scroll_debug_hud: crate::views::scroll_debug_hud::ScrollDebugHud::new(),
         fps_hud: crate::views::fps_hud::FpsHud::new(),
         welcome_prompt: crate::views::prompt_widget::PromptWidget::new(),
@@ -234,12 +228,10 @@ fn test_app() -> AppView {
         welcome_auth_url_rect: None,
         welcome_on_auth_url: false,
         welcome_on_changelog_cta: false,
-        welcome_announcement: WelcomeAnnouncementState::default(),
         welcome_auth_fallback_rect: None,
         welcome_refresh_rect: None,
         welcome_gate_url_rect: None,
         welcome_changelog_cta_rect: None,
-        welcome_upgrade_cta_rect: None,
         welcome_privacy_banner_opt_in_rect: None,
         welcome_privacy_banner_opt_out_rect: None,
         welcome_privacy_banner_terms_rect: None,
@@ -252,7 +244,6 @@ fn test_app() -> AppView {
         dispatch_depth: 0,
         pending_image_notices: Vec::new(),
         welcome_on_privacy_banner: false,
-        welcome_on_upgrade_cta: false,
         auth_show_raw_url: false,
         native_select_hold: false,
         session_picker_entries: None,
@@ -317,8 +308,6 @@ fn test_app() -> AppView {
         session_picker_grouped: false,
         cancel_rewind_enabled: true,
         session_recap_available: false,
-        shell_feedback_trace_offer: false,
-        feedback_trace_choice_latched: false,
         tutorial: None,
         dashboard: None,
         dashboard_return: None,

@@ -39,7 +39,6 @@ mod mcp_server_config;
 pub mod mcp_servers;
 mod memory_v2;
 mod paths;
-mod remote_announcement;
 mod remote_fetch;
 mod remote_settings;
 mod resolved;
@@ -115,7 +114,6 @@ pub use paths::{
     ensure_sessions_cwd_dir_in, grok_application, grok_application_in, grok_home, sessions_cwd_dir,
     sessions_cwd_dir_in, set_dir_owner_only, system_config_dir, user_grok_home,
 };
-pub use remote_announcement::{AnnouncementCta, RemoteAnnouncement};
 pub use remote_fetch::{remote_fetch_enabled_from_layers, resolve_remote_fetch_enabled};
 pub use remote_settings::{
     CampaignOverride, ConsentGate, ContextualHintsRemote, DoomLoopRecoverySettings, GoalRoleModel,

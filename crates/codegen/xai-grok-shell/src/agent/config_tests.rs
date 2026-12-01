@@ -5937,7 +5937,7 @@ fn config_accepts_all_known_sections() {
             [cli]
             auto_update = false
             [features]
-            feedback = true
+            session_search = true
             [endpoints]
             deployment_key = "test"
             management_api_key = "mgmt-key"

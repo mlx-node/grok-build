@@ -2371,20 +2371,6 @@ fn tool_call_to_block(
         _ if crate::acp::subagent_message::is_tool(tc) => {
             crate::acp::subagent_message::to_block(tc, labels)
         }
-        _ if canonical_tool_name(tc)
-            == Some(xai_grok_tools::implementations::grok_build::SEND_FEEDBACK_TOOL_NAME) =>
-        {
-            let mut block = OtherToolCallBlock::new("Feedback drafted", String::new());
-            if !success {
-                let error = content_text(tc);
-                block.error = Some(if error.is_empty() {
-                    "Failed".to_owned()
-                } else {
-                    error
-                });
-            }
-            RenderBlock::ToolCall(ToolCallBlock::Other(block))
-        }
         _ if matches!(
             extract_raw_field(tc, "variant").as_deref(),
             Some("ImageGen") | Some("ImageToVideo") | Some("ReferenceToVideo") | Some("ImageEdit")

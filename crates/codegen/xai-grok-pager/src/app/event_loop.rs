@@ -1226,7 +1226,6 @@ pub(crate) async fn run(
         .unwrap_or(true);
     app.cancel_rewind_enabled = connection.cancel_rewind_enabled;
     apply_session_recap_available(&mut app, connection.session_recap_available);
-    app.shell_feedback_trace_offer = connection.feedback_trace_offer;
     app.auth_methods = connection.auth_methods.clone();
     let force_login = args.force_login && !connection.auth_methods.is_empty();
     let needs_interactive_login = connection.needs_login || force_login;
@@ -1318,7 +1317,6 @@ pub(crate) async fn run(
     if let Some(gate) = app.gate.take() {
         post_render_effects.extend(app.impose_gate(gate));
     }
-    app.hidden_announcement_ids = xai_grok_announcements::read_hidden_announcement_ids().await;
     let requirements = xai_grok_shell::config::load_merged_requirements();
     let user_config = xai_grok_shell::config::load_from_disk().ok();
     let managed_config = xai_grok_shell::config::load_managed_config().ok();
@@ -1395,25 +1393,7 @@ pub(crate) async fn run(
         app.welcome_prompt_focused = false;
     }
     {
-        use xai_grok_shell::util::config::{
-            resolve_announcements, resolve_slash_command_tags, resolve_tips,
-        };
-        let remote_announcements = remote_settings
-            .as_ref()
-            .and_then(|s| s.announcements.as_deref());
-        let announcements = resolve_announcements(
-            requirements.as_ref(),
-            user_config.as_ref(),
-            managed_config.as_ref(),
-            remote_announcements,
-        );
-        app.active_announcements = xai_grok_announcements::filter_expired(announcements);
-        if !app.active_announcements.is_empty() {
-            use rand::Rng;
-            let idx = rand::rng().random_range(0..app.active_announcements.len());
-            app.announcement = app.active_announcements.get(idx).cloned();
-        }
-        app.sync_session_announcement_slash_gate();
+        use xai_grok_shell::util::config::{resolve_slash_command_tags, resolve_tips};
         let remote_tips = remote_settings.as_ref().and_then(|s| s.tips.as_deref());
         app.tips = resolve_tips(
             requirements.as_ref(),
@@ -1646,10 +1626,6 @@ pub(crate) async fn run(
     let mut suspend_wait_reports = SuspendWaitReports::default();
     presenter.request_presentation(&mut app, terminal, false);
     if matches!(app.auth_state, AuthState::Done) {
-        let effs = dispatch::dispatch(Action::RequestBundleStatus, &mut app);
-        if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
-            return Ok(finish_run(&mut app));
-        }
         if app.usage_visible {
             let effs = vec![super::actions::Effect::FetchAppBilling { nonce: 0 }];
             if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
@@ -2500,9 +2476,6 @@ pub(crate) async fn run(
                         );
                         last_leader_generation = generation;
                         app.reconnect_pending = true;
-                        // Connection-scoped: a re-elected shell reseeds its push gen from wall clock
-                        // A surviving higher watermark would silently drop its fresh pushes
-                        app.announcements_last_gen = 0;
 
                         // Cancel any in-flight re-init from a previous reconnect cycle and restore those agents' stashed transcripts
                         // Their load requests rode the now-dead connection

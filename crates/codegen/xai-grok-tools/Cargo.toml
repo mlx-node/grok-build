@@ -20,7 +20,6 @@ xai-grok-auth = { workspace = true }
 xai-grok-config = { path = "../xai-grok-config" }
 xai-grok-permission-rules = { workspace = true }
 xai-grok-extra-ca = { workspace = true }
-xai-grok-feedback = { workspace = true }
 xai-grok-tools-api = { path = "../xai-grok-tools-api" }
 xai-grok-workspace-types = { path = "../xai-grok-workspace-types" }
 xai-grok-version = { workspace = true }
@@ -60,8 +59,6 @@ serde_path_to_error = { workspace = true }
 xai-tool-runtime = { workspace = true }
 xai-tool-types = { workspace = true }
 xai-tool-protocol = { workspace = true }
-xai-computer-hub-core = { workspace = true }
-xai-computer-hub-sdk = { workspace = true }
 
 futures = { workspace = true }
 similar = { workspace = true }

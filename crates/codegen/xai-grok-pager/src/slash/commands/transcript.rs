@@ -32,19 +32,8 @@ impl SlashCommand for TranscriptCommand {
 mod tests {
     use super::*;
     use crate::acp::model_state::ModelState;
-    use crate::app::bundle::BundleState;
     use crate::settings::PagerLocalSnapshot;
 
-    static DEFAULT_BUNDLE_STATE: BundleState = BundleState {
-        has_cache: false,
-        version: String::new(),
-        personas: Vec::new(),
-        roles: Vec::new(),
-        agents: Vec::new(),
-        skills: Vec::new(),
-        persona_details: Vec::new(),
-        role_details: Vec::new(),
-    };
 
     #[test]
     fn no_session_errors() {
@@ -52,7 +41,6 @@ mod tests {
         let mut ctx = CommandExecCtx {
             models: &models,
             session_id: None,
-            bundle_state: &DEFAULT_BUNDLE_STATE,
             screen_mode: crate::app::ScreenMode::Minimal,
             billing_surface_visible: true,
             usage_command_visible: true,
@@ -71,7 +59,6 @@ mod tests {
         let mut ctx = CommandExecCtx {
             models: &models,
             session_id: Some(&sid),
-            bundle_state: &DEFAULT_BUNDLE_STATE,
             screen_mode: crate::app::ScreenMode::Minimal,
             billing_surface_visible: true,
             usage_command_visible: true,

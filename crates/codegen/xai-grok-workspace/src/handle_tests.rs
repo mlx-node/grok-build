@@ -69,28 +69,6 @@ fn make_handle_with_factory(
     handle
 }
 
-#[test]
-fn rewind_outcome_label_maps_each_variant() {
-    assert_eq!(
-        rewind_outcome_label(TurnHookOutcome::Completed),
-        "completed"
-    );
-    assert_eq!(
-        rewind_outcome_label(TurnHookOutcome::Cancelled),
-        "cancelled"
-    );
-    assert_eq!(rewind_outcome_label(TurnHookOutcome::Error), "error");
-}
-
-#[test]
-fn rewind_domain_and_result_labels_are_stable() {
-    assert_eq!(RewindDomain::Fs.as_ref(), "fs");
-    assert_eq!(RewindDomain::Hunk.as_ref(), "hunk");
-    assert_eq!(RewindDomain::Git.as_ref(), "git");
-    assert_eq!(rewind_result_label(true), "success");
-    assert_eq!(rewind_result_label(false), "failure");
-}
-
 /// The `Terminal` resource of a session's current toolset.
 async fn toolset_terminal(
     toolset: &Arc<xai_grok_tools::registry::types::FinalizedToolset>,
@@ -373,53 +351,6 @@ async fn restarted_workspace_recreates_session_and_reports_lost_task() {
         "the message must say the restarted session has no tasks: {msg}"
     );
     session_a.terminal_backend().kill_task(&bg.task_id).await;
-}
-
-/// The typed helpers feed the registry and the targeted counters advance.
-#[test]
-fn rewind_metric_helpers_record_observable_effects() {
-    let capture_labels = [
-        RewindDomain::Git.as_ref(),
-        rewind_outcome_label(TurnHookOutcome::Cancelled),
-    ];
-    let restore_labels = [RewindDomain::Fs.as_ref(), rewind_result_label(true)];
-    let canary_label = [rewind_outcome_label(TurnHookOutcome::Error)];
-    let capture_before = REWIND_CHECKPOINT_CAPTURE_TOTAL
-        .with_label_values(&capture_labels)
-        .get();
-    let restore_before = REWIND_RESTORE_TOTAL
-        .with_label_values(&restore_labels)
-        .get();
-    let canary_before = REWIND_NON_COMPLETED_FINALIZE_TOTAL
-        .with_label_values(&canary_label)
-        .get();
-    record_rewind_capture(RewindDomain::Git, TurnHookOutcome::Cancelled);
-    observe_rewind_capture_duration(RewindDomain::Hunk, 0.002);
-    record_rewind_restore(RewindDomain::Fs, true);
-    record_rewind_restore(RewindDomain::Git, false);
-    record_fs_finalize(TurnHookOutcome::Completed, 0.001);
-    record_non_completed_finalize_canary(TurnHookOutcome::Error);
-    assert!(
-        REWIND_CHECKPOINT_CAPTURE_TOTAL
-            .with_label_values(&capture_labels)
-            .get()
-            > capture_before,
-        "capture counter must advance"
-    );
-    assert!(
-        REWIND_RESTORE_TOTAL
-            .with_label_values(&restore_labels)
-            .get()
-            > restore_before,
-        "restore counter must advance"
-    );
-    assert!(
-        REWIND_NON_COMPLETED_FINALIZE_TOTAL
-            .with_label_values(&canary_label)
-            .get()
-            > canary_before,
-        "canary counter must advance"
-    );
 }
 
 /// The client ext-notification sink is invoked with the emitted method and params, and is no-op until installed.

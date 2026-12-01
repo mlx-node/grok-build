@@ -1,6 +1,5 @@
 //! Each command lives in its own submodule. This module re-exports command structs and provides `builtin_commands()` for registry construction.
 pub mod always_approve;
-pub mod announcements;
 pub mod auto;
 pub mod btw;
 pub mod cd;
@@ -21,7 +20,6 @@ pub mod effort_levels;
 pub mod exit;
 pub mod expand;
 pub mod export;
-pub mod feedback;
 pub mod find;
 pub mod fork;
 pub mod help;
@@ -143,8 +141,6 @@ pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
         // Docs, account and one-off maintenance.
         Arc::new(docs::DocsCommand),
         Arc::new(release_notes::ReleaseNotesCommand),
-        Arc::new(announcements::AnnouncementsCommand),
-        Arc::new(feedback::FeedbackCommand),
         Arc::new(privacy::PrivacyCommand),
         Arc::new(doctor::DoctorCommand),
         Arc::new(import_claude::ImportClaudeCommand),
@@ -182,22 +178,10 @@ mod tests {
         models.current = Some(id_fast);
         models
     }
-    static DEFAULT_BUNDLE_STATE: crate::app::bundle::BundleState =
-        crate::app::bundle::BundleState {
-            has_cache: false,
-            version: String::new(),
-            personas: Vec::new(),
-            roles: Vec::new(),
-            agents: Vec::new(),
-            skills: Vec::new(),
-            persona_details: Vec::new(),
-            role_details: Vec::new(),
-        };
     pub(crate) fn make_ctx(models: &ModelState) -> CommandExecCtx<'_> {
         CommandExecCtx {
             models,
             session_id: None,
-            bundle_state: &DEFAULT_BUNDLE_STATE,
             screen_mode: crate::app::ScreenMode::Inline,
             billing_surface_visible: true,
             usage_command_visible: true,
@@ -433,7 +417,6 @@ mod tests {
         let ctx = crate::slash::command::AppCtx {
             models: &models,
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
             billing_surface_visible: true,
             usage_command_visible: true,
             workflows_available: true,
@@ -462,7 +445,6 @@ mod tests {
         let ctx = crate::slash::command::AppCtx {
             models: &models,
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
             billing_surface_visible: true,
             usage_command_visible: true,
             workflows_available: true,
@@ -553,7 +535,6 @@ mod tests {
         let mut ctx = crate::slash::command::AppCtx {
             models: &models,
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
             billing_surface_visible: true,
             usage_command_visible: true,
             workflows_available: true,
@@ -573,7 +554,6 @@ mod tests {
         let mut ctx = crate::slash::command::AppCtx {
             models: &models,
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
             billing_surface_visible: true,
             usage_command_visible: true,
             workflows_available: false,
@@ -604,7 +584,6 @@ mod tests {
         let ctx = crate::slash::command::AppCtx {
             models: &models,
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
             billing_surface_visible: true,
             usage_command_visible: false,
             workflows_available: false,

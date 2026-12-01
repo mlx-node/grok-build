@@ -1377,10 +1377,6 @@ pub(crate) async fn run_shell_child(
         None,
         subagent_fs_watch,
         crate::session::notifications::SessionClientCaps::new(false, true),
-        None,
-        None,
-        None,
-        None,
         false,
         false,
         ctx.agent_config
@@ -1423,7 +1419,6 @@ pub(crate) async fn run_shell_child(
             ctx.memory_config.clone()
         },
         false,
-        Default::default(),
         ctx.managed_mcp_state.clone(),
         ctx.managed_mcp_proxy_base_url.clone(),
         effective_model_id,

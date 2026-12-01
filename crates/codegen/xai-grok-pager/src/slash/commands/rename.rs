@@ -91,7 +91,6 @@ mod tests {
         AppCtx {
             models,
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
             billing_surface_visible: true,
             usage_command_visible: true,
             workflows_available: true,
@@ -102,16 +101,6 @@ mod tests {
         }
     }
 
-    static EMPTY_BUNDLE: crate::app::bundle::BundleState = crate::app::bundle::BundleState {
-        has_cache: false,
-        version: String::new(),
-        personas: Vec::new(),
-        roles: Vec::new(),
-        agents: Vec::new(),
-        skills: Vec::new(),
-        persona_details: Vec::new(),
-        role_details: Vec::new(),
-    };
 
     fn exec_ctx<'a>(
         models: &'a ModelState,
@@ -120,7 +109,6 @@ mod tests {
         CommandExecCtx {
             models,
             session_id,
-            bundle_state: &EMPTY_BUNDLE,
             screen_mode: crate::app::ScreenMode::Inline,
             billing_surface_visible: true,
             usage_command_visible: true,

@@ -85,18 +85,15 @@ mod tests {
     use super::*;
     use crate::acp::model_state::ModelState;
     use crate::app::ScreenMode;
-    use crate::app::bundle::BundleState;
 
     fn exec_ctx<'a>(
         models: &'a ModelState,
-        bundle: &'a BundleState,
         mode: ScreenMode,
         session: Option<&'a agent_client_protocol::SessionId>,
     ) -> CommandExecCtx<'a> {
         CommandExecCtx {
             models,
             session_id: session,
-            bundle_state: bundle,
             screen_mode: mode,
             billing_surface_visible: true,
             usage_command_visible: true,
@@ -107,18 +104,17 @@ mod tests {
     #[test]
     fn run_returns_relaunch_action_with_session() {
         let models = ModelState::default();
-        let bundle = BundleState::default();
         let sid = agent_client_protocol::SessionId::from("sess-abc".to_string());
 
         for mode in [ScreenMode::Fullscreen, ScreenMode::Inline] {
-            let mut ctx = exec_ctx(&models, &bundle, mode, Some(&sid));
+            let mut ctx = exec_ctx(&models, mode, Some(&sid));
             assert!(matches!(
                 ScreenModeSwitchCommand::minimal().run(&mut ctx, ""),
                 CommandResult::Action(Action::RelaunchInScreenMode { minimal: true })
             ));
         }
 
-        let mut ctx = exec_ctx(&models, &bundle, ScreenMode::Minimal, Some(&sid));
+        let mut ctx = exec_ctx(&models, ScreenMode::Minimal, Some(&sid));
         assert!(matches!(
             ScreenModeSwitchCommand::fullscreen().run(&mut ctx, ""),
             CommandResult::Action(Action::RelaunchInScreenMode { minimal: false })
@@ -128,15 +124,14 @@ mod tests {
     #[test]
     fn run_errors_without_session() {
         let models = ModelState::default();
-        let bundle = BundleState::default();
 
-        let mut ctx = exec_ctx(&models, &bundle, ScreenMode::Fullscreen, None);
+        let mut ctx = exec_ctx(&models, ScreenMode::Fullscreen, None);
         assert!(matches!(
             ScreenModeSwitchCommand::minimal().run(&mut ctx, ""),
             CommandResult::Error(msg) if msg.contains("No active session")
         ));
 
-        let mut ctx = exec_ctx(&models, &bundle, ScreenMode::Minimal, None);
+        let mut ctx = exec_ctx(&models, ScreenMode::Minimal, None);
         assert!(matches!(
             ScreenModeSwitchCommand::fullscreen().run(&mut ctx, ""),
             CommandResult::Error(msg) if msg.contains("No active session")

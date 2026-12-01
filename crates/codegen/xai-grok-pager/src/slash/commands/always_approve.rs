@@ -28,18 +28,15 @@ impl SlashCommand for AlwaysApproveCommand {
 mod tests {
     use super::*;
     use crate::acp::model_state::ModelState;
-    use crate::app::bundle::BundleState;
     use crate::settings::PagerLocalSnapshot;
 
     fn make_ctx<'a>(
         models: &'a ModelState,
-        bundle: &'a BundleState,
         yolo_mode: bool,
     ) -> CommandExecCtx<'a> {
         CommandExecCtx {
             models,
             session_id: None,
-            bundle_state: bundle,
             screen_mode: crate::app::ScreenMode::Inline,
             billing_surface_visible: true,
             usage_command_visible: true,
@@ -54,8 +51,7 @@ mod tests {
     #[test]
     fn off_turns_always_approve_on() {
         let models = ModelState::default();
-        let bundle = BundleState::default();
-        let mut ctx = make_ctx(&models, &bundle, false);
+        let mut ctx = make_ctx(&models, false);
         assert!(matches!(
             AlwaysApproveCommand.run(&mut ctx, ""),
             CommandResult::Action(Action::SetYoloMode(true))
@@ -65,8 +61,7 @@ mod tests {
     #[test]
     fn on_turns_always_approve_off() {
         let models = ModelState::default();
-        let bundle = BundleState::default();
-        let mut ctx = make_ctx(&models, &bundle, true);
+        let mut ctx = make_ctx(&models, true);
         assert!(matches!(
             AlwaysApproveCommand.run(&mut ctx, ""),
             CommandResult::Action(Action::SetYoloMode(false))
@@ -76,8 +71,7 @@ mod tests {
     #[test]
     fn ignores_args() {
         let models = ModelState::default();
-        let bundle = BundleState::default();
-        let mut ctx = make_ctx(&models, &bundle, false);
+        let mut ctx = make_ctx(&models, false);
         assert!(matches!(
             AlwaysApproveCommand.run(&mut ctx, "extra"),
             CommandResult::Action(Action::SetYoloMode(true))

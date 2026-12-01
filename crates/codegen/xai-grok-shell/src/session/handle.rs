@@ -2,7 +2,7 @@
 //!
 //! Callers hold a `SessionHandle` and send `SessionCommand` messages via the internal channel.
 use super::commands::SessionCommand;
-use super::persistence::{LocalFeedbackEntry, PersistenceMsg};
+use super::persistence::PersistenceMsg;
 use agent_client_protocol as acp;
 use std::collections::{HashMap, HashSet};
 use tokio::sync::{mpsc, oneshot};
@@ -87,8 +87,6 @@ pub struct SessionHandle {
     /// When set, the hunk tracker extension handler rewrites worktree paths in API responses to this path.
     /// The client UI then shows the original project path, not the worktree path.
     pub display_cwd: Option<String>,
-    /// Feedback manager for periodic signal sync.
-    pub feedback_manager: std::sync::Arc<crate::session::feedback_manager::FeedbackManager>,
     /// Session context captured at spawn time so callers can inherit shared runtime state.
     pub tool_context: crate::tools::ToolContext,
     /// The model this session was created with (or switched to via setModel).
@@ -724,18 +722,5 @@ impl SessionHandle {
         let _ = self
             .cmd_tx
             .send(SessionCommand::NotifyPluginUpdates { updates });
-    }
-    /// Send a feedback entry to the persistence actor; logs on a closed channel.
-    pub(crate) fn persist_feedback(&self, entry: LocalFeedbackEntry) {
-        if self
-            .persistence_tx
-            .send(PersistenceMsg::Feedback(entry))
-            .is_err()
-        {
-            tracing::warn!(
-                session_id = %self.info.id.0,
-                "feedback persistence channel closed; entry dropped",
-            );
-        }
     }
 }

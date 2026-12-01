@@ -35,19 +35,8 @@ impl SlashCommand for ExpandCommand {
 mod tests {
     use super::*;
     use crate::acp::model_state::ModelState;
-    use crate::app::bundle::BundleState;
     use crate::settings::PagerLocalSnapshot;
 
-    static DEFAULT_BUNDLE_STATE: BundleState = BundleState {
-        has_cache: false,
-        version: String::new(),
-        personas: Vec::new(),
-        roles: Vec::new(),
-        agents: Vec::new(),
-        skills: Vec::new(),
-        persona_details: Vec::new(),
-        role_details: Vec::new(),
-    };
 
     fn ctx<'a>(
         models: &'a ModelState,
@@ -57,7 +46,6 @@ mod tests {
         CommandExecCtx {
             models,
             session_id,
-            bundle_state: &DEFAULT_BUNDLE_STATE,
             billing_surface_visible: true,
             usage_command_visible: true,
             screen_mode,

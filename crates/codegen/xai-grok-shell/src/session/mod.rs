@@ -23,17 +23,12 @@ pub use self::commands::*;
 pub use self::fork::{ForkSessionRequest, ForkSessionResponse, fork_session};
 pub use self::handle::*;
 pub use self::persistence::{
-    LocalFeedbackEntry, UserFeedbackEntry, find_local_child_for_remote, resolve_local_session,
-    resolve_local_session_any_cwd, resolve_local_session_ids_any_cwd, session_exists_for_cwd,
+    find_local_child_for_remote, resolve_local_session, resolve_local_session_any_cwd,
+    resolve_local_session_ids_any_cwd, session_exists_for_cwd,
 };
 pub use self::result::{Empty, ExtMethodResult};
 pub use self::share::{ShareSessionRequest, ShareSessionResponse};
 pub use self::user_echo::{CLIENT_USER_MESSAGE_ECHO_META, USER_MESSAGE_ECHO_CAPABILITY};
-pub use prod_mc_cli_chat_proxy_types::feedback_types::{
-    ClientType, FeedbackImage, FeedbackTerminalInfo, MAX_FEEDBACK_IMAGE_BYTES,
-    MAX_FEEDBACK_IMAGE_TOTAL_BYTES, MAX_FEEDBACK_IMAGES, RatingType, feedback_image_extension,
-    validate_feedback_images,
-};
 pub use xai_fsnotify::{FsConfig, FsEvent, FsEventKind, FsEventSource, FsNotifyError, GitMetaKind};
 /// `false` twin: this template is not compiled into this build, so no template matches.
 /// Keeps ungated call sites compiling in both configurations.
@@ -522,8 +517,6 @@ pub(crate) mod agent_rebuild;
 pub(crate) mod chat_persistence;
 pub(crate) mod events;
 pub mod export;
-pub mod feedback;
-pub mod feedback_manager;
 pub(crate) mod file_acceleration;
 pub mod file_system;
 pub mod fork;

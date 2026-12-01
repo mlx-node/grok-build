@@ -1,19 +1,8 @@
 use super::*;
 use crate::acp::model_state::ModelState;
 use crate::app::ScreenMode;
-use crate::app::bundle::BundleState;
 use crate::settings::PagerLocalSnapshot;
 
-static DEFAULT_BUNDLE_STATE: BundleState = BundleState {
-    has_cache: false,
-    version: String::new(),
-    personas: Vec::new(),
-    roles: Vec::new(),
-    agents: Vec::new(),
-    skills: Vec::new(),
-    persona_details: Vec::new(),
-    role_details: Vec::new(),
-};
 
 fn model_with_reasoning() -> ModelState {
     let mut state = ModelState::default();
@@ -42,7 +31,6 @@ fn app_ctx<'a>(
     AppCtx {
         models,
         cwd: std::path::Path::new("."),
-        has_session_announcements: false,
         billing_surface_visible: true,
         usage_command_visible: true,
         workflows_available: true,
@@ -57,7 +45,6 @@ fn exec_ctx(models: &ModelState, screen_mode: ScreenMode) -> CommandExecCtx<'_> 
     CommandExecCtx {
         models,
         session_id: None,
-        bundle_state: &DEFAULT_BUNDLE_STATE,
         screen_mode,
         billing_surface_visible: true,
         usage_command_visible: true,
@@ -72,7 +59,6 @@ fn hidden_until_shell_advertises_workflow_support() {
         let ctx = AppCtx {
             models: &models,
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
             billing_surface_visible: true,
             usage_command_visible: true,
             workflows_available: available,
@@ -122,7 +108,6 @@ fn takes_args_so_placeholder_and_ops_surface() {
     let ctx = AppCtx {
         models: &models,
         cwd: std::path::Path::new("."),
-        has_session_announcements: false,
         billing_surface_visible: true,
         usage_command_visible: true,
         workflows_available: true,
@@ -154,7 +139,6 @@ fn suggest_args_lists_saved_workflows_then_ops() {
     let ctx = AppCtx {
         models: &models,
         cwd: std::path::Path::new("."),
-        has_session_announcements: false,
         billing_surface_visible: true,
         usage_command_visible: true,
         workflows_available: true,
@@ -194,7 +178,6 @@ fn launch_name_suggests_budget_and_effort_flags() {
     let ctx = AppCtx {
         models: &models,
         cwd: std::path::Path::new("."),
-        has_session_announcements: false,
         billing_surface_visible: true,
         usage_command_visible: true,
         workflows_available: true,
@@ -440,7 +423,6 @@ fn manage_op_suggests_stoppable_run_names() {
     let ctx = AppCtx {
         models: &models,
         cwd: std::path::Path::new("."),
-        has_session_announcements: false,
         billing_surface_visible: true,
         usage_command_visible: true,
         workflows_available: true,
@@ -504,7 +486,6 @@ fn resume_lists_budget_limited_and_save_skips_builtins() {
     let ctx = AppCtx {
         models: &models,
         cwd: std::path::Path::new("."),
-        has_session_announcements: false,
         billing_surface_visible: true,
         usage_command_visible: true,
         workflows_available: true,
@@ -544,7 +525,6 @@ fn resume_lists_budget_limited_and_save_skips_builtins() {
     let numbered_ctx = AppCtx {
         models: &models,
         cwd: std::path::Path::new("."),
-        has_session_announcements: false,
         billing_surface_visible: true,
         usage_command_visible: true,
         workflows_available: true,

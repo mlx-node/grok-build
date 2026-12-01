@@ -4532,9 +4532,6 @@ fn machine_wide_broadcast_classifier_matches_both_wire_forms() {
     assert!(is_machine_wide_broadcast_notification(&pv(
         r#"{"jsonrpc":"2.0","method":"x.ai/mcp/servers_updated","params":{}}"#
     )));
-    assert!(is_machine_wide_broadcast_notification(&pv(
-        r#"{"jsonrpc":"2.0","method":"x.ai/announcements/update","params":{}}"#
-    )));
     // `_`-prefixed production ext-notification forms.
     assert!(is_machine_wide_broadcast_notification(&pv(
         r#"{"jsonrpc":"2.0","method":"_x.ai/sessions/changed","params":{}}"#
@@ -4544,9 +4541,6 @@ fn machine_wide_broadcast_classifier_matches_both_wire_forms() {
     )));
     assert!(is_machine_wide_broadcast_notification(&pv(
         r#"{"jsonrpc":"2.0","method":"_x.ai/mcp/servers_updated","params":{"method":"x.ai/mcp/servers_updated","params":{"mcpServers":[]}}}"#
-    )));
-    assert!(is_machine_wide_broadcast_notification(&pv(
-        r#"{"jsonrpc":"2.0","method":"_x.ai/announcements/update","params":{"method":"x.ai/announcements/update","params":{"gen":2,"announcements":[]}}}"#
     )));
     // Non-broadcast methods. `x.ai/settings/update` must stay unicast: it carries auth/gate state resolved for the requesting client.
     assert!(!is_machine_wide_broadcast_notification(&pv(

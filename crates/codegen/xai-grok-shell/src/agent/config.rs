@@ -773,9 +773,6 @@ pub struct Config {
     /// `[desktop]` section: owned by grok-desktop (Electron app), opaque to the CLI agent.
     #[serde(default, skip_serializing)]
     pub desktop: Option<toml::Value>,
-    /// Top-level `announcements` array: consumed by `resolve_announcements`.
-    #[serde(default, skip_serializing)]
-    pub announcements: Vec<xai_grok_announcements::RemoteAnnouncement>,
     /// `[tips]` section: consumed by `merge_tips`.
     #[serde(default, skip_serializing)]
     pub tips: Option<crate::util::config::TipsOverride>,
@@ -1114,7 +1111,6 @@ impl Default for Config {
             managed_mcps: crate::config::ManagedMcpsConfig::default(),
             auth: None,
             desktop: None,
-            announcements: Vec::new(),
             tips: None,
             permission: PermissionKnownKeys::default(),
             tools: crate::config::ToolsConfig::default(),
@@ -1780,9 +1776,6 @@ impl Config {
     }
     pub fn is_trace_upload_enabled(&self) -> bool {
         self.resolve_trace_upload().value
-    }
-    pub fn is_feedback_enabled(&self) -> bool {
-        self.is_feature_enabled(Feature::Feedback)
     }
     pub(crate) fn is_session_recap_enabled(&self) -> bool {
         self.is_feature_enabled(Feature::SessionRecap)

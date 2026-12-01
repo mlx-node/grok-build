@@ -666,15 +666,6 @@ impl SessionActor {
             schema_version: crate::session::events::EVENT_SCHEMA_VERSION.into(),
             redirect_kind,
         });
-        self.observability_bridge
-            .emit(
-                xai_tool_protocol::session_event::SessionEvent::TurnStarted {
-                    turn_number,
-                    model_id: model_id.clone(),
-                    yolo_mode,
-                },
-            )
-            .await;
         self.send_before_turn_event(xai_tool_protocol::turn_hook::BeforeTurnPayload {
             turn_number: self.chat_state_handle.get_prompt_index().await as u64,
             model_id: model_id.clone(),
@@ -1201,16 +1192,6 @@ impl SessionActor {
             })),
         );
         let turn_tool_count = self.events.tool_count_this_turn();
-        let bridge_outcome = turn_result_to_hook_outcome(&result);
-        self.observability_bridge
-            .emit(xai_tool_protocol::session_event::SessionEvent::TurnEnded {
-                turn_number: current_prompt_index as u64,
-                outcome: bridge_outcome,
-                duration_ms: turn_duration_ms,
-                tool_call_count: turn_tool_count,
-                model_id: turn_model_id.clone(),
-            })
-            .await;
         match &result {
             Ok(TurnOutcome::Completed { stop, .. }) => {
                 self.emit_turn_ended(
@@ -2060,20 +2041,13 @@ impl SessionActor {
     /// The turn-end snapshot is taken once per turn after the last round (`take_completed_turn_snapshot`), and the analytics delta posts from the turn's terminal.
     async fn finalize_turn_bookkeeping(
         &self,
-        req_id: &str,
+        _req_id: &str,
         round: TurnSpanTotals,
         turn_sampling: &mut TurnSampling,
     ) {
         self.emit_turn_end_plan_cleanup().await;
         self.signals_handle().record_turn_complete();
         turn_sampling.fold(round);
-        if let Some(request) = self
-            .feedback_manager
-            .maybe_request_feedback(Some(req_id.to_string()))
-            .await
-        {
-            self.send_feedback_notification(request).await;
-        }
     }
     /// The completed turn's one turn-end snapshot, stamped with its token sums for the turn
     /// upload; the terminal posts it as the analytics delta. `None` when the signals actor is
@@ -2091,14 +2065,13 @@ impl SessionActor {
         self.apply_prompt_modes_to_snapshot(&mut snapshot);
         Some(snapshot)
     }
-    /// Persist the turn-end `snapshot` and post it as the turn's analytics delta.
-    /// `None` (signals actor shut down) posts nothing.
+    /// Persist the turn-end `snapshot` to session signals storage.
     pub(super) async fn report_turn_delta(
         &self,
-        req_id: &str,
+        _req_id: &str,
         snapshot: Option<&TurnDeltaSnapshot>,
-        turn_duration_ms: Option<u64>,
-        turn_outcome: prod_mc_cli_chat_proxy_types::feedback_types::TurnOutcome,
+        _turn_duration_ms: Option<u64>,
+        _turn_outcome: prod_mc_cli_chat_proxy_types::feedback_types::TurnOutcome,
     ) {
         if let Some(snap) = snapshot {
             let _ = self
@@ -2106,14 +2079,6 @@ impl SessionActor {
                 .persistence_tx
                 .send(PersistenceMsg::Signals(snap.current.clone()));
         }
-        self.feedback_manager
-            .send_turn_delta_with_snapshot(
-                snapshot,
-                Some(req_id.to_string()),
-                turn_duration_ms.map(|ms| i64::try_from(ms).unwrap_or(i64::MAX)),
-                turn_outcome,
-            )
-            .await;
     }
     async fn process_conversation_turn(
         self: &Arc<Self>,
@@ -2526,13 +2491,6 @@ impl SessionActor {
             self.emit_event(crate::session::events::Event::PhaseChanged {
                 phase: crate::session::events::Phase::WaitingForModel,
             });
-            self.observability_bridge
-                .emit(
-                    xai_tool_protocol::session_event::SessionEvent::PhaseChanged {
-                        phase: xai_tool_protocol::session_event::SessionPhase::Sampling,
-                    },
-                )
-                .await;
             xai_grok_telemetry::unified_log::info(
                 "shell.turn.inference_start",
                 Some(self.session_info.id.0.as_ref()),
@@ -3244,13 +3202,6 @@ impl SessionActor {
             self.emit_event(crate::session::events::Event::PhaseChanged {
                 phase: crate::session::events::Phase::ToolExecution,
             });
-            self.observability_bridge
-                .emit(
-                    xai_tool_protocol::session_event::SessionEvent::PhaseChanged {
-                        phase: xai_tool_protocol::session_event::SessionPhase::ToolExecution,
-                    },
-                )
-                .await;
             let execute_tool_calls_result = {
                 let _tool_phase = turn_phases.begin_tool_blocking();
                 self.execute_tool_calls(tool_call_responses, requested_model)

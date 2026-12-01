@@ -58,7 +58,6 @@ smallvec = { workspace = true }
 chrono = { workspace = true }
 tree-sitter = { workspace = true }
 url = { workspace = true }
-prometheus = { workspace = true }
 xai-grok-sandbox = { path = "../xai-grok-sandbox", default-features = false }
 xai-grok-hooks = { path = "../xai-grok-hooks" }
 xai-hunk-tracker = { path = "../xai-hunk-tracker" }

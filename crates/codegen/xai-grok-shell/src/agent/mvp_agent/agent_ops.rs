@@ -43,12 +43,9 @@ fn should_warn_missing_session(ctx: MissingSessionCtx) -> bool {
     }
 }
 /// The stored fields a settings poll may replace. Snapshotted before the fetch so a full reapply landing mid-fetch makes the poll skip.
-type PolledFields = (
-    Option<Vec<xai_grok_announcements::RemoteAnnouncement>>,
-    Vec<xai_grok_config_types::RemoteRequestEncoding>,
-);
+type PolledFields = Vec<xai_grok_config_types::RemoteRequestEncoding>;
 fn polled_fields(settings: &crate::util::config::RemoteSettings) -> PolledFields {
-    (settings.announcements.clone(), settings.accept_request_encodings.clone())
+    settings.accept_request_encodings.clone()
 }
 impl MvpAgent {
     pub fn reload_skills_all_sessions(&self) -> usize {
@@ -585,36 +582,6 @@ impl MvpAgent {
                 "config watcher path channel closed; session cwd not registered"
             );
         }
-    }
-    /// Returns `(base_url, user_token, optional_extra_access_key, deployment_key)`.
-    /// Used by both [`feedback_client`] and session spawning.
-    #[allow(clippy::type_complexity)]
-    fn feedback_credentials(
-        &self,
-    ) -> Option<(String, Option<String>, Option<String>, Option<String>)> {
-        if !self.has_proxy_credentials() {
-            return None;
-        }
-        let user_token = self
-            .auth_manager
-            .current_or_expired()
-            .filter(|a| a.is_xai_auth())
-            .map(|a| a.key.clone());
-        let cfg = self.cfg.borrow();
-        let base_url = cfg.endpoints.resolve_feedback_base_url();
-        let alpha_test_key = cfg.endpoints.alpha_test_key.clone();
-        let deployment_key = cfg.endpoints.deployment_key.clone();
-        Some((base_url, user_token, alpha_test_key, deployment_key))
-    }
-    pub(crate) fn feedback_client(&self) -> Option<FeedbackClient> {
-        let (base_url, user_token, alpha_test_key, deployment_key) = self
-            .feedback_credentials()?;
-        Some(
-            FeedbackClient::new(base_url, user_token)
-                .with_alpha_test_key(alpha_test_key)
-                .with_deployment_key(deployment_key)
-                .with_auth_manager(self.auth_manager.clone()),
-        )
     }
     /// Build a `RegistryConfig` if the feature is enabled (for passing to persistence actor).
     pub(super) fn build_registry_config(
@@ -1508,7 +1475,6 @@ impl MvpAgent {
         }
         self.sync_collection_config_gate();
         self.emit_settings_update_notification();
-        self.emit_announcements(AnnouncementsPushMode::IfChanged);
     }
     /// Re-evaluates the official-marketplace auto-register gate now that remote settings exist.
     /// `init_process` ran the same gate at boot without them, so a settings-targeted (not env-set) team would otherwise never register.
@@ -1698,7 +1664,6 @@ impl MvpAgent {
         self.re_resolve_runtime_fields_and_sync_memory(&raw_config);
         self.sync_collection_config_gate();
         self.emit_settings_update_notification();
-        self.emit_announcements(AnnouncementsPushMode::Force);
     }
     /// Spawns a background task coalesced on `in_flight`: a request while one is in flight is dropped.
     /// The task is bounded by `SETTINGS_REAPPLY_TIMEOUT`.
@@ -1777,50 +1742,48 @@ impl MvpAgent {
                 .set(self.post_auth_settings_spawn_count.get() + 1);
         }
     }
-    /// Spawn the periodic remote-settings poll that pushes mid-session announcement changes to connected clients. Idempotent.
+    /// Spawn the periodic remote-settings poll that refreshes per-turn settings (e.g. request encodings). Idempotent.
     /// Plain loop (no cancellation) like `ensure_session_supervisor`; the LocalSet drop at process exit ends it. Skipped under `cfg!(test)` like the managed-config sync (PTY e2e runs the real binary and is unaffected).
-    pub(super) fn spawn_announcements_refresh(&self) {
-        if cfg!(test) || self.announcements_refresh_started.replace(true) {
+    pub(super) fn spawn_settings_refresh(&self) {
+        if cfg!(test) || self.settings_refresh_started.replace(true) {
             return;
         }
         let agent_ref = LocalRef::new(self);
         tokio::task::spawn_local(async move {
-            let mut interval = tokio::time::interval(announcements_refresh_interval());
+            let mut interval = tokio::time::interval(settings_refresh_interval());
             interval.tick().await;
             loop {
                 interval.tick().await;
                 let result = futures::FutureExt::catch_unwind(
                         std::panic::AssertUnwindSafe(
-                            agent_ref.get().poll_announcements_refresh_once(),
+                            agent_ref.get().poll_settings_refresh_once(),
                         ),
                     )
                     .await;
                 if result.is_err() {
-                    tracing::error!("announcements refresh tick panicked; continuing");
+                    tracing::error!("settings refresh tick panicked; continuing");
                 }
             }
         });
     }
-    /// One poll cycle. With no settings baseline, first population is delegated to the fill-if-missing path (which emits on success). Otherwise refresh the stored announcements best-effort, then run the emit gate.
-    /// The gate runs even when the fetch was skipped or failed, so a pure expiry crossing still clears client banners on time.
-    async fn poll_announcements_refresh_once(&self) {
+    /// One poll cycle. With no settings baseline, first population is delegated to the fill-if-missing path. Otherwise refresh the polled fields best-effort.
+    async fn poll_settings_refresh_once(&self) {
         if self.cfg.borrow().remote_settings.is_none() {
             self.maybe_fetch_post_auth_settings().await;
             return;
         }
         self.fetch_and_store_polled_settings().await;
-        self.emit_announcements(AnnouncementsPushMode::IfChanged);
     }
     /// Fetch half of a poll cycle: fresh settings from the proxy, then the poll-only apply.
     /// Every failure path is a silent skip; the next tick retries.
     async fn fetch_and_store_polled_settings(&self) {
         let Ok(auth) = self.auth_manager.auth().await else {
-            tracing::debug!("announcements refresh skipped: not authenticated");
+            tracing::debug!("settings refresh skipped: not authenticated");
             return;
         };
         let pre_fetch = self.cfg.borrow().remote_settings.as_ref().map(polled_fields);
         let Some(settings) = self.fetch_remote_settings(auth).await else {
-            tracing::debug!("announcements refresh skipped: settings fetch failed");
+            tracing::debug!("settings refresh skipped: settings fetch failed");
             return;
         };
         self.apply_polled_settings(settings, pre_fetch);
@@ -1839,63 +1802,11 @@ impl MvpAgent {
             tracing::debug!("settings poll apply skipped: settings changed mid-fetch");
             return;
         }
-        stored.announcements = fresh.announcements;
         stored.accept_request_encodings = fresh.accept_request_encodings;
         crate::util::config::cache_remote_accept_request_encodings(
             &origin,
             &stored.accept_request_encodings,
         );
-    }
-    /// The single announcements push gate: every `remote_settings` writer funnels through here. Emits `x.ai/announcements/update` and advances the last-emitted baseline per [`announcements_push_payload`].
-    /// `mode` decides when an unchanged list still pushes. The baseline advances only once the gateway accepts the send. A failed enqueue leaves it untouched so the next gate call re-diffs and re-pushes.
-    /// Synchronous by design: the decide, send, advance sequence cannot interleave with another gate call on the LocalSet.
-    pub(super) fn emit_announcements(&self, mode: AnnouncementsPushMode) {
-        let payload_list = {
-            let cfg = self.cfg.borrow();
-            let last = self.last_emitted_announcements.borrow();
-            announcements_push_payload(
-                cfg.remote_settings.as_ref().and_then(|s| s.announcements.as_deref()),
-                &last,
-                chrono::Utc::now(),
-                mode,
-            )
-        };
-        let Some(announcements) = payload_list else {
-            return;
-        };
-        let payload = serde_json::json!({
-            "gen": self.next_announcements_gen(),
-            "announcements": announcements,
-        });
-        let Ok(params) = serde_json::value::to_raw_value(&payload) else {
-            return;
-        };
-        let accepted = self
-            .gateway
-            .forward_fire_and_forget(
-                acp::ExtNotification::new("x.ai/announcements/update", params.into()),
-            );
-        if !accepted {
-            return;
-        }
-        *self.last_emitted_announcements.borrow_mut() = announcements.clone();
-        tracing::info!(
-            count = announcements.len(),
-            mode = ?mode,
-            "pushing announcements update to clients"
-        );
-    }
-    /// Next generation for an `x.ai/announcements/update` push.
-    /// Strictly increasing within the process, and seeded from unix-epoch seconds.
-    /// So a restarted leader's pushes still clear pager watermarks that survived re-election (`AppView.announcements_last_gen` outlives the agent).
-    pub(super) fn next_announcements_gen(&self) -> u64 {
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let next = now_secs.max(self.announcements_gen.get() + 1);
-        self.announcements_gen.set(next);
-        next
     }
     /// Shared fetch half of every settings refresh. Endpoint fields come from a scoped `cfg` borrow; failures normalize to `None`. `fetch_settings_blocking` runs off-executor (it already retries transient errors internally).
     /// Callers own their miss logging; the apply halves deliberately stay separate (full reapply vs announcements-only).
@@ -2373,7 +2284,6 @@ impl MvpAgent {
                 tokio::sync::Semaphore::new(cfg.subagents_sampling_limit),
             ),
             monitor_event_buffer: xai_grok_tools::implementations::grok_build::monitor::types::MonitorEventBuffer::default(),
-            bundle_sync_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             post_unblock_jwt_retry_in_flight: Arc::new(
                 std::sync::atomic::AtomicBool::new(false),
             ),
@@ -2395,9 +2305,7 @@ impl MvpAgent {
             settings_reapply_in_flight: std::rc::Rc::new(std::cell::Cell::new(false)),
             post_auth_settings_in_flight: std::rc::Rc::new(std::cell::Cell::new(false)),
             settings_refresh: crate::agent::remote_config::SettingsRefresh::default(),
-            announcements_gen: std::cell::Cell::new(0),
-            last_emitted_announcements: RefCell::new(Vec::new()),
-            announcements_refresh_started: std::cell::Cell::new(false),
+            settings_refresh_started: std::cell::Cell::new(false),
             #[cfg(test)]
             finalize_spy: RefCell::new(Vec::new()),
             #[cfg(test)]
@@ -3253,17 +3161,6 @@ impl MvpAgent {
             }
         }
     }
-    /// Trace upload is unavailable in this build, so no one-shot upload grant is ever issued.
-    pub(crate) fn issue_feedback_trace_upload_grant(
-        &self,
-        _session_id: acp::SessionId,
-    ) -> Option<String> {
-        None
-    }
-    /// Trace upload is unavailable in this build, so `/feedback` never offers to upload traces.
-    pub(crate) fn feedback_trace_offer(&self) -> bool {
-        false
-    }
     /// Allocate the next monotonic telemetry turn number for a session. The counter is intentionally monotonic even across rewinds to avoid overwriting older telemetry docs in cloud storage.
     /// For sessions sharing a parent's trace counter, call this once with the **root session ID** and reuse the result. That way the root's counter does not advance more than once per logical turn.
     /// The cloud storage layout writes to `{session_id}/turn_{N}/`.
@@ -3693,16 +3590,6 @@ impl MvpAgent {
                 || std::env::var("GROK_LOC_TRACKING")
                     .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                     .unwrap_or(false));
-        let (feedback_resolved, feedback_flags) = {
-            let cfg = self.cfg.borrow();
-            let resolved = cfg.feature(crate::agent::config::Feature::Feedback);
-            let flags = crate::session::feedback_manager::FeedbackFlags {
-                enabled: resolved.value,
-                user: cfg.feedback.user.clone(),
-            };
-            (resolved, flags)
-        };
-        tracing::info!(feedback = %feedback_resolved, "resolved feedback feature flag");
         let loc_aggregate_rx = match hunk_event_rx {
             Some((hunk_event_rx, loc_cancel)) if loc_tracking_enabled => {
                 let (loc_agg_tx, loc_agg_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3800,22 +3687,6 @@ impl MvpAgent {
         let auto_update = self.cfg.borrow().cli.auto_update;
         let client_type = *self.client_type.borrow();
         let buffering_settings = self.buffering_settings.borrow().clone();
-        let (
-            feedback_proxy_url,
-            feedback_user_token,
-            feedback_alpha_test_key,
-            deployment_key,
-        ) = if let Some((url, token, alpha, deploy)) = self.feedback_credentials() {
-            (Some(url), token, alpha, deploy)
-        } else {
-            (None, None, None, None)
-        };
-        tracing::info!(
-            session_id = %session_info.id.0,
-            feedback_url = ?feedback_proxy_url,
-            authenticated = feedback_user_token.is_some(),
-            "Initializing feedback manager for session"
-        );
         let skills = self.cfg.borrow().skills.clone();
         let compat = self.cfg.borrow().compat_resolved;
         let paths_config = self.cfg.borrow().paths.clone();
@@ -4272,10 +4143,6 @@ impl MvpAgent {
                     origin_client.clone(),
                     fs_watch_caps,
                     client_caps,
-                    feedback_proxy_url,
-                    feedback_user_token,
-                    feedback_alpha_test_key,
-                    deployment_key,
                     client_terminal,
                     client_fs_read && client_fs_write,
                     file_acceleration,
@@ -4294,7 +4161,6 @@ impl MvpAgent {
                     persisted_announcement_state,
                     self.memory_config_snapshot(),
                     loc_tracking_enabled,
-                    feedback_flags,
                     self.managed_mcp_cache.clone(),
                     managed_mcp_proxy_url,
                     session_model_id,

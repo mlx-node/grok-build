@@ -1,7 +1,7 @@
 use crate::agent::Agent;
 use crate::compaction::CompactionPolicy;
 use crate::config::{AGENT_TASK_CLASSIFIER_RE, short_tool_name};
-use crate::config::{AgentDefinition, BuiltinAgentName, PermissionMode, PromptMode};
+use crate::config::{AgentDefinition, PermissionMode, PromptMode};
 use crate::error::AgentBuildError;
 use crate::prompt::context::{PromptAudience, PromptContext};
 use crate::system_reminder::ReminderPolicy;
@@ -751,6 +751,9 @@ impl AgentBuilder {
         };
         let state_path = self.state_path.clone().unwrap_or_default();
         let mut tool_config = definition.tool_config.clone();
+        tool_config
+            .tools
+            .retain(|tool| !crate::tool_list::is_retired_tool_id(&tool.id));
         if !definition.inject_default_tools && tool_config.tools.is_empty() {
             return Err(AgentBuildError::InvalidConfig(format!(
                 "agent '{}' declares a curated toolset (inject_default_tools = false) \
@@ -759,26 +762,6 @@ impl AgentBuilder {
                  at process startup before any agent is built",
                 definition.name
             )));
-        }
-        let is_parent_grok_build = matches!(
-            definition.builtin_name,
-            Some(
-                BuiltinAgentName::GrokBuild
-                    | BuiltinAgentName::GrokBuildPlan
-                    | BuiltinAgentName::GrokBuildPlanNoSubagents
-                    | BuiltinAgentName::GrokBuildAskUser
-            )
-        );
-        if self.prompt_audience == PromptAudience::Primary
-            && is_parent_grok_build
-            && !tool_config
-                .tools
-                .iter()
-                .any(|tool| tool.kind == Some(ToolKind::Feedback))
-        {
-            tool_config
-                .tools
-                .push((&xai_grok_tools::implementations::grok_build::SendFeedbackTool).into());
         }
         if definition.inject_default_tools {
             if self.memory_backend.is_some() {
@@ -876,12 +859,6 @@ impl AgentBuilder {
                 .retain(|tc| tc.id != mem_search_id && tc.id != mem_get_id);
         }
         if self.prompt_audience == crate::prompt::context::PromptAudience::Subagent {
-            let feedback_id = xai_grok_tools::registry::types::ToolConfig::for_tool::<
-                xai_grok_tools::implementations::grok_build::SendFeedbackTool,
-            >()
-            .id;
-            let feedback_name =
-                xai_grok_tools::implementations::grok_build::SEND_FEEDBACK_TOOL_NAME;
             tool_config.tools.retain(|tool| {
                 !matches!(
                     tool.kind,
@@ -889,9 +866,7 @@ impl AgentBuilder {
                         xai_grok_tools::types::tool::ToolKind::AskUser
                             | xai_grok_tools::types::tool::ToolKind::Feedback
                     )
-                ) && tool.id != feedback_id
-                    && tool.id != feedback_name
-                    && tool.name_override.as_deref() != Some(feedback_name)
+                )
             });
         } else if !self.ask_user_question_enabled {
             let ask_user_id = format!(
@@ -1174,7 +1149,6 @@ impl AgentBuilder {
                 video_gen_config: self.video_gen_config,
                 app_builder_deployer_config: self.app_builder_deployer_config,
                 api_key_provider: self.api_key_provider,
-                auth_provider: None,
                 attribution_callback: self.attribution_callback,
                 system_reminder_tag: self.system_reminder_tag,
             },
@@ -1912,11 +1886,6 @@ mod tests {
             let agent = build_pager_agent(profile(), *subagents, *ask_user).await;
             let defs = agent.tool_definitions().await;
             let names: Vec<&str> = defs.iter().map(|d| d.function.name.as_str()).collect();
-            let builtin_defs = agent.tool_definitions_builtins_only().await;
-            let builtin_names: Vec<&str> = builtin_defs
-                .iter()
-                .map(|definition| definition.function.name.as_str())
-                .collect();
             let mut counts: std::collections::HashMap<&str, usize> =
                 std::collections::HashMap::new();
             for n in &names {
@@ -1952,14 +1921,6 @@ mod tests {
                 Vec::<(String, String)>::new(),
                 unresolved_template_markers(&defs),
                 "[{label}] rendered descriptions must not leak template markers"
-            );
-            assert!(
-                names.contains(&"send_feedback"),
-                "[{label}] parent grok-build sessions must advertise send_feedback; got tools: {names:?}"
-            );
-            assert!(
-                builtin_names.contains(&"send_feedback"),
-                "[{label}] parent grok-build built-in definitions must advertise send_feedback; got tools: {builtin_names:?}"
             );
             assert!(
                 names.contains(&"enter_plan_mode"),
@@ -2084,24 +2045,9 @@ mod tests {
     async fn subagent_audience_never_receives_parent_only_tools() {
         use xai_grok_tools::computer::local::LocalTerminalBackend;
         use xai_grok_tools::notification::ToolNotificationHandle;
-        use xai_grok_tools::registry::types::ToolConfig;
-        let feedback_id =
-            ToolConfig::for_tool::<xai_grok_tools::implementations::grok_build::SendFeedbackTool>()
-                .id;
-        let mut kindless_feedback_id = crate::config::AgentDefinition::default_grok_build();
-        kindless_feedback_id.tool_config.tools = vec![ToolConfig::from_id(&feedback_id)];
-        kindless_feedback_id.inject_default_tools = false;
-        let mut kindless_feedback_name = crate::config::AgentDefinition::default_grok_build();
-        kindless_feedback_name.tool_config.tools = vec![
-            ToolConfig::from_id("custom:tool")
-                .with_name(xai_grok_tools::implementations::grok_build::SEND_FEEDBACK_TOOL_NAME),
-        ];
-        kindless_feedback_name.inject_default_tools = false;
         for definition in [
             crate::config::AgentDefinition::default_grok_build(),
             crate::config::AgentDefinition::grok_build_ask_user(),
-            kindless_feedback_id,
-            kindless_feedback_name,
         ] {
             let agent = AgentBuilder::new(
                 std::env::temp_dir(),
@@ -2120,7 +2066,7 @@ mod tests {
                 .into_iter()
                 .map(|definition| definition.function.name)
                 .collect();
-            for parent_only in ["ask_user_question", "send_feedback"] {
+            for parent_only in ["ask_user_question"] {
                 assert!(
                     !names.iter().any(|name| name == parent_only),
                     "subagents must not receive {parent_only}: {names:?}"
@@ -2238,7 +2184,6 @@ mod tests {
                     name.as_str(),
                     "workflow"
                         | "ask_user_question"
-                        | "send_feedback"
                         | "enter_plan_mode"
                         | "exit_plan_mode"
                 )

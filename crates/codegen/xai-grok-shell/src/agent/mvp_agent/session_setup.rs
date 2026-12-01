@@ -739,17 +739,15 @@ impl MvpAgent {
                 }
             };
         drop(git_discovery_timer);
-        let (show_non_git_warning, feedback_enabled) = {
+        let show_non_git_warning = {
             let cfg = self.cfg.borrow();
-            let show_non_git_warning = !is_git_repo
+            !is_git_repo
                 && !discovery_failed
                 && cfg
                     .remote_settings
                     .as_ref()
                     .and_then(|s| s.non_git_warning)
-                    .unwrap_or(cfg.features.non_git_warning);
-            let feedback_enabled = cfg.is_feedback_enabled();
-            (show_non_git_warning, feedback_enabled)
+                    .unwrap_or(cfg.features.non_git_warning)
         };
         xai_grok_telemetry::unified_log::info(
             "session created",
@@ -787,7 +785,7 @@ impl MvpAgent {
             "isGitRepo": is_git_repo,
             "gitRoot": git_root,
             "showNonGitWarning": show_non_git_warning,
-            "feedbackEnabled": feedback_enabled,
+            "feedbackEnabled": false,
         });
         if let Some(obj) = meta.as_object_mut() {
             self.insert_session_config_meta(

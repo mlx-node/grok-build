@@ -132,35 +132,6 @@ fn doctor_planning_rejects_bind_replace_and_unbind_rebind() {
 }
 
 #[test]
-fn doctor_planning_displaces_feedback_before_opening_question() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    let target = doctor_target(&app, id);
-    app.agents.get_mut(&id).unwrap().feedback_modal =
-        Some(crate::views::feedback_modal::FeedbackModalState::new(
-            crate::views::feedback_modal::OpenFeedbackModal {
-                text: Some("unsent report".to_owned()),
-                ..Default::default()
-            },
-        ));
-
-    dispatch_task_result(
-        TaskResult::DoctorFixPlanned {
-            target,
-            result: Ok(crate::app::actions::DoctorPlanningOutcome::Plan(Box::new(
-                crate::diagnostics::test_fix_plan(temp.path()),
-            ))),
-        },
-        &mut app,
-    );
-
-    let agent = &expect_agent(&app, id);
-    assert!(agent.feedback_modal.is_none());
-    assert!(agent.question_view.is_some());
-}
-
-#[test]
 fn doctor_planning_opens_refuses_remote_and_rejects_stale_identity() {
     let temp = tempfile::tempdir().unwrap();
     let mut app = test_app_with_agent();
@@ -1851,75 +1822,6 @@ fn session_success_arms_finish_startup_obligation() {
             "a usable session must take the startup obligation: {label}",
         );
     }
-}
-
-#[test]
-fn bundle_status_ready_populates_state() {
-    let mut app = test_app();
-
-    dispatch(
-        Action::TaskComplete(TaskResult::BundleStatusReady {
-            has_cache: true,
-            version: Some("v2".into()),
-            personas: vec!["researcher".into(), "auditor".into()],
-            roles: vec!["reviewer".into()],
-            agents: vec!["default".into()],
-            skills: vec!["commit".into(), "code-review".into()],
-            persona_details: vec![crate::app::bundle::PersonaDetail {
-                name: "researcher".into(),
-                description: Some("thorough researcher".into()),
-                has_inputs: true,
-                has_outputs: false,
-                source_path: None,
-                scope_label: None,
-            }],
-            role_details: vec![crate::app::bundle::RoleDetail {
-                name: "reviewer".into(),
-                description: "code reviewer".into(),
-            }],
-        }),
-        &mut app,
-    );
-
-    assert!(app.bundle_state.has_cache);
-    assert_eq!(app.bundle_state.version, "v2");
-    assert_eq!(app.bundle_state.personas, vec!["researcher", "auditor"]);
-    assert_eq!(app.bundle_state.roles, vec!["reviewer"]);
-    assert_eq!(app.bundle_state.agents, vec!["default"]);
-    assert_eq!(app.bundle_state.skills, vec!["commit", "code-review"]);
-    assert_eq!(app.bundle_state.persona_details.len(), 1);
-    assert_eq!(
-        app.bundle_state
-            .persona_details
-            .first()
-            .map(|d| d.name.as_str()),
-        Some("researcher")
-    );
-    assert_eq!(app.bundle_state.role_details.len(), 1);
-    assert_eq!(
-        app.bundle_state
-            .role_details
-            .first()
-            .map(|d| d.name.as_str()),
-        Some("reviewer")
-    );
-}
-
-#[test]
-fn bundle_status_failed_logs_but_keeps_state() {
-    let mut app = test_app();
-    app.bundle_state.has_cache = true;
-    app.bundle_state.version = "keep-me".into();
-
-    dispatch(
-        Action::TaskComplete(TaskResult::BundleStatusFailed {
-            error: "status fetch failed".into(),
-        }),
-        &mut app,
-    );
-
-    assert!(app.bundle_state.has_cache);
-    assert_eq!(app.bundle_state.version, "keep-me");
 }
 
 #[test]

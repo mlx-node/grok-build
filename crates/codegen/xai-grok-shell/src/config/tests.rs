@@ -2697,12 +2697,10 @@ fn project_overlay_preserves_source_precedence() {
     let tmp = tempfile::TempDir::new().unwrap();
     let project = tmp.path().join("project");
     let home = tmp.path().join("home");
-    let bundled = tmp.path().join("bundled");
     write_subagent_definitions(
         &project.join(".mlx-agent"),
         &[
             ("shadowed", "Project"),
-            ("bundled-shadowed", "Project"),
             ("inline", "Project"),
             ("project-only", "Project"),
         ],
@@ -2710,10 +2708,6 @@ fn project_overlay_preserves_source_precedence() {
     write_subagent_definitions(
         &home.join(".mlx-agent"),
         &[("shadowed", "User"), ("user-only", "User")],
-    );
-    write_subagent_definitions(
-        &bundled,
-        &[("bundled-shadowed", "Bundled"), ("bundled-only", "Bundled")],
     );
     let config = toml::from_str::<
         toml::Value,
@@ -2734,7 +2728,6 @@ fn project_overlay_preserves_source_precedence() {
         None,
         &config,
         Some(&home.join(".mlx-agent")),
-        &bundled,
     );
     let resolve = |project_trusted| {
         let (roles, personas) = SubagentsConfig::effective_definition_maps(
@@ -2764,18 +2757,6 @@ fn project_overlay_preserves_source_precedence() {
     assert!(untrusted.get_persona("project-only").is_none());
     assert!(untrusted.get_role("user-only").is_some());
     assert!(untrusted.get_persona("user-only").is_some());
-    assert!(untrusted.get_role("bundled-only").is_some());
-    assert!(untrusted.get_persona("bundled-only").is_some());
-    assert_eq!(
-            untrusted.get_role("bundled-shadowed").unwrap().description,
-            "Bundled role"
-        );
-    assert_eq!(
-            untrusted
-                .get_persona("bundled-shadowed")
-                .and_then(|persona| persona.instructions.as_deref()),
-            Some("Bundled persona")
-        );
     let trusted = resolve(true);
     assert_eq!(
             trusted.get_role("shadowed").unwrap().description,
@@ -2784,16 +2765,6 @@ fn project_overlay_preserves_source_precedence() {
     assert_eq!(
             trusted
                 .get_persona("shadowed")
-                .and_then(|persona| persona.instructions.as_deref()),
-            Some("Project persona")
-        );
-    assert_eq!(
-            trusted.get_role("bundled-shadowed").unwrap().description,
-            "Project role"
-        );
-    assert_eq!(
-            trusted
-                .get_persona("bundled-shadowed")
                 .and_then(|persona| persona.instructions.as_deref()),
             Some("Project persona")
         );
@@ -2815,27 +2786,14 @@ fn project_overlay_preserves_source_precedence() {
     assert!(denied_again.get_role("project-only").is_none());
 }
 #[test]
-fn bundled_personas_and_roles_have_lowest_priority_in_resolve_order() {
+fn inline_and_user_personas_and_roles_resolve_in_order() {
     let tmp = tempfile::TempDir::new().unwrap();
     let home = tmp.path().join("home");
     let workspace = tmp.path().join("workspace");
-    let bundled = home.join(".grok").join("bundled");
     std::fs::create_dir_all(workspace.join(".mlx-agent").join("roles")).unwrap();
     std::fs::create_dir_all(workspace.join(".mlx-agent").join("personas")).unwrap();
     std::fs::create_dir_all(home.join(".grok").join("roles")).unwrap();
     std::fs::create_dir_all(home.join(".grok").join("personas")).unwrap();
-    std::fs::create_dir_all(bundled.join("roles")).unwrap();
-    std::fs::create_dir_all(bundled.join("personas")).unwrap();
-    std::fs::write(
-            bundled.join("roles/reviewer.toml"),
-            r#"description = "Bundled reviewer""#,
-        )
-        .unwrap();
-    std::fs::write(
-            bundled.join("personas/reviewer.toml"),
-            r#"instructions = "Bundled persona""#,
-        )
-        .unwrap();
     std::fs::write(
             home.join(".grok/roles/reviewer.toml"),
             r#"description = "User reviewer""#,
@@ -2875,7 +2833,6 @@ fn bundled_personas_and_roles_have_lowest_priority_in_resolve_order() {
         Some(true),
         &config,
         Some(&home.join(".grok")),
-        &bundled,
     );
     let (roles, personas) = SubagentsConfig::effective_definition_maps(
         &base.roles,
@@ -2913,7 +2870,6 @@ fn bundled_personas_and_roles_have_lowest_priority_in_resolve_order() {
         Some(true),
         &config,
         Some(&home.join(".grok")),
-        &bundled,
     );
     let (roles, personas) = SubagentsConfig::effective_definition_maps(
         &base.roles,
@@ -2937,44 +2893,6 @@ fn bundled_personas_and_roles_have_lowest_priority_in_resolve_order() {
                 .instructions
                 .as_deref(),
             Some("User persona")
-        );
-    std::fs::remove_file(home.join(".grok/roles/reviewer.toml")).unwrap();
-    std::fs::remove_file(home.join(".grok/personas/reviewer.toml")).unwrap();
-    let config = toml::from_str::<
-        toml::Value,
-    >(r#"
-            [subagents]
-            enabled = true
-            "#)
-        .unwrap();
-    let base = SubagentsConfig::resolve_base_with_sources(
-        Some(true),
-        &config,
-        Some(&home.join(".grok")),
-        &bundled,
-    );
-    let (roles, personas) = SubagentsConfig::effective_definition_maps(
-        &base.roles,
-        &base.personas,
-        &workspace,
-        true,
-    );
-    let resolved = SubagentsConfig {
-        roles,
-        personas,
-        ..Default::default()
-    };
-    assert_eq!(
-            resolved.get_role("reviewer").unwrap().description,
-            "Bundled reviewer"
-        );
-    assert_eq!(
-            resolved
-                .get_persona("reviewer")
-                .unwrap()
-                .instructions
-                .as_deref(),
-            Some("Bundled persona")
         );
 }
 #[test]
@@ -3452,7 +3370,6 @@ fn apply_requirements_value_overrides_user_settings() {
             Some(crate::agent::config::TelemetryMode::Disabled),
             cfg.features.telemetry
         );
-    assert!(!cfg.is_feature_enabled(crate::agent::config::Feature::Feedback));
     assert!(!cfg.is_feature_enabled(crate::agent::config::Feature::LspTools));
     assert!(!cfg.is_feature_enabled(crate::agent::config::Feature::WebFetch));
     assert!(
@@ -3975,11 +3892,9 @@ fn validate_hooks_path_accepts_grok_hooks_subdir() {
 }
 #[test]
 fn managed_settings_disables_features_and_requirements_overrides() {
-    use crate::agent::config::Feature;
     use xai_grok_workspace::permission::resolution::ManagedSettingsFeatures;
     let mut cfg = crate::agent::config::Config::default();
     cfg.features.telemetry = Some(crate::agent::config::TelemetryMode::Enabled);
-    cfg.feature_values.insert(Feature::Feedback, true);
     cfg.default_yolo_mode = true;
     let features = ManagedSettingsFeatures {
         disable_telemetry: Some(true),
@@ -3992,12 +3907,11 @@ fn managed_settings_disables_features_and_requirements_overrides() {
             cfg.features.telemetry,
             Some(crate::agent::config::TelemetryMode::Disabled)
         );
-    assert_eq!(cfg.feature_values.get(&Feature::Feedback), Some(&false));
     assert!(cfg.default_yolo_mode);
-    assert_eq!(enforced.len(), 2);
+    assert_eq!(enforced.len(), 1);
     assert!(!enforced.iter().any(|e| e.path == "ui.yolo"));
     let req: toml::Value = toml::from_str(
-            "[features]\ntelemetry = true\nfeedback = true\n\n[ui]\nyolo = true\n",
+            "[features]\ntelemetry = true\n\n[ui]\nyolo = true\n",
         )
         .unwrap();
     let source = RequirementSource::Requirements {
@@ -4008,18 +3922,15 @@ fn managed_settings_disables_features_and_requirements_overrides() {
             cfg.features.telemetry,
             Some(crate::agent::config::TelemetryMode::Enabled)
         );
-    assert!(cfg.is_feature_enabled(Feature::Feedback));
     assert!(cfg.ui.yolo);
 }
 /// REGRESSION: external managed-settings.json is advisory, not authoritative.
 /// disableBypassPermissionsMode (mapped to features.disable_yolo) must NOT clamp the user's own grok yolo.
 #[test]
 fn managed_settings_does_not_override_user_yolo() {
-    use crate::agent::config::Feature;
     use xai_grok_workspace::permission::resolution::ManagedSettingsFeatures;
     let mut cfg = crate::agent::config::Config::default();
     cfg.features.telemetry = Some(crate::agent::config::TelemetryMode::Enabled);
-    cfg.feature_values.insert(Feature::Feedback, true);
     cfg.ui.yolo = true;
     cfg.default_yolo_mode = true;
     let features = ManagedSettingsFeatures {
@@ -4035,10 +3946,9 @@ fn managed_settings_does_not_override_user_yolo() {
             cfg.features.telemetry,
             Some(crate::agent::config::TelemetryMode::Disabled)
         );
-    assert_eq!(cfg.feature_values.get(&Feature::Feedback), Some(&false));
     assert!(cfg.ui.yolo);
     assert!(cfg.default_yolo_mode);
-    assert_eq!(enforced.len(), 2);
+    assert_eq!(enforced.len(), 1);
     assert!(!enforced.iter().any(|e| e.path == "ui.yolo"));
 }
 /// Simulate a release-stamped build so the folder-trust gate engages (a local/dev build auto-trusts).
@@ -4118,7 +4028,6 @@ fn base_resolver_without_project_cwd_keeps_project_files_out() {
         None,
         &toml::Value::Table(Default::default()),
         None,
-        &tmp.path().join("bundled"),
     );
     assert!(base.get_role("project").is_none());
     assert!(base.get_persona("project").is_none());
@@ -4134,7 +4043,6 @@ fn explicit_grok_root_is_the_only_user_source() {
         None,
         &toml::Value::Table(Default::default()),
         Some(&configured),
-        &configured.join("bundled"),
     );
     assert!(base.get_role("ambient").is_none());
     assert!(base.get_persona("ambient").is_none());

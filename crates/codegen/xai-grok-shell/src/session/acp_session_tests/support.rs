@@ -46,13 +46,6 @@ pub(crate) fn has_event_with(
     })
 }
 #[cfg(test)]
-pub(crate) fn noop_observability_bridge() -> xai_computer_hub_sdk::ObservabilityBridge {
-    xai_computer_hub_sdk::ObservabilityBridge::new(
-        None,
-        xai_tool_protocol::SessionId::new("test").expect("valid"),
-    )
-}
-#[cfg(test)]
 pub(crate) async fn test_agent_default() -> xai_grok_agent::Agent {
     test_agent_with_tools(vec![]).await
 }
@@ -182,7 +175,6 @@ async fn test_agent_from_config(
         video_gen_config: Default::default(),
         app_builder_deployer_config: Default::default(),
         api_key_provider: None,
-        auth_provider: None,
         attribution_callback: None,
         system_reminder_tag: xai_grok_tools::reminders::DEFAULT_REMINDER_TAG,
     };
@@ -448,8 +440,7 @@ async fn create_test_actor_inner(
         buffering_settings: None,
         client_identifier: None,
         origin_client: None,
-        feedback_manager: Arc::new(FeedbackManager::local_only("test-session")),
-        sync_loop_cancel: None,
+        signals_handle: SessionSignalsHandle::new(),
         agent: std::cell::RefCell::new(test_agent_default().await),
         last_reported_branch: std::sync::Arc::new(parking_lot::Mutex::new(None)),
         git_head_enabled: false,
@@ -529,7 +520,6 @@ async fn create_test_actor_inner(
         plugin_registry: std::cell::RefCell::new(None),
         plugin_registry_handle: None,
         events: crate::session::events::EventTracker::new(std::path::Path::new("/tmp")),
-        observability_bridge: noop_observability_bridge(),
         current_turn_number: std::cell::Cell::new(0),
         turn_phases: std::sync::Arc::default(),
         last_recap_main_turn: std::cell::Cell::new(0),

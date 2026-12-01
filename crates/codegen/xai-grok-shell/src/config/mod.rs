@@ -1,6 +1,5 @@
 pub mod reloader;
 pub mod watcher;
-use crate::bundle;
 use serde::Deserialize;
 use std::sync::atomic::{AtomicU8, Ordering};
 pub use xai_grok_config_types::{
@@ -377,18 +376,12 @@ impl SubagentsConfig {
     /// Project files are excluded from this trust-independent base; Task boundaries overlay them using the parent cwd's authoritative trust verdict.
     pub fn resolve(cli_flag: Option<bool>, config: &toml::Value) -> Self {
         let user_grok_root = xai_grok_config::user_grok_home();
-        Self::resolve_base_with_sources(
-            cli_flag,
-            config,
-            user_grok_root.as_deref(),
-            &bundle::bundled_root(),
-        )
+        Self::resolve_base_with_sources(cli_flag, config, user_grok_root.as_deref())
     }
     pub(crate) fn resolve_base_with_sources(
         cli_flag: Option<bool>,
         config: &toml::Value,
         user_grok_root: Option<&std::path::Path>,
-        bundled_root: &std::path::Path,
     ) -> Self {
         let mut result: Self = config
             .get("subagents")
@@ -411,8 +404,6 @@ impl SubagentsConfig {
             result.discover_roles_in_dir(&root.join("roles"));
             result.discover_personas_in_dir(&root.join("personas"));
         }
-        result.discover_roles_in_dir(&bundled_root.join("roles"));
-        result.discover_personas_in_dir(&bundled_root.join("personas"));
         result
     }
     pub(crate) fn effective_definition_maps(
@@ -1013,15 +1004,6 @@ fn apply_managed_settings_features_inner(
         enforced.push(EnforcedField {
             path: "features.telemetry",
             value: "false (DISABLE_TELEMETRY)".to_string(),
-            source: source.clone(),
-        });
-    }
-    if features.disable_feedback == Some(true) {
-        use crate::agent::config::Feature;
-        config.feature_values.insert(Feature::Feedback, false);
-        enforced.push(EnforcedField {
-            path: Feature::Feedback.path(),
-            value: "false (DISABLE_FEEDBACK_COMMAND)".to_string(),
             source: source.clone(),
         });
     }

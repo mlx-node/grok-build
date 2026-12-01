@@ -28,19 +28,16 @@ impl SlashCommand for EditPromptCommand {
 mod tests {
     use super::*;
     use crate::acp::model_state::ModelState;
-    use crate::app::bundle::BundleState;
     use crate::settings::PagerLocalSnapshot;
 
     fn exec_ctx<'a>(
         models: &'a ModelState,
-        bundle: &'a BundleState,
         session_id: Option<&'a agent_client_protocol::SessionId>,
         mode: crate::app::ScreenMode,
     ) -> CommandExecCtx<'a> {
         CommandExecCtx {
             models,
             session_id,
-            bundle_state: bundle,
             screen_mode: mode,
             billing_surface_visible: true,
             usage_command_visible: true,
@@ -52,7 +49,6 @@ mod tests {
     fn opens_the_external_editor_in_both_modes() {
         let command = EditPromptCommand;
         let models = ModelState::default();
-        let bundle = BundleState::default();
         let session_id = agent_client_protocol::SessionId::from("session".to_owned());
 
         for mode in [
@@ -60,7 +56,7 @@ mod tests {
             crate::app::ScreenMode::Fullscreen,
         ] {
             assert!(matches!(
-                command.run(&mut exec_ctx(&models, &bundle, Some(&session_id), mode), ""),
+                command.run(&mut exec_ctx(&models, Some(&session_id), mode), ""),
                 CommandResult::Action(Action::EditPromptExternal)
             ));
         }
@@ -69,12 +65,10 @@ mod tests {
     #[test]
     fn requires_session() {
         let models = ModelState::default();
-        let bundle = BundleState::default();
         assert!(matches!(
             EditPromptCommand.run(
                 &mut exec_ctx(
                     &models,
-                    &bundle,
                     None,
                     crate::app::ScreenMode::Minimal,
                 ),

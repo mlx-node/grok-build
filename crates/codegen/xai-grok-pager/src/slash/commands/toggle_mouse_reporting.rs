@@ -43,18 +43,16 @@ impl SlashCommand for ToggleMouseReportingCommand {
 mod tests {
     use super::*;
     use crate::acp::model_state::ModelState;
-    use crate::app::bundle::BundleState;
     use std::sync::atomic::Ordering;
 
     fn set_enabled(on: bool) {
         crate::app::MOUSE_REPORTING_TOGGLE_ENABLED.store(on, Ordering::Release);
     }
 
-    fn exec_ctx<'a>(models: &'a ModelState, bundle: &'a BundleState) -> CommandExecCtx<'a> {
+    fn exec_ctx<'a>(models: &'a ModelState) -> CommandExecCtx<'a> {
         CommandExecCtx {
             models,
             session_id: None,
-            bundle_state: bundle,
             screen_mode: crate::app::ScreenMode::Inline,
             billing_surface_visible: true,
             usage_command_visible: true,
@@ -67,8 +65,7 @@ mod tests {
     fn run_returns_toggle_action_when_enabled() {
         set_enabled(true);
         let models = ModelState::default();
-        let bundle = BundleState::default();
-        let mut ctx = exec_ctx(&models, &bundle);
+        let mut ctx = exec_ctx(&models);
         assert!(matches!(
             ToggleMouseReportingCommand.run(&mut ctx, ""),
             CommandResult::Action(Action::ToggleMouseCapture)
@@ -81,8 +78,7 @@ mod tests {
     fn run_returns_hint_message_when_disabled() {
         set_enabled(false);
         let models = ModelState::default();
-        let bundle = BundleState::default();
-        let mut ctx = exec_ctx(&models, &bundle);
+        let mut ctx = exec_ctx(&models);
         assert!(matches!(
             ToggleMouseReportingCommand.run(&mut ctx, ""),
             CommandResult::Message(_)
@@ -96,7 +92,6 @@ mod tests {
         let ctx = AppCtx {
             models: &models,
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
             billing_surface_visible: true,
             usage_command_visible: true,
             workflows_available: true,

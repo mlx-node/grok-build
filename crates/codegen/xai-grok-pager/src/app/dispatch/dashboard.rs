@@ -1173,7 +1173,6 @@ pub(super) fn dispatch_dashboard_dispatch_slash(app: &mut AppView, text: String)
         let mut ctx = CommandExecCtx {
             models: &app.models,
             session_id: None,
-            bundle_state: &app.bundle_state,
             screen_mode: app.screen_mode,
             billing_surface_visible: app.usage_visible,
             usage_command_visible: !app.has_external_auth_provider,

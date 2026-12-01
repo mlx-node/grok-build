@@ -1914,14 +1914,6 @@ impl StorageAdapter for JsonlStorageAdapter {
     fn rewind_points_file_path(&self, info: &Info) -> Option<std::path::PathBuf> {
         Some(self.rewind_points_file(info))
     }
-    async fn append_feedback(
-        &self,
-        info: &Info,
-        entry: &crate::session::persistence::LocalFeedbackEntry,
-    ) -> io::Result<()> {
-        let path = self.feedback_file(info);
-        self.append_jsonl(path, entry).await
-    }
     async fn append_btw(
         &self,
         info: &Info,

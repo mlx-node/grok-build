@@ -51,8 +51,6 @@ fn registered_settings() {
             ("session_recap", ("GROK_SESSION_RECAP", true)),
             ("ask_user_question", ("GROK_ASK_USER_QUESTION", true)),
             ("write_file", ("GROK_WRITE_FILE", true)),
-            ("feedback", ("GROK_FEEDBACK_ENABLED", true)),
-            ("feedback_trace_card", ("GROK_FEEDBACK_TRACE_CARD", false)),
             ("turn_summary", ("GROK_TURN_SUMMARY", true)),
             ("cancel_rewind", ("GROK_CANCEL_REWIND", true)),
             (
@@ -94,8 +92,6 @@ fn every_registered_feature_reads_its_own_remote_setting() {
             Feature::SessionRecap => settings.session_recap = Some(value),
             Feature::AskUserQuestion => settings.ask_user_question_enabled = Some(value),
             Feature::WriteFile => settings.write_file_enabled = Some(value),
-            Feature::Feedback => settings.feedback_enabled = Some(value),
-            Feature::FeedbackTraceCard => settings.feedback_trace_card_enabled = Some(value),
             Feature::TurnSummary => settings.turn_summary = Some(value),
             Feature::CancelRewind => settings.cancel_rewind_enabled = Some(value),
             Feature::CompactionVerbatimInput => settings.compaction_verbatim_input = Some(value),

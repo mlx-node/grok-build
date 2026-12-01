@@ -31,14 +31,11 @@ mod tests {
     /// Run `/privacy <args>` in `mode`.
     fn run_privacy(args: &str, mode: crate::app::ScreenMode) -> CommandResult {
         use crate::acp::model_state::ModelState;
-        use crate::app::bundle::BundleState;
 
         let models = ModelState::default();
-        let bundle = BundleState::default();
         let mut ctx = CommandExecCtx {
             models: &models,
             session_id: None,
-            bundle_state: &bundle,
             screen_mode: mode,
             billing_surface_visible: true,
             usage_command_visible: true,

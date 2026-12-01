@@ -35,23 +35,11 @@ mod tests {
     use super::*;
     use crate::acp::model_state::ModelState;
 
-    static DEFAULT_BUNDLE_STATE: crate::app::bundle::BundleState =
-        crate::app::bundle::BundleState {
-            has_cache: false,
-            version: String::new(),
-            personas: Vec::new(),
-            roles: Vec::new(),
-            agents: Vec::new(),
-            skills: Vec::new(),
-            persona_details: Vec::new(),
-            role_details: Vec::new(),
-        };
 
     fn make_ctx(models: &ModelState) -> CommandExecCtx<'_> {
         CommandExecCtx {
             models,
             session_id: None,
-            bundle_state: &DEFAULT_BUNDLE_STATE,
             screen_mode: crate::app::ScreenMode::Inline,
             billing_surface_visible: true,
             usage_command_visible: true,

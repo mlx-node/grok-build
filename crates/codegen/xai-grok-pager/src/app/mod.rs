@@ -13,7 +13,6 @@ pub mod actions;
 pub mod agent;
 pub mod agent_view;
 pub mod app_view;
-pub mod bundle;
 pub mod cli;
 pub(crate) mod command_catalog;
 pub mod consent;

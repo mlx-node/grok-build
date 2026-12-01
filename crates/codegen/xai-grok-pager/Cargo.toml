@@ -22,7 +22,6 @@ xai-grok-pager-diff = { path = "../xai-grok-pager-diff" }
 
 # Rendering
 ratatui = { workspace = true, features = ["crossterm", "unstable-widget-ref"] }
-xai-grok-announcements = { workspace = true }
 crossterm = { workspace = true, features = ["event-stream", "bracketed-paste"] }
 textwrap = { workspace = true }
 regex = { workspace = true }
@@ -91,7 +90,6 @@ xai-chat-state = { path = "../xai-chat-state", optional = true }
 xai-grok-active-sessions = { workspace = true }
 xai-grok-config = { workspace = true }
 xai-grok-external-agent-migration = { workspace = true }
-xai-grok-feedback = { workspace = true }
 xai-grok-sampling-types = { path = "../xai-grok-sampling-types", optional = true }
 xai-tool-types = { workspace = true }
 xai-dirs = { workspace = true }

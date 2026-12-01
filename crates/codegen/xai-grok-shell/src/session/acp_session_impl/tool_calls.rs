@@ -164,15 +164,7 @@ pub(super) enum PlanEditGate {
 /// Compat-toolset `Delete` is not on the markdown carve-out: it maps to `AccessKind::Edit` and is plan-file-only (same as grok edits).
 /// `apply_patch` is `AccessKind::Tool` (its files are named inside the patch text) and is always rejected: it could touch anything.
 /// `enter_plan_mode` / `exit_plan_mode` map to `AccessKind::Read` and are likewise never gated.
-fn access_kind_for_resolved_tool(tool_name: &str, tool_input: &ToolInput) -> AccessKind {
-    if tool_name == xai_grok_tools::implementations::grok_build::SEND_FEEDBACK_TOOL_NAME {
-        return match tool_input {
-            ToolInput::SendFeedback(_) | ToolInput::Dynamic(_) => {
-                AccessKind::Tool("send_feedback".to_owned())
-            }
-            other => AccessKind::from(other),
-        };
-    }
+fn access_kind_for_resolved_tool(_tool_name: &str, tool_input: &ToolInput) -> AccessKind {
     AccessKind::from(tool_input)
 }
 pub(super) fn plan_mode_edit_gate(
@@ -556,15 +548,6 @@ impl SessionActor {
             self.emit_event(crate::session::events::Event::ToolStarted {
                 tool_name: call.function.name.clone(),
             });
-            self.observability_bridge
-                .emit(
-                    xai_tool_protocol::session_event::SessionEvent::ToolCallStarted {
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.function.name.clone(),
-                        turn_number: self.current_turn_number.get(),
-                    },
-                )
-                .await;
             let call_name = call.function.name.clone();
             match self
                 .prepare_tool_call(call, deferred_followups, requested_model)
@@ -1232,16 +1215,6 @@ impl SessionActor {
                 source: crate::session::events::ToolCompletedSource::Shell,
                 rewriting_hook,
             });
-            self.observability_bridge
-                .emit(
-                    xai_tool_protocol::session_event::SessionEvent::ToolCallCompleted {
-                        tool_call_id: prepared.call_id.clone(),
-                        tool_name: prepared.tool_name.clone(),
-                        duration_ms,
-                        outcome: map_tool_outcome(tool_outcome),
-                    },
-                )
-                .await;
             if let Some(artifact) = compaction_artifact_read(prepared.authored_arguments()) {
                 xai_grok_telemetry::event_span!(
                     "compaction.segment_read",
@@ -2380,23 +2353,6 @@ impl SessionActor {
                 vec![],
                 vec![],
             ),
-            ToolInput::SendFeedback(_) => (
-                "Feedback drafted".to_string(),
-                acp::ToolKind::Other,
-                vec![],
-                vec![],
-            ),
-            ToolInput::Dynamic(_)
-                if wire_name
-                    == xai_grok_tools::implementations::grok_build::SEND_FEEDBACK_TOOL_NAME =>
-            {
-                (
-                    "Feedback drafted".to_string(),
-                    acp::ToolKind::Other,
-                    vec![],
-                    vec![],
-                )
-            }
             ToolInput::Dynamic(_) => (
                 "Dynamic tool call".to_string(),
                 acp::ToolKind::Other,

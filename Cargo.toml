@@ -20,9 +20,7 @@ members = [
     "crates/codegen/xai-gix-status",
     "crates/codegen/xai-grok-active-sessions",
     "crates/codegen/xai-grok-agent",
-    "crates/codegen/xai-grok-announcements",
     "crates/codegen/xai-grok-auth",
-    "crates/codegen/xai-grok-bundle",
     "crates/codegen/xai-grok-cloud-config",
     "crates/codegen/xai-grok-config",
     "crates/codegen/xai-grok-config-types",
@@ -30,7 +28,6 @@ members = [
     "crates/codegen/xai-grok-env",
     "crates/codegen/xai-grok-external-agent-migration",
     "crates/codegen/xai-grok-extra-ca",
-    "crates/codegen/xai-grok-feedback",
     "crates/codegen/xai-grok-file-lock",
     "crates/codegen/xai-grok-foreign-sessions",
     "crates/codegen/xai-grok-hooks",
@@ -82,8 +79,6 @@ members = [
     "crates/codegen/xai-tty-utils",
     "crates/codegen/xai-workflow",
     "crates/common/xai-circuit-breaker",
-    "crates/common/xai-computer-hub-core",
-    "crates/common/xai-computer-hub-sdk",
     "crates/common/xai-grok-compaction",
     "crates/common/xai-interjection-core",
     "crates/common/xai-message-delivery-core",
@@ -91,7 +86,6 @@ members = [
     "crates/common/xai-tool-protocol",
     "crates/common/xai-tool-runtime",
     "crates/common/xai-tool-types",
-    "crates/common/xai-tracing",
     "prod/mc/cli-chat-proxy-types",
     "third_party/dagre_rust",
     "third_party/graphlib_rust",
@@ -149,8 +143,6 @@ educe = "0.6.0"
 encoding_rs = "0.8.35"
 env_logger = "0.11"
 eventsource-stream = "0.2"
-fastrace = { version = "0.7" }
-fastrace-reqwest = { version = "0.2" }
 fastrand = "2"
 filetime = "0.2.25"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
@@ -199,7 +191,6 @@ parking_lot = "0.12.4"
 pdf_oxide = { version = "0.3.43", features = ["rendering"] }
 portable-pty = "0.9"
 pretty_assertions = "1"
-prometheus = { version = "0.14", features = ["process"] }
 pulldown-cmark = "0.13"
 quick-xml = "0.41"
 rand = "0.9"
@@ -262,7 +253,6 @@ tower-http = "0.6"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "smallvec", "tracing-log", "std", "ansi"] }
 tree-sitter = "0.26"
-ts-rs = "12.0"
 tui-scrollbar = "0.2"
 two-face = { version = "0.4", default-features = false, features = ["syntect-onig"] }
 unicode-bidi = "0.3"
@@ -287,16 +277,12 @@ xai-acp-lib = { path = "crates/codegen/xai-acp-lib" }
 xai-agent-lifecycle = { path = "crates/codegen/xai-agent-lifecycle" }
 xai-circuit-breaker = { path = "crates/common/xai-circuit-breaker" }
 xai-compaction-transcript = { path = "crates/codegen/xai-compaction-transcript" }
-xai-computer-hub-core = { path = "crates/common/xai-computer-hub-core" }
-xai-computer-hub-sdk = { path = "crates/common/xai-computer-hub-sdk" }
 xai-dirs = { path = "crates/codegen/xai-dirs" }
 xai-fuzzy-file-search = { path = "crates/codegen/xai-fuzzy-file-search" }
 xai-gix-status = { path = "crates/codegen/xai-gix-status" }
 xai-grok-active-sessions = { path = "crates/codegen/xai-grok-active-sessions" }
 xai-grok-agent = { path = "crates/codegen/xai-grok-agent" }
-xai-grok-announcements = { path = "crates/codegen/xai-grok-announcements" }
 xai-grok-auth = { path = "crates/codegen/xai-grok-auth" }
-xai-grok-bundle = { path = "crates/codegen/xai-grok-bundle" }
 xai-grok-cloud-config = { path = "crates/codegen/xai-grok-cloud-config" }
 xai-grok-config = { path = "crates/codegen/xai-grok-config" }
 xai-grok-config-types = { path = "crates/codegen/xai-grok-config-types" }
@@ -304,7 +290,6 @@ xai-grok-dashboard-store = { path = "crates/codegen/xai-grok-dashboard-store" }
 xai-grok-env = { path = "crates/codegen/xai-grok-env" }
 xai-grok-external-agent-migration = { path = "crates/codegen/xai-grok-external-agent-migration" }
 xai-grok-extra-ca = { path = "crates/codegen/xai-grok-extra-ca" }
-xai-grok-feedback = { path = "crates/codegen/xai-grok-feedback" }
 xai-grok-file-lock = { path = "crates/codegen/xai-grok-file-lock" }
 xai-grok-foreign-sessions = { path = "crates/codegen/xai-grok-foreign-sessions" }
 xai-grok-http = { path = "crates/codegen/xai-grok-http" }
@@ -344,7 +329,6 @@ xai-token-estimation = { path = "crates/codegen/xai-token-estimation" }
 xai-tool-protocol = { path = "crates/common/xai-tool-protocol" }
 xai-tool-runtime = { path = "crates/common/xai-tool-runtime" }
 xai-tool-types = { path = "crates/common/xai-tool-types" }
-xai-tracing = { path = "crates/common/xai-tracing" }
 xai-tty-utils = { path = "crates/codegen/xai-tty-utils" }
 zbus = { version = "5" }
 zstd = "0.13"

@@ -3,7 +3,6 @@ use crate::acp::model_state::ModelState;
 use crate::acp::tracker::AcpUpdateTracker;
 use crate::app::agent::{AgentSession, AgentState};
 use crate::app::agent_view::{AgentView, McpInitProgress, PromptMode};
-use crate::app::bundle::BundleState;
 use crate::scrollback::state::ScrollbackState;
 use crate::test_util::test_terminal;
 use crossterm::event::{
@@ -104,10 +103,6 @@ pub(crate) fn test_app() -> AppView {
         escape_writer: crate::render::draw::EscapeWriter::disconnected(),
         deferred_notification: None,
         tracing_rx: None,
-        active_announcements: vec![],
-        hidden_announcement_ids: Default::default(),
-        announcements_last_gen: 0,
-        announcement: None,
         changelog_markdown: None,
         changelog_bullets: Vec::new(),
         tips: Vec::new(),
@@ -199,7 +194,6 @@ pub(crate) fn test_app() -> AppView {
         subscription_watch_interval_secs: None,
         pending_gate_verification: None,
         gate_verify_gen: 0,
-        bundle_state: BundleState::default(),
         scroll_debug_hud: crate::views::scroll_debug_hud::ScrollDebugHud::new(),
         fps_hud: crate::views::fps_hud::FpsHud::new(),
         welcome_prompt: crate::views::prompt_widget::PromptWidget::new(),
@@ -222,11 +216,9 @@ pub(crate) fn test_app() -> AppView {
         welcome_auth_url_rect: None,
         welcome_on_auth_url: false,
         welcome_on_changelog_cta: false,
-        welcome_announcement: WelcomeAnnouncementState::default(),
         welcome_auth_fallback_rect: None,
         welcome_refresh_rect: None,
         welcome_gate_url_rect: None,
-        welcome_upgrade_cta_rect: None,
         welcome_privacy_banner_opt_in_rect: None,
         welcome_privacy_banner_opt_out_rect: None,
         welcome_privacy_banner_terms_rect: None,
@@ -239,7 +231,6 @@ pub(crate) fn test_app() -> AppView {
         dispatch_depth: 0,
         pending_image_notices: Vec::new(),
         welcome_on_privacy_banner: false,
-        welcome_on_upgrade_cta: false,
         welcome_changelog_cta_rect: None,
         auth_show_raw_url: false,
         native_select_hold: false,
@@ -306,8 +297,6 @@ pub(crate) fn test_app() -> AppView {
         session_picker_grouped: false,
         cancel_rewind_enabled: true,
         session_recap_available: false,
-        shell_feedback_trace_offer: false,
-        feedback_trace_choice_latched: false,
         tutorial: None,
         dashboard: None,
         dashboard_return: None,
@@ -919,53 +908,9 @@ fn needs_animation_gates_mode_switch_banner_countdown() {
         "expired mode banner must stop requesting ticks"
     );
 }
-/// Draw-entry resync: an `expires_at` crossing between pushes must close the `/announcements` gate on the next frame.
-/// A later live list re-opens it through the same divergence check.
+/// Privacy banner freezes tip TTL and must not arm needs_animation for a tip that is not counting down (session-long metronome heat).
 #[test]
-fn slash_gate_resyncs_when_critical_expires_between_pushes() {
-    let mut app = test_app_with_agent();
-    let id = super::super::agent::AgentId(0);
-    app.agents
-        .get_mut(&id)
-        .unwrap()
-        .set_has_session_announcements(true);
-    app.active_announcements = vec![xai_grok_announcements::RemoteAnnouncement {
-        id: Some("expired".into()),
-        message: Some("gone".into()),
-        severity: Some("critical".into()),
-        expires_at: Some("2000-01-01T00:00:00Z".into()),
-        ..Default::default()
-    }];
-    app.resync_announcement_slash_gate_on_divergence();
-    assert!(
-        !app.agents
-            .get(&id)
-            .unwrap_or_else(|| panic!("missing map entry"))
-            .prompt
-            .slash_controller
-            .has_session_announcements(),
-        "expired-only list must close the gate on the next frame"
-    );
-    app.active_announcements = vec![xai_grok_announcements::RemoteAnnouncement {
-        id: Some("live".into()),
-        message: Some("new outage".into()),
-        severity: Some("critical".into()),
-        ..Default::default()
-    }];
-    app.resync_announcement_slash_gate_on_divergence();
-    assert!(
-        app.agents
-            .get(&id)
-            .unwrap_or_else(|| panic!("missing map entry"))
-            .prompt
-            .slash_controller
-            .has_session_announcements(),
-        "a live critical must re-open the gate"
-    );
-}
-/// Critical freezes tip TTL and must not arm needs_animation for a tip that is not counting down (session-long metronome heat).
-#[test]
-fn ephemeral_tip_frozen_under_critical_does_not_request_animation_or_burn_ttl() {
+fn ephemeral_tip_frozen_under_privacy_banner_does_not_request_animation_or_burn_ttl() {
     use std::collections::HashMap;
     let mut app = test_app_with_agent();
     let id = super::super::agent::AgentId(0);
@@ -975,7 +920,7 @@ fn ephemeral_tip_frozen_under_critical_does_not_request_animation_or_burn_ttl() 
             crate::tips::EphemeralTip::new("t", ratatui::text::Line::from("TIP")),
             &mut HashMap::new(),
         );
-        agent.session_banner_active = true;
+        agent.privacy_banner.active = true;
     }
     let before = app
         .agents
@@ -989,11 +934,11 @@ fn ephemeral_tip_frozen_under_critical_does_not_request_animation_or_burn_ttl() 
             .get(&id)
             .unwrap_or_else(|| panic!("missing map entry"))
             .ephemeral_tip_needs_tick(),
-        "critical must freeze tip tick policy"
+        "privacy banner must freeze tip tick policy"
     );
     assert!(
         !app.needs_animation(),
-        "frozen tip under critical must not arm the metronome on an idle agent"
+        "frozen tip under privacy banner must not arm the metronome on an idle agent"
     );
     for _ in 0..10 {
         app.tick();
@@ -1005,9 +950,9 @@ fn ephemeral_tip_frozen_under_critical_does_not_request_animation_or_burn_ttl() 
             .ephemeral_tip
             .ticks_remaining(),
         Some(before),
-        "TTL must not burn while critical occludes"
+        "TTL must not burn while privacy banner occludes"
     );
-    app.agents.get_mut(&id).unwrap().session_banner_active = false;
+    app.agents.get_mut(&id).unwrap().privacy_banner.active = false;
     assert!(
         app.needs_animation(),
         "unfreezing must re-arm tip countdown ticks"
@@ -1020,7 +965,7 @@ fn ephemeral_tip_frozen_under_critical_does_not_request_animation_or_burn_ttl() 
         .ephemeral_tip
         .ticks_remaining()
         .expect("tip still active");
-    assert!(after < before, "TTL must resume when critical clears");
+    assert!(after < before, "TTL must resume when privacy banner clears");
 }
 /// The word-select tip's long TTL is bounded by prompt divergence: ANY prompt change since the tip was shown (typed here; the snapshot guard covers paste/drop identically) refuses the chord immediately and retires the tip on the next tick, so Ctrl+Y goes back to yank.
 #[test]
@@ -6037,7 +5982,6 @@ fn dashboard_picker_esc_after_search_click_restores_the_selection() {
         Some(surface),
         false,
         None,
-        None,
     );
     let overlay = theme.selection_overlay();
     let row_text = |y: u16| {
@@ -6448,7 +6392,6 @@ fn open_agents_modal() -> crate::views::agents_modal::AgentsModalState {
     crate::views::agents_modal::AgentsModalState::new(
         std::path::Path::new("/nonexistent"),
         &std::collections::HashMap::new(),
-        &BundleState::default(),
         None,
         None,
         None,

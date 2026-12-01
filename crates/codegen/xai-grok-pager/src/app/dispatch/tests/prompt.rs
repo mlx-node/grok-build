@@ -477,7 +477,7 @@ fn small_screen_trigger_defers_while_banner_row_occluded() {
     {
         let agent = app.agents.get_mut(&id).unwrap();
         agent.last_terminal_size = (100, 24);
-        agent.session_banner_active = true;
+        agent.privacy_banner.active = true;
     }
 
     app.maybe_trigger_small_screen_tip();
@@ -486,7 +486,7 @@ fn small_screen_trigger_defers_while_banner_row_occluded() {
     assert!(app.tip_seen_counts.is_empty(), "no count burned");
 
     // Occluder gone: the next draw evaluates and shows.
-    app.agents.get_mut(&id).unwrap().session_banner_active = false;
+    app.agents.get_mut(&id).unwrap().privacy_banner.active = false;
     app.maybe_trigger_small_screen_tip();
     assert!(app.small_screen_tip_evaluated);
     assert!(agent_ref(&app, id).ephemeral_tip.is_active());
@@ -6282,7 +6282,7 @@ fn action_slash_command_with_images_toasts() {
     let id = AgentId(0);
     {
         let agent = app.agents.get_mut(&id).unwrap();
-        agent.prompt.set_text("/announcements hide ");
+        agent.prompt.set_text("/history ");
         agent.prompt.set_cursor(agent.prompt.text().len());
         agent
             .prompt
@@ -6295,7 +6295,7 @@ fn action_slash_command_with_images_toasts() {
 
     assert_eq!(
         toast_text(&app, id),
-        Some("Images not sent with /announcements — paste them again")
+        Some("Images not sent with /history — paste them again")
     );
     let agent = agent_ref(&app, id);
     assert!(agent.prompt.images.is_empty());

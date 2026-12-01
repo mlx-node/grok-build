@@ -4,7 +4,6 @@
 
 use crate::acp::model_state::ModelState;
 use crate::app::actions::Action;
-use crate::app::bundle::BundleState;
 use crate::slash::mode_support::ModeSupport;
 use agent_client_protocol as acp;
 
@@ -143,8 +142,6 @@ pub struct AppCtx<'a> {
     pub models: &'a ModelState,
     /// Working directory of the active session (for filesystem completions).
     pub cwd: &'a std::path::Path,
-    /// Whether any session announcement (critical or promo) exists; gates `/announcements` visibility.
-    pub has_session_announcements: bool,
     /// Whether the consumer billing surface is visible (`AppView::usage_visible`); gates `/usage` subcommands.
     pub billing_surface_visible: bool,
     /// Whether `/usage` is offered and executable.
@@ -171,7 +168,6 @@ pub struct AppCtx<'a> {
 pub struct CommandExecCtx<'a> {
     pub models: &'a ModelState,
     pub session_id: Option<&'a acp::SessionId>,
-    pub bundle_state: &'a BundleState,
     pub(crate) screen_mode: crate::app::ScreenMode,
     /// Whether the consumer billing surface is visible (`AppView::usage_visible`); gates `/usage` subcommands.
     pub billing_surface_visible: bool,

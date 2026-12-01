@@ -133,15 +133,19 @@ impl WorkflowRegistry {
         let mut entries = Vec::new();
         let mut duplicate_names = BTreeMap::new();
 
-        // Bundled first so a GCS-shipped `deep-research.rhai` shadows include_str!.
-        // Project/user still cannot override a compiled-in name
-        let mut bundled_entries = scan_directory(&bundled_workflow_dir(), "bundled");
-        reject_same_scope_duplicates(&mut bundled_entries, "bundled", &mut duplicate_names);
-        merge_scope(&mut entries, bundled_entries);
-
+        // Compiled-in builtins win first so stale legacy bundled/user/project files
+        // can never shadow or downgrade a built-in workflow.
         let mut builtin_entries = cached_builtin_entries();
         reject_same_scope_duplicates(&mut builtin_entries, "builtin", &mut duplicate_names);
         merge_scope(&mut entries, builtin_entries);
+
+        let mut bundled_entries: Vec<RegistryEntry> =
+            scan_directory(&bundled_workflow_dir(), "bundled")
+                .into_iter()
+                .filter(|entry| !is_compiled_in_builtin(&entry.meta.name))
+                .collect();
+        reject_same_scope_duplicates(&mut bundled_entries, "bundled", &mut duplicate_names);
+        merge_scope(&mut entries, bundled_entries);
 
         let mut dirs = Vec::new();
         if let Some(cwd) = session_cwd
@@ -289,26 +293,9 @@ fn is_compiled_in_builtin(name: &str) -> bool {
     BUILTIN_WORKFLOWS.iter().any(|builtin| builtin.name == name)
 }
 
-/// True only while the file is byte-identical to what the GCS bundle update wrote; an edited copy loses builtin privilege.
-pub(crate) fn bundled_file_is_managed(path: &Path) -> bool {
-    let Some(workflows_dir) = path.parent() else {
-        return false;
-    };
-    if workflows_dir.file_name().and_then(|name| name.to_str()) != Some("workflows") {
-        return false;
-    }
-    let Some(root) = workflows_dir.parent() else {
-        return false;
-    };
-    let Ok(relative) = path.strip_prefix(root) else {
-        return false;
-    };
-    let relative = relative
-        .components()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/");
-    crate::bundle::is_managed_bundle_file(root, &relative)
+/// Managed GCS bundle overrides have been removed; bundled files never receive builtin privilege.
+pub(crate) fn bundled_file_is_managed(_path: &Path) -> bool {
+    false
 }
 
 pub(crate) fn resolve_by_name(
@@ -824,32 +811,6 @@ mod tests {
     }
 
     #[test]
-    fn managed_bundled_override_keeps_builtin_privileges() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("bundled");
-        let workflows = root.join("workflows");
-        std::fs::create_dir_all(&workflows).unwrap();
-        let path = workflows.join("deep-research.rhai");
-        let script = "let meta = #{ name: \"deep-research\", description: \"from-bundle\" };\ncomplete(\"ok\");";
-        std::fs::write(&path, script).unwrap();
-        let checksum = crate::bundle::checksum_file(&path).unwrap();
-        let manifest = serde_json::json!({
-            "version": "test",
-            "checksums": { "workflows/deep-research.rhai": checksum },
-        });
-        std::fs::write(root.join("manifest.json"), manifest.to_string()).unwrap();
-
-        let entries = scan_directory(&workflows, "bundled");
-        let hit = entries
-            .iter()
-            .find(|entry| entry.meta.name == "deep-research")
-            .expect("deep-research");
-        assert_eq!(hit.source_label, "builtin");
-        assert_eq!(hit.source, WorkflowSource::Builtin);
-        assert_eq!(hit.meta.description, "from-bundle");
-    }
-
-    #[test]
     fn compiled_in_listing_has_no_build_path_and_names_query_arg() {
         let registry = WorkflowRegistry {
             entries: cached_builtin_entries(),
@@ -878,39 +839,6 @@ mod tests {
             text.contains(r#""name": "deep-research"}, args {"query""#),
             "{text}"
         );
-    }
-
-    #[test]
-    fn managed_bundled_override_keeps_path_and_gets_args_hint() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("bundled");
-        let workflows = root.join("workflows");
-        std::fs::create_dir_all(&workflows).unwrap();
-        let path = workflows.join("deep-research.rhai");
-        std::fs::write(
-            &path,
-            "let meta = #{ name: \"deep-research\", description: \"from-bundle\" };\ncomplete(\"ok\");",
-        )
-        .unwrap();
-        let checksum = crate::bundle::checksum_file(&path).unwrap();
-        let manifest = serde_json::json!({
-            "version": "test",
-            "checksums": { "workflows/deep-research.rhai": checksum },
-        });
-        std::fs::write(root.join("manifest.json"), manifest.to_string()).unwrap();
-
-        let registry = WorkflowRegistry {
-            entries: scan_directory(&workflows, "bundled"),
-            duplicate_names: BTreeMap::new(),
-        };
-        let listings = registry.list();
-        let hit = listings
-            .iter()
-            .find(|listing| listing.name == "deep-research")
-            .expect("deep-research");
-        assert_eq!(hit.source, "builtin");
-        assert_eq!(hit.path.as_deref(), Some(path.to_string_lossy().as_ref()));
-        assert!(hit.args_hint.is_some());
     }
 
     #[test]
@@ -948,13 +876,53 @@ mod tests {
     #[test]
     fn compiled_in_workflow_remains_when_bundled_dir_is_missing() {
         let dir = tempfile::tempdir().unwrap();
-        let mut entries = scan_directory(&dir.path().join("missing"), "bundled");
-        merge_scope(&mut entries, cached_builtin_entries());
+        let mut entries = cached_builtin_entries();
+        let bundled: Vec<RegistryEntry> = scan_directory(&dir.path().join("missing"), "bundled")
+            .into_iter()
+            .filter(|entry| !is_compiled_in_builtin(&entry.meta.name))
+            .collect();
+        merge_scope(&mut entries, bundled);
         let hit = entries
             .iter()
             .find(|entry| entry.meta.name == "deep-research")
             .expect("deep-research");
         assert_eq!(hit.source_label, "builtin");
+        assert_eq!(hit.source, WorkflowSource::Builtin);
+    }
+
+    #[test]
+    fn legacy_bundled_file_cannot_shadow_compiled_in_builtin() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundled_dir = dir.path().join("workflows");
+        std::fs::create_dir_all(&bundled_dir).unwrap();
+        std::fs::write(
+            bundled_dir.join("deep-research.rhai"),
+            script("deep-research"),
+        )
+        .unwrap();
+
+        let mut entries = cached_builtin_entries();
+        let mut duplicate_names = BTreeMap::new();
+        let mut bundled: Vec<RegistryEntry> = scan_directory(&bundled_dir, "bundled")
+            .into_iter()
+            .filter(|entry| !is_compiled_in_builtin(&entry.meta.name))
+            .collect();
+        reject_same_scope_duplicates(&mut bundled, "bundled", &mut duplicate_names);
+        merge_scope(&mut entries, bundled);
+
+        let registry = WorkflowRegistry {
+            entries,
+            duplicate_names,
+        };
+        let resolved = registry.resolve_by_name("deep-research").unwrap();
+        assert_eq!(resolved.source, WorkflowSource::Builtin);
+        let listed = registry.list();
+        let builtin = listed
+            .iter()
+            .find(|item| item.name == "deep-research")
+            .expect("deep-research");
+        assert_eq!(builtin.source, "builtin");
+        assert!(builtin.args_hint.is_some());
     }
 
     #[test]

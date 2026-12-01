@@ -37,17 +37,14 @@ impl SlashCommand for DashboardCommand {
 mod tests {
     use super::*;
     use crate::acp::model_state::ModelState;
-    use crate::app::bundle::BundleState;
     use crate::slash::command::{CommandExecCtx, CommandResult};
 
     #[test]
     fn run_returns_open_dashboard_action() {
         let models = ModelState::default();
-        let bundle = BundleState::default();
         let mut ctx = CommandExecCtx {
             models: &models,
             session_id: None,
-            bundle_state: &bundle,
             screen_mode: crate::app::ScreenMode::Inline,
             billing_surface_visible: true,
             usage_command_visible: true,

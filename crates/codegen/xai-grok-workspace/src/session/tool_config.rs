@@ -364,7 +364,6 @@ impl SessionContextFactory for WorkspaceSessionContextFactory {
             video_gen_config: Default::default(),
             app_builder_deployer_config: Default::default(),
             api_key_provider: None,
-            auth_provider: None,
             attribution_callback: None,
             system_reminder_tag: xai_grok_tools::reminders::DEFAULT_REMINDER_TAG,
         }
@@ -482,7 +481,6 @@ pub mod test_support {
                 video_gen_config: Default::default(),
                 app_builder_deployer_config: Default::default(),
                 api_key_provider: None,
-                auth_provider: None,
                 attribution_callback: None,
                 system_reminder_tag: xai_grok_tools::reminders::DEFAULT_REMINDER_TAG,
             }

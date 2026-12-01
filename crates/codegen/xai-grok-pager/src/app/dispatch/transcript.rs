@@ -514,7 +514,6 @@ pub(super) fn dispatch_open_config_agents_modal(
         toast_session_only_slash(app, config_agents_slash_name(initial_tab));
         return vec![];
     };
-    let bundle = app.bundle_state.clone();
     let Some(agent) = app.agents.get_mut(&id) else {
         return vec![];
     };
@@ -539,7 +538,6 @@ pub(super) fn dispatch_open_config_agents_modal(
     let mut modal = AgentsModalState::new(
         &cwd,
         &toggle,
-        &bundle,
         model_agent_type.as_deref(),
         active_agent,
         plugin_registry,

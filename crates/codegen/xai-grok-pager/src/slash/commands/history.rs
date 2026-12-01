@@ -27,14 +27,12 @@ impl SlashCommand for HistoryCommand {
 mod tests {
     use super::*;
     use crate::acp::model_state::ModelState;
-    use crate::app::bundle::BundleState;
     use crate::settings::PagerLocalSnapshot;
 
-    fn make_ctx<'a>(models: &'a ModelState, bundle: &'a BundleState) -> CommandExecCtx<'a> {
+    fn make_ctx<'a>(models: &'a ModelState) -> CommandExecCtx<'a> {
         CommandExecCtx {
             models,
             session_id: None,
-            bundle_state: bundle,
             screen_mode: crate::app::ScreenMode::Inline,
             billing_surface_visible: true,
             usage_command_visible: true,
@@ -46,8 +44,7 @@ mod tests {
     fn run_dispatches_open_history_search() {
         let cmd = HistoryCommand;
         let models = ModelState::default();
-        let bundle = BundleState::default();
-        let mut ctx = make_ctx(&models, &bundle);
+        let mut ctx = make_ctx(&models);
         let result = cmd.run(&mut ctx, "");
         assert!(matches!(
             result,

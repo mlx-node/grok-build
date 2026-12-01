@@ -25,20 +25,9 @@ impl SlashCommand for WorkflowsCommand {
 mod tests {
     use super::*;
     use crate::acp::model_state::ModelState;
-    use crate::app::bundle::BundleState;
     use crate::settings::PagerLocalSnapshot;
     use crate::slash::ModeSupport;
 
-    static DEFAULT_BUNDLE_STATE: BundleState = BundleState {
-        has_cache: false,
-        version: String::new(),
-        personas: Vec::new(),
-        roles: Vec::new(),
-        agents: Vec::new(),
-        skills: Vec::new(),
-        persona_details: Vec::new(),
-        role_details: Vec::new(),
-    };
 
     #[test]
     fn visibility_is_defensive_during_catalog_reload() {
@@ -47,7 +36,6 @@ mod tests {
             let ctx = crate::slash::command::AppCtx {
                 models: &models,
                 cwd: std::path::Path::new("."),
-                has_session_announcements: false,
                 billing_surface_visible: true,
                 usage_command_visible: true,
                 workflows_available: available,
@@ -66,7 +54,6 @@ mod tests {
         let mut ctx = CommandExecCtx {
             models: &models,
             session_id: None,
-            bundle_state: &DEFAULT_BUNDLE_STATE,
             screen_mode: crate::app::ScreenMode::Minimal,
             billing_surface_visible: true,
             usage_command_visible: true,

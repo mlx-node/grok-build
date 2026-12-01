@@ -61,7 +61,6 @@ impl AgentView {
         let ctx = crate::slash::command::AppCtx {
             models,
             cwd,
-            has_session_announcements: slash_controller.has_session_announcements(),
             billing_surface_visible: slash_controller.billing_surface_visible(),
             usage_command_visible: slash_controller.usage_command_visible(),
             workflows_available: slash_controller.workflows_available(),
@@ -840,10 +839,6 @@ impl AgentView {
                             PaletteCommand::OpenAgentsModal => {
                                 self.active_modal = None;
                                 InputOutcome::Action(Action::OpenConfigAgentsModal(None))
-                            }
-                            PaletteCommand::OpenFeedbackModal => {
-                                self.active_modal = None;
-                                InputOutcome::Action(Action::OpenFeedbackModal(Default::default()))
                             }
                             PaletteCommand::EditPromptExternal => {
                                 self.active_modal = None;

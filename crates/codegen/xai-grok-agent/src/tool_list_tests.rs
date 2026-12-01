@@ -218,3 +218,28 @@ fn shell_lsp_ask_and_task_tool_names_map() {
     assert_eq!(claude_tool_kind("EnterPlanMode"), None);
     assert_eq!(claude_tool_kind("ExitPlanMode"), None);
 }
+
+#[test]
+fn retired_send_feedback_in_allowlist_does_not_widen_toolset() {
+    let toolset = vec![
+        ToolConfig::from_id("GrokBuild:read_file"),
+        ToolConfig::from_id("GrokBuild:run_terminal_cmd"),
+    ];
+    for retired in ["send_feedback", "GrokBuild:send_feedback"] {
+        let allowed = vec!["read_file".to_string(), retired.to_string()];
+        let listed = listed_tools(
+            ToolList::Allowlist {
+                known_tool_ids: &HashSet::new(),
+            },
+            &allowed,
+            &toolset,
+        );
+        assert_eq!(
+            vec!["GrokBuild:read_file"],
+            ids(&listed),
+            "retired {retired} must not widen allowlist to shell tools"
+        );
+        assert!(listed.unknown.is_empty());
+        assert_eq!(vec![retired], listed.unmatched);
+    }
+}

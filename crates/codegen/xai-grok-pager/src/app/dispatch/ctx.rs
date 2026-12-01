@@ -2,7 +2,7 @@
 
 use crate::app::agent::AgentId;
 use crate::app::agent_view::AgentView;
-use crate::app::app_view::{ActiveView, AppView, WelcomeAnnouncementState};
+use crate::app::app_view::{ActiveView, AppView};
 use crate::scrollback::state::ScrollbackState;
 use agent_client_protocol as acp;
 
@@ -157,10 +157,8 @@ pub(super) fn reseed_tip_for_new_session(app: &mut AppView) {
 }
 
 /// Switch to the welcome screen, clearing ephemeral per-visit state.
-/// Use for every return-to-welcome transition so a previously-expanded announcement can't leak into the freshly-shown screen.
 pub(super) fn show_welcome(app: &mut AppView) {
     app.active_view = ActiveView::Welcome;
-    app.welcome_announcement = WelcomeAnnouncementState::default();
     // Drop stale welcome workspace one-shot / ACK so a later create/load cannot inherit an override from a deferred or abandoned NewSession
     #[cfg(feature = "local-workspace")]
     {

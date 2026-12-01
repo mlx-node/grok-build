@@ -100,15 +100,12 @@ impl SlashCommand for DoctorCommand {
 mod tests {
     use super::*;
     use crate::acp::model_state::ModelState;
-    use crate::app::bundle::BundleState;
 
     fn run(args: &str) -> CommandResult {
         let models = ModelState::default();
-        let bundle = BundleState::default();
         let mut context = CommandExecCtx {
             models: &models,
             session_id: None,
-            bundle_state: &bundle,
             screen_mode: crate::app::ScreenMode::Inline,
             billing_surface_visible: true,
             usage_command_visible: true,
@@ -169,7 +166,6 @@ mod tests {
         let context = AppCtx {
             models: &models,
             cwd: std::path::Path::new("/tmp"),
-            has_session_announcements: false,
             billing_surface_visible: true,
             usage_command_visible: true,
             workflows_available: false,

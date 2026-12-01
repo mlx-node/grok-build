@@ -17,8 +17,6 @@ use tokio::sync::oneshot;
 
 use crate::conversation::{ConversationId, ReadConversation};
 use crate::conversation_script::{Conversation, ScriptViolation};
-use crate::feedback_endpoint::FeedbackEndpointState;
-pub use crate::feedback_endpoint::FeedbackPost;
 pub use crate::gated_upload_proxy::GatedUploadProxy;
 use crate::inference_override::InferenceOverrides;
 pub use crate::inference_override::{InferenceExpectation, InferenceRequestMatcher};
@@ -177,7 +175,6 @@ struct RouterState {
     overrides: InferenceOverrides,
     inference: InferenceRoute,
     storage: Arc<StorageEndpointState>,
-    feedback: Arc<FeedbackEndpointState>,
     telemetry: Arc<TelemetryEventsState>,
     managed_gateway: Arc<ManagedGatewayEndpointState>,
     startup_fetch_stall: Arc<std::sync::RwLock<StartupFetchStall>>,
@@ -292,7 +289,6 @@ impl MockInferenceServer {
             settings: Arc::new(std::sync::RwLock::new(None)),
             overrides,
             storage: Arc::new(StorageEndpointState::default()),
-            feedback: Arc::new(FeedbackEndpointState::default()),
             telemetry: Arc::new(TelemetryEventsState::default()),
             managed_gateway: Arc::new(ManagedGatewayEndpointState::default()),
             startup_fetch_stall: Arc::new(std::sync::RwLock::new(StartupFetchStall::None)),
@@ -835,16 +831,6 @@ impl MockInferenceServer {
         self.state.storage.uploads()
     }
 
-    /// While set, every `POST /v1/feedback` answers 500 (the body is still recorded).
-    pub fn set_feedback_failure(&self, fail: bool) {
-        self.state.feedback.set_failure(fail);
-    }
-
-    /// Every `POST /v1/feedback` seen so far, accepted or scripted to fail, in arrival order.
-    pub fn feedback_posts(&self) -> Vec<FeedbackPost> {
-        self.state.feedback.posts()
-    }
-
     /// Every product-telemetry event posted to `/v1/events` so far, flattened out of its batch, in arrival order.
     pub fn telemetry_events(&self) -> Vec<Value> {
         self.state.telemetry.events()
@@ -1090,16 +1076,6 @@ impl MockInferenceServer {
                     move |headers: HeaderMap, body: axum::body::Bytes| {
                         let storage = storage.clone();
                         async move { storage.handle(&headers, &body) }
-                    }
-                }),
-            )
-            .route(
-                "/v1/feedback",
-                post({
-                    let feedback = state.feedback.clone();
-                    move |headers: HeaderMap, body: axum::body::Bytes| {
-                        let feedback = feedback.clone();
-                        async move { feedback.handle(&headers, &body) }
                     }
                 }),
             )

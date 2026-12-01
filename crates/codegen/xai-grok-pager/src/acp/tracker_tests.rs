@@ -4940,52 +4940,6 @@ fn generic_failed_tool_call_takes_its_error_from_raw_output() {
     );
 }
 #[test]
-fn send_feedback_update_renders_feedback_drafted() {
-    let tool_call_id = acp::ToolCallId::new(Arc::from("feedback-draft"));
-    let tool_meta = serde_json::json!({
-        "version": 1,
-        "name": "send_feedback",
-        "kind": "feedback",
-        "namespace": "grok_build",
-        "label": "Feedback",
-        "read_only": false,
-    });
-    let pending = acp::ToolCall::new(tool_call_id.clone(), "send_feedback".to_owned())
-        .kind(acp::ToolKind::Other)
-        .status(acp::ToolCallStatus::Pending)
-        .meta(
-            serde_json::json!({xai_grok_tools::tool_taxonomy::TOOL_META_KEY: tool_meta})
-                .as_object()
-                .cloned(),
-        );
-    let completed = acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
-        tool_call_id,
-        acp::ToolCallUpdateFields::new()
-            .title(Some("Dynamic tool call".to_owned()))
-            .status(Some(acp::ToolCallStatus::Completed))
-            .raw_input(Some(serde_json::json!({"title": "Draft"}))),
-    ));
-    let mut tracker = AcpUpdateTracker::new();
-    let mut scrollback = ScrollbackState::new();
-    tracker.handle_update(
-        acp::SessionUpdate::ToolCall(pending),
-        &meta(),
-        &mut scrollback,
-    );
-    tracker.handle_update(completed, &meta(), &mut scrollback);
-    let block = &scrollback.get(0).expect("feedback block").block;
-    let RenderBlock::ToolCall(ToolCallBlock::Other(other)) = block else {
-        panic!("expected Other block, got {block:?}");
-    };
-    assert_eq!(other.name, "Feedback drafted");
-    assert!(
-        !block
-            .searchable_text()
-            .unwrap()
-            .contains("Dynamic tool call")
-    );
-}
-#[test]
 fn call_mcp_tool_no_raw_input_does_not_panic() {
     let tc = acp::ToolCall::new(
         acp::ToolCallId::new(Arc::from("mcp2")),

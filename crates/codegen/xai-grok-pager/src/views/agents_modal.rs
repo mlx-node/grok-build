@@ -1,9 +1,8 @@
-//! Agents modal popup: lists all agent definitions (built-in, user, project, bundled).
+//! Agents modal popup: lists all agent definitions (built-in, user, project).
 //!
 //! Opened by `/config-agents` (alias `/agents`).
 //! Uses the shared [`ModalWindow`](super::modal_window) chrome.
 //! Blocks all input until closed with `Esc`.
-use crate::app::bundle::{BundleState, PersonaDetail};
 use crate::input::line_editor::{LineEditOutcome, LineEditor};
 use crate::theme::Theme;
 use crate::views::modal_list::{self, ListRow, RowStatus, RowTag};
@@ -250,8 +249,6 @@ pub struct AgentsModalState {
     pub message: Option<AgentsModalMessage>,
     /// Working directory for rebuilding the agent list.
     pub cwd: PathBuf,
-    /// Snapshot of bundle catalog used to merge persona lists.
-    bundle: BundleState,
     /// Resolved startup agent name (same chain as the shell: `[agent]`, `GROK_AGENT`, model `agentType`, then `grok-build`).
     pub default_agent: String,
     /// Agent running in the current session (`session/info` `agentName`).
@@ -266,6 +263,18 @@ pub struct AgentsModalState {
     /// Indices of expanded personas (showing description + capability tags).
     pub persona_expanded: std::collections::HashSet<usize>,
 }
+/// Metadata for a discovered persona shown in the agents modal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PersonaDetail {
+    pub name: String,
+    pub description: Option<String>,
+    pub has_inputs: bool,
+    pub has_outputs: bool,
+    /// Absolute path when the persona was loaded from disk (user/project).
+    pub source_path: Option<String>,
+    /// `"user"` or `"project"` for local personas.
+    pub scope_label: Option<String>,
+}
 /// Built-in agent names that should be shown to the user.
 /// Skips the internal variants:
 /// GrokBuildConcise, GrokBuildPlan, GrokBuildPlanNoSubagents, GrokBuildAskUser, Codex, Opencode, CursorExtended, GrokBuildOrchestrator.
@@ -279,18 +288,16 @@ fn user_visible_builtins() -> &'static [BuiltinAgentName] {
     ]
 }
 impl AgentsModalState {
-    /// Create a new agents modal, discovering agents from `cwd` and
-    /// populating personas from `bundle`.
+    /// Create a new agents modal, discovering agents and local personas from `cwd` and user home.
     pub fn new(
         cwd: &Path,
         toggle: &HashMap<String, bool>,
-        bundle: &BundleState,
         model_agent_type: Option<&str>,
         active_agent: Option<String>,
         plugin_registry: Option<xai_grok_agent::plugins::PluginRegistry>,
     ) -> Self {
         let agents = build_agent_list(cwd, toggle, plugin_registry.as_ref());
-        let personas = merge_persona_lists(bundle, cwd);
+        let personas = merge_persona_lists(cwd);
         let default_agent = resolve_default_agent_name(cwd, model_agent_type);
         Self {
             window: ModalWindowState::with_tabs(AgentsTab::ALL.len()),
@@ -306,7 +313,6 @@ impl AgentsModalState {
             persona_confirm: None,
             message: None,
             cwd: cwd.to_path_buf(),
-            bundle: bundle.clone(),
             default_agent,
             active_agent,
             model_agent_type: model_agent_type.map(str::to_owned),
@@ -325,9 +331,9 @@ impl AgentsModalState {
             self.selected = self.agents.len().saturating_sub(1);
         }
     }
-    /// Rebuild the persona list from the bundle cache and local disk.
+    /// Rebuild the persona list from local disk (`{cwd}/.mlx-agent/personas` and `~/.mlx-agent/personas`).
     pub fn refresh_personas(&mut self) {
-        self.personas = merge_persona_lists(&self.bundle, &self.cwd);
+        self.personas = merge_persona_lists(&self.cwd);
         self.persona_expanded.clear();
         if self.persona_selected >= self.personas.len() {
             self.persona_selected = self.personas.len().saturating_sub(1);
@@ -473,45 +479,13 @@ pub fn build_agent_list(
     }
     entries
 }
-/// Base persona list from bundle status (bundled cache catalog).
-fn personas_from_bundle(bundle: &BundleState) -> Vec<PersonaDetail> {
-    if !bundle.persona_details.is_empty() {
-        bundle.persona_details.clone()
-    } else {
-        bundle
-            .personas
-            .iter()
-            .map(|name| PersonaDetail {
-                name: name.clone(),
-                description: None,
-                has_inputs: false,
-                has_outputs: false,
-                source_path: None,
-                scope_label: None,
-            })
-            .collect()
-    }
-}
-/// Union bundled personas with local `~/.grok/personas` and `{cwd}/.mlx-agent/personas`.
+/// Discover local personas from `{cwd}/.mlx-agent/personas` and `~/.mlx-agent/personas`.
 ///
-/// Bundled names take precedence; local-only names are appended with scope tags.
-pub fn merge_persona_lists(bundle: &BundleState, cwd: &Path) -> Vec<PersonaDetail> {
-    let mut list = personas_from_bundle(bundle);
-    let mut names: std::collections::HashSet<String> =
-        list.iter().map(|p| p.name.clone()).collect();
+/// Project personas take precedence over user personas with the same name.
+pub fn merge_persona_lists(cwd: &Path) -> Vec<PersonaDetail> {
+    let mut list = Vec::new();
+    let mut names: std::collections::HashSet<String> = std::collections::HashSet::new();
     let grok_home = xai_grok_config::grok_home();
-    let bundled_dir = grok_home.join("bundled").join("personas");
-    for persona in &mut list {
-        if persona.source_path.is_none() {
-            let path = bundled_dir.join(format!("{}.toml", persona.name));
-            if path.exists() {
-                persona.source_path = Some(path.display().to_string());
-                if persona.scope_label.is_none() {
-                    persona.scope_label = Some("bundled".to_string());
-                }
-            }
-        }
-    }
     let project = xai_dirs::project_agent_dir(cwd)
         .map(|folder| (ConfigFileScope::Project, folder.join("personas")));
     let user = (ConfigFileScope::User, grok_home.join("personas"));
@@ -2559,70 +2533,7 @@ mod tests {
         }
     }
     #[test]
-    fn build_persona_list_from_details() {
-        let bundle = BundleState {
-            persona_details: vec![
-                PersonaDetail {
-                    name: "researcher".to_string(),
-                    description: Some("thorough researcher".to_string()),
-                    has_inputs: true,
-                    has_outputs: false,
-                    source_path: None,
-                    scope_label: None,
-                },
-                PersonaDetail {
-                    name: "auditor".to_string(),
-                    description: None,
-                    has_inputs: false,
-                    has_outputs: true,
-                    source_path: None,
-                    scope_label: None,
-                },
-            ],
-            personas: vec!["ignored".to_string()],
-            ..Default::default()
-        };
-        let list = merge_persona_lists(&bundle, Path::new("/tmp"));
-        let [researcher, auditor] = list.as_slice() else {
-            panic!("expected two personas: {list:?}");
-        };
-        assert_eq!(researcher.name, "researcher");
-        assert_eq!(
-            researcher.description.as_deref(),
-            Some("thorough researcher")
-        );
-        assert!(researcher.has_inputs);
-        assert!(!researcher.has_outputs);
-        assert_eq!(auditor.name, "auditor");
-        assert!(auditor.description.is_none());
-        assert!(!auditor.has_inputs);
-        assert!(auditor.has_outputs);
-    }
-    #[test]
-    fn build_persona_list_fallback_to_names() {
-        let bundle = BundleState {
-            personas: vec!["alpha".to_string(), "beta".to_string()],
-            persona_details: vec![],
-            ..Default::default()
-        };
-        let list = merge_persona_lists(&bundle, Path::new("/tmp"));
-        let [alpha, beta] = list.as_slice() else {
-            panic!("expected two personas: {list:?}");
-        };
-        assert_eq!(alpha.name, "alpha");
-        assert!(alpha.description.is_none());
-        assert!(!alpha.has_inputs);
-        assert!(!alpha.has_outputs);
-        assert_eq!(beta.name, "beta");
-    }
-    #[test]
-    fn build_persona_list_empty_bundle() {
-        let bundle = BundleState::default();
-        let list = merge_persona_lists(&bundle, Path::new("/tmp"));
-        assert!(list.is_empty());
-    }
-    #[test]
-    fn merge_persona_lists_appends_local_only() {
+    fn merge_persona_lists_discovers_local_project_personas() {
         let dir = tempfile::tempdir().expect("tempdir");
         let personas_dir = dir.path().join(".mlx-agent").join("personas");
         std::fs::create_dir_all(&personas_dir).expect("mkdir");
@@ -2631,23 +2542,11 @@ mod tests {
             "instructions = \"be local\"\n",
         )
         .expect("write");
-        let bundle = BundleState {
-            persona_details: vec![PersonaDetail {
-                name: "bundled-one".to_string(),
-                description: None,
-                has_inputs: false,
-                has_outputs: false,
-                source_path: None,
-                scope_label: None,
-            }],
-            ..Default::default()
-        };
-        let list = merge_persona_lists(&bundle, dir.path());
-        let [bundled, local] = list.as_slice() else {
-            panic!("expected two personas: {list:?}");
-        };
-        assert_eq!(bundled.name, "bundled-one");
-        assert_eq!(local.name, "local-only");
+        let list = merge_persona_lists(dir.path());
+        let local = list
+            .iter()
+            .find(|p| p.name == "local-only")
+            .expect("expected local-only persona");
         assert_eq!(local.scope_label.as_deref(), Some("project"));
         assert!(local.source_path.is_some());
     }
@@ -2764,28 +2663,24 @@ mod tests {
     }
     #[test]
     fn filtered_persona_indices_matches_name_and_description() {
-        let bundle = BundleState {
-            persona_details: vec![
-                PersonaDetail {
-                    name: "researcher".to_string(),
-                    description: Some("finds info".to_string()),
-                    has_inputs: false,
-                    has_outputs: false,
-                    source_path: None,
-                    scope_label: None,
-                },
-                PersonaDetail {
-                    name: "auditor".to_string(),
-                    description: Some("reviews code".to_string()),
-                    has_inputs: false,
-                    has_outputs: false,
-                    source_path: None,
-                    scope_label: None,
-                },
-            ],
-            ..Default::default()
-        };
-        let personas = merge_persona_lists(&bundle, Path::new("/tmp"));
+        let personas = vec![
+            PersonaDetail {
+                name: "researcher".to_string(),
+                description: Some("finds info".to_string()),
+                has_inputs: false,
+                has_outputs: false,
+                source_path: None,
+                scope_label: None,
+            },
+            PersonaDetail {
+                name: "auditor".to_string(),
+                description: Some("reviews code".to_string()),
+                has_inputs: false,
+                has_outputs: false,
+                source_path: None,
+                scope_label: None,
+            },
+        ];
         let make_state = |query: &str| -> AgentsModalState {
             let mut state = AgentsModalState {
                 window: ModalWindowState::with_tabs(2),
@@ -2801,7 +2696,6 @@ mod tests {
                 persona_confirm: None,
                 message: None,
                 cwd: PathBuf::new(),
-                bundle: bundle.clone(),
                 default_agent: DEFAULT_AGENT_TYPE.to_string(),
                 active_agent: None,
                 model_agent_type: None,
@@ -2843,7 +2737,6 @@ mod tests {
             persona_confirm: None,
             message: None,
             cwd: PathBuf::new(),
-            bundle: BundleState::default(),
             default_agent: DEFAULT_AGENT_TYPE.to_string(),
             active_agent: None,
             model_agent_type: None,

@@ -393,22 +393,11 @@ mod tests {
         (id, info)
     }
 
-    static EMPTY_BUNDLE: crate::app::bundle::BundleState = crate::app::bundle::BundleState {
-        has_cache: false,
-        version: String::new(),
-        personas: Vec::new(),
-        roles: Vec::new(),
-        agents: Vec::new(),
-        skills: Vec::new(),
-        persona_details: Vec::new(),
-        role_details: Vec::new(),
-    };
 
     fn dummy_exec_ctx(models: &ModelState) -> CommandExecCtx<'_> {
         CommandExecCtx {
             models,
             session_id: None,
-            bundle_state: &EMPTY_BUNDLE,
             screen_mode: crate::app::ScreenMode::Inline,
             billing_surface_visible: true,
             usage_command_visible: true,
@@ -437,7 +426,6 @@ mod tests {
         AppCtx {
             models,
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
             billing_surface_visible: true,
             usage_command_visible: true,
             workflows_available: true,
@@ -675,7 +663,6 @@ mod tests {
         let ctx = AppCtx {
             models: &state,
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
             billing_surface_visible: true,
             usage_command_visible: true,
             workflows_available: true,
@@ -710,7 +697,6 @@ mod tests {
         let ctx = AppCtx {
             models: &state,
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
             billing_surface_visible: true,
             usage_command_visible: true,
             workflows_available: true,
@@ -752,7 +738,6 @@ mod tests {
         let ctx = AppCtx {
             models: &state,
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
             billing_surface_visible: true,
             usage_command_visible: true,
             workflows_available: true,
@@ -781,7 +766,6 @@ mod tests {
         let ctx = AppCtx {
             models: &state,
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
             billing_surface_visible: true,
             usage_command_visible: true,
             workflows_available: true,
@@ -805,7 +789,6 @@ mod tests {
         let ctx = AppCtx {
             models: &state,
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
             billing_surface_visible: true,
             usage_command_visible: true,
             workflows_available: true,

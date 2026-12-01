@@ -26,24 +26,6 @@ pub(super) fn cancellation_category_to_wire_string(
         .and_then(|v| v.as_str().map(String::from))
 }
 
-/// The shell's granular `ToolOutcome` variants collapse to the hub protocol's three.
-/// `Cancelled` means the tool never ran (permission, doom-loop, hook, followup).
-pub(super) fn map_tool_outcome(
-    outcome: crate::session::events::ToolOutcome,
-) -> xai_tool_protocol::session_event::ToolCallOutcome {
-    use crate::session::events::ToolOutcome;
-    use xai_tool_protocol::session_event::ToolCallOutcome;
-    match outcome {
-        ToolOutcome::Success => ToolCallOutcome::Success,
-        ToolOutcome::Error | ToolOutcome::InvalidTool => ToolCallOutcome::Error,
-        ToolOutcome::PermissionRejected
-        | ToolOutcome::PermissionCancelled
-        | ToolOutcome::Followup
-        | ToolOutcome::HookDenied
-        | ToolOutcome::Cancelled => ToolCallOutcome::Cancelled,
-    }
-}
-
 /// Returns `(notification_type, message, title, level)` when this update should trigger a vendor-compatible `Notification` hook.
 /// Migrated hooks fire only on updates that need the user's attention.
 /// `DiffReview` always waits on the user, so it is safe to fire `permission_prompt` here.
@@ -460,9 +442,7 @@ impl SessionActor {
 #[cfg(test)]
 mod notification_hook_filter_tests {
     use super::*;
-    use crate::extensions::notification::{
-        FeedbackRequestNotification, HookRunEntryDto, HookRunStatusDto, RetryState,
-    };
+    use crate::extensions::notification::{HookRunEntryDto, HookRunStatusDto, RetryState};
 
     #[test]
     fn hook_updates_do_not_fire_notification_hook() {
@@ -500,23 +480,6 @@ mod notification_hook_filter_tests {
             max_retries: 3,
             reason: "timeout".into(),
             error_type: None,
-        });
-        assert!(notification_hook_for_update(&update).is_none());
-    }
-
-    #[test]
-    fn feedback_request_does_not_fire_notification_hook() {
-        let update = XaiSessionUpdate::FeedbackRequest(FeedbackRequestNotification {
-            request_id: "req-1".into(),
-            tier: "tier1".into(),
-            prompt: "How was this session?".into(),
-            dismissible: true,
-            trigger_type: "tier1_engagement".into(),
-            trigger_condition: "turns >= 10".into(),
-            trigger_reason: "long session".into(),
-            stars: true,
-            thumbs: false,
-            text: false,
         });
         assert!(notification_hook_for_update(&update).is_none());
     }

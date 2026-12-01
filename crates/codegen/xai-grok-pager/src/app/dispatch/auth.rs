@@ -356,7 +356,7 @@ pub(super) fn handle_auth_complete(
             for (id, page_flip_entry) in page_flips {
                 note_peek_page_flip(app, id, page_flip_entry);
             }
-            let mut effects = dispatch(Action::RequestBundleStatus, app);
+            let mut effects = Vec::new();
             if app.usage_visible {
                 effects.push(Effect::FetchAppBilling { nonce: 0 });
             }
@@ -364,8 +364,7 @@ pub(super) fn handle_auth_complete(
             return effects;
         }
 
-        // Request bundle status only; the shell auto-syncs after auth
-        let mut effects = dispatch(Action::RequestBundleStatus, app);
+        let mut effects = Vec::new();
 
         // Start auto-checking subscription if gated.
         // Check immediately (don't wait 5s) then schedule the timer.

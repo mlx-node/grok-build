@@ -1,97 +1,11 @@
 //! Toolset-swap guard policy: every trigger evaluates the one decision table, [`SwapPolicy::evaluate`] over a [`SessionSnapshot`].
 //! The exhaustive match is the spec; the matrix test's `expected_decision` mirrors it row by row.
 
-use prometheus::{IntCounterVec, register_int_counter_vec};
-
 use crate::activity::ActivityTracker;
 use crate::session::WorkspaceSession;
 
-/// Toolset installs/swaps by trigger and the guard state at swap time; record via [`record_toolset_swap`] only.
-/// Triggers: `create`/`fork`/`owner_rebind`/`update_tool_config`/`mcp_snapshot`/`hub_tools`/`other`.
-pub(crate) static WORKSPACE_TOOLSET_SWAP_TOTAL: std::sync::LazyLock<IntCounterVec> =
-    std::sync::LazyLock::new(|| {
-        register_int_counter_vec!(
-            "grok_workspace_toolset_swap_total",
-            "Session toolset installs and swaps, by trigger and guard state",
-            &["trigger", "turn_active", "in_flight"]
-        )
-        .unwrap()
-    });
-
-/// Toolset swaps rejected by the turn-safety guards, by reason and trigger.
-/// Reasons: `turn_active` (RPC entry check), `turn_active_late` (post-resolve re-check), `in_flight` (an owner rebind kept the old toolset).
-pub(crate) static WORKSPACE_TOOLSET_SWAP_REJECTED_TOTAL: std::sync::LazyLock<IntCounterVec> =
-    std::sync::LazyLock::new(|| {
-        register_int_counter_vec!(
-            "grok_workspace_toolset_swap_rejected_total",
-            "Session toolset swaps rejected by the turn-safety guards, by reason and trigger",
-            &["reason", "trigger"]
-        )
-        .unwrap()
-    });
-
-/// Rebinds (`session.bind` against an existing session) that carried a changed explicit toolset and re-resolved it, by result.
-/// A steady `ok` stream is the resume path correcting sessions created by binds that carried no metadata.
-static WORKSPACE_BIND_REBIND_RERESOLVE_TOTAL: std::sync::LazyLock<IntCounterVec> =
-    std::sync::LazyLock::new(|| {
-        register_int_counter_vec!(
-            "grok_workspace_bind_rebind_reresolve_total",
-            "session.bind rebinds that re-resolved a changed explicit toolset, by result",
-            &["result"]
-        )
-        .unwrap()
-    });
-
-/// Zero-init this module's metric families. See [`crate::init_metrics`].
-pub(crate) fn init_metrics() {
-    const TRIGGERS: &[SwapTrigger] = &[
-        SwapTrigger::OwnerRebind,
-        SwapTrigger::UpdateRpc,
-        SwapTrigger::McpSnapshot,
-        SwapTrigger::HubTools,
-        SwapTrigger::Other,
-    ];
-    for trigger in TRIGGERS {
-        for turn_active in ["true", "false"] {
-            for in_flight in ["true", "false"] {
-                WORKSPACE_TOOLSET_SWAP_TOTAL
-                    .with_label_values(&[trigger.metric_label(), turn_active, in_flight])
-                    .inc_by(0);
-            }
-        }
-    }
-    // Only these reason/trigger pairs are reachable: in-flight guards owner rebinds; the two turn-active guards fire on the update RPC
-    for (reason, trigger) in [
-        (DeferReason::InFlightCalls, SwapTrigger::OwnerRebind),
-        (DeferReason::TurnActive, SwapTrigger::UpdateRpc),
-        (DeferReason::TurnActiveLate, SwapTrigger::UpdateRpc),
-    ] {
-        WORKSPACE_TOOLSET_SWAP_REJECTED_TOTAL
-            .with_label_values(&[reason.metric_reason(), trigger.metric_label()])
-            .inc_by(0);
-    }
-    for result in ["skipped_externally_owned", "ok", "error"] {
-        WORKSPACE_BIND_REBIND_RERESOLVE_TOTAL
-            .with_label_values(&[result])
-            .inc_by(0);
-    }
-}
-
-/// Record a toolset install/swap on [`WORKSPACE_TOOLSET_SWAP_TOTAL`], stamping the session's turn/in-flight state at swap time.
-pub(crate) fn record_toolset_swap(tracker: &ActivityTracker, trigger: &str, session_id: &str) {
-    let turn_active = bool_label(tracker.is_turn_active(session_id));
-    let in_flight = bool_label(tracker.session_active_tool_calls(session_id) > 0);
-    WORKSPACE_TOOLSET_SWAP_TOTAL
-        .with_label_values(&[trigger, turn_active, in_flight])
-        .inc();
-}
-
-fn bool_label(v: bool) -> &'static str {
-    if v { "true" } else { "false" }
-}
-
 /// What initiated a toolset swap attempt.
-/// The trigger fixes both the metric `trigger` label and the guard set the policy applies (see the module table).
+/// The trigger fixes the guard set the policy applies (see the module table).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SwapTrigger {
     /// Hub `session.bind` against an existing session that carried a changed explicit toolset (`WorkspaceHandle::rebind_existing_hub_session`).
@@ -103,7 +17,6 @@ pub(crate) enum SwapTrigger {
     /// `re_resolve_all_sessions` after a remote tools change/notification.
     HubTools,
     /// `re_resolve_all_sessions` from an unrecognized source (test callers only today).
-    /// Snapshot-rebuild policy, `other` metric label.
     Other,
 }
 
@@ -113,18 +26,6 @@ impl SwapTrigger {
             "mcp_snapshot_changed" => Self::McpSnapshot,
             "hub_tools_changed" | "hub_notification" => Self::HubTools,
             _ => Self::Other,
-        }
-    }
-
-    /// The `trigger` label on [`WORKSPACE_TOOLSET_SWAP_TOTAL`] and [`WORKSPACE_TOOLSET_SWAP_REJECTED_TOTAL`].
-    /// Dashboards depend on these exact values.
-    pub(crate) fn metric_label(self) -> &'static str {
-        match self {
-            Self::OwnerRebind => "owner_rebind",
-            Self::UpdateRpc => "update_tool_config",
-            Self::McpSnapshot => "mcp_snapshot",
-            Self::HubTools => "hub_tools",
-            Self::Other => "other",
         }
     }
 
@@ -153,17 +54,6 @@ pub(crate) enum DeferReason {
     TurnActive,
     /// [`Self::TurnActive`] detected by the post-resolve re-check: the turn started during the re-resolve and the resolved toolset was discarded.
     TurnActiveLate,
-}
-
-impl DeferReason {
-    /// The `reason` label on [`WORKSPACE_TOOLSET_SWAP_REJECTED_TOTAL`].
-    pub(crate) fn metric_reason(self) -> &'static str {
-        match self {
-            Self::InFlightCalls => "in_flight",
-            Self::TurnActive => "turn_active",
-            Self::TurnActiveLate => "turn_active_late",
-        }
-    }
 }
 
 /// What a trigger should do with its candidate config, per the module table.
@@ -308,59 +198,6 @@ impl SwapPolicy {
             }
             (SwapTrigger::McpSnapshot | SwapTrigger::HubTools | SwapTrigger::Other, _) => {
                 SwapDecision::Apply
-            }
-        }
-    }
-}
-
-/// What acting on a [`SwapDecision`] ultimately did, the key of [`record_swap_decision`].
-/// No `Reused` action: a reuse changes nothing and no metric family counts it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SwapAction {
-    /// [`SwapDecision::Skip`] honored.
-    Skipped(SkipReason),
-    /// [`SwapDecision::Defer`] honored (existing toolset kept).
-    Deferred(DeferReason),
-    /// [`SwapDecision::Apply`] succeeded: toolset resolved and installed.
-    Applied,
-    /// [`SwapDecision::Apply`] failed: the re-resolve errored, existing kept.
-    ApplyFailed,
-}
-
-/// The single chokepoint all three swap metric families emit from, so label values cannot drift per call site.
-/// Swap total on `Applied`, rejected total on `Deferred`, rebind-reresolve on owner-rebind results.
-pub(crate) fn record_swap_decision(
-    tracker: &ActivityTracker,
-    trigger: SwapTrigger,
-    session_id: &str,
-    action: SwapAction,
-) {
-    match action {
-        SwapAction::Deferred(reason) => {
-            WORKSPACE_TOOLSET_SWAP_REJECTED_TOTAL
-                .with_label_values(&[reason.metric_reason(), trigger.metric_label()])
-                .inc();
-        }
-        SwapAction::Skipped(SkipReason::ExternallyOwned) => {
-            if trigger == SwapTrigger::OwnerRebind {
-                WORKSPACE_BIND_REBIND_RERESOLVE_TOTAL
-                    .with_label_values(&["skipped_externally_owned"])
-                    .inc();
-            }
-        }
-        SwapAction::Applied => {
-            record_toolset_swap(tracker, trigger.metric_label(), session_id);
-            if trigger == SwapTrigger::OwnerRebind {
-                WORKSPACE_BIND_REBIND_RERESOLVE_TOTAL
-                    .with_label_values(&["ok"])
-                    .inc();
-            }
-        }
-        SwapAction::ApplyFailed => {
-            if trigger == SwapTrigger::OwnerRebind {
-                WORKSPACE_BIND_REBIND_RERESOLVE_TOTAL
-                    .with_label_values(&["error"])
-                    .inc();
             }
         }
     }
@@ -664,21 +501,6 @@ mod tests {
                 "trigger={trigger:?}"
             );
         }
-    }
-
-    #[test]
-    fn metric_labels_are_locked() {
-        assert_eq!(SwapTrigger::OwnerRebind.metric_label(), "owner_rebind");
-        assert_eq!(SwapTrigger::UpdateRpc.metric_label(), "update_tool_config");
-        assert_eq!(SwapTrigger::McpSnapshot.metric_label(), "mcp_snapshot");
-        assert_eq!(SwapTrigger::HubTools.metric_label(), "hub_tools");
-        assert_eq!(SwapTrigger::Other.metric_label(), "other");
-        assert_eq!(DeferReason::InFlightCalls.metric_reason(), "in_flight");
-        assert_eq!(DeferReason::TurnActive.metric_reason(), "turn_active");
-        assert_eq!(
-            DeferReason::TurnActiveLate.metric_reason(),
-            "turn_active_late"
-        );
     }
 
     #[test]

@@ -36,19 +36,16 @@ impl SlashCommand for AutoCommand {
 mod tests {
     use super::*;
     use crate::acp::model_state::ModelState;
-    use crate::app::bundle::BundleState;
     use crate::settings::PagerLocalSnapshot;
 
     fn make_ctx<'a>(
         models: &'a ModelState,
-        bundle: &'a BundleState,
         yolo_mode: bool,
         auto_mode: bool,
     ) -> CommandExecCtx<'a> {
         CommandExecCtx {
             models,
             session_id: None,
-            bundle_state: bundle,
             screen_mode: crate::app::ScreenMode::Inline,
             billing_surface_visible: true,
             usage_command_visible: true,
@@ -64,8 +61,7 @@ mod tests {
     #[test]
     fn off_turns_auto_on() {
         let models = ModelState::default();
-        let bundle = BundleState::default();
-        let mut ctx = make_ctx(&models, &bundle, false, false);
+        let mut ctx = make_ctx(&models, false, false);
         assert!(matches!(
             AutoCommand.run(&mut ctx, ""),
             CommandResult::Action(Action::SetPermissionMode(PermissionModeKind::Auto))
@@ -75,8 +71,7 @@ mod tests {
     #[test]
     fn on_turns_auto_off() {
         let models = ModelState::default();
-        let bundle = BundleState::default();
-        let mut ctx = make_ctx(&models, &bundle, false, true);
+        let mut ctx = make_ctx(&models, false, true);
         assert!(matches!(
             AutoCommand.run(&mut ctx, ""),
             CommandResult::Action(Action::SetPermissionMode(PermissionModeKind::Ask))
@@ -86,9 +81,8 @@ mod tests {
     #[test]
     fn always_approve_switches_to_auto() {
         let models = ModelState::default();
-        let bundle = BundleState::default();
         // Stale auto_mode=true with yolo on must still switch to Auto.
-        let mut ctx = make_ctx(&models, &bundle, true, true);
+        let mut ctx = make_ctx(&models, true, true);
         assert!(matches!(
             AutoCommand.run(&mut ctx, ""),
             CommandResult::Action(Action::SetPermissionMode(PermissionModeKind::Auto))
@@ -98,8 +92,7 @@ mod tests {
     #[test]
     fn ignores_args() {
         let models = ModelState::default();
-        let bundle = BundleState::default();
-        let mut ctx = make_ctx(&models, &bundle, false, false);
+        let mut ctx = make_ctx(&models, false, false);
         assert!(matches!(
             AutoCommand.run(&mut ctx, "extra"),
             CommandResult::Action(Action::SetPermissionMode(PermissionModeKind::Auto))

@@ -11,26 +11,6 @@ pub(super) fn yolo_toggle_report(was: bool, actual: bool) -> Option<bool> {
     (was != actual).then_some(actual)
 }
 #[cfg(test)]
-mod session_prefix_turn_tests {
-    use super::{slash_feedback_last_turn, turn_texts_for_feedback};
-    use xai_grok_sampling_types::ConversationItem;
-    #[test]
-    fn unmarked_turns_after_a_tagged_prefix_count_from_the_first_prompt() {
-        let conv = vec![
-            ConversationItem::system("s"),
-            ConversationItem::session_prefix("<user_info>x</user_info>"),
-            ConversationItem::user("first"),
-            ConversationItem::assistant("a1"),
-            ConversationItem::user("second"),
-            ConversationItem::assistant("a2"),
-        ];
-        assert_eq!(slash_feedback_last_turn(&conv), Some(1));
-        let first = turn_texts_for_feedback(&conv, 0);
-        assert_eq!(first.user_text.as_deref(), Some("first"));
-        assert_eq!(first.assistant_text.as_deref(), Some("a1"));
-    }
-}
-#[cfg(test)]
 mod yolo_toggle_report_tests {
     use super::yolo_toggle_report;
     /// A pin-clamped enable (requested ON but actual stays OFF) reports no change, so no spurious "turned on" event/telemetry is emitted.
@@ -130,17 +110,12 @@ pub(super) async fn fire_session_end_hooks(
     let _stop = session_end::timed_child(timer, Phase::HooksStop, span.span());
     session.dispatch_session_end_stop(reason).await;
 }
-/// Cancel the feedback sync loop, drain/sync under exit budgets, persist background-task state, and drop scratch.
-/// Owns the single final signal sync via [`FeedbackManager::shutdown`]; the sync loop cancel arm does not sync.
-/// `FeedbackManager::shutdown` short-circuits force_sync/drain when telemetry is off or the session is empty with nothing pending.
+/// Shut down the signals actor, persist background-task state, and drop scratch.
 async fn finish_session_exit_feedback(session: &SessionActor, timer: &SharedSessionEndTimer) {
     let span = session_end::span(Phase::Feedback);
-    if let Some(cancel) = &session.sync_loop_cancel {
-        cancel.cancel();
-    }
     {
         let _drain = session_end::timed_child(timer, Phase::FeedbackDrain, span.span());
-        session.feedback_manager.shutdown().await;
+        session.signals_handle.shutdown();
     }
     if !session.startup_hints.is_subagent {
         let _tasks = session_end::timed_child(timer, Phase::BackgroundTasksSave, span.span());
@@ -1840,21 +1815,6 @@ pub(super) async fn run_session(
                         SessionCommand::RefreshMcpSearchIndex => {
                             session.refresh_mcp_snapshot_and_schedule_reminder().await;
                         }
-                        SessionCommand::TriggerTestFeedback { tier, mode, respond_to } => {
-                            let s = session.clone();
-                            tokio::task::spawn_local(async move {
-                                let request = s.feedback_manager.force_feedback_request(tier, mode).await;
-                                let notification = crate::extensions::notification::FeedbackRequestNotification::from(request.clone());
-                                s.send_feedback_notification(request).await;
-                                let resp = ExtMethodResult::success(notification).to_ext_response();
-                                let _ = respond_to.send(resp);
-                            });
-                        }
-                        SessionCommand::PersistFeedback(entry) => {
-                            let _ = session
-                                .notifications.persistence_tx
-                                .send(PersistenceMsg::Feedback(*entry));
-                        }
                         SessionCommand::AdvertiseCommands { trigger } => {
                             session.send_available_commands_update(trigger).await;
                         }
@@ -1941,50 +1901,6 @@ pub(super) async fn run_session(
                                 });
                                 deferred_start.arm(handle);
                             }
-                        }
-                        SessionCommand::GetFeedbackContext { turn_number, responds_to } => {
-                            let s = session.clone();
-                            tokio::task::spawn_local(async move {
-                                use prod_mc_cli_chat_proxy_types::feedback_types::FeedbackToolOutcome;
-
-                                let conv = s.chat_state_handle.get_conversation().await;
-                                let turn_idx = turn_number
-                                    .and_then(|n| usize::try_from(n).ok())
-                                    .or_else(|| slash_feedback_last_turn(&conv));
-                                let lookup = match turn_idx {
-                                    Some(n) => turn_texts_for_feedback(&conv, n),
-                                    None => FeedbackTurnLookup::default(),
-                                };
-
-                                let sh = s.signals_handle();
-                                let (signals, tool_outcomes) = tokio::join!(
-                                    sh.snapshot(),
-                                    sh.last_turn_tool_outcomes(),
-                                );
-                                let signals = signals.unwrap_or_default();
-
-                                let ctx = FeedbackContext {
-                                    last_user_message: lookup.user_text,
-                                    last_assistant_message: lookup.assistant_text,
-                                    tool_outcomes: tool_outcomes
-                                        .into_iter()
-                                        .map(|o| FeedbackToolOutcome {
-                                            tool_name: o.tool_name,
-                                            calls: o.successes + o.failures,
-                                            failures: o.failures,
-                                        })
-                                        .collect(),
-                                    compaction_count: signals.compaction_count as i64,
-                                    context_window_usage: signals.context_window_usage,
-                                    context_tokens_used: signals.context_tokens_used,
-                                    context_window_tokens: signals.context_window_tokens,
-                                    session_cwd: s.tool_context.cwd.as_path().to_string_lossy().to_string(),
-                                    reasoning_effort: lookup.reasoning_effort,
-                                    model_id: lookup.model_id,
-                                    model_fingerprint: lookup.model_fingerprint,
-                                };
-                                let _ = responds_to.send(ctx);
-                            });
                         }
                         SessionCommand::GetActiveAgent { responds_to } => {
                             let agent_type = session.active_agent_type.lock().clone();
@@ -2399,134 +2315,5 @@ pub(super) async fn run_session(
                     }
                 }
         }
-    }
-}
-pub(super) fn slash_feedback_last_turn(
-    conversation: &[xai_grok_sampling_types::ConversationItem],
-) -> Option<usize> {
-    use xai_grok_sampling_types::ConversationItem;
-    if let Some(n) = conversation.iter().rev().find_map(|item| match item {
-        ConversationItem::User(u) => u.prompt_index,
-        _ => None,
-    }) {
-        return Some(n);
-    }
-    let mut seen_unmarked_preamble = false;
-    let mut n = 0usize;
-    for item in conversation {
-        let ConversationItem::User(u) = item else {
-            continue;
-        };
-        if u.synthetic_reason.may_be_session_prefix() && !seen_unmarked_preamble {
-            seen_unmarked_preamble = true;
-            continue;
-        }
-        if !u.synthetic_reason.starts_prompt_turn() {
-            continue;
-        }
-        n += 1;
-    }
-    n.checked_sub(1)
-}
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(super) struct FeedbackTurnLookup {
-    pub user_text: Option<String>,
-    pub assistant_text: Option<String>,
-    pub reasoning_effort: Option<crate::sampling::ReasoningEffort>,
-    pub model_id: Option<String>,
-    pub model_fingerprint: Option<String>,
-}
-pub(super) fn turn_texts_for_feedback(
-    conversation: &[xai_grok_sampling_types::ConversationItem],
-    turn_number: usize,
-) -> FeedbackTurnLookup {
-    use xai_grok_sampling_types::ConversationItem;
-    let user_prompt_index = |item: &ConversationItem| match item {
-        ConversationItem::User(u) => u.prompt_index,
-        _ => None,
-    };
-    let is_unmarked_prompt_user = |item: &ConversationItem| match item {
-        ConversationItem::User(u) => {
-            u.prompt_index.is_none() && u.synthetic_reason.starts_prompt_turn()
-        }
-        _ => false,
-    };
-    let (start, exact) = if let Some(i) = conversation
-        .iter()
-        .position(|item| user_prompt_index(item) == Some(turn_number))
-    {
-        (i, true)
-    } else {
-        let mut seen_unmarked_preamble = false;
-        let mut n = 0usize;
-        let mut i = None;
-        for (idx, item) in conversation.iter().enumerate() {
-            let ConversationItem::User(u) = item else {
-                continue;
-            };
-            if u.prompt_index.is_some() {
-                break;
-            }
-            if u.synthetic_reason.may_be_session_prefix() && !seen_unmarked_preamble {
-                seen_unmarked_preamble = true;
-                continue;
-            }
-            if !u.synthetic_reason.starts_prompt_turn() {
-                continue;
-            }
-            if n == turn_number {
-                i = Some(idx);
-                break;
-            }
-            n += 1;
-        }
-        let Some(i) = i else {
-            return FeedbackTurnLookup::default();
-        };
-        (i, false)
-    };
-    let end = conversation
-        .iter()
-        .enumerate()
-        .skip(start + 1)
-        .find_map(|(i, item)| {
-            (user_prompt_index(item).is_some() || (!exact && is_unmarked_prompt_user(item)))
-                .then_some(i)
-        })
-        .unwrap_or(conversation.len());
-    let Some(raw) = conversation.get(start).map(|item| item.text_content()) else {
-        return FeedbackTurnLookup::default();
-    };
-    let extracted = xai_chat_state::compaction_utils::extract_user_query(&raw);
-    let user_text = (!extracted.is_empty()).then_some(extracted);
-    let window = conversation.get(start + 1..end).unwrap_or(&[]);
-    let assistant_text = window.iter().find_map(|item| {
-        let ConversationItem::Assistant(a) = item else {
-            return None;
-        };
-        (!a.content.trim().is_empty()).then(|| a.content.as_ref().to_owned())
-    });
-    let reasoning_effort = window.iter().find_map(|item| {
-        let ConversationItem::Assistant(a) = item else {
-            return None;
-        };
-        a.reasoning_effort
-    });
-    let (model_id, model_fingerprint) = window
-        .iter()
-        .find_map(|item| {
-            let ConversationItem::Assistant(a) = item else {
-                return None;
-            };
-            let id = a.model_id.clone()?;
-            Some((Some(id), a.model_fingerprint.clone()))
-        })
-        .unwrap_or((None, None));
-    FeedbackTurnLookup {
-        user_text,
-        assistant_text,
-        reasoning_effort,
-        model_id,
-        model_fingerprint,
     }
 }
