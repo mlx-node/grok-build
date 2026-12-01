@@ -197,12 +197,6 @@ pub struct ClientCapabilities {
     #[serde(default)]
     pub client_version: Option<String>,
 
-    /// Whether this client has advertised `x.ai/codeNavigation.enabled`.
-    /// When true, the leader injects `codeNavEnabled: true` into `session/new` and `session/load` requests.
-    /// The agent can then gate code-nav startup per client rather than reading shared last-initialized state.
-    #[serde(default)]
-    pub code_nav_enabled: bool,
-
     /// Whether the client handles terminal ACP messages (create, output, kill, etc.). When true, the leader injects `clientTerminal: true` into `session/new` and `session/load`.
     /// The agent then routes terminal commands to the client via ACP instead of running them locally. Per-client so a TUI (`terminal: false`) and a web client (`terminal: true`) sharing the same leader get independent routing.
     #[serde(default)]

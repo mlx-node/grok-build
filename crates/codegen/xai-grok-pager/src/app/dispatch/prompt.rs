@@ -14,7 +14,6 @@ use super::queue::{
 };
 use super::router::dispatch;
 use super::turn::finish_turn_view;
-use super::voice::{merge_prompt_with_voice_interim, voice_stop_on_submit};
 use crate::app::actions::{Action, DoctorFixTarget, Effect};
 use crate::app::agent::{AgentCommand, AgentId, AgentState};
 use crate::app::agent_view::AgentView;
@@ -69,7 +68,7 @@ pub(super) fn collect_live_doctor_report_for_terminal(
     terminal: &crate::terminal::TerminalContext,
 ) -> Option<crate::diagnostics::DiagnosticReport> {
     let agent = app.agents.get(&agent_id)?;
-    let mut report = crate::slash::commands::doctor::DoctorCommand::report_for_terminal(
+    let report = crate::slash::commands::doctor::DoctorCommand::report_for_terminal(
         terminal,
         app.screen_mode,
         crate::diagnostics::TuiRuntimeRequest {
@@ -79,9 +78,6 @@ pub(super) fn collect_live_doctor_report_for_terminal(
             notification_condition: app.notification_service.config().condition,
         },
     );
-    if crate::app::voice_mode_enabled() {
-        crate::diagnostics::apply_voice_probe(&mut report, true);
-    }
     Some(report)
 }
 
@@ -658,29 +654,6 @@ pub(super) fn dispatch_send_prompt_submission(
         return vec![];
     }
 
-    // Without compiled audio capture, typed `/voice` must neither leave the welcome screen /
-    // spawn a session or worktree, nor trigger a SuperGrok upsell or leak `/voice` to the model.
-    if !literal
-        && !xai_grok_voice::AUDIO_SUPPORTED
-        && text.trim().starts_with('/')
-        && crate::slash::parse_invocation(text.trim())
-            .is_some_and(|inv| inv.token.eq_ignore_ascii_case("voice"))
-    {
-        if consume_input {
-            match app.active_view {
-                ActiveView::Welcome => app.welcome_prompt.set_text(""),
-                ActiveView::Agent(id) => {
-                    if let Some(agent) = app.agents.get_mut(&id) {
-                        agent.prompt.set_text("");
-                    }
-                }
-                _ => {}
-            }
-        }
-        let _ = super::ctx::refuse_withheld(app, xai_grok_config::Capability::Voice);
-        return vec![];
-    }
-
     let mut prelude = Vec::new();
     if matches!(app.active_view, ActiveView::Welcome) {
         prelude = super::session::lifecycle::leave_welcome_for_session(app);
@@ -719,10 +692,7 @@ pub(super) fn dispatch_send_prompt_submission(
                 .registry()
                 .get_for_dispatch(invocation.token)
         {
-            let voice_owns_prompt = consume_input
-                && app.voice_recording_target()
-                    == Some(crate::app::app_view::VoiceTarget::Agent(id));
-            if let Some(refusal) = command.submission_refusal(invocation.args, voice_owns_prompt) {
+            if let Some(refusal) = command.submission_refusal(invocation.args) {
                 if app.screen_mode.is_minimal() {
                     with_active_agent(app, |agent| {
                         agent
@@ -737,14 +707,6 @@ pub(super) fn dispatch_send_prompt_submission(
         }
     }
 
-    // Promote the interim and hard-reset; merge only when consuming the composer.
-    let interim = voice_stop_on_submit(app);
-    let text = if consume_input {
-        merge_prompt_with_voice_interim(text, interim)
-    } else {
-        text
-    };
-
     // Capture app-level fields before the mut-borrow on `agent`.
     let coding_data_sharing_opt_out_from_app = app.coding_data_retention_opt_out;
     let coding_data_sharing_lock_from_app = app.coding_data_sharing_lock();
@@ -753,7 +715,6 @@ pub(super) fn dispatch_send_prompt_submission(
     let respect_manual_folds_from_app = app.appearance.scrollback.scroll.respect_manual_folds;
     let auto_mode_gate_from_app = app.auto_mode_gate;
     let ask_user_question_timeout_enabled_from_app = app.ask_user_question_timeout_enabled;
-    let voice_stt_language_from_app = app.voice_config.language.clone();
     let subagent_model_inheritance_from_app = app.subagent_model_inheritance;
     let login_method_id_from_app = app.login_method_id.as_ref().map(|id| id.0.to_string());
     let leader_mode = app.leader_mode;
@@ -894,7 +855,6 @@ pub(super) fn dispatch_send_prompt_submission(
                     respect_manual_folds: respect_manual_folds_from_app,
                     auto_mode_gate: auto_mode_gate_from_app,
                     ask_user_question_timeout_enabled: ask_user_question_timeout_enabled_from_app,
-                    voice_stt_language: voice_stt_language_from_app,
                     subagent_model_inheritance: subagent_model_inheritance_from_app,
                 },
             };

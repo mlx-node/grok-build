@@ -1,7 +1,4 @@
 use std::fs;
-// OpenOptions is only used by the Unix-only profiler implementation.
-#[cfg(unix)]
-use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
@@ -549,132 +546,6 @@ impl CpuProfileManager {
     }
 }
 
-#[cfg(unix)]
-mod platform {
-    use std::fmt::Write as _;
-    use std::io::Write as _;
-
-    use super::*;
-
-    struct PprofProfilerEngine {
-        guard: pprof::ProfilerGuard<'static>,
-        // Named `svg_path` historically; now points at a `.folded` artifact.
-        // The wire protocol keeps the `svg_path` field name for compat.
-        svg_path: PathBuf,
-    }
-
-    impl std::fmt::Debug for PprofProfilerEngine {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("PprofProfilerEngine")
-                .field("svg_path", &self.svg_path)
-                .finish_non_exhaustive()
-        }
-    }
-
-    /// Serialize a pprof report as folded stacks: one `thread;frame;frame;… count` line per unique stack. This is the same format pprof's `flamegraph` feature feeds to inferno.
-    /// Emitting it ourselves keeps inferno (CDDL-1.0) out of shipped binaries. Render externally with speedscope.app, `inferno-flamegraph`, or flamegraph.pl.
-    fn folded_stacks(report: &pprof::Report) -> String {
-        let mut lines: Vec<String> = report
-            .data
-            .iter()
-            .map(|(frames, count)| {
-                let mut line = frames.thread_name_or_id();
-                line.push(';');
-                for frame in frames.frames.iter().rev() {
-                    for symbol in frame.iter().rev() {
-                        let _ = write!(&mut line, "{};", symbol);
-                    }
-                }
-                line.pop();
-                let _ = write!(&mut line, " {}", count);
-                line
-            })
-            .collect();
-        // Deterministic output: HashMap iteration order is arbitrary.
-        lines.sort_unstable();
-        let mut folded = lines.join("\n");
-        if !folded.is_empty() {
-            folded.push('\n');
-        }
-        folded
-    }
-
-    impl ProfilerEngine for PprofProfilerEngine {
-        fn stop(self: Box<Self>) -> Result<(), ControlError> {
-            let report = self.guard.report().build().map_err(|err| {
-                ControlError::with_details(
-                    ControlErrorCode::InternalError,
-                    "failed to build CPU profile report",
-                    serde_json::json!({ "error": err.to_string() }),
-                )
-            })?;
-
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&self.svg_path)
-                .map_err(|err| {
-                    let code = if err.kind() == std::io::ErrorKind::AlreadyExists {
-                        ControlErrorCode::OutputPathCollision
-                    } else {
-                        ControlErrorCode::ArtifactWriteFailed
-                    };
-                    ControlError::with_details(
-                        code,
-                        format!("failed to create profile {}", self.svg_path.display()),
-                        serde_json::json!({ "path": self.svg_path.display().to_string(), "error": err.to_string() }),
-                    )
-                })?;
-
-            file.write_all(folded_stacks(&report).as_bytes())
-                .map_err(|err| {
-                    ControlError::with_details(
-                        ControlErrorCode::ArtifactWriteFailed,
-                        format!("failed to write profile {}", self.svg_path.display()),
-                        serde_json::json!({ "path": self.svg_path.display().to_string(), "error": err.to_string() }),
-                    )
-                })
-        }
-    }
-
-    pub(super) fn profiling_compiled_in() -> bool {
-        true
-    }
-
-    pub(super) fn runtime_cpu_profile_supported() -> bool {
-        cfg!(unix)
-    }
-
-    pub(super) fn profile_formats() -> &'static [ProfileArtifactFormat] {
-        // Advertise nothing for now: old clients deserialize this enum strictly inside the Registered handshake A new variant (e.g. `folded`) would break their connect entirely.
-        // Start advertising `Folded` once the whole fleet knows the variant The artifact itself is already folded stacks
-        &[]
-    }
-
-    pub(super) fn start_profiler(
-        frequency_hz: i32,
-        svg_path: &Path,
-    ) -> Result<Box<dyn ProfilerEngine>, ControlError> {
-        let guard = pprof::ProfilerGuardBuilder::default()
-            .frequency(frequency_hz)
-            .blocklist(&["libc", "libgcc", "pthread", "vdso"])
-            .build()
-            .map_err(|err| {
-                ControlError::with_details(
-                    ControlErrorCode::InternalError,
-                    "failed to start CPU profiler",
-                    serde_json::json!({ "error": err.to_string(), "frequency_hz": frequency_hz }),
-                )
-            })?;
-
-        Ok(Box::new(PprofProfilerEngine {
-            guard,
-            svg_path: svg_path.to_path_buf(),
-        }))
-    }
-}
-
-#[cfg(not(unix))]
 mod platform {
     use super::*;
 
@@ -743,19 +614,9 @@ mod tests {
     #[test]
     fn reports_platform_capabilities() {
         let manager = CpuProfileManager::new();
-        #[cfg(unix)]
-        {
-            assert!(manager.profiling_compiled_in());
-            assert!(manager.runtime_cpu_profile());
-            // Empty until the fleet can decode `Folded`; see `platform::profile_formats()` for the rollout plan
-            assert_eq!(manager.profile_formats(), &[] as &[ProfileArtifactFormat]);
-        }
-        #[cfg(not(unix))]
-        {
-            assert!(!manager.profiling_compiled_in());
-            assert!(!manager.runtime_cpu_profile());
-            assert!(manager.profile_formats().is_empty());
-        }
+        assert!(!manager.profiling_compiled_in());
+        assert!(!manager.runtime_cpu_profile());
+        assert!(manager.profile_formats().is_empty());
     }
 
     #[test]
@@ -938,14 +799,11 @@ mod tests {
 
     #[test]
     fn manager_start_rejects_unsupported_build() {
-        #[cfg(not(unix))]
-        {
-            let mut manager = CpuProfileManager::new();
-            let err = manager
-                .start(CpuProfileStartOptions::default())
-                .unwrap_err();
-            assert_eq!(err.code, ControlErrorCode::RuntimeProfilingUnsupported);
-        }
+        let mut manager = CpuProfileManager::new();
+        let err = manager
+            .start(CpuProfileStartOptions::default())
+            .unwrap_err();
+        assert_eq!(err.code, ControlErrorCode::RuntimeProfilingUnsupported);
     }
 
     #[test]

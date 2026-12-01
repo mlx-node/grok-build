@@ -3357,23 +3357,6 @@ async fn shutdown_hub_noop_when_not_connected() {
     assert!(handle.shared().hub_server().is_none());
 }
 #[tokio::test]
-async fn codebase_index_forwarder_abort_releases_shared() {
-    let handle = make_handle();
-    tokio::task::yield_now().await;
-    let before = Arc::strong_count(handle.shared());
-    let task = handle.spawn_codebase_index_event_forwarder();
-    tokio::task::yield_now().await;
-    assert!(!task.is_finished());
-    assert!(Arc::strong_count(handle.shared()) > before);
-    task.abort();
-    let _ = task.await;
-    assert_eq!(
-        Arc::strong_count(handle.shared()),
-        before,
-        "abort must drop the forwarder's WorkspaceShared ref"
-    );
-}
-#[tokio::test]
 async fn resolve_service_path_normal() {
     let handle = make_handle();
     let root = handle.root_cwd().unwrap();

@@ -374,8 +374,6 @@ pub(super) async fn run_session(
     mut chat_state_event_rx: mpsc::UnboundedReceiver<xai_chat_state::ChatStateEvent>,
     mut event_rx: mpsc::UnboundedReceiver<SessionEvent>,
     fs_notify_config: Option<ClientFsConfig>,
-    codebase_indexes: std::sync::Arc<parking_lot::Mutex<CodebaseIndexManager>>,
-    index_root: std::path::PathBuf,
     fs_watch_caps: fs_watch::FsWatchCapabilities,
 ) {
     let (completion_tx, mut completion_rx) =
@@ -423,12 +421,7 @@ pub(super) async fn run_session(
         })
     });
     let _fs_watch: Option<fs_watch::FsWatchHandle> = if fs_watch_caps.needs_watcher() {
-        let deps = fs_watch::FsWatchDeps::from_session(
-            &session,
-            fs_notify_config.clone(),
-            codebase_indexes.clone(),
-            index_root.clone(),
-        );
+        let deps = fs_watch::FsWatchDeps::from_session(&session, fs_notify_config.clone());
         tracing::debug!(?fs_watch_caps, "fs-notify: spawning");
         Some(fs_watch::spawn(fs_watch::FsWatchPlan::build(
             fs_watch_caps,

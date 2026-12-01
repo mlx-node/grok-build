@@ -64,12 +64,6 @@ jobs:
           toolchain: "1.94.0"
           targets: ${{ matrix.target }}
 
-      # The action queries the GitHub release API for the protoc zip; the token
-      # avoids anonymous-rate-limit flakes on shared runner IPs.
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-
       # musl targets need musl-gcc for the linker and for aws-lc-rs's C shim.
       # Each musl job runs on a same-arch runner, so musl-gcc is a native compiler.
       - name: Install musl toolchain

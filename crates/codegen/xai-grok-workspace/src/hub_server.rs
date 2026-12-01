@@ -934,21 +934,6 @@ impl WorkspaceRpcHandler {
             <HunkGetFileSummariesReq as WorkspaceRpc>::METHOD => {
                 dispatch_op::<HunkGetFileSummariesReq>(params, &self.workspace, bound_session).await
             }
-            <CodeGotoDefinitionReq as WorkspaceRpc>::METHOD => {
-                dispatch_op::<CodeGotoDefinitionReq>(params, &self.workspace, None).await
-            }
-            <CodeGotoReferencesReq as WorkspaceRpc>::METHOD => {
-                dispatch_op::<CodeGotoReferencesReq>(params, &self.workspace, None).await
-            }
-            <CodeFindDefinitionsReq as WorkspaceRpc>::METHOD => {
-                dispatch_op::<CodeFindDefinitionsReq>(params, &self.workspace, None).await
-            }
-            <CodeFindReferencesReq as WorkspaceRpc>::METHOD => {
-                dispatch_op::<CodeFindReferencesReq>(params, &self.workspace, None).await
-            }
-            <CodeIndexStatusReq as WorkspaceRpc>::METHOD => {
-                dispatch_op::<CodeIndexStatusReq>(params, &self.workspace, None).await
-            }
             <FuzzyOpenReq as WorkspaceRpc>::METHOD => {
                 dispatch_op::<FuzzyOpenReq>(params, &self.workspace, None).await
             }

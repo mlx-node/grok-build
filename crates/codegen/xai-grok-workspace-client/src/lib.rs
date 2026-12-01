@@ -19,10 +19,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use xai_computer_hub_sdk::harness::ToolHarness;
 use xai_grok_workspace_types::rpc::agents_md::{AgentConfigFile, DiscoverAgentsMdReq};
-use xai_grok_workspace_types::rpc::code_nav::{
-    CodeFindDefinitionsReq, CodeFindReferencesReq, CodeGotoDefinitionReq, CodeGotoReferencesReq,
-    CodeIndexStatusReq, CodeIndexStatusResponse, CodeNavResponse,
-};
 use xai_grok_workspace_types::rpc::export_github::{ExportGithubReq, ExportGithubResponse};
 use xai_grok_workspace_types::rpc::fs::{
     FsDeleteFileReq, FsExistsData, FsExistsReq, FsListData, FsListReq, FsReadFileData,
@@ -424,36 +420,6 @@ impl WorkspaceClient {
     }
     pub async fn hunk_get_file_summaries(&self) -> Result<Vec<FileSummary>, WorkspaceClientError> {
         self.rpc(&HunkGetFileSummariesReq {}).await
-    }
-    pub async fn code_goto_definition(
-        &self,
-        req: &CodeGotoDefinitionReq,
-    ) -> Result<CodeNavResponse, WorkspaceClientError> {
-        self.rpc(req).await
-    }
-    pub async fn code_goto_references(
-        &self,
-        req: &CodeGotoReferencesReq,
-    ) -> Result<CodeNavResponse, WorkspaceClientError> {
-        self.rpc(req).await
-    }
-    pub async fn code_find_definitions(
-        &self,
-        req: &CodeFindDefinitionsReq,
-    ) -> Result<CodeNavResponse, WorkspaceClientError> {
-        self.rpc(req).await
-    }
-    pub async fn code_find_references(
-        &self,
-        req: &CodeFindReferencesReq,
-    ) -> Result<CodeNavResponse, WorkspaceClientError> {
-        self.rpc(req).await
-    }
-    pub async fn code_index_status(
-        &self,
-        req: &CodeIndexStatusReq,
-    ) -> Result<CodeIndexStatusResponse, WorkspaceClientError> {
-        self.rpc(req).await
     }
     pub async fn ripgrep(
         &self,

@@ -3559,21 +3559,6 @@ fn apply_requirements_pins_minimum_version() {
     apply_requirements_inner(&mut cfg_b, &req, &source);
     assert_eq!(cfg_b.cli.minimum_version.as_deref(), Some("0.1.150"));
 }
-#[test]
-fn apply_requirements_pins_voice_mode_false() {
-    let mut cfg = crate::agent::config::Config::default();
-    let req: toml::Value = toml::from_str("[features]\nvoice_mode = false\n").unwrap();
-    let source = RequirementSource::Requirements {
-        path: std::path::PathBuf::from("/test/requirements.toml"),
-    };
-    apply_requirements_inner(&mut cfg, &req, &source);
-    assert_eq!(
-            cfg.requirements
-                .pinned_feature(crate::agent::config::Feature::VoiceMode),
-            Some(false)
-        );
-    assert!(!cfg.is_feature_enabled(crate::agent::config::Feature::VoiceMode));
-}
 /// Two layers pinning one key alike must report the layer that decided, not the first that asked.
 /// Otherwise the operator log names a user's file for an administrator's pin.
 /// Layers apply user first, system last.

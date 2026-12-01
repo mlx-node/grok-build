@@ -314,7 +314,6 @@ pub(super) struct SessionCounts {
     pub(super) config_mutation_locks: usize,
     pub(super) session_turn_numbers: usize,
     pub(super) permission_event_receivers: usize,
-    pub(super) session_index_claims: usize,
     pub(super) require_gateway_sessions: usize,
 }
 impl SessionRegistry {
@@ -1152,15 +1151,6 @@ impl SessionRegistry {
         }
         events
     }
-    pub(super) fn set_codebase_index(
-        &self,
-        id: &acp::SessionId,
-        index: std::sync::Arc<xai_codebase_graph::IndexManagerHandle>,
-    ) {
-        self.edit(id, |e| {
-            e.resident.get_or_insert_default().codebase_index = Some(index);
-        });
-    }
     pub(super) fn mark_headless(&self, id: &acp::SessionId) {
         self.edit(id, |e| {
             e.resident.get_or_insert_default().is_headless = true;
@@ -1205,7 +1195,6 @@ impl SessionRegistry {
                     usize::from(retained.permission_event_receiver.is_some());
             }
             if let Some(resident) = resident {
-                counts.session_index_claims += usize::from(resident.codebase_index.is_some());
                 counts.require_gateway_sessions += usize::from(resident.require_gateway);
             }
         }

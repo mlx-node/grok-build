@@ -26,17 +26,6 @@ pub fn enter_span_with_traceparent(name: impl Into<Cow<'static, str>>, tracepare
     }
 }
 
-#[allow(dead_code)]
-pub type FastraceChannel = fastrace_tonic::FastraceClientService<tonic::transport::Channel>;
-
-pub fn fastrace_channel(
-    channel: tonic::transport::Channel,
-) -> fastrace_tonic::FastraceClientService<tonic::transport::Channel> {
-    tower::ServiceBuilder::new()
-        .layer(fastrace_tonic::FastraceClientLayer)
-        .service(channel)
-}
-
 #[derive(Clone)]
 #[allow(dead_code)]
 pub struct TraceparentMiddleware;

@@ -119,8 +119,6 @@ impl AgentView {
             || self.image_viewer.is_some()
             || self.video_viewer.is_some()
             || self.block_viewer.is_some()
-            // /gboom dims the same down-to-shortcuts region as the video viewer.
-            || self.gboom.is_some()
             // Extensions/agents modals are centered popups (render_modal_window) that capture all input and early-return out of draw
             // They are distinct from active_modal, and persona_detail only renders atop the agents modal
             // A tip could at most peek beside the modal, so refuse

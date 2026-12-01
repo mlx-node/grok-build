@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use tokio::time::sleep_until;
 use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
 use xai_fsnotify::{FsEvent, FsEventKind};
-use xai_grok_workspace::file_system::{CodebaseIndexManager, FileIndex, WalkOptions};
+use xai_grok_workspace::file_system::{FileIndex, WalkOptions};
 use xai_hunk_tracker::HunkTrackerHandle;
 
 use crate::session::acp_session::SessionActor;
@@ -86,22 +86,6 @@ pub(crate) fn git_head_dedup_key(
     )
 }
 
-/// Convert to codebase graph `FileEvent` for incremental index updates.
-fn fs_event_to_codebase_graph_event(
-    paths: &[PathBuf],
-    kind: FsEventKind,
-) -> xai_codebase_graph::FileEvent {
-    use xai_codebase_graph::{FileEvent, FileEventKind};
-    let kind = match kind {
-        FsEventKind::Created => FileEventKind::Created,
-        FsEventKind::Modified => FileEventKind::Modified,
-        FsEventKind::Removed => FileEventKind::Removed,
-        FsEventKind::Renamed => FileEventKind::Renamed,
-        _ => FileEventKind::Modified,
-    };
-    FileEvent::new(paths.to_vec(), kind)
-}
-
 /// Convert to `FileIndexDelta` for TUI file tree updates.
 fn fs_event_to_delta(
     paths: &[PathBuf],
@@ -145,77 +129,6 @@ fn fs_event_to_delta(
     }
 }
 
-const GIT_DIFF_REBUILD_THRESHOLD: usize = 500;
-
-fn parse_diff_name_status_line(
-    line: &str,
-    repo_root: &Path,
-) -> Option<xai_codebase_graph::FileEvent> {
-    let mut parts = line.splitn(3, '\t');
-    let status = parts.next()?.trim();
-    let path = parts.next()?;
-
-    match status.chars().next()? {
-        'A' => Some(xai_codebase_graph::FileEvent::created(repo_root.join(path))),
-        'D' => Some(xai_codebase_graph::FileEvent::removed(repo_root.join(path))),
-        'R' | 'C' => {
-            let new_path = parts.next()?;
-            Some(xai_codebase_graph::FileEvent::renamed(
-                repo_root.join(path),
-                repo_root.join(new_path),
-            ))
-        }
-        _ => Some(xai_codebase_graph::FileEvent::modified(
-            repo_root.join(path),
-        )),
-    }
-}
-
-/// After a HEAD change, diff ORIG_HEAD..HEAD and send targeted events to the codebase graph.
-/// Falls back to a full rebuild when too many files changed.
-async fn refresh_codebase_graph_after_head_change(
-    idx: &xai_codebase_graph::IndexManagerHandle,
-    repo_root: &Path,
-) {
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.args(["diff", "--name-status", "ORIG_HEAD", "HEAD"])
-        .current_dir(repo_root)
-        .stdin(std::process::Stdio::null());
-    xai_grok_tools::util::detach_command(&mut cmd);
-    cmd.envs(xai_grok_tools::util::pager_env());
-    let diff_output = cmd.output().await;
-
-    match diff_output {
-        Ok(output) if output.status.success() => {
-            let changed: Vec<_> = String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .filter(|l| !l.is_empty())
-                .filter_map(|l| parse_diff_name_status_line(l, repo_root))
-                .collect();
-
-            let count = changed.len();
-            if count > GIT_DIFF_REBUILD_THRESHOLD {
-                tracing::debug!(
-                    "git_refresh: {count} changed files exceeds threshold, falling back to rebuild"
-                );
-                if let Err(e) = idx.rebuild() {
-                    tracing::debug!("git_refresh: rebuild failed: {:?}", e);
-                }
-            } else if let Err(e) = idx.send_events(changed) {
-                tracing::debug!("git_refresh: failed to send graph events: {:?}", e);
-            } else {
-                tracing::debug!("git_refresh: sent {count} changed files to codebase graph");
-            }
-        }
-        _ => {
-            tracing::debug!("git_refresh: git diff failed, falling back to rebuild");
-            if let Err(e) = idx.rebuild() {
-                tracing::debug!("git_refresh: rebuild fallback also failed: {:?}", e);
-            }
-        }
-    }
-}
-
 // ── capabilities / deps / plan ────────────────────────────────────────────
 
 /// What the client wants from the watcher: pure, `Copy`, mode-independent.
@@ -224,13 +137,12 @@ async fn refresh_codebase_graph_after_head_change(
 pub(crate) struct FsWatchCapabilities {
     pub client_notify: bool,
     pub hunk_tracking: bool,
-    pub code_nav: bool,
     pub git_head: bool,
 }
 
 impl FsWatchCapabilities {
     pub(crate) fn needs_watcher(self) -> bool {
-        self.client_notify || self.hunk_tracking || self.code_nav || self.git_head
+        self.client_notify || self.hunk_tracking || self.git_head
     }
 
     pub(crate) fn none() -> Self {
@@ -241,7 +153,6 @@ impl FsWatchCapabilities {
         Self {
             client_notify: inputs.client_notify,
             hunk_tracking: inputs.hunk_tracking,
-            code_nav: inputs.code_nav,
             git_head: inputs.git_head_changed.unwrap_or(false),
         }
     }
@@ -252,7 +163,6 @@ impl FsWatchCapabilities {
 pub(crate) struct CapabilityInputs {
     pub client_notify: bool,
     pub hunk_tracking: bool,
-    pub code_nav: bool,
     /// `x.ai/gitHeadChanged`; opt-in (absent means off).
     pub git_head_changed: Option<bool>,
 }
@@ -262,10 +172,8 @@ pub(crate) struct FsWatchDeps {
     pub gateway: GatewaySender,
     pub session_id: String,
     pub cwd: PathBuf,
-    pub index_root: PathBuf,
     pub hunk_tracker: HunkTrackerHandle,
     pub hunk_tracking_enabled: bool,
-    pub codebase_indexes: Arc<parking_lot::Mutex<CodebaseIndexManager>>,
     pub client_fs_config: Option<ClientFsConfig>,
     pub persistence_tx: mpsc::UnboundedSender<PersistenceMsg>,
     pub last_reported_branch: Arc<parking_lot::Mutex<Option<String>>>,
@@ -277,17 +185,13 @@ impl FsWatchDeps {
     pub(crate) fn from_session(
         session: &SessionActor,
         client_fs_config: Option<ClientFsConfig>,
-        codebase_indexes: Arc<parking_lot::Mutex<CodebaseIndexManager>>,
-        index_root: PathBuf,
     ) -> Self {
         Self {
             gateway: session.notifications.gateway.clone(),
             session_id: session.session_info.id.to_string(),
             cwd: session.tool_context.cwd.to_path_buf(),
-            index_root,
             hunk_tracker: session.tool_context.hunk_tracker_handle.clone(),
             hunk_tracking_enabled: session.tool_context.hunk_tracking_enabled,
-            codebase_indexes,
             client_fs_config,
             persistence_tx: session.notifications.persistence_tx.clone(),
             last_reported_branch: session.last_reported_branch.clone(),
@@ -458,27 +362,6 @@ impl HunkTracking {
 }
 
 #[derive(Clone)]
-struct CodebaseIndex {
-    indexes: Arc<parking_lot::Mutex<CodebaseIndexManager>>,
-    root: PathBuf,
-}
-
-impl CodebaseIndex {
-    fn on_change(&self, paths: &[PathBuf], kind: FsEventKind) {
-        if let Some(idx) = self.indexes.lock().get(&self.root) {
-            let _ = idx.send_event(fs_event_to_codebase_graph_event(paths, kind));
-        }
-    }
-
-    async fn rebuild_after_head_change(&self) {
-        let idx = self.indexes.lock().get(&self.root);
-        if let Some(idx) = idx {
-            refresh_codebase_graph_after_head_change(&idx, &self.root).await;
-        }
-    }
-}
-
-#[derive(Clone)]
 struct GitHead {
     gateway: GatewaySender,
     session_id: String,
@@ -543,7 +426,6 @@ impl GitHead {
 pub(crate) struct FsWatchPlan {
     client_notify: Option<ClientNotify>,
     hunk: Option<HunkTracking>,
-    index: Option<CodebaseIndex>,
     git_head: Option<GitHead>,
     fs_config: xai_fsnotify::FsConfig,
     cwd: PathBuf,
@@ -572,12 +454,6 @@ impl FsWatchPlan {
             }
         });
 
-        // The index handle is looked up per event so a later-created index still receives events
-        let index = caps.code_nav.then(|| CodebaseIndex {
-            indexes: deps.codebase_indexes,
-            root: deps.index_root,
-        });
-
         // The restore-code consumer (the pager) advertises the capability, so it persists HEAD here on every refresh
         // The end-of-turn `PersistGitHead` is only a best-effort, trace-gated fallback
         let git_head = caps.git_head.then(|| GitHead {
@@ -592,7 +468,6 @@ impl FsWatchPlan {
         Self {
             client_notify,
             hunk,
-            index,
             git_head,
             fs_config,
             cwd: deps.cwd,
@@ -605,18 +480,12 @@ impl FsWatchPlan {
         if let Some(h) = &self.hunk {
             h.on_change(paths, kind);
         }
-        if let Some(i) = &self.index {
-            i.on_change(paths, kind);
-        }
         if let Some(c) = &self.client_notify {
             c.on_change(paths, kind).await;
         }
     }
 
     async fn on_replayed_change(&self, paths: &[PathBuf], kind: FsEventKind) {
-        if let Some(i) = &self.index {
-            i.on_change(paths, kind);
-        }
         if let Some(c) = &self.client_notify {
             c.on_change(paths, kind).await;
         }
@@ -625,17 +494,13 @@ impl FsWatchPlan {
     /// A self-contained refresh (clones the handles it needs) so it runs on its own `spawn_local` without blocking the event loop's `recv`.
     fn refresh_future(
         &self,
-        rebuild_index: bool,
+        _rebuild_index: bool,
     ) -> impl std::future::Future<Output = ()> + 'static {
         let hunk = self.hunk.clone();
-        let index = self.index.clone();
         let git_head = self.git_head.clone();
         async move {
             if let Some(h) = &hunk {
                 h.reconcile();
-            }
-            if rebuild_index && let Some(i) = &index {
-                i.rebuild_after_head_change().await;
             }
             if let Some(g) = &git_head {
                 g.emit().await;
@@ -1061,33 +926,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_diff_name_status() {
-        use xai_codebase_graph::FileEventKind;
-        let root = Path::new("/repo");
-
-        let ev = parse_diff_name_status_line("M\tsrc/main.rs", root).unwrap();
-        assert_eq!(ev.kind, FileEventKind::Modified);
-
-        let ev = parse_diff_name_status_line("A\tnew_file.rs", root).unwrap();
-        assert_eq!(ev.kind, FileEventKind::Created);
-
-        let ev = parse_diff_name_status_line("D\told_file.rs", root).unwrap();
-        assert_eq!(ev.kind, FileEventKind::Removed);
-
-        let ev = parse_diff_name_status_line("R100\told.rs\tnew.rs", root).unwrap();
-        assert_eq!(ev.kind, FileEventKind::Renamed);
-
-        assert!(parse_diff_name_status_line("", root).is_none());
-    }
-
-    #[test]
     fn needs_watcher_truth_table() {
         assert!(!FsWatchCapabilities::none().needs_watcher());
         assert!(!FsWatchCapabilities::default().needs_watcher());
         for field_setter in [
             |c: &mut FsWatchCapabilities| c.client_notify = true,
             |c: &mut FsWatchCapabilities| c.hunk_tracking = true,
-            |c: &mut FsWatchCapabilities| c.code_nav = true,
             |c: &mut FsWatchCapabilities| c.git_head = true,
         ] {
             let mut caps = FsWatchCapabilities::default();
@@ -1100,7 +944,6 @@ mod tests {
         CapabilityInputs {
             client_notify: on,
             hunk_tracking: on,
-            code_nav: on,
             git_head_changed,
         }
     }
@@ -1115,10 +958,9 @@ mod tests {
         let caps = FsWatchCapabilities::resolve(CapabilityInputs {
             client_notify: true,
             hunk_tracking: false,
-            code_nav: true,
             git_head_changed: Some(false),
         });
-        assert!(caps.client_notify && !caps.hunk_tracking && caps.code_nav && !caps.git_head);
+        assert!(caps.client_notify && !caps.hunk_tracking && !caps.git_head);
     }
 
     #[test]
@@ -1165,10 +1007,8 @@ mod tests {
             gateway: crate::test_support::lsp_runtime::test_gateway(),
             session_id: "s".into(),
             cwd: PathBuf::from("/repo"),
-            index_root: PathBuf::from("/repo"),
             hunk_tracker: HunkTrackerHandle::noop(),
             hunk_tracking_enabled: false,
-            codebase_indexes: Arc::new(parking_lot::Mutex::new(CodebaseIndexManager::new())),
             client_fs_config: None,
             persistence_tx: tx,
             last_reported_branch: Arc::new(parking_lot::Mutex::new(None)),

@@ -85,11 +85,6 @@ pub enum WorkspaceEvent {
         /// New status.
         status: LspServerStatus,
     },
-    /// Codebase index ingested more files.
-    CodebaseIndexUpdated {
-        /// Total files indexed so far.
-        files_indexed: u64,
-    },
     /// Project config changed on disk.
     ProjectConfigChanged,
     /// Permission policy changed on disk.
@@ -116,8 +111,6 @@ pub enum WorkspaceTopic {
     Discovery,
     /// MCP / LSP server state.
     Servers,
-    /// Codebase index progress.
-    Index,
     /// Config / permission policy.
     Config,
     /// Session tool-registry rebuilds (capability filter, MCP merge, explicit `update_tool_config`).
@@ -136,7 +129,6 @@ impl WorkspaceEvent {
             Self::McpServerStateChanged { .. } | Self::LspServerStateChanged { .. } => {
                 WorkspaceTopic::Servers
             }
-            Self::CodebaseIndexUpdated { .. } => WorkspaceTopic::Index,
             Self::ProjectConfigChanged | Self::PermissionPolicyChanged => WorkspaceTopic::Config,
             Self::ToolsChanged { .. } => WorkspaceTopic::Tools,
         }
@@ -165,7 +157,6 @@ impl WorkspaceTopicSet {
             WorkspaceTopic::Vcs,
             WorkspaceTopic::Discovery,
             WorkspaceTopic::Servers,
-            WorkspaceTopic::Index,
             WorkspaceTopic::Config,
             WorkspaceTopic::Tools,
         ] {
@@ -198,7 +189,6 @@ fn topic_index(topic: WorkspaceTopic) -> u32 {
         WorkspaceTopic::Vcs => 1,
         WorkspaceTopic::Discovery => 2,
         WorkspaceTopic::Servers => 3,
-        WorkspaceTopic::Index => 4,
         WorkspaceTopic::Config => 5,
         WorkspaceTopic::Tools => 6,
     }
@@ -227,7 +217,6 @@ mod tests {
             WorkspaceTopic::Vcs,
             WorkspaceTopic::Discovery,
             WorkspaceTopic::Servers,
-            WorkspaceTopic::Index,
             WorkspaceTopic::Config,
             WorkspaceTopic::Tools,
         ] {

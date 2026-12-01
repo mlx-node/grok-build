@@ -673,8 +673,6 @@ pub struct WorkspaceShared {
     pub(crate) fuzzy_searches:
         std::sync::Arc<tokio::sync::Mutex<crate::file_system::FuzzySearchManager>>,
     pub(crate) lsp: Option<std::sync::Arc<dyn xai_grok_tools::implementations::lsp::LspBackend>>,
-    pub(crate) codebase_indexes:
-        std::sync::Arc<parking_lot::Mutex<crate::file_system::CodebaseIndexManager>>,
     /// Finalize the FS rewind checkpoint on non-`Completed` turn-end outcomes (from `GROK_WORKSPACE_REWIND_ALL_OUTCOMES`, default off).
     pub(crate) workspace_rewind_all_outcomes: bool,
     /// Resolved `$GROK_WORKSPACE_HOME`, the workspace-owned on-disk state root (`<grok_home>/workspace` by default).
@@ -828,11 +826,6 @@ impl WorkspaceShared {
         &self,
     ) -> tokio::sync::broadcast::Receiver<xai_grok_workspace_types::WorkspaceEvent> {
         self.events.subscribe()
-    }
-    pub fn codebase_indexes(
-        &self,
-    ) -> &std::sync::Arc<parking_lot::Mutex<crate::file_system::CodebaseIndexManager>> {
-        &self.codebase_indexes
     }
     /// Skill discovery configuration (extra paths and ignore prefixes).
     /// Used by the `discovery` module when the channel's `discover_skills` method is called.

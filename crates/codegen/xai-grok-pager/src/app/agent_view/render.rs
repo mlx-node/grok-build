@@ -2,8 +2,8 @@
 use super::{
     ActivePane, AgentPane, AgentView, AgentViewLayout, BlockingCard, ComposerRoute, CtaPhase,
     EscStep, InlineMediaHitAreas, KeyOwner, MODE_BANNER_FADE_TICKS, PromptMode, ViewSurface,
-    collect_citation_links, dropdown_content_inset, dropdown_items_width, record_dot_pulse,
-    render_dropdown_chrome, supports_osc22,
+    collect_citation_links, dropdown_content_inset, dropdown_items_width, render_dropdown_chrome,
+    supports_osc22,
 };
 use crate::actions::{ActionId, ActionRegistry};
 use crate::key;
@@ -32,17 +32,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use std::collections::HashSet;
 use std::time::Instant;
-/// AppView-owned per-frame inputs to [`AgentView::draw`]: state the agent view cannot see itself (voice pipeline, Esc ownership, status row).
+/// AppView-owned per-frame inputs to [`AgentView::draw`]: state the agent view cannot see itself (Esc ownership, status row).
 /// Grouped (mirroring `WelcomeRenderParams`) so the next app-level render fact extends this struct instead of every `draw` call site.
 /// Tests take `Default` and override only what they exercise.
 #[derive(Default)]
 pub struct AppRenderParams<'a> {
-    /// Voice feature available (shows the mic affordances).
-    pub voice_available: bool,
-    /// Mic open and streaming on the active surface; drives the recording row and the prompt voice overlay.
-    pub voice_listening: bool,
-    /// Interim transcript for the prompt overlay while dictating.
-    pub voice_interim: Option<&'a str>,
     /// The status row this frame paints, or `Off` when this frame has none.
     pub status_line: crate::views::status_line::StatusLineFrame,
     pub workspace_dashboard_enabled: bool,
@@ -576,9 +570,6 @@ impl AgentView {
         Option<crate::terminal::overlay::PostFlush>,
     ) {
         let AppRenderParams {
-            voice_available,
-            voice_listening,
-            voice_interim,
             status_line,
             workspace_dashboard_enabled,
             overlay_header,
@@ -623,7 +614,6 @@ impl AgentView {
         if self.inline_media_active
             && (self.image_viewer.is_some()
                 || self.video_viewer.is_some()
-                || self.gboom.is_some()
                 || self.block_viewer.is_some()
                 || self.extensions_modal.is_some()
                 || self.feedback_modal.is_some()
@@ -1069,7 +1059,6 @@ impl AgentView {
         } else {
             1
         };
-        let voice_recording_height = if voice_listening { 1 } else { 0 };
         let model_notice = self.session.models.current_notice();
         let model_notice_height = model_notice.as_ref().map_or(0, |notice| {
             let text_width =
@@ -1118,7 +1107,6 @@ impl AgentView {
             dock_height,
             prompt_gap,
             model_notice_height,
-            voice_recording_height,
             shortcuts_height: 1,
             status_line_height: status_line.height(),
             compact,
@@ -2210,55 +2198,6 @@ impl AgentView {
             };
             crate::views::model_notice_banner::render(inset, buf, notice);
         }
-        if voice_listening && layout.voice_recording.height > 0 && layout.voice_recording.width > 0
-        {
-            let rec_area = layout.voice_recording;
-            let bg = theme.bg_base;
-            for col in 0..rec_area.width {
-                if let Some(cell) = buf.cell_mut((rec_area.x + col, rec_area.y)) {
-                    cell.set_char(' ');
-                    cell.fg = bg;
-                    cell.bg = bg;
-                }
-            }
-            let content_x = rec_area.x + layout_cfg.block_pad_left;
-            let (filled, brightness) = record_dot_pulse();
-            let dot = crate::glyphs::record_dot(filled);
-            let dot_color = crate::render::color::blend_color(bg, theme.accent_error, brightness)
-                .unwrap_or(theme.accent_error);
-            buf.set_string(
-                content_x,
-                rec_area.y,
-                dot,
-                Style::default().fg(dot_color).bg(bg),
-            );
-            buf.set_string(
-                content_x + 2,
-                rec_area.y,
-                "Recording",
-                Style::default().fg(theme.accent_error).bg(bg),
-            );
-            let stop_str = "[stop]";
-            let stop_w = unicode_width::UnicodeWidthStr::width(stop_str) as u16;
-            let stop_x = rec_area.x
-                + rec_area
-                    .width
-                    .saturating_sub(layout_cfg.block_pad_right + stop_w);
-            let stop_fg = if self.hit_voice_stop_button.hovered {
-                theme.accent_error
-            } else {
-                theme.gray
-            };
-            buf.set_string(
-                stop_x,
-                rec_area.y,
-                stop_str,
-                Style::default().fg(stop_fg).bg(bg),
-            );
-            self.hit_voice_stop_button.rect = Some(Rect::new(stop_x, rec_area.y, stop_w, 1));
-        } else {
-            self.hit_voice_stop_button.clear();
-        }
         self.follow_up_chips = match self.follow_ups.as_ref() {
             Some(fu) => agent::render_follow_ups(
                 layout.follow_ups,
@@ -2399,7 +2338,6 @@ impl AgentView {
                         prompt_draw_area,
                         None,
                         &perm_followup_style,
-                        None,
                         None,
                     );
                     if let Some(pos) = prompt_result_inner.cursor_pos {
@@ -2574,7 +2512,6 @@ impl AgentView {
                     prompt_draw_area,
                     Some(layout.scrollback),
                     &text_style,
-                    None,
                     None,
                 );
                 prompt_cursor_pos = prompt_result_inner.cursor_pos;
@@ -2784,21 +2721,12 @@ impl AgentView {
             } else {
                 None
             };
-            let voice_overlay = if voice_available && (voice_listening || voice_interim.is_some()) {
-                Some(crate::views::prompt_widget::VoicePromptOverlay {
-                    interim: voice_interim,
-                    color: theme.accent_running,
-                })
-            } else {
-                None
-            };
             let prompt_result_inner = self.prompt.draw(
                 buf,
                 layout.prompt,
                 Some(layout.scrollback),
                 &prompt_style,
                 Some(&info),
-                voice_overlay,
             );
             if let Some((s, ovr)) = saved_scroll {
                 self.prompt.textarea.set_scroll_override(ovr);
@@ -3228,8 +3156,6 @@ impl AgentView {
                 layout.turn_status.y
             } else if layout.model_notice.height > 0 {
                 layout.model_notice.y
-            } else if layout.voice_recording.height > 0 {
-                layout.voice_recording.y
             } else {
                 layout.prompt.y
             };
@@ -3613,64 +3539,6 @@ impl AgentView {
                 HintItem::new(key!(' '), play_label),
                 HintItem::new(key!(Left), "back"),
                 HintItem::new(key!(Right), "fwd"),
-            ];
-            ShortcutsBar::new(&hints).render(layout.shortcuts, buf);
-            self.pane_areas = layout.pane_areas();
-            return (None, prompt_post_flush);
-        }
-        if let Some(gboom) = self.gboom.as_mut() {
-            use crate::terminal::image::{GraphicsProtocol, detect_graphics_protocol};
-            use crate::views::shortcuts_bar::HintItem;
-            let overlay_area = Rect {
-                x: area.x,
-                y: area.y,
-                width: area.width,
-                height: layout.shortcuts.y.saturating_sub(area.y),
-            };
-            let mut gboom_escape_emitted = false;
-            let hud = gboom.hud();
-            if let Some(popup_rect) = crate::render::gboom_overlay::render_gboom_overlay(
-                buf,
-                overlay_area,
-                &hud,
-                theme.bg_base,
-                theme.text_primary,
-                theme.gray_dim,
-            ) {
-                gboom.set_mouse_region(
-                    popup_rect.x,
-                    popup_rect.y,
-                    popup_rect.width,
-                    popup_rect.height,
-                );
-                let inner_cols = popup_rect.width.saturating_sub(2);
-                let inner_rows = popup_rect.height.saturating_sub(2);
-                if inner_cols >= 10 && inner_rows >= 4 {
-                    let (px_w, px_h) =
-                        crate::gboom::GboomState::frame_size_for_cells(inner_cols, inner_rows);
-                    if let Some(png) = gboom.frame_png(px_w, px_h)
-                        && let Some(esc) = crate::terminal::overlay::volatile_image(
-                            png,
-                            inner_cols,
-                            inner_rows,
-                            popup_rect.x + 1,
-                            popup_rect.y + 1,
-                        )
-                    {
-                        prompt_post_flush = Some(esc.into());
-                        gboom_escape_emitted = true;
-                    }
-                }
-            } else {
-                gboom.clear_mouse_region();
-            }
-            if !gboom_escape_emitted && detect_graphics_protocol() == GraphicsProtocol::Kitty {
-                let clear = crate::terminal::overlay::clear_kitty();
-                prompt_post_flush = Some(clear.into());
-            }
-            let hints = vec![
-                HintItem::new(key!(Esc), "quit"),
-                HintItem::new(key!(' '), "fire"),
             ];
             ShortcutsBar::new(&hints).render(layout.shortcuts, buf);
             self.pane_areas = layout.pane_areas();
@@ -4465,77 +4333,6 @@ mod selection_state_tests {
         agent.clear_scrollback_selection_state();
         assert!(agent.last_scrollback_selection_model.ranges.is_empty());
         assert!(agent.last_scrollback_selection_boundaries.is_empty());
-    }
-}
-#[cfg(test)]
-mod voice_recording_overlay_tests {
-    use super::super::test_fixtures::make_agent;
-    use super::super::test_fixtures::make_plan_approval_view_state;
-    use super::AgentView;
-    use crate::actions::ActionRegistry;
-    use crate::scrollback::render::ScratchBuffer;
-    use ratatui::buffer::Buffer;
-    use ratatui::layout::Rect;
-    /// Agent with the plan-approval view (and its line-viewer overlay) open.
-    fn plan_approval_agent() -> AgentView {
-        let mut agent = make_agent();
-        agent.plan_approval_view = Some(make_plan_approval_view_state());
-        agent.reopen_plan_approval();
-        assert!(agent.line_viewer.is_some(), "approval must open the viewer");
-        agent
-    }
-    /// Render `agent` with the given voice state and return the buffer text.
-    fn render_text(agent: &mut AgentView, listening: bool) -> String {
-        let reg = ActionRegistry::defaults();
-        let area = Rect::new(0, 0, 100, 40);
-        let mut buf = Buffer::empty(area);
-        let mut scratch = ScratchBuffer::new();
-        agent.draw(
-            area,
-            &mut buf,
-            &reg,
-            &mut scratch,
-            None,
-            false,
-            crate::app::agent_view::BannerSlotParams::none(),
-            false,
-            &mut Vec::new(),
-            super::AppRenderParams {
-                voice_available: listening,
-                voice_listening: listening,
-                ..Default::default()
-            },
-        );
-        (0..area.height)
-            .map(|y| {
-                (0..area.width)
-                    .filter_map(|x| buf.cell((x, y)).map(|c| c.symbol().to_string()))
-                    .collect::<String>()
-                    + "\n"
-            })
-            .collect()
-    }
-    /// The plan approval's line-viewer overlay used to paint over the `voice_recording` row.
-    /// That left a live mic (Ctrl+Space / F8 still work there) with no visible "Recording" indicator.
-    /// The overlay must stop above the record indicator row.
-    #[test]
-    fn recording_row_visible_while_plan_approval_open() {
-        let mut agent = plan_approval_agent();
-        let text = render_text(&mut agent, true);
-        assert!(
-            text.contains("Recording"),
-            "record indicator must stay visible under the plan approval viewer:\n{text}"
-        );
-    }
-    /// While voice is idle no indicator row exists, so the overlay keeps reaching the prompt as before.
-    #[test]
-    fn no_recording_row_when_not_listening_in_plan_approval() {
-        let mut agent = plan_approval_agent();
-        let text = render_text(&mut agent, false);
-        assert!(
-            !text.contains("Recording"),
-            "no record indicator when voice is idle:\n{text}"
-        );
     }
 }
 #[cfg(test)]

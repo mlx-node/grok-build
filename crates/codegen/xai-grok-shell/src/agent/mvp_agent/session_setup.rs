@@ -79,7 +79,6 @@ fn parse_client_session_kind(meta: Option<&acp::Meta>) -> Result<Option<String>,
 /// Per-client capabilities for one session.
 /// Leader mode injects these per request, so they belong to the request rather than to the agent.
 struct ClientCaps {
-    code_nav: bool,
     terminal: bool,
     fs_read: bool,
     fs_write: bool,
@@ -217,10 +216,6 @@ impl MvpAgent {
     ) -> ClientCaps {
         let (terminal, fs_read, fs_write) = Self::resolve_client_io_caps(meta, init);
         ClientCaps {
-            code_nav: meta
-                .and_then(|m| m.get("codeNavEnabled"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or_else(|| self.code_nav_enabled.get()),
             terminal,
             fs_read,
             fs_write,
@@ -645,7 +640,6 @@ impl MvpAgent {
         self.set_turn_number(&session_id, 0u64);
         let chat_history = vec![];
         let ClientCaps {
-            code_nav: client_code_nav_enabled,
             terminal: client_terminal,
             fs_read: client_fs_read,
             fs_write: client_fs_write,
@@ -682,7 +676,6 @@ impl MvpAgent {
                     rewind_points_file_path: None,
                     initial_total_tokens: 0,
                     origin_client: origin_client.clone(),
-                    client_code_nav_enabled,
                     client_terminal,
                     client_fs_read,
                     client_fs_write,
@@ -819,7 +812,6 @@ impl MvpAgent {
             )
             .await;
         }
-        let indexed_roots = self.indexed_roots_for(cwd.as_path());
         self.report_setup_phase(SessionSetupPhase::GitDiscovery);
         let git_discovery_timer =
             crate::instrumentation_timer!("session.new_session.git_discovery");
@@ -887,7 +879,7 @@ impl MvpAgent {
         drop(echo_timer);
         let mut meta = serde_json::json!({
             "currentWorkingDirectory": cwd.as_str().to_owned(),
-            "codebaseIndexed": indexed_roots,
+            "codebaseIndexed": [],
             "isGitRepo": is_git_repo,
             "gitRoot": git_root,
             "showNonGitWarning": show_non_git_warning,
@@ -1180,7 +1172,6 @@ impl MvpAgent {
         self.attach_status_line(&session_id, request_meta.as_ref(), init);
         self.attach_user_message_echo(&session_id, request_meta.as_ref(), init);
         let ClientCaps {
-            code_nav: client_code_nav_enabled,
             terminal: client_terminal,
             fs_read: client_fs_read,
             fs_write: client_fs_write,
@@ -1251,7 +1242,6 @@ impl MvpAgent {
                         rewind_points_file_path,
                         initial_total_tokens,
                         origin_client: origin_client.clone(),
-                        client_code_nav_enabled,
                         client_terminal,
                         client_fs_read,
                         client_fs_write,
@@ -1361,7 +1351,6 @@ impl MvpAgent {
                 .is_some_and(|m| m.len() > 0);
         self.refresh_reconnect_session_state(
             &session_id,
-            client_code_nav_enabled,
             session_yolo_mode,
             session_auto_mode,
         );
@@ -1660,13 +1649,11 @@ impl MvpAgent {
     fn refresh_reconnect_session_state(
         &self,
         session_id: &acp::SessionId,
-        client_code_nav_enabled: bool,
         session_yolo_mode: bool,
         session_auto_mode: bool,
     ) {
         let session_id = session_id.clone();
         self.with_resident_mut(&session_id, |handle| {
-            handle.code_nav_enabled = client_code_nav_enabled;
             if session_yolo_mode && !handle.yolo_mode {
                 tracing::debug!(
                     session_id = %session_id.0,
@@ -1909,14 +1896,7 @@ impl MvpAgent {
         let session_cwd = self
             .resident_handle(&session_id)
             .map(|h| h.info.cwd.clone());
-        let indexed_roots = session_cwd
-            .as_deref()
-            .map(|c| self.indexed_roots_for(std::path::Path::new(c)))
-            .unwrap_or_default();
-        response_meta_map.insert(
-            "codebaseIndexed".to_string(),
-            serde_json::json!(indexed_roots),
-        );
+        response_meta_map.insert("codebaseIndexed".to_string(), serde_json::json!([]));
         if summary.head_commit.is_some()
             && let Some(ref cwd) = session_cwd
             && summary.git_root_dir.as_deref().is_none_or(|root| {

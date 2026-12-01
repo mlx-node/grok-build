@@ -1790,9 +1790,6 @@ impl Config {
     pub(crate) fn is_turn_summary_enabled(&self) -> bool {
         self.is_feature_enabled(Feature::TurnSummary)
     }
-    pub(crate) fn is_voice_mode_enabled(&self) -> bool {
-        self.is_feature_enabled(Feature::VoiceMode)
-    }
     pub(crate) fn is_two_pass_compaction_enabled(&self) -> bool {
         self.is_feature_enabled(Feature::TwoPassCompaction)
     }
@@ -1845,38 +1842,6 @@ impl Config {
             .feature_flag(ff)
             .default(mode.value.is_enabled())
             .resolve()
-    }
-    /// Resolve jemalloc heap-profile config from stored remote settings and the current gates.
-    pub fn resolve_jemalloc_heap_profile(
-        &self,
-        data_collection_disabled: bool,
-    ) -> crate::heap_profile::JemallocHeapProfileConfig {
-        let rs = self.remote_settings.as_ref();
-        crate::heap_profile::resolve_jemalloc_heap_profile(
-            rs.and_then(|s| s.jemalloc_heap_profile_enabled),
-            rs.and_then(|s| s.jemalloc_heap_profile_thresholds_bytes.as_deref()),
-            rs.and_then(|s| s.jemalloc_heap_profile_poll_interval_secs),
-            data_collection_disabled,
-            self.resolve_trace_upload().value,
-            crate::heap_profile::prof_available(),
-        )
-    }
-    /// Scoped resolve: fresh jemalloc fields and current gates, with no remote-settings rewrite.
-    pub(crate) fn resolve_jemalloc_heap_profile_from_partial(
-        &self,
-        jemalloc_enabled: Option<bool>,
-        jemalloc_thresholds: Option<&[u64]>,
-        jemalloc_poll_interval_secs: Option<u64>,
-        data_collection_disabled: bool,
-    ) -> crate::heap_profile::JemallocHeapProfileConfig {
-        crate::heap_profile::resolve_jemalloc_heap_profile(
-            jemalloc_enabled,
-            jemalloc_thresholds,
-            jemalloc_poll_interval_secs,
-            data_collection_disabled,
-            self.resolve_trace_upload().value,
-            crate::heap_profile::prof_available(),
-        )
     }
     pub(crate) fn trace_upload_decision_debug(&self) -> serde_json::Value {
         let telemetry = self.resolve_telemetry_mode();

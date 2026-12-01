@@ -2071,11 +2071,6 @@ async fn monitor_event_for_idle_session_is_not_parked_while_another_session_runs
             let (_chat_tx, chat_rx) = tokio::sync::mpsc::unbounded_channel::<
                 xai_chat_state::ChatStateEvent,
             >();
-            let codebase_indexes = std::sync::Arc::new(
-                parking_lot::Mutex::new(
-                    xai_grok_workspace::file_system::CodebaseIndexManager::new(),
-                ),
-            );
             tokio::task::spawn_local(
                 super::run_session(
                     actor.clone(),
@@ -2083,8 +2078,6 @@ async fn monitor_event_for_idle_session_is_not_parked_while_another_session_runs
                     chat_rx,
                     event_rx,
                     None,
-                    codebase_indexes,
-                    std::path::PathBuf::from("/tmp"),
                     crate::session::fs_watch::FsWatchCapabilities::none(),
                 ),
             );
@@ -2153,11 +2146,6 @@ async fn monitor_event_during_own_turn_is_buffered_for_the_turn_loop() {
             let (_chat_tx, chat_rx) = tokio::sync::mpsc::unbounded_channel::<
                 xai_chat_state::ChatStateEvent,
             >();
-            let codebase_indexes = std::sync::Arc::new(
-                parking_lot::Mutex::new(
-                    xai_grok_workspace::file_system::CodebaseIndexManager::new(),
-                ),
-            );
             tokio::task::spawn_local(
                 super::run_session(
                     actor.clone(),
@@ -2165,8 +2153,6 @@ async fn monitor_event_during_own_turn_is_buffered_for_the_turn_loop() {
                     chat_rx,
                     event_rx,
                     None,
-                    codebase_indexes,
-                    std::path::PathBuf::from("/tmp"),
                     crate::session::fs_watch::FsWatchCapabilities::none(),
                 ),
             );

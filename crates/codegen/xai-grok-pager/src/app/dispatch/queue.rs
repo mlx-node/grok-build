@@ -1216,12 +1216,7 @@ pub(super) fn dispatch_run_edited_queued_command(
                             .mode_support()
                             .refusal(invocation.token, screen_mode)
                             .is_some()
-                            || command
-                                .submission_refusal(
-                                    invocation.args,
-                                    /* voice_owns_prompt */ false,
-                                )
-                                .is_some()
+                            || command.submission_refusal(invocation.args).is_some()
                     })
             });
         if command_refused {

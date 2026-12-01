@@ -14,7 +14,6 @@ const ALLOWED: &[(&str, &str)] = &[
         "xai-grok-shell/src/builtin.rs",
         "content.replace(&home_prefix, \"~/.grok/\")",
     ),
-    ("xai-grok-update/src/auto_update.rs", "\".grok/downloads/\""),
     (
         "xai-grok-workspace/src/worktree/mod.rs",
         "temp_dir().join(xai_dirs::AGENT_DIR_NAME)",

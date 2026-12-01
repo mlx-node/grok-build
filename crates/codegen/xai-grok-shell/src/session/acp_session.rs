@@ -77,7 +77,6 @@ use xai_grok_tools::types::compat::CompatConfig;
 use xai_grok_tools::types::output::{
     BashOutput, ReadFileOutput, ToolOutput as ToolsToolOutput, ToolRunResult,
 };
-use xai_grok_workspace::file_system::CodebaseIndexManager;
 use xai_grok_workspace::permission::{
     AccessKind, ClientType, Decision, HookAsk, PermissionEvent, PermissionHandle, PermissionRequest,
 };

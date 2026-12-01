@@ -4,7 +4,7 @@
 //! The event loop only handles IO: terminal events, the ACP channel, spawned task results, animation ticks, and hot-reloadable config changes.
 use super::actions::{Action, Effect, TaskResult};
 use super::app_view::{
-    ActiveView, AppView, AuthState, InputOutcome, PasteProvenance, TrustState, VoiceState,
+    ActiveView, AppView, AuthState, InputOutcome, PasteProvenance, TrustState,
 };
 use super::session_load_barrier::{
     AcpDrainArm, SessionLoadAcpTick, SessionLoadBarrier, session_load_agent_id,
@@ -227,7 +227,6 @@ pub(crate) struct TerminalState {
 /// Result of the event loop run.
 pub(crate) struct RunResult {
     pub exit_info: Option<super::ExitInfo>,
-    pub quit_for_update: bool,
     /// stderr line to print after the TUI is restored (failed Welcome trust save).
     pub trust_quit_error: Option<String>,
     /// When set, the process should re-exec into the other screen mode after terminal restore.
@@ -1042,9 +1041,6 @@ pub(crate) async fn run(
     remote_settings: Option<xai_grok_shell::util::config::RemoteSettings>,
     mut term_state: TerminalState,
     materialized: crate::app::session_startup::MaterializedStartup,
-    bg_update_rx: Option<
-        tokio::sync::oneshot::Receiver<Option<xai_grok_update::auto_update::UpdateAvailable>>,
-    >,
     mut writer_event_rx: tokio::sync::mpsc::UnboundedReceiver<WriterEvent>,
     reader_thread: &mut ReaderThread,
 ) -> anyhow::Result<RunResult> {
@@ -1311,15 +1307,6 @@ pub(crate) async fn run(
             app.sync_billing_surface_to_agents();
         }
     }
-    let voice_mode_enabled = crate::app::resolve_voice_mode_live(
-        remote_settings.as_ref().and_then(|s| s.voice_mode_enabled),
-        app.is_api_key_auth,
-    );
-    if !voice_mode_enabled {
-        app.voice_reset();
-        app.voice_ui_active = false;
-    }
-    app.apply_voice_mode_enabled(voice_mode_enabled);
     crate::views::dock::set_enabled(crate::app::resolve_dock_enabled(
         remote_settings.as_ref().and_then(|s| s.dock_enabled),
     ));
@@ -1359,16 +1346,7 @@ pub(crate) async fn run(
             crate::notifications::load_notification_config(raw),
             app.escape_writer.clone(),
         );
-        if let Some(table) = raw.as_table() {
-            let endpoints_base =
-                xai_grok_shell::agent::config::EndpointsConfig::from_config_value(raw)
-                    .xai_api_base_url;
-            app.voice_config =
-                xai_grok_voice::VoiceConfig::from_config_table(table, Some(&endpoints_base));
-        }
     }
-    app.voice_config.client_identifier = crate::client_identity::HEADLESS_CLIENT_TYPE.to_string();
-    app.voice_config.user_agent = crate::client_identity::client_user_agent();
     app.zdr_access_enabled = xai_grok_shell::util::config::resolve_zdr_access_enabled(
         requirements.as_ref(),
         user_config.as_ref(),
@@ -1561,14 +1539,6 @@ pub(crate) async fn run(
     app.current_ui.permission_mode = Some(display_mode.to_string());
     super::dispatch::downgrade_displayed_auto_if_gated(&mut app);
     app.sync_permission_mode_slash_gate();
-    if let Some(ref pref) = app.current_ui.voice_stt_language {
-        app.voice_config.language =
-            crate::settings::canonical_voice_stt_language(Some(pref)).to_string();
-    }
-    crate::app::VOICE_KEYBIND_ENABLED.store(
-        app.current_ui.voice_keybind_enabled.unwrap_or(true),
-        std::sync::atomic::Ordering::Release,
-    );
     let resolved_hints = xai_grok_shell::util::config::resolve_contextual_hints(
         &app.current_ui.contextual_hints,
         app.remote_contextual_hints.as_ref(),
@@ -1646,12 +1616,9 @@ pub(crate) async fn run(
     let mut acp_peek: Option<AcpClientMessage> = None;
     let (progress_tx, mut progress_rx) =
         tokio::sync::mpsc::unbounded_channel::<effects::RestoreProgressMsg>();
-    let mut voice_rx = None::<tokio::sync::mpsc::Receiver<xai_grok_voice::TaggedVoiceEvent>>;
-    let voice_auth_factory = connection.auth_manager.clone();
     let mut tick_interval = tick_interval;
     let mut animation_tick_at: Option<Instant> = None;
     let ack_deadlines = crate::app::prompt_ack::PromptAckDeadlines::from_process_env();
-    let mut gboom_keyboard_pushed = false;
     let mut cursor_color_on_wire = crate::theme::cursor_color_escape();
     const BILLING_POLL_INTERVAL: Duration = Duration::from_secs(30);
     let mut billing_poll_at: Option<Instant> = None;
@@ -1856,7 +1823,6 @@ pub(crate) async fn run(
     let mut csi_filter = super::csi_filter::CsiFragmentFilter::new();
     let mut x10_filter = super::x10_filter::X10ReassemblyFilter::new();
     let mut xt_filter = super::xt_filter::XtversionFilter::new();
-    let mut bg_update_rx = bg_update_rx;
     debug_assert_eq!(term_state.initial_theme, theme_cache::current_kind());
     let mut appearance_watcher =
         SystemAppearanceWatcher::start_if_auto(theme_cache::is_auto_mode());
@@ -1935,54 +1901,6 @@ pub(crate) async fn run(
             &mut status_line_refresh_at,
         ) {
             break;
-        }
-        if let VoiceState::ColdStart { hold, target } = app.voice_state {
-            if app.voice_cmd_tx.is_none() && app.voice_can_start_pipeline() {
-                let stt_routes = crate::voice::build_stt_routes(voice_auth_factory.clone());
-                app.voice_auth = Some(stt_routes.auth.clone());
-                let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(32);
-                let (event_tx, event_rx) = tokio::sync::mpsc::channel(128);
-                let voice_config = app.voice_config.clone();
-                tokio::spawn(xai_grok_voice::run_voice_pipeline(
-                    voice_config,
-                    stt_routes,
-                    cmd_rx,
-                    event_tx,
-                ));
-                app.voice_cmd_tx = Some(cmd_tx);
-                voice_rx = Some(event_rx);
-                tracing::info!("voice pipeline started (/voice or Ctrl+Space)");
-                if matches!(
-                    app.active_view,
-                    ActiveView::Agent(_) | ActiveView::AgentDashboard
-                ) {
-                    app.voice_begin_recording(target, hold);
-                } else {
-                    app.voice_reset();
-                    app.voice_ui_active = false;
-                }
-            } else if app.voice_cmd_tx.is_none() {
-                app.voice_reset();
-                app.voice_ui_active = false;
-                app.show_toast("Voice could not start. Restart Grok.");
-            } else {
-                app.voice_reset();
-            }
-            presenter.request_presentation(&mut app, terminal, false);
-        }
-        app.enforce_voice_session_bound();
-        app.voice_expire_outstanding_clip(std::time::Instant::now());
-        let want_gboom_keyboard = app.gboom_active();
-        if want_gboom_keyboard {
-            if !gboom_keyboard_pushed {
-                super::push_gboom_keyboard_flags(&app.escape_writer);
-                gboom_keyboard_pushed = true;
-            }
-            app.gboom_release_backgrounded_games();
-        } else if gboom_keyboard_pushed {
-            super::pop_gboom_keyboard_flags(&app.escape_writer);
-            gboom_keyboard_pushed = false;
-            app.gboom_release_all_games();
         }
         let cursor_color_wanted = crate::theme::cursor_color_escape();
         if cursor_color_wanted != cursor_color_on_wire {
@@ -2378,32 +2296,6 @@ pub(crate) async fn run(
                 presenter.request(false);
             }
 
-            // Background update check completed.
-            result = async {
-                match bg_update_rx.as_mut() {
-                    Some(rx) => rx.await.ok().flatten(),
-                    None => std::future::pending().await,
-                }
-            } => {
-                // Consume the receiver so this arm becomes inert.
-                bg_update_rx = None;
-                if let Some(update) = result {
-                    tracing::info!(
-                        latest_version = %update.latest_version,
-                        "Background update check: newer version available"
-                    );
-                    let latest = update.latest_version;
-                    app.pending_update_version = Some(latest.clone());
-                    // The full TUI shows this on the welcome screen, which minimal has none of Commit a one-line update notice into native scrollback instead `app`, not `term_state`: the mode can switch at runtime
-                    // Commit a one-line update notice into native scrollback instead
-                    // `app`, not `term_state`: the mode can switch at runtime
-                    if app.screen_mode.is_minimal() {
-                        dispatch::commit_minimal_update_notice(&mut app, &latest);
-                    }
-                    presenter.request(false);
-                }
-            }
-
             maybe_ev = input_rx.recv() => {
                 // `None` means the dedicated terminal reader thread has ended.
                 let Some(ev) = maybe_ev else { break };
@@ -2737,7 +2629,7 @@ pub(crate) async fn run(
                                     return None;
                                 }
 
-                                let auth_req = acp::AuthenticateRequest::new(acp::AuthMethodId::new(crate::obf::auth::CACHED_TOKEN!()));
+                                let auth_req = acp::AuthenticateRequest::new(acp::AuthMethodId::new("cached_token"));
                                 if let Err(e) = acp_send(auth_req, &acp_tx).await {
                                     tracing::warn!(error = %e, "reconnect: re-authenticate failed");
                                 }
@@ -2898,47 +2790,6 @@ pub(crate) async fn run(
                 }
 
                 presenter.request(false);
-            }
-
-            // A burst can backlog the 128-slot channel, so `voice_rx` is effectively always-ready
-            // Kept last, it can never starve cancellation, ACP, task/progress completions, keyboard input, or the render/animation/poll timers
-            // Voice is only serviced when nothing else is pending
-            ev = async {
-                match voice_rx.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                match ev {
-                    Some(ev) => {
-                        let needs_draw = crate::voice::handle_tagged_voice_event(&mut app, ev);
-                        if needs_draw {
-                            schedule_tick(&mut animation_tick_at, &app, tick_interval);
-                            let now = Instant::now();
-                            if presenter.request_throttled(now, min_draw_interval) {
-                                app.update_notifications();
-                            }
-                        }
-                        if !app.pending_effects.is_empty() {
-                            let effs = std::mem::take(&mut app.pending_effects);
-                            if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
-                                break;
-                            }
-                        }
-                    }
-                    // Closed channel: revert to pending() (avoid hot-loop on None).
-                    None => {
-                        voice_rx = None;
-                        let was_listening = app.voice_listening();
-                        app.voice_cmd_tx = None;
-                        // Pipeline is gone: drop any session/interim entirely.
-                        app.voice_reset();
-                        if was_listening {
-                            app.show_toast("Voice stopped unexpectedly. Try again.");
-                        }
-                        presenter.request(false);
-                    }
-                }
             }
         }
         if let Some(window) = stall_rollup.take_if_elapsed(std::time::Instant::now()) {
@@ -3131,7 +2982,6 @@ fn finish_run(app: &mut AppView) -> RunResult {
     });
     RunResult {
         exit_info,
-        quit_for_update: app.quit_for_update,
         trust_quit_error: app.trust_quit_error.clone(),
         relaunch: app.relaunch.clone(),
     }
@@ -3229,11 +3079,7 @@ async fn drain_and_process(
         }
     }
     let mut coalesced = startup_events;
-    if app.gboom_active() {
-        coalesced.extend(live_events);
-    } else {
-        coalesced.extend(coalesce_live_keys(live_events));
-    }
+    coalesced.extend(coalesce_live_keys(live_events));
     let coalesced = csi_filter.filter(coalesced);
     let coalesced = x10_filter.filter(coalesced);
     let coalesced = coalesced
@@ -3302,52 +3148,9 @@ async fn drain_and_process(
             }
             Event::FocusLost => {
                 app.notification_service.focus_tracker.on_focus_lost();
-                if app.gboom_active() {
-                    app.gboom_release_all_games();
-                    needs_draw = true;
-                }
                 return false;
             }
             _ => {}
-        }
-        if let Event::Key(ke) = ev
-            && is_voice_chord(ke)
-            && !app.voice_hold_owned()
-            && !app.voice_listening()
-            && !app.voice_state.is_pending_cold_start()
-            && active_feedback_modal_open(app)
-        {
-            return false;
-        }
-        if let Event::Key(ke) = ev
-            && app.voice_mode_enabled
-            && xai_grok_voice::AUDIO_SUPPORTED
-            && is_voice_chord(ke)
-            && voice_chord_claims_event(
-                ke.kind,
-                app.current_ui.voice_keybind_enabled.unwrap_or(true),
-                app.voice_hold_owned(),
-            )
-        {
-            let hold_mode = crate::settings::canonical_voice_capture_mode(
-                app.current_ui.voice_capture_mode.as_deref(),
-            ) == "hold";
-            let action = voice_chord_action(
-                hold_mode,
-                crate::app::kitty_releases_reported(),
-                ke.kind,
-                app.voice_listening(),
-                app.voice_hold_owned(),
-            );
-            if let Some(action) = action {
-                let effs = dispatch::dispatch(action, app);
-                if process_effects(effs, tasks, app, progress_tx) {
-                    return true;
-                }
-                needs_draw = true;
-                had_non_resize_change = true;
-            }
-            return false;
         }
         let is_resize = matches!(ev, Event::Resize(_, _));
         let _rescue_guard = routed
@@ -3536,54 +3339,6 @@ fn is_paste_lf(ev: &Event) -> bool {
             && ke.code == KeyCode::Char('j')
             && ke.modifiers == KeyModifiers::CONTROL)
 }
-fn active_feedback_modal_open(app: &AppView) -> bool {
-    matches!(app.active_view, ActiveView::Agent(id) if app.agents.get(&id).is_some_and(|agent| agent.feedback_modal.is_some()))
-}
-/// Map a voice-chord key event to its action (pure, so it's unit-testable).
-/// Hold mode is press-to-record / release-to-stop, but only a hold-*owned* session stops on release.
-/// A `/voice`/toggle session (not hold-owned) has no release of its own, so a press toggles it off.
-fn voice_chord_action(
-    hold_mode: bool,
-    releases_reported: bool,
-    kind: KeyEventKind,
-    listening: bool,
-    hold_owned: bool,
-) -> Option<crate::app::actions::Action> {
-    use crate::app::actions::Action;
-    if hold_mode && releases_reported {
-        match kind {
-            KeyEventKind::Press if !listening => Some(Action::EnableVoiceMode),
-            KeyEventKind::Press if !hold_owned => Some(Action::VoiceToggle),
-            KeyEventKind::Release => Some(Action::VoiceStop),
-            _ => None,
-        }
-    } else if kind == KeyEventKind::Press {
-        Some(Action::VoiceToggle)
-    } else {
-        None
-    }
-}
-/// Whether the event-loop intercept claims a voice-chord key event (pure for unit tests).
-/// Its release only ever stops capture, so flipping the setting off mid-hold must not orphan it and wedge the mic open.
-/// Outside a hold, a bare release is never ours (normal typing) and a press honors the setting.
-fn voice_chord_claims_event(kind: KeyEventKind, keybind_enabled: bool, hold_owned: bool) -> bool {
-    if hold_owned {
-        return true;
-    }
-    kind != KeyEventKind::Release && keybind_enabled
-}
-/// The voice-capture chord: **Ctrl+Space** or **F8**.
-/// A press needs the exact chord (matching the registry, so Shift+F8 / Ctrl+Alt+Space don't fire).
-/// Callers gate release handling on an owning hold session, so a stray bare release is a no-op.
-fn is_voice_chord(ke: &KeyEvent) -> bool {
-    match ke.kind {
-        KeyEventKind::Release => matches!(ke.code, KeyCode::Char(' ') | KeyCode::F(8)),
-        _ => {
-            (ke.code == KeyCode::Char(' ') && ke.modifiers == KeyModifiers::CONTROL)
-                || (ke.code == KeyCode::F(8) && ke.modifiers.is_empty())
-        }
-    }
-}
 /// On terminals without bracketed paste, pasted text arrives as individual key events.
 /// Enter keys mid-run would otherwise trigger "submit prompt" and split multi-line pastes.
 /// **Windows only:** `>= PATH_COALESCE_THRESHOLD` events AND the assembled text starts with a drag-drop-style path anchor.
@@ -3625,10 +3380,7 @@ fn coalesce_live_keys(events: Vec<TimedInputEvent>) -> Vec<TimedInputEvent> {
     }
     let events: Vec<TimedInputEvent> = events
         .into_iter()
-        .filter(|ev| {
-            !matches!(&ev.event, Event::Key(ke)
-                if ke.kind == KeyEventKind::Release && !is_voice_chord(ke))
-        })
+        .filter(|ev| !matches!(&ev.event, Event::Key(ke) if ke.kind == KeyEventKind::Release))
         .collect();
     let mut result = Vec::with_capacity(events.len());
     let mut i = 0;
@@ -4630,99 +4382,6 @@ mod tests {
             },
         );
         assert!(tty_suspend_armed(&app));
-    }
-    #[test]
-    fn is_voice_chord_press_exact_release_keycode() {
-        use KeyEventKind::{Press, Release};
-        let hit = |code, mods, kind| {
-            is_voice_chord(&KeyEvent {
-                code,
-                modifiers: mods,
-                kind,
-                state: KeyEventState::NONE,
-            })
-        };
-        let (sp, f8, ctrl, none) = (
-            KeyCode::Char(' '),
-            KeyCode::F(8),
-            KeyModifiers::CONTROL,
-            KeyModifiers::NONE,
-        );
-        assert!(hit(sp, ctrl, Press) && hit(f8, none, Press));
-        assert!(!hit(sp, ctrl | KeyModifiers::ALT, Press));
-        assert!(!hit(f8, KeyModifiers::SHIFT, Press) && !hit(sp, none, Press));
-        assert!(hit(sp, none, Release) && hit(f8, none, Release));
-        assert!(!hit(KeyCode::Char('a'), none, Release));
-    }
-    #[test]
-    fn feedback_modal_blocks_voice_chord_targeting() {
-        let mut app = crate::app::app_view::tests::test_app_with_agent();
-        assert!(!active_feedback_modal_open(&app));
-        let ActiveView::Agent(id) = app.active_view else {
-            panic!("test app must start on an agent");
-        };
-        app.agents.get_mut(&id).unwrap().feedback_modal = Some(
-            crate::views::feedback_modal::FeedbackModalState::new(Default::default()),
-        );
-        assert!(active_feedback_modal_open(&app));
-        app.active_view = ActiveView::AgentDashboard;
-        assert!(!active_feedback_modal_open(&app));
-    }
-    #[test]
-    fn voice_chord_action_cases() {
-        use crate::app::actions::Action;
-        let press = KeyEventKind::Press;
-        let release = KeyEventKind::Release;
-        let tag = |a: Option<Action>| match a {
-            Some(Action::EnableVoiceMode) => "start",
-            Some(Action::VoiceStop) => "stop",
-            Some(Action::VoiceToggle) => "toggle",
-            None => "none",
-            _ => "other",
-        };
-        let cases = [
-            ((true, true, press, false, false), "start"),
-            ((true, true, release, true, true), "stop"),
-            ((true, true, press, true, true), "none"),
-            ((true, true, press, true, false), "toggle"),
-            ((false, false, press, false, false), "toggle"),
-            ((false, false, release, true, false), "none"),
-            ((true, false, release, true, false), "none"),
-        ];
-        for ((hold, releases, kind, listening, owned), want) in cases {
-            assert_eq!(
-                tag(voice_chord_action(hold, releases, kind, listening, owned)),
-                want,
-                "voice_chord_action({hold},{releases},{kind:?},{listening},{owned})"
-            );
-        }
-    }
-    /// Hold-owned events are claimed even with the setting off (a dropped release would wedge the mic open, a past regression).
-    /// Otherwise presses honor the setting and bare releases are never claimed.
-    #[test]
-    fn voice_chord_claims_event_cases() {
-        let press = KeyEventKind::Press;
-        let repeat = KeyEventKind::Repeat;
-        let release = KeyEventKind::Release;
-        let cases = [
-            ((release, false, true), true),
-            ((release, true, true), true),
-            ((press, false, true), true),
-            ((repeat, false, true), true),
-            ((press, true, false), true),
-            ((press, false, false), false),
-            ((repeat, true, false), true),
-            ((repeat, false, false), false),
-            ((release, true, false), false),
-            ((release, false, false), false),
-        ];
-        for ((kind, enabled, owned), want) in cases {
-            assert_eq!(
-                voice_chord_claims_event(kind, enabled, owned),
-                want,
-                "voice_chord_claims_event({kind:?},{enabled},{owned})"
-            );
-        }
     }
     #[test]
     fn plan_reconnect_load_requires_session_id() {

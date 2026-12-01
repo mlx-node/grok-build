@@ -1426,10 +1426,6 @@ pub(crate) async fn run_shell_child(
         pins.two_pass,
         None,
         None,
-        std::sync::Arc::new(parking_lot::Mutex::new(
-            xai_grok_workspace::file_system::CodebaseIndexManager::new(),
-        )),
-        false,
         subagent_fs_watch,
         crate::session::notifications::SessionClientCaps::new(false, true),
         None,

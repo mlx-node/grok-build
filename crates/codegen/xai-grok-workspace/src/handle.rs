@@ -643,9 +643,6 @@ impl WorkspaceHandle {
                 crate::file_system::FuzzySearchManager::new(std::time::Duration::from_secs(300)),
             )),
             lsp,
-            codebase_indexes: Arc::new(parking_lot::Mutex::new(
-                crate::file_system::CodebaseIndexManager::new(),
-            )),
             workspace_rewind_all_outcomes,
             workspace_home,
             data_collection_disabled,
@@ -2269,76 +2266,6 @@ impl WorkspaceHandle {
         })
         .await
         .map_err(|e| WorkspaceError::HubError(e.to_string()))
-    }
-    pub fn get_or_create_codebase_index(
-        &self,
-        cwd: std::path::PathBuf,
-    ) -> (Arc<xai_codebase_graph::IndexManagerHandle>, bool) {
-        self.shared.codebase_indexes.lock().get_or_create(cwd)
-    }
-    pub fn get_codebase_index(
-        &self,
-        cwd: &std::path::Path,
-    ) -> Option<Arc<xai_codebase_graph::IndexManagerHandle>> {
-        self.shared.codebase_indexes.lock().get(cwd)
-    }
-    pub fn get_covering_codebase_index(
-        &self,
-        path: &std::path::Path,
-    ) -> Option<Arc<xai_codebase_graph::IndexManagerHandle>> {
-        self.shared.codebase_indexes.lock().get_covering(path)
-    }
-    fn spawn_codebase_index_event_forwarder(&self) -> tokio::task::JoinHandle<()> {
-        let shared = self.shared.clone();
-        let root_cwd = self.shared.root_cwd.clone();
-        let index_root =
-            crate::session::git::find_git_root_from_path(&root_cwd).unwrap_or(root_cwd.clone());
-        let watch_root = dunce::canonicalize(&root_cwd).unwrap_or(root_cwd);
-        tokio::spawn(async move {
-            let mut rx = shared.events.subscribe();
-            loop {
-                match rx.recv().await {
-                    Ok(xai_grok_workspace_types::WorkspaceEvent::FsChanged { paths, kind }) => {
-                        let paths: Vec<_> = paths.iter().map(|p| watch_root.join(p)).collect();
-                        let events = {
-                            let indexes = shared.codebase_indexes.lock();
-                            crate::fs_notify::codebase_graph_events_for_batch(paths, kind, |path| {
-                                indexes
-                                    .get_covering(path)
-                                    .or_else(|| indexes.get(&index_root))
-                            })
-                        };
-                        for (idx, event) in events {
-                            if let Err(e) = idx.send_event(event) {
-                                tracing::debug!(error = %e, "codebase graph: fs event forward failed");
-                            }
-                        }
-                    }
-                    Ok(xai_grok_workspace_types::WorkspaceEvent::GitHeadChanged { .. }) => {
-                        let idx_opt = {
-                            let indexes = shared.codebase_indexes.lock();
-                            indexes
-                                .get_covering(&index_root)
-                                .or_else(|| indexes.get(&index_root))
-                        };
-                        if let Some(idx) = idx_opt {
-                            crate::fs_notify::refresh_codebase_graph_after_head_change(
-                                &idx,
-                                &index_root,
-                                &shared.events,
-                            )
-                            .await;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!(lagged = n, "codebase index event forwarder lagged");
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-            tracing::debug!("codebase index event forwarder exited");
-        })
     }
     /// Re-emit `workspace_tool_definitions.json` on every `ToolsChanged` event. Debounced per session via [`tool_defs_reemit_gate`] so a cascade of reclassifications does not churn the file.
     /// Returns `None` (no task, no broadcast subscriber) when the feature flag is off; exits when the broadcast channel closes.
@@ -4001,7 +3928,6 @@ impl WorkspaceHandle {
                 let _ = ext_tx.send((method, params));
             }));
         }
-        handle.set_codebase_index_forwarder_task(self.spawn_codebase_index_event_forwarder());
         if self.shared.host_kind.streams_fs_changes() {
             handle.set_fs_change_producer_task(crate::fs_notify::spawn_fs_change_producer(
                 self.shared.root_cwd.clone(),

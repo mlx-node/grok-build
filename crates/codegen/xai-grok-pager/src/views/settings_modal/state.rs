@@ -316,7 +316,7 @@ impl SettingsModalState {
         &self.filtered_cache
     }
 
-    /// Rebuild rows from current process gates (voice / kitty) and the open-time visibility snapshot.
+    /// Rebuild rows from the open-time visibility snapshot.
     /// Keeps focus on the same key when possible; exits sub-panes if the key vanished.
     pub fn rebuild_rows(&mut self) {
         let prev_key = self.focused_setting().map(|(k, _)| k);
@@ -842,35 +842,13 @@ pub(super) fn compute_filtered(
     result
 }
 
-/// Row visibility: voice rows need the voice gate; capture needs key releases;
-/// `hidden_in_minimal` rows drop when `hide_appearance` is set.
+/// Row visibility: `hidden_in_minimal` rows drop when `hide_appearance` is set.
 /// Pure for unit tests.
-pub(super) fn setting_row_visible(
-    meta: &SettingMeta,
-    kitty_releases: bool,
-    hide_appearance: bool,
-    voice_mode: bool,
-) -> bool {
-    if !voice_mode
-        && matches!(
-            meta.key,
-            "voice_keybind_enabled" | "voice_capture_mode" | "voice_stt_language"
-        )
-    {
-        return false;
-    }
-    if meta.key == "voice_capture_mode" && !kitty_releases {
-        return false;
-    }
-    if hide_appearance && meta.hidden_in_minimal {
-        return false;
-    }
-    true
+pub(super) fn setting_row_visible(meta: &SettingMeta, hide_appearance: bool) -> bool {
+    !(hide_appearance && meta.hidden_in_minimal)
 }
 
 fn build_rows(registry: &SettingsRegistry, visibility: RowVisibility) -> Vec<RowEntry> {
-    let kitty_releases = crate::app::kitty_releases_reported();
-    let voice_mode = crate::app::voice_mode_enabled();
     // Keys that belong to a group sub-sheet are rendered only inside that sheet, never as their own top-level rows
     let group_children: std::collections::HashSet<SettingKey> = registry
         .all()
@@ -889,7 +867,7 @@ fn build_rows(registry: &SettingsRegistry, visibility: RowVisibility) -> Vec<Row
             if meta.category != *cat {
                 continue;
             }
-            if !setting_row_visible(meta, kitty_releases, visibility.hide_appearance, voice_mode) {
+            if !setting_row_visible(meta, visibility.hide_appearance) {
                 continue;
             }
             if group_children.contains(meta.key) {
@@ -925,7 +903,6 @@ pub(super) fn action_for_bool(key: SettingKey, new: bool) -> Option<Action> {
         "contextual_hints.ssh_wrap" => Some(Action::SetContextualHintSshWrap(new)),
         "multiline_mode" => Some(Action::SetMultilineMode(new)),
         "vim_mode" => Some(Action::SetVimMode(new)),
-        "voice_keybind_enabled" => Some(Action::SetVoiceKeybindEnabled(new)),
         "remember_tool_approvals" => Some(Action::SetRememberToolApprovals(new)),
         "toolset.ask_user_question.timeout_enabled" => {
             Some(Action::SetAskUserQuestionTimeoutEnabled(new))
@@ -1004,8 +981,6 @@ pub(super) fn action_for_enum_commit(key: SettingKey, choice: &'static str) -> O
         },
         "hunk_tracker_mode" => Some(Action::SetHunkTrackerMode(choice.to_string())),
         "screen_mode" => Some(Action::SetScreenMode(choice.to_string())),
-        "voice_capture_mode" => Some(Action::SetVoiceCaptureMode(choice.to_string())),
-        "voice_stt_language" => Some(Action::SetVoiceSttLanguage(choice.to_string())),
         "render_mermaid" => {
             crate::appearance::RenderMermaid::from_canonical(choice).map(Action::SetRenderMermaid)
         }
@@ -1126,12 +1101,11 @@ pub(super) fn group_children(state: &SettingsModalState, key: SettingKey) -> &'s
 #[derive(Clone, Copy)]
 pub(super) struct EnumChoiceGates {
     pub auto_mode: bool,
-    pub kitty_releases: bool,
     pub terminal_theme: bool,
 }
 
 /// Whether `(key, canonical)` is gated off and must not be offered as a choice.
-/// The gated pairs: `permission_mode`'s "auto" when the auto gate is off, `voice_capture_mode`'s "hold" without key-release reporting, and the theme keys' "terminal" while its rollout gate is off.
+/// The gated pairs: `permission_mode`'s "auto" when the auto gate is off, and the theme keys' "terminal" while its rollout gate is off.
 /// Pure (gates passed as a value) so it's unit-testable without touching process globals.
 pub(super) fn enum_choice_gated_off(
     key: SettingKey,
@@ -1139,7 +1113,6 @@ pub(super) fn enum_choice_gated_off(
     gates: EnumChoiceGates,
 ) -> bool {
     (key == "permission_mode" && canonical == "auto" && !gates.auto_mode)
-        || (key == "voice_capture_mode" && canonical == "hold" && !gates.kitty_releases)
         || ((key == "theme" || key == "auto_dark_theme" || key == "auto_light_theme")
             && canonical == "terminal"
             && !gates.terminal_theme)
@@ -1154,7 +1127,6 @@ pub(super) fn effective_enum_choices<'a>(
 ) -> Vec<&'a EnumChoice> {
     let gates = EnumChoiceGates {
         auto_mode: snapshot.auto_mode_gate,
-        kitty_releases: crate::app::kitty_releases_reported(),
         terminal_theme: crate::theme::cache::terminal_theme_enabled(),
     };
     choices

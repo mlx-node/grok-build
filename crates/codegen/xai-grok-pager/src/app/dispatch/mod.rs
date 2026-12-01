@@ -33,7 +33,6 @@ mod status;
 mod task_result;
 mod transcript;
 mod turn;
-mod voice;
 pub(crate) use auth::scrollback_has_recent_disk_full;
 pub(in crate::app) use auth::scrollback_has_recent_error_banner;
 pub(crate) use billing::{
@@ -61,7 +60,6 @@ pub(crate) use session::lifecycle::{abandon_unused_home_session, maybe_create_ho
 pub(crate) use settings::ui::refresh_open_settings_modals;
 #[cfg(test)]
 pub(crate) use settings::ui::{ROLLBACK_NO_ARM_TOAST, build_pager_snapshot};
-pub(crate) use status::commit_minimal_update_notice;
 #[cfg(test)]
 pub(crate) use turn::{CANCEL_RESEND_GRACE, TURN_END_RECONCILE_GRACE};
 pub(crate) use turn::{reconcile_overdue_cancels, reconcile_overdue_turn_ends};

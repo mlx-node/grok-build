@@ -17,8 +17,7 @@ use crossterm::terminal::{self, LeaveAlternateScreen};
 use crate::app::reader_thread::{READER_JOIN_GRACE, ReaderJoin, ReaderThread};
 use crate::app::teardown_fence::{TeardownFence, TeardownFenceReport};
 use crate::app::{
-    CURSOR_STYLE_FORCED, MOUSE_CAPTURE_ENABLED, ScreenMode, current_screen_mode,
-    pop_gboom_keyboard_flags_inline, signal_handler,
+    CURSOR_STYLE_FORCED, MOUSE_CAPTURE_ENABLED, ScreenMode, current_screen_mode, signal_handler,
 };
 use crate::render::draw::{PagerTerminal, WriterJoin, WriterThread};
 
@@ -92,8 +91,6 @@ pub(super) fn emit_terminal_teardown_sequences(mode: ScreenMode, inline_cursor_r
 
     // Per the kitty spec the pop must happen at most once per push and on the same screen
     // Use swap so concurrent teardown paths (panic hook, restore_terminal) cannot both pop
-    // Pop the /gboom layer first (it sits on top of the base layer) if the game was still open
-    pop_gboom_keyboard_flags_inline();
     if crate::terminal::take_kitty_flags_pushed() {
         xai_grok_shell::util::with_locked_stderr(|stderr| {
             let _ = execute!(stderr, event::PopKeyboardEnhancementFlags);

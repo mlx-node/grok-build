@@ -624,42 +624,6 @@ impl AgentView {
         }
         InputOutcome::Changed
     }
-
-    // -- /gboom easter egg input ------------------------------------------------
-
-    /// Handle a key event in the `/gboom` game modal.
-    pub(super) fn handle_gboom_key(&mut self, key: &KeyEvent) -> InputOutcome {
-        let Some(ref mut gboom) = self.gboom else {
-            return InputOutcome::Unchanged;
-        };
-        match gboom.handle_key(key) {
-            crate::gboom::GboomKeyOutcome::Close => {
-                // Clear the kitty image before closing (same as the video viewer) so no stale frame lingers in the cell grid
-                xai_grok_shell::util::with_locked_stderr(|stderr| {
-                    let clear = PostFlush::from(overlay::clear_kitty());
-                    let _ = clear.write_to(stderr);
-                });
-                self.gboom = None;
-            }
-            crate::gboom::GboomKeyOutcome::Changed => {}
-        }
-        InputOutcome::Changed
-    }
-
-    /// Handle a key-release in the `/gboom` modal (un-latch movement).
-    pub(super) fn handle_gboom_release(&mut self, key: &KeyEvent) -> InputOutcome {
-        if let Some(ref mut gboom) = self.gboom {
-            gboom.handle_release(key);
-        }
-        InputOutcome::Changed
-    }
-
-    pub(super) fn handle_gboom_mouse(&mut self, mouse: &MouseEvent) -> InputOutcome {
-        if let Some(ref mut gboom) = self.gboom {
-            gboom.handle_mouse(mouse);
-        }
-        InputOutcome::Changed
-    }
 }
 
 #[cfg(test)]

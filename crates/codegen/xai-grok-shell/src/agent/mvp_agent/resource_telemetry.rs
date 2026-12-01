@@ -69,7 +69,7 @@ impl MvpAgent {
                 rss_bytes: usage.rss_bytes,
                 peak_rss_bytes: usage.peak_rss_bytes,
                 footprint_bytes: usage.footprint_bytes,
-                allocated_bytes: crate::heap_profile::stats().map(|stats| stats.allocated),
+                allocated_bytes: None,
                 threads: usage.threads,
                 open_files: usage.open_files,
                 resident_sessions: self.session_registry.resident_count(),
@@ -79,7 +79,27 @@ impl MvpAgent {
         );
     }
 
-    /// Called from the heap monitor's poll loop, which runs whether or not profiling is on, so a session that never closes still reports.
+    /// Spawns the periodic resource telemetry loop; only agent entrypoints call this.
+    /// Idempotent; skipped under `cfg!(test)`.
+    pub(super) fn spawn_resource_telemetry_monitor(&self) {
+        if cfg!(test) || self.resource_telemetry_started.replace(true) {
+            return;
+        }
+        let agent_ref = LocalRef::new(self);
+        tokio::task::spawn_local(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let reported = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    agent_ref.get().report_resource_usage_if_due();
+                }));
+                if reported.is_err() {
+                    tracing::error!("resource telemetry: report tick panicked; continuing");
+                }
+            }
+        });
+    }
+
+    /// Called from the periodic resource telemetry loop so a session that never closes still reports.
     /// Every tick pays one memory read (`/proc/self/status` on Linux, one `proc_pidinfo` on macOS), which also carries the thread count.
     /// Only a tick that reports pays for the descriptor scan.
     pub(super) fn report_resource_usage_if_due(&self) {

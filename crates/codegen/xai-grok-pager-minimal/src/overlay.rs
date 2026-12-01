@@ -569,7 +569,7 @@ fn render_permission(
     };
     agent
         .prompt
-        .draw(buf, rect, None, &style, None, None)
+        .draw(buf, rect, None, &style, None)
         .cursor_pos
 }
 
@@ -686,7 +686,7 @@ fn render_question(
         };
         return agent
             .prompt
-            .draw(buf, editor, None, &style, None, None)
+            .draw(buf, editor, None, &style, None)
             .cursor_pos;
     }
     None

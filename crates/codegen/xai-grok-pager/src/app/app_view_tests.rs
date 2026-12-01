@@ -270,10 +270,8 @@ pub(crate) fn test_app() -> AppView {
         welcome_shimmer_frame: 0,
         startup_warnings: Vec::new(),
         is_api_key_auth: false,
-        pending_update_version: None,
         foreign_resume_launch_generation: 0,
         foreign_resume_launch: None,
-        quit_for_update: false,
         trust_quit_error: None,
         relaunch: None,
         has_claude_import: false,
@@ -317,16 +315,7 @@ pub(crate) fn test_app() -> AppView {
         dashboard_return: None,
         dashboard_persisted: None,
         keyboard_normalizer: KeyboardNormalizer::from_terminal_context(),
-        voice_mode_enabled: false,
         distribution: xai_grok_config::Distribution::STOCK,
-        voice_ui_active: false,
-        voice_config: xai_grok_voice::VoiceConfig::default(),
-        voice_auth: None,
-        voice_session: xai_grok_voice::VoiceSessionId::default(),
-        voice_trailing_final: None,
-        voice_clip_deadline: None,
-        voice_cmd_tx: None,
-        voice_state: VoiceState::Idle,
     }
 }
 pub(crate) fn test_app_with_agent() -> AppView {
@@ -2009,44 +1998,6 @@ fn needs_animation_gates_subagent_image_viewer_loading() {
         "a cleared child image viewer must stop requesting ticks"
     );
 }
-#[test]
-fn gboom_backgrounded_game_drops_held_movement() {
-    use crate::gboom::GboomState;
-    let mut app = test_app_with_agent();
-    let id = super::super::agent::AgentId(0);
-    let mut game = GboomState::new();
-    game.handle_key(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
-    game.handle_key(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
-    assert!(
-        game.any_movement_held(),
-        "press should latch a movement hold"
-    );
-    app.agents.get_mut(&id).unwrap().gboom = Some(game);
-    app.active_view = ActiveView::Agent(id);
-    app.gboom_release_backgrounded_games();
-    assert!(
-        app.agents
-            .get(&id)
-            .unwrap_or_else(|| panic!("missing map entry"))
-            .gboom
-            .as_ref()
-            .unwrap()
-            .any_movement_held(),
-        "the active game must keep its holds"
-    );
-    app.active_view = ActiveView::Welcome;
-    app.gboom_release_backgrounded_games();
-    assert!(
-        !app.agents
-            .get(&id)
-            .unwrap_or_else(|| panic!("missing map entry"))
-            .gboom
-            .as_ref()
-            .unwrap()
-            .any_movement_held(),
-        "a backgrounded game must drop its holds"
-    );
-}
 /// `Event::Resize` must close the tip show gate of every agent view until the next draw re-measures.
 /// It would burn a seen count on a tip the new layout can never paint.
 /// The event must NOT write the full terminal size into `last_terminal_size`.
@@ -2138,10 +2089,9 @@ fn apply_auth_meta_clears_api_key_flag_and_restores_billing_on_personal_login() 
     assert!(app.usage_visible);
 }
 #[test]
-fn apply_auth_meta_api_key_enables_voice_and_skips_tier_gate() {
+fn apply_auth_meta_api_key_skips_tier_gate() {
     let mut app = test_app();
     advertise_media_tools(&mut app);
-    assert!(!app.voice_mode_enabled);
     app.apply_auth_meta(&xai_grok_login::AuthMeta {
         auth_mode: Some("ApiKey".into()),
         subscription_tier: Some("API Key".into()),
@@ -2151,15 +2101,12 @@ fn apply_auth_meta_api_key_enables_voice_and_skips_tier_gate() {
     assert!(!app.usage_visible);
     assert!(app.tier_restricted_commands.is_empty());
     assert_tier_restricted_commands_present(&app);
-    assert!(!app.is_voice_tier_restricted());
-    assert!(app.voice_mode_enabled);
     let mut app = test_app();
     app.apply_auth_meta(&xai_grok_login::AuthMeta {
         subscription_tier: Some("api_key".into()),
         ..Default::default()
     });
     assert!(app.is_api_key_auth);
-    assert!(app.voice_mode_enabled);
     assert!(app.tier_restricted_commands.is_empty());
     app.apply_auth_meta(&xai_grok_login::AuthMeta {
         auth_mode: Some("Oidc".into()),
@@ -2167,7 +2114,6 @@ fn apply_auth_meta_api_key_enables_voice_and_skips_tier_gate() {
         ..Default::default()
     });
     assert!(!app.is_api_key_auth);
-    assert!(!app.voice_mode_enabled);
     assert!(app.usage_visible);
     assert!(!app.tier_restricted_commands.is_empty());
 }
@@ -2179,7 +2125,6 @@ fn expected_tier_restricted_commands() -> Vec<String> {
 }
 /// The present/absent assertions must exercise the deny list, not incidental fail-closed hiding:
 /// `/imagine`, `/imagine-video` are `required_tools()`-gated, so advertise their tools (otherwise the registry fail-closes them).
-/// `/voice` is fail-closed hidden until the remote flag turns it on, so reveal it via the registry directly.
 fn advertise_media_tools(app: &mut AppView) {
     app.welcome_prompt
         .slash_controller
@@ -2190,7 +2135,6 @@ fn advertise_media_tools(app: &mut AppView) {
                 .map(str::to_string)
                 .collect(),
         );
-    app.welcome_prompt.set_voice_visible(true);
 }
 fn assert_tier_restricted_commands_absent(app: &AppView) {
     let reg = app.welcome_prompt.slash_controller.registry();
@@ -2205,9 +2149,6 @@ fn assert_tier_restricted_commands_absent(app: &AppView) {
 fn assert_tier_restricted_commands_present(app: &AppView) {
     let reg = app.welcome_prompt.slash_controller.registry();
     for name in TIER_RESTRICTED_COMMANDS {
-        if *name == "voice" && !xai_grok_voice::AUDIO_SUPPORTED {
-            continue;
-        }
         assert!(
             reg.get(name).is_some(),
             "/{name} must be available when not tier-restricted (tools advertised)"
@@ -2281,19 +2222,6 @@ fn is_restricted_tier_classification() {
     assert!(!is_restricted_tier(Some("X Premium")));
     assert!(!is_restricted_tier(Some("X Premium+")));
     assert!(!is_restricted_tier(Some("SomeFutureTier")));
-}
-#[test]
-fn is_voice_tier_restricted_tracks_tier() {
-    let mut app = test_app();
-    app.apply_auth_meta(&xai_grok_login::AuthMeta::default());
-    assert!(app.is_voice_tier_restricted());
-    let mut app = test_app();
-    let meta = xai_grok_login::AuthMeta {
-        subscription_tier: Some("SuperGrok".into()),
-        ..Default::default()
-    };
-    app.apply_auth_meta(&meta);
-    assert!(!app.is_voice_tier_restricted());
 }
 #[test]
 fn apply_auth_meta_clears_gate_on_subscription() {
@@ -2374,11 +2302,6 @@ fn welcome_ctrl_u_update_keeps_priority_over_foreign_resume() {
     assert!(matches!(
         app.handle_input(&key),
         InputOutcome::Action(Action::ResumeForeignSession)
-    ));
-    app.pending_update_version = Some("9.9.9".into());
-    assert!(matches!(
-        app.handle_input(&key),
-        InputOutcome::Action(Action::QuitForUpdate)
     ));
 }
 #[test]
@@ -6184,193 +6107,12 @@ fn dashboard_picker_blocks_non_quit_global_actions() {
         app.dashboard_session_picker = Some(SessionPickerSurface::new(1));
         let outcome = app.handle_input(&key_event(key, modifiers));
         assert!(
-            !matches!(
-                outcome,
-                InputOutcome::Action(Action::NewSession | Action::VoiceToggle)
-            ),
+            !matches!(outcome, InputOutcome::Action(Action::NewSession)),
             "non-quit global action escaped the picker: {outcome:?}"
         );
         assert!(app.pending_action.is_none());
         assert!(app.dashboard_session_picker.is_some());
     }
-}
-/// Ctrl+Space on the dashboard resolves to `VoiceToggle` via the global `When::Always` fallthrough.
-/// The dispatch input ignores the chord, so it falls through to `handle_global_action`.
-/// This registry route is the cheatsheet/command-palette fallback.
-#[test]
-fn ctrl_space_on_dashboard_routes_to_voice_toggle() {
-    let mut app = test_app();
-    pin_non_vscode_registry(&mut app);
-    app.active_view = ActiveView::AgentDashboard;
-    app.dashboard = Some(crate::views::dashboard::DashboardState::new());
-    let outcome = app.handle_input(&key_event(KeyCode::Char(' '), KeyModifiers::CONTROL));
-    assert!(
-        matches!(outcome, InputOutcome::Action(Action::VoiceToggle)),
-        "Ctrl+Space on the dashboard must route to VoiceToggle, got {outcome:?}"
-    );
-}
-/// With `[ui].voice_keybind_enabled = false` the global fallthrough must swallow the chord.
-/// Otherwise Ctrl+Space would still start dictation via the registry route whenever the event-loop intercept skips it.
-#[test]
-fn ctrl_space_on_dashboard_ignored_when_keybind_disabled() {
-    let mut app = test_app();
-    pin_non_vscode_registry(&mut app);
-    app.active_view = ActiveView::AgentDashboard;
-    app.dashboard = Some(crate::views::dashboard::DashboardState::new());
-    app.current_ui.voice_keybind_enabled = Some(false);
-    let outcome = app.handle_input(&key_event(KeyCode::Char(' '), KeyModifiers::CONTROL));
-    assert!(
-        !matches!(outcome, InputOutcome::Action(Action::VoiceToggle)),
-        "Ctrl+Space must be inert with the voice shortcut disabled, got {outcome:?}"
-    );
-}
-/// Esc while voice is recording on the dashboard must STOP voice (route to `VoiceToggle`).
-/// It must not fall into the dashboard's Esc cascade (clear filter / unfocus / deselect / exit).
-#[test]
-fn esc_on_dashboard_while_listening_stops_voice() {
-    let mut app = test_app();
-    pin_non_vscode_registry(&mut app);
-    app.active_view = ActiveView::AgentDashboard;
-    app.dashboard = Some(crate::views::dashboard::DashboardState::new());
-    app.voice_state = VoiceState::Recording {
-        hold: false,
-        target: VoiceTarget::DashboardDispatch,
-        partial: Partial::None,
-        route: None,
-    };
-    let outcome = app.handle_input(&key_event(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(
-        matches!(outcome, InputOutcome::Action(Action::VoiceToggle)),
-        "Esc while recording on the dashboard must stop voice, got {outcome:?}"
-    );
-}
-#[test]
-fn esc_stops_voice_before_closing_dashboard_picker() {
-    use crate::views::session_picker_surface::SessionPickerSurface;
-    let mut app = test_app();
-    pin_non_vscode_registry(&mut app);
-    app.active_view = ActiveView::AgentDashboard;
-    app.dashboard = Some(crate::views::dashboard::DashboardState::new());
-    app.dashboard_session_picker = Some(SessionPickerSurface::new(1));
-    app.voice_state = VoiceState::Recording {
-        hold: false,
-        target: VoiceTarget::DashboardDispatch,
-        partial: Partial::None,
-        route: None,
-    };
-    let outcome = app.handle_input(&key_event(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(matches!(outcome, InputOutcome::Action(Action::VoiceToggle)));
-    assert!(app.dashboard_session_picker.is_some());
-}
-/// Esc on the dashboard while NOT recording must keep its normal cascade behaviour (here: not a `VoiceToggle`).
-#[test]
-fn esc_on_dashboard_not_listening_does_not_toggle_voice() {
-    let mut app = test_app();
-    pin_non_vscode_registry(&mut app);
-    app.active_view = ActiveView::AgentDashboard;
-    app.dashboard = Some(crate::views::dashboard::DashboardState::new());
-    app.voice_state = VoiceState::Idle;
-    let outcome = app.handle_input(&key_event(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(
-        !matches!(outcome, InputOutcome::Action(Action::VoiceToggle)),
-        "Esc must not toggle voice when not recording, got {outcome:?}"
-    );
-}
-/// Esc with a voice cold-start still queued (pipeline spawning, mic not yet open) must cancel it.
-/// Otherwise the event loop would open the mic after the user backed out, even though `voice_listening` is still false.
-#[test]
-fn esc_cancels_pending_voice_cold_start() {
-    let mut app = test_app();
-    pin_non_vscode_registry(&mut app);
-    app.active_view = ActiveView::AgentDashboard;
-    app.dashboard = Some(crate::views::dashboard::DashboardState::new());
-    app.voice_state = VoiceState::ColdStart {
-        hold: false,
-        target: VoiceTarget::DashboardDispatch,
-    };
-    let outcome = app.handle_input(&key_event(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(matches!(outcome, InputOutcome::Changed));
-    assert!(
-        !app.voice_state.is_pending_cold_start(),
-        "Esc must cancel the queued cold-start"
-    );
-    assert!(
-        app.voice_recording_target().is_none(),
-        "target dropped on cancel"
-    );
-}
-/// Esc on a stopped/uploading clip aborts it rather than falling through to the surface's Esc.
-#[test]
-fn esc_abandons_an_outstanding_clip() {
-    let mut app = test_app();
-    pin_non_vscode_registry(&mut app);
-    app.active_view = ActiveView::AgentDashboard;
-    app.dashboard = Some(crate::views::dashboard::DashboardState::new());
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-    app.voice_cmd_tx = Some(tx);
-    app.voice_state = VoiceState::Transcribing {
-        target: VoiceTarget::DashboardDispatch,
-        partial: Partial::None,
-    };
-    let outcome = app.handle_input(&key_event(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(matches!(outcome, InputOutcome::Changed));
-    assert_eq!(VoiceState::Idle, app.voice_state);
-    assert!(matches!(
-        rx.try_recv(),
-        Ok(xai_grok_voice::VoiceCommand::Abort)
-    ));
-    assert_eq!(
-        Some(crate::voice::RECORDING_DISCARDED_TOAST),
-        app.dashboard
-            .as_ref()
-            .and_then(|d| d.error_toast.as_deref()),
-        "the key's effect is named; nothing else on screen showed a recording in flight"
-    );
-}
-/// The dictation overlay must only render on the surface that owns the bound target.
-/// After an explicit stop the interim is kept (`Stopping`) for a trailing final, so navigating away must not flash it on the wrong box.
-#[test]
-fn voice_overlay_bound_to_target_surface() {
-    let id = super::super::agent::AgentId(0);
-    let mut app = test_app();
-    app.voice_state = VoiceState::Stopping {
-        target: VoiceTarget::Agent(id),
-        partial: Partial::Shown("partial".into()),
-        route: Some(xai_grok_voice::VoiceRoute::Streaming),
-    };
-    app.active_view = ActiveView::Agent(id);
-    assert!(
-        app.voice_target_on_active_surface(),
-        "overlay shows on the agent that owns the dictation"
-    );
-    app.active_view = ActiveView::AgentDashboard;
-    assert!(
-        !app.voice_target_on_active_surface(),
-        "overlay hidden once the user navigates off the target surface"
-    );
-}
-/// Entering a session from the dashboard sets `active_view = Agent(id)` but leaves `attached_agent = Some(id)` as a return breadcrumb.
-/// The agent is fullscreen, so dictation into its prompt must stay on-surface and the bind-enforcer must not auto-stop it.
-/// Regression: recording bar missing after clicking into a session.
-#[test]
-fn voice_target_on_agent_entered_from_dashboard() {
-    let id = super::super::agent::AgentId(0);
-    let mut app = test_app();
-    app.voice_state = VoiceState::Recording {
-        hold: false,
-        target: VoiceTarget::Agent(id),
-        partial: Partial::None,
-        route: None,
-    };
-    app.active_view = ActiveView::Agent(id);
-    app.dashboard = Some(crate::views::dashboard::DashboardState::new());
-    app.dashboard.as_mut().unwrap().attached_agent = Some(id);
-    assert!(app.voice_target_on_active_surface());
-    app.enforce_voice_session_bound();
-    assert!(
-        app.voice_listening(),
-        "entering a session from the dashboard must not auto-stop the mic"
-    );
 }
 /// Attach a popup overlay onto a freshly-built `test_app_with_agent` and return the attached agent id.
 /// Convenience for the popup-handle-input tests.
@@ -6780,35 +6522,6 @@ fn overlay_left_arrow_empty_prompt_exits_to_dashboard() {
     assert!(
         matches!(outcome, InputOutcome::Action(Action::DashboardOverlayExit)),
         "Left on an empty focused prompt must exit the overlay, got {outcome:?}",
-    );
-}
-/// `/gboom` is opened from an empty prompt, the exact state where the dashboard overlay steals Left/Esc as back-out.
-/// Both must reach the game.
-#[test]
-fn overlay_gboom_owns_left_and_esc() {
-    let (mut app, id) = neutral_overlay_app();
-    {
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent.active_pane = crate::app::agent_view::AgentPane::Prompt;
-        agent.gboom = Some(crate::gboom::GboomState::new());
-    }
-    let left = app.handle_input(&key_event(KeyCode::Left, KeyModifiers::NONE));
-    assert!(
-        !matches!(left, InputOutcome::Action(Action::DashboardOverlayExit)),
-        "Left with /gboom open must reach the game, got {left:?}",
-    );
-    assert!(
-        app.agents.get(&id).unwrap().gboom.is_some(),
-        "Left must not close /gboom",
-    );
-    let esc = app.handle_input(&key_event(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(
-        !matches!(esc, InputOutcome::Action(Action::DashboardOverlayExit)),
-        "Esc with /gboom open must close the game, not the overlay, got {esc:?}",
-    );
-    assert!(
-        app.agents.get(&id).unwrap().gboom.is_none(),
-        "Esc should close /gboom",
     );
 }
 /// Left arrow with an active prompt history search (empty draft) is NOT an overlay exit.

@@ -47,7 +47,6 @@ pub(crate) mod status_line;
 mod status_line_policy;
 pub mod subagent;
 pub mod subscription;
-pub(crate) mod voice_state;
 pub(crate) mod worktree_session;
 pub(crate) use dispatch::dashboard_stop_readiness;
 /// Display-refresh probe + motion cadence + terminal telemetry at startup.
@@ -107,36 +106,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_util::sync::CancellationToken;
 pub(crate) use turn_completion::CANCELLATION_CATEGORY_KEY;
 use xai_grok_shell::util::config;
-/// Tracks the extra Kitty keyboard layer pushed while the `/gboom` game is open (see [`push_gboom_keyboard_flags`]).
-/// Kept separate from the base layer (`terminal::kitty_keyboard`) so teardown pops both, in LIFO order.
-static GBOOM_KEYBOARD_PUSHED: AtomicBool = AtomicBool::new(false);
-/// While the `/gboom` game owns input, additionally request `REPORT_ALL_KEYS_AS_ESCAPE_CODES` so plain letter keys (WASD) emit release events.
-/// Tracking several keys held at once needs those release events.
-/// Does nothing unless the Kitty keyboard protocol is active.
-pub(crate) fn push_gboom_keyboard_flags(writer: &EscapeWriter) {
-    if !kitty_flags_pushed() || GBOOM_KEYBOARD_PUSHED.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let flags = event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-        | event::KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-        | event::KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES;
-    writer.emit_command(event::PushKeyboardEnhancementFlags(flags));
-}
-/// Pop the extra keyboard layer pushed by [`push_gboom_keyboard_flags`], via the writer queue.
-pub(crate) fn pop_gboom_keyboard_flags(writer: &EscapeWriter) {
-    if GBOOM_KEYBOARD_PUSHED.swap(false, Ordering::AcqRel) {
-        writer.emit_command(event::PopKeyboardEnhancementFlags);
-    }
-}
-/// Teardown/panic variant of [`pop_gboom_keyboard_flags`]: writes inline because the writer thread is already drained (or being abandoned) on those paths.
-/// writer thread is already drained (or being abandoned) on those paths.
-fn pop_gboom_keyboard_flags_inline() {
-    if GBOOM_KEYBOARD_PUSHED.swap(false, Ordering::AcqRel) {
-        xai_grok_shell::util::with_locked_stderr(|stderr| {
-            let _ = execute!(stderr, event::PopKeyboardEnhancementFlags);
-        });
-    }
-}
 /// Tracks whether mouse capture (the five DEC modes enabled by crossterm `EnableMouseCapture`, plus bracketed paste) is currently active.
 pub(crate) static MOUSE_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(false);
 /// Whether minimal was auto-selected because the terminal leaks mouse reports as raw text (JediTerm/Windows) and the user expressed no preference.
@@ -193,9 +162,6 @@ pub(crate) static MOUSE_REPORTING_TOGGLE_ENABLED: AtomicBool = AtomicBool::new(f
 pub(crate) fn mouse_reporting_toggle_enabled() -> bool {
     MOUSE_REPORTING_TOGGLE_ENABLED.load(Ordering::Acquire)
 }
-/// Process-global voice gate for view code without an `AppView`.
-/// Written only by [`crate::app::app_view::AppView::apply_voice_mode_enabled`].
-pub(crate) static VOICE_MODE_ENABLED: AtomicBool = AtomicBool::new(false);
 fn dock_flag_in(layer: &toml::Value) -> Option<bool> {
     layer
         .get("features")?
@@ -244,130 +210,6 @@ pub(crate) fn resolve_terminal_theme_enabled(remote: Option<bool>) -> bool {
     sources.config = terminal_theme_config_value();
     sources.remote = remote;
     Feature::TerminalTheme.resolve(sources).value
-}
-pub(crate) fn voice_mode_enabled() -> bool {
-    VOICE_MODE_ENABLED.load(Ordering::Acquire)
-}
-/// Test helper for the process-global voice gate.
-pub fn set_voice_mode_enabled_for_test(on: bool) {
-    VOICE_MODE_ENABLED.store(on, Ordering::Release);
-}
-/// Process-global gate for the Ctrl+Space / F8 voice chord, for key-routing and view code without an `AppView` (`resolve_action`, the cheatsheet).
-/// Defaults ON; seeded at startup from `[ui].voice_keybind_enabled` and updated live by the settings setter.
-/// Unlike [`VOICE_MODE_ENABLED`] it only silences the keybinding; `/voice` and the other voice entry points stay up.
-pub(crate) static VOICE_KEYBIND_ENABLED: AtomicBool = AtomicBool::new(true);
-pub(crate) fn voice_keybind_enabled() -> bool {
-    VOICE_KEYBIND_ENABLED.load(Ordering::Acquire)
-}
-/// Test helper for the process-global voice-keybind gate.
-pub fn set_voice_keybind_enabled_for_test(on: bool) {
-    VOICE_KEYBIND_ENABLED.store(on, Ordering::Release);
-}
-fn voice_mode_in(layer: &toml::Value) -> Option<bool> {
-    layer
-        .get("features")?
-        .get(xai_grok_shell::agent::config::Feature::VoiceMode.key())?
-        .as_bool()
-}
-/// `[features] voice_mode` from merged `requirements.toml`.
-pub(crate) fn voice_mode_requirement_pin() -> Option<bool> {
-    voice_mode_in(&xai_grok_config::load_merged_requirements()?)
-}
-/// `[features] voice_mode` from effective config (user + managed).
-pub(crate) fn voice_mode_config_value() -> Option<bool> {
-    voice_mode_in(&xai_grok_shell::config::load_effective_config().ok()?)
-}
-/// The registry owns the precedence and the default.
-/// One rule has no row there: with `is_api_key`, a remote-only off is forced back on.
-/// A requirement, env, or config `false` still wins, and so does a distribution without voice.
-pub(crate) fn resolve_voice_mode_enabled(
-    requirement: Option<bool>,
-    config: Option<bool>,
-    remote: Option<bool>,
-    is_api_key: bool,
-) -> bool {
-    resolve_voice_mode_enabled_as(
-        xai_grok_config::Distribution::current(),
-        requirement,
-        config,
-        remote,
-        is_api_key,
-    )
-}
-fn resolve_voice_mode_enabled_as(
-    distribution: xai_grok_config::Distribution,
-    requirement: Option<bool>,
-    config: Option<bool>,
-    remote: Option<bool>,
-    is_api_key: bool,
-) -> bool {
-    use xai_grok_shell::agent::config::{ConfigSource, Feature, FeatureSources};
-    if !distribution.allows(xai_grok_config::Capability::Voice) {
-        return false;
-    }
-    let resolved = Feature::VoiceMode.resolve(FeatureSources {
-        pin: requirement,
-        config,
-        remote,
-        ..FeatureSources::from_process_env(Feature::VoiceMode)
-    });
-    if resolved.value {
-        return true;
-    }
-    is_api_key && resolved.source == ConfigSource::Remote
-}
-/// Resolve from live policy, env, remote, and API-key state.
-pub(crate) fn resolve_voice_mode_live(remote: Option<bool>, is_api_key: bool) -> bool {
-    resolve_voice_mode_enabled(
-        voice_mode_requirement_pin(),
-        voice_mode_config_value(),
-        remote,
-        is_api_key,
-    )
-}
-#[cfg(test)]
-mod voice_gate_tests {
-    use super::{resolve_voice_mode_enabled, resolve_voice_mode_enabled_as};
-    use xai_grok_config::Distribution;
-    #[test]
-    fn a_distribution_without_voice_outranks_every_tier_and_the_api_key_force_on() {
-        for remote in [None, Some(false), Some(true)] {
-            assert!(!resolve_voice_mode_enabled_as(
-                Distribution::withholding(&[xai_grok_config::Capability::Voice]),
-                Some(true),
-                Some(true),
-                remote,
-                true
-            ));
-        }
-        assert!(resolve_voice_mode_enabled_as(
-            Distribution::STOCK,
-            None,
-            None,
-            Some(false),
-            true
-        ));
-    }
-    #[test]
-    fn api_key_force_on_over_remote_kill_only() {
-        assert!(resolve_voice_mode_enabled(None, None, Some(false), true));
-        assert!(!resolve_voice_mode_enabled(None, None, Some(false), false));
-    }
-    #[test]
-    fn policy_false_outranks_api_key_force_on() {
-        assert!(!resolve_voice_mode_enabled(
-            Some(false),
-            Some(true),
-            Some(true),
-            true
-        ));
-        assert!(!resolve_voice_mode_enabled(
-            None,
-            Some(false),
-            Some(false),
-            true
-        ));
-    }
 }
 /// Sticky banner shown while mouse reporting is off, telling the user how to turn it back on.
 /// `Ctrl+R` only works from scrollback, so the prompt-focused variant points at `/toggle-mouse-reporting` (which toggles from any pane).
@@ -632,7 +474,7 @@ async fn bounded_connect(
         attempt,
         version: xai_grok_version::display_version_with_commit(
             xai_grok_version::full_version(),
-            xai_grok_update::channel_label(),
+            "",
         ),
         log_path: xai_grok_telemetry::unified_log::path(),
     };
@@ -704,12 +546,7 @@ async fn bounded_connect(
 /// Main entry point: connect to agent, init terminal, run event loop, restore.
 /// If a session ID is provided via `--resume` / `--load` / `--continue`, the pager skips the welcome screen and immediately loads that session.
 /// The load replays the session's history; sessions not found locally are restored from remote storage.
-pub async fn run(
-    mut args: PagerArgs,
-    bg_update_rx: Option<
-        tokio::sync::oneshot::Receiver<Option<xai_grok_update::auto_update::UpdateAvailable>>,
-    >,
-) -> anyhow::Result<bool> {
+pub async fn run(mut args: PagerArgs) -> anyhow::Result<bool> {
     let screen_mode_override = screen_mode_relaunch::take_screen_mode_env_override();
     let cancel = CancellationToken::new();
     let startup_start = std::time::Instant::now();
@@ -1195,14 +1032,13 @@ pub async fn run(
         remote_settings,
         term_state,
         materialized,
-        bg_update_rx,
         writer_event_rx,
         &mut reader_thread,
     )
     .await;
     signal_handler::clear_quit_notify();
     let forced_exit_code = match &result {
-        Ok(run_result) if run_result.quit_for_update || run_result.relaunch.is_some() => None,
+        Ok(run_result) if run_result.relaunch.is_some() => None,
         Ok(_) => Some(0),
         Err(_) => Some(1),
     };
@@ -1245,9 +1081,6 @@ pub async fn run(
                 && terminal_reading
             {
                 let _ = writeln!(io::stderr(), "{msg}");
-            }
-            if run_result.quit_for_update {
-                return Ok(true);
             }
             if let Some(relaunch) = run_result.relaunch.as_ref() {
                 if let Err(e) = screen_mode_relaunch::exec_screen_mode_relaunch(
@@ -1728,26 +1561,6 @@ fn terminal_title_string(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// The loop-top gboom keyboard-layer sync runs on the event-loop thread: its push/pop escapes must ride the writer queue.
-    /// push/pop escapes must ride the writer queue.
-    #[cfg(not(windows))]
-    #[test]
-    fn gboom_keyboard_flags_ride_the_writer_queue() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let writer = EscapeWriter::new(tx, WriterSync::new());
-        let prev = crate::terminal::pushed_kitty_flags();
-        crate::terminal::set_pushed_kitty_flags(
-            event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
-        );
-        push_gboom_keyboard_flags(&writer);
-        pop_gboom_keyboard_flags(&writer);
-        crate::terminal::set_pushed_kitty_flags(prev);
-        let push = rx.try_recv().expect("push escape queued");
-        let pop = rx.try_recv().expect("pop escape queued");
-        assert!(String::from_utf8_lossy(push.data()).contains("\x1b[>"));
-        assert!(String::from_utf8_lossy(pop.data()).contains("\x1b[<"));
-        assert!(rx.try_recv().is_err());
-    }
     /// `[ui].cursor_blink` tri-state maps to the startup cursor policy; the `None` default must be Inherit (emit nothing).
     #[test]
     fn cursor_blink_config_maps_to_policy() {

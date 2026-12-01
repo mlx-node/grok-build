@@ -16,14 +16,6 @@ impl SlashCommand for FeedbackCommand {
         arg_placeholder: "[feedback text]",
     }
 
-    fn submission_refusal(&self, args: &str, voice_owns_prompt: bool) -> Option<&'static str> {
-        if args.trim().is_empty() && voice_owns_prompt {
-            Some("Stop voice input before opening the feedback form")
-        } else {
-            None
-        }
-    }
-
     fn run(&self, ctx: &mut CommandExecCtx, args: &str) -> CommandResult {
         // Prompt dispatch removes live image elements before passing these arguments and
         // attaches the composer images to the action it gets back.

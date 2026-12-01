@@ -582,10 +582,6 @@ async fn cancel_running_turn_shutdown_drains_after_stale_rewind_cancel() {
             chat_rx,
             event_rx,
             None,
-            Arc::new(parking_lot::Mutex::new(
-                xai_grok_workspace::file_system::CodebaseIndexManager::new(),
-            )),
-            std::path::PathBuf::from("/tmp"),
             crate::session::fs_watch::FsWatchCapabilities::none(),
         ));
         cmd_tx
@@ -849,10 +845,6 @@ async fn delivered_message_is_durable_in_updates_and_chat_history_before_shutdow
             chat_rx,
             event_rx,
             None,
-            Arc::new(parking_lot::Mutex::new(
-                xai_grok_workspace::file_system::CodebaseIndexManager::new(),
-            )),
-            std::path::PathBuf::from("/tmp"),
             crate::session::fs_watch::FsWatchCapabilities::none(),
         ));
         cmd_tx

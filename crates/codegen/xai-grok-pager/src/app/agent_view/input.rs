@@ -40,7 +40,6 @@ impl AgentView {
             || self.image_viewer.is_some()
             || self.video_viewer.is_some()
             || self.block_viewer.is_some()
-            || self.gboom.is_some()
             || self.show_goal_detail
             || self.btw_focused
             || self.blocking_card().is_some()
@@ -69,7 +68,6 @@ impl AgentView {
             && self.active_modal.is_none()
             && self.image_viewer.is_none()
             && self.video_viewer.is_none()
-            && self.gboom.is_none()
             && self.extensions_modal.is_none()
             && self.feedback_modal.is_none()
             && self.agents_modal.is_none()
@@ -101,7 +99,6 @@ impl AgentView {
         self.extensions_modal.is_some()
             || self.feedback_modal.is_some()
             || self.active_modal.is_some()
-            || self.gboom.is_some()
             || self.video_viewer.is_some()
             || self.image_viewer.is_some()
             || self.agents_modal.is_some()
@@ -435,21 +432,6 @@ impl AgentView {
                 _ => InputOutcome::Changed,
             };
         }
-        if self.gboom.is_some() {
-            return match ev {
-                Event::Key(key) if key.kind == KeyEventKind::Release => {
-                    self.handle_gboom_release(key)
-                }
-                Event::Key(key) => {
-                    if key!('q', CONTROL).matches(key) {
-                        return InputOutcome::Unchanged;
-                    }
-                    self.handle_gboom_key(key)
-                }
-                Event::Mouse(mouse) => self.handle_gboom_mouse(mouse),
-                _ => InputOutcome::Changed,
-            };
-        }
         if let Some(outcome) = self.handle_workflows_overlay_input(ev) {
             return outcome;
         }
@@ -562,12 +544,6 @@ impl AgentView {
             }
         }
         if self.line_viewer.is_some() && self.focused_card() != Some(BlockingCard::Permission) {
-            if let Event::Mouse(mouse) = ev
-                && mouse.kind == MouseEventKind::Down(MouseButton::Left)
-                && self.hit_voice_stop_button.contains(mouse.column, mouse.row)
-            {
-                return InputOutcome::Action(Action::VoiceToggle);
-            }
             let plan_prompt_focused = self
                 .plan_approval_view
                 .as_ref()
@@ -827,9 +803,6 @@ impl AgentView {
                             changed |= self.hit_credits.update_hover(mouse.column, mouse.row);
                         }
                         MouseEventKind::Down(MouseButton::Left) => {
-                            if self.hit_voice_stop_button.contains(mouse.column, mouse.row) {
-                                return InputOutcome::Action(Action::VoiceToggle);
-                            }
                             if self.hit_plan_button.contains(mouse.column, mouse.row) {
                                 self.reopen_plan_approval();
                                 return InputOutcome::Changed;
@@ -1922,9 +1895,6 @@ mod btw_focus_tests {
         );
         assert!(!crate::minimal_api::minimal_btw_surface_available(&agent));
         agent.image_viewer = None;
-        agent.gboom = Some(crate::gboom::GboomState::new());
-        assert!(!crate::minimal_api::minimal_btw_surface_available(&agent));
-        agent.gboom = None;
         agent.block_viewer = Some(crate::views::block_viewer::BlockViewerPane::for_plain_text(
             "t", "content",
         ));
@@ -2396,52 +2366,6 @@ mod plan_approval_model_handoff_tests {
         agent.handle_input(&Event::Key(key!(Esc).to_key_event()), &reg);
         assert!(agent.active_modal.is_none());
         assert!(agent.plan_approval_view.is_some());
-    }
-}
-#[cfg(test)]
-mod voice_stop_click_during_plan_review_tests {
-    use super::test_fixtures::{make_agent, make_plan_approval_view_state};
-    use crate::actions::ActionRegistry;
-    use crate::app::actions::Action;
-    use crate::app::app_view::InputOutcome;
-    use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-    use ratatui::layout::Rect;
-    fn stop_click(col: u16, row: u16) -> Event {
-        Event::Mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: col,
-            row,
-            modifiers: KeyModifiers::NONE,
-        })
-    }
-    /// Recording-row [stop] click keeps working while the plan approval's line-viewer overlay owns mouse routing.
-    /// The row stays visible (the overlay excludes it), so the viewer must not swallow the click.
-    #[test]
-    fn stop_click_dispatches_voice_toggle_under_plan_approval_viewer() {
-        let mut agent = make_agent();
-        agent.plan_approval_view = Some(make_plan_approval_view_state());
-        agent.reopen_plan_approval();
-        assert!(agent.line_viewer.is_some(), "approval must open the viewer");
-        agent.hit_voice_stop_button.rect = Some(Rect::new(90, 30, 6, 1));
-        let outcome = agent.handle_input(&stop_click(91, 30), &ActionRegistry::defaults());
-        assert!(
-            matches!(outcome, InputOutcome::Action(Action::VoiceToggle)),
-            "[stop] click under the plan viewer must dispatch VoiceToggle, got {outcome:?}"
-        );
-    }
-    /// Same intercept on the approval's feedback view (viewer closed, prompt pane focused).
-    #[test]
-    fn stop_click_dispatches_voice_toggle_in_plan_feedback() {
-        let mut agent = make_agent();
-        agent.plan_approval_view = Some(make_plan_approval_view_state());
-        assert!(agent.line_viewer.is_none());
-        agent.set_active_pane(super::AgentPane::Prompt, false);
-        agent.hit_voice_stop_button.rect = Some(Rect::new(90, 30, 6, 1));
-        let outcome = agent.handle_input(&stop_click(91, 30), &ActionRegistry::defaults());
-        assert!(
-            matches!(outcome, InputOutcome::Action(Action::VoiceToggle)),
-            "[stop] click during plan feedback must dispatch VoiceToggle, got {outcome:?}"
-        );
     }
 }
 /// Pasting while the scrollback pane holds the keyboard (prompt unfocused) must land in the composer.

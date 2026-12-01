@@ -1,15 +1,13 @@
 //! Bridges [`xai_fsnotify`] into the workspace: the [`WorkspaceEvent::FsChanged`] producer for an
-//! exposed root, and the codebase-graph refresh that follows a git HEAD change.
+//! exposed root.
 //!
 //! The producer shares the OS watcher per canonical root ([`xai_fsnotify::shared`]) and never
 //! calls `shutdown()` on it; the watcher lives exactly as long as the producer task holds its `Arc`.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use tokio::sync::broadcast;
 use tokio_util::task::AbortOnDropHandle;
-use xai_codebase_graph::{FileEvent, FileEventKind, IndexManagerHandle};
 use xai_fsnotify::{FsConfig, FsEvent, FsEventKind};
 use xai_grok_workspace_types::WorkspaceEvent;
 
@@ -144,152 +142,4 @@ fn confine_to_root(
         );
     }
     confined
-}
-
-const GIT_DIFF_REBUILD_THRESHOLD: usize = 500;
-
-fn parse_diff_name_status_line(
-    line: &str,
-    repo_root: &Path,
-) -> Option<xai_codebase_graph::FileEvent> {
-    let mut parts = line.splitn(3, '\t');
-    let status = parts.next()?.trim();
-    let path = parts.next()?;
-
-    match status.chars().next()? {
-        'A' => Some(xai_codebase_graph::FileEvent::created(repo_root.join(path))),
-        'D' => Some(xai_codebase_graph::FileEvent::removed(repo_root.join(path))),
-        'R' | 'C' => {
-            let new_path = parts.next()?;
-            Some(xai_codebase_graph::FileEvent::renamed(
-                repo_root.join(path),
-                repo_root.join(new_path),
-            ))
-        }
-        _ => Some(xai_codebase_graph::FileEvent::modified(
-            repo_root.join(path),
-        )),
-    }
-}
-
-/// After a HEAD change, diff `ORIG_HEAD..HEAD` and send targeted graph events, or rebuild if too many files changed.
-/// Emits `CodebaseIndexUpdated` after the update; skips it if the index actor channel is closed.
-pub(crate) async fn refresh_codebase_graph_after_head_change(
-    idx: &xai_codebase_graph::IndexManagerHandle,
-    repo_root: &Path,
-    events_tx: &broadcast::Sender<WorkspaceEvent>,
-) {
-    let mut diff_cmd = tokio::process::Command::new("git");
-    diff_cmd
-        .args(["diff", "--name-status", "ORIG_HEAD", "HEAD"])
-        .current_dir(repo_root)
-        .stdin(std::process::Stdio::null());
-    xai_grok_tools::util::detach_command(&mut diff_cmd);
-    diff_cmd.envs(xai_grok_tools::util::pager_env());
-    let diff_output = diff_cmd.output().await;
-
-    // `None` means the update failed entirely (channel closed); skip the event so subscribers are not misled
-    let files_updated: Option<u64>;
-
-    match diff_output {
-        Ok(output) if output.status.success() => {
-            let changed: Vec<_> = String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .filter(|l| !l.is_empty())
-                .filter_map(|l| parse_diff_name_status_line(l, repo_root))
-                .collect();
-
-            let count = changed.len();
-            if count > GIT_DIFF_REBUILD_THRESHOLD {
-                tracing::debug!(
-                    "git_refresh: {count} changed files exceeds threshold, falling back to rebuild"
-                );
-                files_updated = match idx.rebuild() {
-                    Ok(()) => Some(count as u64),
-                    Err(e) => {
-                        tracing::debug!("git_refresh: rebuild failed: {:?}", e);
-                        None
-                    }
-                };
-            } else if let Err(e) = idx.send_events(changed) {
-                tracing::debug!("git_refresh: failed to send graph events: {:?}", e);
-                files_updated = None;
-            } else {
-                tracing::debug!("git_refresh: sent {count} changed files to codebase graph");
-                files_updated = Some(count as u64);
-            }
-        }
-        _ => {
-            tracing::debug!("git_refresh: git diff failed, falling back to rebuild");
-            files_updated = match idx.rebuild() {
-                Ok(()) => Some(0),
-                Err(e) => {
-                    tracing::debug!("git_refresh: rebuild fallback also failed: {:?}", e);
-                    None
-                }
-            };
-        }
-    }
-
-    if let Some(count) = files_updated {
-        let _ = events_tx.send(WorkspaceEvent::CodebaseIndexUpdated {
-            files_indexed: count,
-        });
-    }
-}
-
-/// One [`FileEvent`] per covering index for an `FsChanged` batch, each carrying every path of the
-/// batch that index covers; paths no index covers are dropped.
-///
-/// A `Renamed` batch is `[from, to]` when the watcher saw both halves, or one path when it saw one
-/// (notify's `From`/`To`/`Any` rename modes). A pair whose halves share an index goes to it whole,
-/// and the graph splits it into Removed(from) + Created(to); halves under different indexes go to
-/// each as its own Removed / Created, since an index never learns of a file outside its root from
-/// a pair sent elsewhere. A lone path is a `Renamed` its index re-indexes.
-pub(crate) fn codebase_graph_events_for_batch(
-    paths: Vec<PathBuf>,
-    kind: xai_grok_workspace_types::FsEventKind,
-    mut covering: impl FnMut(&Path) -> Option<Arc<IndexManagerHandle>>,
-) -> Vec<(Arc<IndexManagerHandle>, FileEvent)> {
-    let graph_kind = match kind {
-        xai_grok_workspace_types::FsEventKind::Created => FileEventKind::Created,
-        xai_grok_workspace_types::FsEventKind::Modified => FileEventKind::Modified,
-        xai_grok_workspace_types::FsEventKind::Removed => FileEventKind::Removed,
-        xai_grok_workspace_types::FsEventKind::Renamed => FileEventKind::Renamed,
-    };
-    if graph_kind == FileEventKind::Renamed {
-        let mut paths = paths.into_iter();
-        let (Some(from), to) = (paths.next(), paths.next()) else {
-            return Vec::new();
-        };
-        let (from_idx, to_idx) = (covering(&from), to.as_deref().and_then(&mut covering));
-        return match (from_idx, to, to_idx) {
-            (Some(idx), Some(to), Some(to_idx)) if Arc::ptr_eq(&idx, &to_idx) => {
-                vec![(idx, FileEvent::new(vec![from, to], graph_kind))]
-            }
-            (from_idx, Some(to), to_idx) => from_idx
-                .map(|idx| (idx, FileEvent::new(vec![from], FileEventKind::Removed)))
-                .into_iter()
-                .chain(to_idx.map(|idx| (idx, FileEvent::new(vec![to], FileEventKind::Created))))
-                .collect(),
-            (from_idx, None, _) => from_idx
-                .map(|idx| vec![(idx, FileEvent::new(vec![from], graph_kind))])
-                .unwrap_or_default(),
-        };
-    }
-    let mut groups: Vec<(Arc<IndexManagerHandle>, Vec<PathBuf>)> = Vec::new();
-    for path in paths {
-        let Some(idx) = covering(&path) else { continue };
-        match groups
-            .iter_mut()
-            .find(|(group_idx, _)| Arc::ptr_eq(group_idx, &idx))
-        {
-            Some((_, group)) => group.push(path),
-            None => groups.push((idx, vec![path])),
-        }
-    }
-    groups
-        .into_iter()
-        .map(|(idx, paths)| (idx, FileEvent::new(paths, graph_kind)))
-        .collect()
 }

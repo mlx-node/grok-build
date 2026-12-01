@@ -103,10 +103,6 @@ pub struct SessionHandle {
     /// Explicit origin client metadata captured when the session was created.
     /// Used for per-session User-Agent rendering and for scoping leader-mode client behaviors like yolo broadcasts.
     pub origin_client: Option<crate::http::OriginClientInfo>,
-    /// Whether the client that created this session advertised `x.ai/codeNavigation.enabled`.
-    /// Stored per-session for leader mode.
-    /// A later `initialize()` from a different client cannot retroactively change code-nav eligibility for already-running sessions.
-    pub code_nav_enabled: bool,
     /// Whether the `ask_user_question` tool is exposed for this session.
     /// The gates are `_meta.askUserQuestion` / `--no-ask-user` and the remote settings / config / env gate.
     /// Subagents deliberately do not inherit it.

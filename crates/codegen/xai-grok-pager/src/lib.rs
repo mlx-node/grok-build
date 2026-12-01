@@ -40,8 +40,6 @@ pub mod minimal_hook;
 pub mod minimal_reprint;
 pub mod models;
 pub mod notifications;
-#[allow(unused_imports, unused_macros)]
-pub mod obf;
 pub mod plugin_cmd;
 pub mod pty_wrap;
 pub mod recent_dirs;
@@ -60,7 +58,6 @@ pub mod wrap_clipboard_image;
 pub mod wrap_cmd;
 pub(crate) mod wrap_filter;
 pub(crate) mod wrap_restore;
-pub use xai_grok_gboom as gboom;
 pub use xai_grok_pager_render::key;
 pub use xai_grok_pager_render::{
     appearance, clipboard, glyphs, host, input, link_opener, modal_window_state, prompt_images,
@@ -72,5 +69,4 @@ pub mod trace_cmd;
 pub mod tracing;
 pub mod unified_log;
 pub mod views;
-pub mod voice;
 pub mod worktree_cmd;

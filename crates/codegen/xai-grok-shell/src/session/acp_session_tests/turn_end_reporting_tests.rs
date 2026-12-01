@@ -143,10 +143,6 @@ impl Harness {
             chat_rx,
             events,
             None,
-            Arc::new(parking_lot::Mutex::new(
-                xai_grok_workspace::file_system::CodebaseIndexManager::new(),
-            )),
-            std::path::PathBuf::from("/tmp"),
             crate::session::fs_watch::FsWatchCapabilities::none(),
         ));
         (cmd_tx, fired)

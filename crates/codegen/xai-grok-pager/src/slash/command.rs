@@ -227,8 +227,8 @@ pub trait SlashCommand: Send + Sync {
         CommandProvenance::Builtin
     }
 
-    /// Refuse before the submit path mutates the composer or stops voice input.
-    fn submission_refusal(&self, _args: &str, _voice_owns_prompt: bool) -> Option<&'static str> {
+    /// Refuse before the submit path mutates the composer.
+    fn submission_refusal(&self, _args: &str) -> Option<&'static str> {
         None
     }
 

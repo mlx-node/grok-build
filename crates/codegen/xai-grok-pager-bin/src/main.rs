@@ -9,22 +9,6 @@
 #[cfg(all(feature = "jemalloc", unix))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-#[cfg(all(feature = "jemalloc", feature = "release-dist", unix))]
-mod jemalloc_malloc_conf {
-    /// jemalloc looks up `extern const char *malloc_conf`, a thin pointer, not a Rust `&[u8]` fat pointer.
-    #[repr(transparent)]
-    struct MallocConfPtr(*const u8);
-    unsafe impl Sync for MallocConfPtr {}
-    static CONF: [u8; 63] = *b"prof:true,prof_active:false,lg_prof_sample:19,prof_final:false\0";
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    #[used]
-    #[unsafe(export_name = "malloc_conf")]
-    static MALLOC_CONF: MallocConfPtr = MallocConfPtr(CONF.as_ptr());
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    #[used]
-    #[unsafe(export_name = "_rjem_malloc_conf")]
-    static MALLOC_CONF: MallocConfPtr = MallocConfPtr(CONF.as_ptr());
-}
 use anyhow::Result;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -121,8 +105,6 @@ fn command_needs_pre_sandbox_policy_heal(command: Option<&Command>) -> bool {
     }
 }
 use std::env;
-use xai_grok_update::enforce_version_policy_or_exit;
-use xai_grok_update::{UpdateConfig, auto_update};
 #[cfg(all(feature = "test-seams", debug_assertions))]
 mod test_seam {
     const TEST_TRUSTED_PUBKEY_FILE_ENV: &str = "GROK_TEST_TRUSTED_PUBKEY_FILE";
@@ -1221,9 +1203,7 @@ async fn run_agent_command(
     agent_args: Box<xai_grok_pager::app::AgentArgs>,
     permission_mode_flag: Option<String>,
     trust: bool,
-    no_auto_update: bool,
     disable_web_search: bool,
-    update_config: &UpdateConfig,
 ) -> Result<()> {
     let signal_flush = agent_command::spawn_signal_flush();
     if matches!(
@@ -1264,21 +1244,8 @@ async fn run_agent_command(
     if !is_stdio && !is_leader {
         eprintln!(
             "Grok Build (pager) - v{}",
-            xai_grok_version::display_version_with_commit(
-                env!("VERSION_WITH_COMMIT"),
-                xai_grok_update::channel_label(),
-            )
+            xai_grok_version::display_version_with_commit(env!("VERSION_WITH_COMMIT"), "")
         );
-        if should_check_for_updates(no_auto_update) {
-            auto_update::run_update_if_available(
-                auto_update::UpdateRunMode::NonBlocking,
-                false,
-                auto_update::CliUpdateTrigger::AutoBackground,
-                update_config,
-            )
-            .await
-            .ok();
-        }
     }
     let remote_settings = if had_prefetch {
         let wait = xai_grok_shell::agent::remote_config::settings_get::await_startup_settings(
@@ -1378,30 +1345,6 @@ async fn run_agent_command(
         },
         interactivity: Interactivity::Unattended,
     });
-    let managed_install = is_managed_install(
-        std::env::current_exe().ok(),
-        &xai_grok_shell::util::grok_home::grok_home(),
-    );
-    if stdio_auto_update_enabled(
-        is_stdio,
-        use_leader,
-        should_check_for_updates(no_auto_update),
-        managed_install,
-    ) {
-        let update_config = update_config.clone();
-        tokio::spawn(async move {
-            auto_update::run_update_if_available(
-                auto_update::UpdateRunMode::NonBlocking,
-                false,
-                auto_update::CliUpdateTrigger::AutoBackground,
-                &update_config,
-            )
-            .await
-            .ok();
-        });
-    } else if is_stdio && !use_leader && !managed_install {
-        tracing::debug!("stdio auto-update skipped: not the managed install");
-    }
     if use_leader {
         if !agent_args.plugin_dirs.is_empty() {
             eprintln!("{PLUGIN_DIR_LEADER_WARNING}");
@@ -1428,7 +1371,6 @@ async fn run_agent_command(
             auto_mode: agent_config.default_auto_mode && !launch_yolo.yolo,
             default_model,
             client_version: Some(PAGER_CLIENT_VERSION.to_string()),
-            code_nav_enabled: false,
             terminal: false,
             fs_read: false,
             fs_write: false,
@@ -1613,62 +1555,13 @@ async fn run_agent_command(
         Some(AgentCmd::Leader(a)) => {
             let mut agent_config = agent_config.clone();
             apply_headless_args_to_config(&a.headless, &mut agent_config);
-            let leader_auto_update = if !should_check_for_updates(
-                no_auto_update || a.no_auto_update,
-            ) {
-                tracing::info!("Leader auto-update disabled");
-                None
-            } else {
-                let update_config_for_leader = update_config.clone();
-                Some(xai_grok_shell::agent::app::LeaderAutoUpdateConfig {
-                    check_interval: std::time::Duration::from_secs(60 * 60),
-                    check_fn: Box::new(move || {
-                        let uc = update_config_for_leader.clone();
-                        Box::pin(async move {
-                            let current_config = xai_grok_shell::util::config::load_config().await;
-                            if current_config.cli.auto_update == Some(false) {
-                                return false;
-                            }
-                            match auto_update::ensure_latest_on_disk(&uc).await {
-                                Ok(outcome) => {
-                                    if let Some(v) = &outcome.installed {
-                                        if let Err(e) =
-                                            xai_grok_cloud_config::managed_config::sync().await
-                                        {
-                                            tracing::warn!(
-                                                "Leader auto-update: managed config refresh failed: {e}"
-                                            );
-                                        }
-                                        tracing::info!(
-                                            "Leader auto-update: v{v} installed successfully"
-                                        );
-                                    } else if outcome.relaunch_needed {
-                                        tracing::info!(
-                                            "Leader auto-update: newer binary already on disk, \
-                                             relaunching without download"
-                                        );
-                                    }
-                                    outcome.relaunch_needed
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "Leader auto-update: check/download failed, \
-                                         staying alive: {e:#}"
-                                    );
-                                    false
-                                }
-                            }
-                        })
-                    }),
-                })
-            };
             let cursor_worker = None;
             run_leader(
                 &agent_config,
                 xai_grok_shell::agent::app::LeaderRunOptions {
                     no_exit_on_disconnect: a.no_exit_on_disconnect,
                     relay_on_demand: a.relay_on_demand,
-                    auto_update_check: leader_auto_update,
+                    auto_update_check: None,
                     memory_config: agent_memory_config,
                     cursor_worker,
                 },
@@ -1939,48 +1832,6 @@ fn jemalloc_stats_dump() -> String {
     }
     out
 }
-#[cfg(all(feature = "jemalloc", unix))]
-fn jemalloc_heap_stats() -> Option<xai_grok_shell::heap_profile::JemallocStats> {
-    unsafe {
-        tikv_jemalloc_ctl::raw::write(b"epoch\0", 1u64).ok()?;
-        let allocated = tikv_jemalloc_ctl::raw::read::<usize>(b"stats.allocated\0").ok()? as u64;
-        let resident = tikv_jemalloc_ctl::raw::read::<usize>(b"stats.resident\0").ok()? as u64;
-        Some(xai_grok_shell::heap_profile::JemallocStats {
-            allocated,
-            resident,
-        })
-    }
-}
-#[cfg(all(feature = "jemalloc", unix))]
-fn jemalloc_set_prof_active(active: bool) -> bool {
-    unsafe { tikv_jemalloc_ctl::raw::write(b"prof.active\0", active).is_ok() }
-}
-#[cfg(all(test, feature = "jemalloc", unix))]
-fn jemalloc_read_prof_active() -> Option<bool> {
-    unsafe { tikv_jemalloc_ctl::raw::read::<bool>(b"prof.active\0").ok() }
-}
-#[cfg(all(feature = "jemalloc", unix))]
-fn jemalloc_prof_available() -> bool {
-    unsafe { tikv_jemalloc_ctl::raw::read::<bool>(b"opt.prof\0").unwrap_or(false) }
-}
-#[cfg(all(feature = "jemalloc", unix))]
-fn jemalloc_dump_to_path(path: &std::path::Path) -> Result<(), String> {
-    use std::os::unix::ffi::OsStrExt;
-    if !jemalloc_prof_available() {
-        return Err("opt.prof false".into());
-    }
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-    unsafe { tikv_jemalloc_ctl::raw::write(b"prof.dump\0", c.as_ptr()) }.map_err(|e| e.to_string())
-}
-#[cfg(all(feature = "jemalloc", unix))]
-fn install_heap_profile_hooks() {
-    xai_grok_shell::heap_profile::install(xai_grok_shell::heap_profile::HeapProfileHooks {
-        stats: jemalloc_heap_stats,
-        set_prof_active: jemalloc_set_prof_active,
-        dump_to_path: jemalloc_dump_to_path,
-        prof_available: jemalloc_prof_available,
-    });
-}
 fn version_text(channel_label: &str) -> String {
     format!(
         "grok {}\n",
@@ -2007,10 +1858,7 @@ fn dispatch_version_if_requested(args: &PagerArgs) -> bool {
     if !args.version {
         return false;
     }
-    if let Err(error) = write_version(
-        &mut std::io::stdout().lock(),
-        xai_grok_update::channel_label(),
-    ) {
+    if let Err(error) = write_version(&mut std::io::stdout().lock(), "") {
         eprintln!("Error: {error}");
         std::process::exit(1);
     }
@@ -2032,12 +1880,7 @@ fn main() {
     if let Some(code) = xai_grok_pager::app::mermaid_worker::maybe_run_render_subprocess() {
         std::process::exit(code);
     }
-    if let Some(code) = xai_grok_pager::voice::maybe_run_capture_subprocess() {
-        std::process::exit(code);
-    }
-    set_release_channel(ReleaseChannel::from_label(
-        xai_grok_update::channel_name().unwrap_or_default(),
-    ));
+    set_release_channel(ReleaseChannel::from_label(""));
     let args = PagerArgs::parse_cli();
     if dispatch_version_if_requested(&args) || dispatch_doctor_if_requested(&args) {
         return;
@@ -2052,8 +1895,6 @@ fn main() {
         xai_grok_pager::memory_trace::install_allocator_stats_provider(jemalloc_allocator_stats);
         xai_grok_pager::memory_trace::install_allocator_dump_provider(jemalloc_stats_dump);
     }
-    #[cfg(all(feature = "jemalloc", unix))]
-    install_heap_profile_hooks();
     unsafe {
         xai_grok_shell::agent::external_otel_pin::strip_conflicting_process_env();
     }
@@ -2193,21 +2034,17 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
     if let Some(identity) = process_identity(args.command.as_ref(), is_interactive) {
         set_identity(identity);
     }
-    let update_config = build_update_config();
     if let Some(command) = args.command.take() {
         match command {
             Command::Version { json } => {
                 if json {
                     let payload = serde_json::json!({
                         "currentVersion": env!("VERSION_WITH_COMMIT"),
-                        "channel": xai_grok_update::channel_name().unwrap_or("unknown"),
+                        "channel": "unknown",
                     });
                     println!("{}", serde_json::to_string(&payload)?);
                 } else {
-                    write_version(
-                        &mut std::io::stdout().lock(),
-                        xai_grok_update::channel_label(),
-                    )?;
+                    write_version(&mut std::io::stdout().lock(), "")?;
                 }
                 return Ok(());
             }
@@ -2223,14 +2060,11 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                          Use `grok-pager agent {flag}` instead."
                     );
                 }
-                enforce_version_policy_or_exit();
                 return run_agent_command(
                     agent_args,
                     args.permission_mode_flag.clone(),
                     args.trust,
-                    args.no_auto_update,
                     args.disable_web_search,
-                    &update_config,
                 )
                 .await;
             }
@@ -2310,6 +2144,12 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                 }
                 return xai_grok_pager::trace_cmd::run(trace_args, &agent_config).await;
             }
+            Command::Update { .. } => {
+                xai_grok_pager::best_effort_stderr::eprint_line(
+                    "mlx-agent is updated by mlx-node.",
+                );
+                return Ok(());
+            }
             Command::Memory(memory_args) => {
                 let grok_com_config = load_grok_com_config_for_settings();
                 let remote_settings = fetch_remote_settings(&grok_com_config).await;
@@ -2325,10 +2165,6 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                 )
                 .mode;
                 return xai_grok_pager::memory_cmd::run(memory_args, mode);
-            }
-            Command::Update { .. } => {
-                init_tracing_simple("cli");
-                return run_update_command();
             }
             Command::Login {
                 legacy: _,
@@ -2390,7 +2226,6 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
             anyhow::bail!("--memory-flush without a prompt requires --resume/-r or --continue/-c");
         }
         init_tracing_simple(HEADLESS_ENTRYPOINT);
-        enforce_version_policy_or_exit();
         let launch_yolo = xai_grok_shell::util::config::effective_yolo_for_launch(
             args.yolo,
             args.permission_mode_flag.as_deref(),
@@ -2452,84 +2287,13 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
         )
         .await;
     }
-    enforce_version_policy_or_exit();
-    let result = xai_grok_pager::app::run(args, None).await;
+    let result = xai_grok_pager::app::run(args).await;
     xai_grok_sandbox::flush();
-    match result {
-        Ok(true) => {
-            eprintln!("{UPDATED_BY_MLX_NODE}");
-            Ok(())
-        }
-        Ok(false) => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-/// Build an [`UpdateConfig`] from the current environment and config files.
-fn build_update_config() -> UpdateConfig {
-    let environment = xai_grok_shell::env::GrokBuildEnvironment::from_flags(false, false);
-    let mut config = UpdateConfig::from_environment(&environment);
-    cryptify::flow_stmt!({
-        {
-            config.deployment_key =
-                xai_grok_shell::agent::config::EndpointsConfig::default().deployment_key;
-        }
-    });
-    config.npm_registry = std::env::var(obfstr::obfstr!("GROK_NPM_REGISTRY"))
-        .ok()
-        .or_else(xai_grok_shell::util::config::load_npm_registry_sync);
-    if let Ok(root) = xai_grok_shell::config::load_effective_config_disk_only()
-        && let Some(ch) = xai_grok_shell::util::config::channel_from_toml_opt(&root)
-    {
-        config.channel = ch;
-    }
-    config
-}
-/// mlx-node installs and updates this binary; grok-build's update source is not ours.
-const UPDATED_BY_MLX_NODE: &str = "mlx-agent is updated by mlx-node.";
-/// Central gate for auto-update checks: never, see [`UPDATED_BY_MLX_NODE`].
-fn should_check_for_updates(_no_auto_update_flag: bool) -> bool {
-    false
-}
-/// Gate for the stdio agent's background auto-update: only the direct stdio agent, from the managed install.
-/// Other modes update in `run_agent_command`.
-fn stdio_auto_update_enabled(
-    is_stdio: bool,
-    use_leader: bool,
-    updates_enabled: bool,
-    managed_install: bool,
-) -> bool {
-    is_stdio && !use_leader && updates_enabled && managed_install
-}
-/// True when `exe` is the binary `<grok_home>/bin/grok` resolves to, the install that adopts a staged update on
-/// respawn. Both sides are canonicalized; any failure reports unmanaged and skips the update. The npm shim
-/// hardcodes `~/.grok`, so a custom `GROK_HOME` skips here too.
-fn is_managed_install(exe: Option<std::path::PathBuf>, grok_home: &std::path::Path) -> bool {
-    if grok_home.as_os_str().is_empty() {
-        return false;
-    }
-    let Some(exe) = exe else {
-        return false;
-    };
-    let managed = xai_grok_config::grok_application_in(grok_home);
-    match (dunce::canonicalize(&exe), dunce::canonicalize(&managed)) {
-        (Ok(exe), Ok(managed)) => exe == managed,
-        _ => false,
-    }
-}
-/// `grok update`: see [`UPDATED_BY_MLX_NODE`].
-fn run_update_command() -> Result<()> {
-    eprintln!("{UPDATED_BY_MLX_NODE}");
-    Ok(())
+    result.map(|_| ())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn updates_are_never_checked_or_installed_here() {
-        assert!(!should_check_for_updates(false));
-        assert!(!should_check_for_updates(true));
-        assert!(run_update_command().is_ok());
-    }
     #[test]
     fn embedded_agent_commands_heal_managed_policy_before_sandboxing() {
         for args in [
@@ -2552,6 +2316,8 @@ mod tests {
             vec!["grok", "inspect"],
             vec!["grok", "mcp", "list"],
             vec!["grok", "sessions", "list"],
+            vec!["grok", "update"],
+            vec!["grok", "update", "--check"],
             vec!["grok", "version"],
         ] {
             let args = PagerArgs::try_parse_from(args).unwrap();
@@ -2559,6 +2325,11 @@ mod tests {
                 !command_needs_pre_sandbox_policy_heal(args.command.as_ref()),
                 "{args:?}"
             );
+        }
+        for args in [vec!["grok", "update"], vec!["grok", "update", "--check"]] {
+            let parsed = PagerArgs::try_parse_from(args).unwrap();
+            assert!(matches!(parsed.command, Some(Command::Update { .. })));
+            assert!(parsed.prompt.is_none());
         }
     }
     #[test]
@@ -2671,202 +2442,6 @@ mod tests {
             subcommand.command,
             Some(Command::Version { json: false })
         ));
-    }
-    #[cfg(all(feature = "jemalloc", unix))]
-    struct TempHeapDump(std::path::PathBuf);
-    #[cfg(all(feature = "jemalloc", unix))]
-    impl TempHeapDump {
-        fn new(label: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "grok-jemalloc-{label}-{}-{}.heap",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ));
-            Self(path)
-        }
-        fn path(&self) -> &std::path::Path {
-            &self.0
-        }
-        fn assert_nonempty_dump(&self) {
-            let meta = std::fs::metadata(&self.0).expect("dump file missing after prof.dump");
-            assert!(meta.len() > 0, "empty dump file");
-        }
-    }
-    #[cfg(all(feature = "jemalloc", unix))]
-    impl Drop for TempHeapDump {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-    #[cfg(all(feature = "jemalloc", unix))]
-    fn require_opt_prof() -> bool {
-        if jemalloc_prof_available() {
-            return true;
-        }
-        eprintln!(
-            "skip jemalloc prof checks: opt.prof false \
-             (release-dist static conf, or MALLOC_CONF=prof:true,prof_active:false,lg_prof_sample={})",
-            xai_grok_shell::heap_profile::LG_PROF_SAMPLE
-        );
-        false
-    }
-    #[cfg(all(feature = "jemalloc", unix))]
-    fn assert_prof_active(expected: bool) {
-        assert_eq!(jemalloc_read_prof_active(), Some(expected));
-    }
-    /// Restores process-global `prof.active` on drop (panic-safe for serial tests).
-    #[cfg(all(feature = "jemalloc", unix))]
-    struct ProfActiveGuard {
-        previous: bool,
-    }
-    #[cfg(all(feature = "jemalloc", unix))]
-    impl ProfActiveGuard {
-        fn set(active: bool) -> Self {
-            let previous = jemalloc_read_prof_active().unwrap_or(false);
-            assert!(
-                jemalloc_set_prof_active(active),
-                "failed to set prof.active={active}"
-            );
-            Self { previous }
-        }
-    }
-    #[cfg(all(feature = "jemalloc", unix))]
-    impl Drop for ProfActiveGuard {
-        fn drop(&mut self) {
-            let _ = jemalloc_set_prof_active(self.previous);
-        }
-    }
-    #[cfg(all(feature = "jemalloc", unix))]
-    fn assert_stats_sane(stats: xai_grok_shell::heap_profile::JemallocStats) {
-        assert!(stats.allocated > 0, "allocated={}", stats.allocated);
-        assert!(stats.resident > 0, "resident={}", stats.resident);
-        assert!(
-            stats.resident >= stats.allocated,
-            "resident {} < allocated {}",
-            stats.resident,
-            stats.allocated
-        );
-    }
-    #[cfg(all(feature = "jemalloc", unix))]
-    #[test]
-    #[serial_test::serial(jemalloc_heap_profile)]
-    fn jemalloc_stats_readable_after_epoch() {
-        assert_stats_sane(jemalloc_heap_stats().expect("stats readable"));
-    }
-    #[cfg(all(feature = "jemalloc", unix))]
-    #[test]
-    #[serial_test::serial(jemalloc_heap_profile)]
-    fn jemalloc_prof_active_round_trip_and_dump() {
-        if !require_opt_prof() {
-            return;
-        }
-        assert_prof_active(false);
-        {
-            let _guard = ProfActiveGuard::set(true);
-            assert_prof_active(true);
-        }
-        assert_prof_active(false);
-        let dump = TempHeapDump::new("direct");
-        jemalloc_dump_to_path(dump.path()).expect("prof.dump");
-        dump.assert_nonempty_dump();
-    }
-    #[cfg(all(feature = "jemalloc", unix))]
-    #[test]
-    #[serial_test::serial(jemalloc_heap_profile)]
-    fn jemalloc_dump_rejects_interior_nul_path() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-        use std::path::Path;
-        if !require_opt_prof() {
-            return;
-        }
-        let path = Path::new(OsStr::from_bytes(b"/tmp/grok-jemalloc-\0.heap"));
-        let err = jemalloc_dump_to_path(path).expect_err("interior NUL must fail");
-        assert!(
-            err.to_ascii_lowercase().contains("nul"),
-            "unexpected error: {err}"
-        );
-    }
-    #[cfg(all(feature = "jemalloc", unix))]
-    #[test]
-    #[serial_test::serial(jemalloc_heap_profile)]
-    fn install_heap_profile_hooks_wires_shell_apis() {
-        install_heap_profile_hooks();
-        assert_stats_sane(
-            xai_grok_shell::heap_profile::stats().expect("shell stats after install"),
-        );
-        if !require_opt_prof() {
-            assert!(!xai_grok_shell::heap_profile::prof_available());
-            return;
-        }
-        assert!(xai_grok_shell::heap_profile::prof_available());
-        assert_prof_active(false);
-        {
-            let _guard = ProfActiveGuard::set(true);
-            assert_prof_active(true);
-            assert!(xai_grok_shell::heap_profile::set_prof_active(true));
-            assert_prof_active(true);
-        }
-        assert_prof_active(false);
-        assert!(xai_grok_shell::heap_profile::set_prof_active(false));
-        assert_prof_active(false);
-        let dump = TempHeapDump::new("shell");
-        xai_grok_shell::heap_profile::dump_to_path(dump.path()).expect("shell dump");
-        dump.assert_nonempty_dump();
-    }
-    #[cfg(unix)]
-    #[test]
-    fn is_managed_install_matches_only_the_bin_grok_target() {
-        let home =
-            std::env::temp_dir().join(format!("grok-pager-managed-install-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(home.join("bin")).unwrap();
-        std::fs::create_dir_all(home.join("downloads")).unwrap();
-        assert!(!is_managed_install(
-            Some(home.join("bin").join("grok")),
-            &home
-        ));
-        assert!(!is_managed_install(None, &home));
-        assert!(!is_managed_install(
-            Some(home.join("bin").join("grok")),
-            std::path::Path::new("")
-        ));
-        let target = home.join("downloads").join("grok-1.2.3");
-        std::fs::write(&target, b"binary").unwrap();
-        std::os::unix::fs::symlink(&target, home.join("bin").join("grok")).unwrap();
-        assert!(is_managed_install(
-            Some(home.join("bin").join("grok")),
-            &home
-        ));
-        assert!(is_managed_install(Some(target.clone()), &home));
-        let pinned = home.join("bin").join("grok-9.9.9");
-        std::fs::write(&pinned, b"binary").unwrap();
-        assert!(!is_managed_install(Some(pinned), &home));
-        let _ = std::fs::remove_dir_all(&home);
-    }
-    /// Pins the gate composition; a dropped conjunct fails its named case.
-    #[test]
-    fn stdio_auto_update_requires_direct_stdio_enabled_and_managed() {
-        assert!(stdio_auto_update_enabled(true, false, true, true));
-        assert!(
-            !stdio_auto_update_enabled(true, true, true, true),
-            "leader bridge"
-        );
-        assert!(
-            !stdio_auto_update_enabled(false, false, true, true),
-            "non-stdio"
-        );
-        assert!(
-            !stdio_auto_update_enabled(true, false, false, true),
-            "updates off"
-        );
-        assert!(
-            !stdio_auto_update_enabled(true, false, true, false),
-            "pinned binary"
-        );
     }
     use clap::Parser as _;
     /// `grok dashboard` flags the startup hook without forcing leader mode.

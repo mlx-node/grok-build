@@ -36,7 +36,6 @@ fn only_a_withheld_capability_that_a_surface_offers_has_a_refusal() {
             [
                 Capability::AccountLogin,
                 Capability::RemoteControl,
-                Capability::Voice,
             ]
             .contains(&capability),
             withheld.refusal(capability).is_some(),

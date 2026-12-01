@@ -9,20 +9,14 @@ async-trait = { workspace = true }
 http = { workspace = true }
 log = { workspace = true }
 fastrace = { workspace = true }
-fastrace-tonic = { workspace = true }
 fastrace-reqwest = { workspace = true }
 reqwest = { workspace = true }
 reqwest-middleware = { workspace = true }
 tokio = { workspace = true }
-tonic = { workspace = true }
-tower = { workspace = true, features = ["full"] }
-tower-http = { workspace = true, features = ["trace"] }
 tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-bytes = { workspace = true }
-http-body-util = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tracing-subscriber = { workspace = true }
 wiremock = { workspace = true }

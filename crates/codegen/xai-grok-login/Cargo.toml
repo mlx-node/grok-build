@@ -24,7 +24,6 @@ base64 = { workspace = true }
 chrono = { workspace = true }
 fs2 = { workspace = true }
 jsonwebtoken = { version = "10", features = ["rust_crypto"] }
-obfstr = { workspace = true }
 parking_lot = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true, features = ["stream", "blocking"] }
@@ -64,10 +63,6 @@ xai-grok-tools = { workspace = true }
 xai-grok-version = { workspace = true }
 xai-system-power = { workspace = true }
 
-# gRPC stack for the gated login path; compiled out unless the feature is on.
-tonic = { workspace = true, optional = true }
-tonic-prost = { workspace = true, optional = true }
-prost = { workspace = true, optional = true }
 # Loom model-checking harness; test-only, gated by the `loom` feature.
 loom = { workspace = true, optional = true }
 

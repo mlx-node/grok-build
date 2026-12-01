@@ -82,7 +82,6 @@ tracing-subscriber = { workspace = true, features = [
     "json",
     "time",
 ] }
-obfstr = { workspace = true }
 tokio-util = { workspace = true, features = ["compat", "rt"] }
 tokio-retry = { workspace = true }
 uuid = { workspace = true, features = ["v4", "v5", "v7"] }
@@ -129,7 +128,6 @@ xai-grok-shared = { workspace = true }
 xai-grok-status-line = { workspace = true }
 xai-tracing-macros = { path = "../xai-tracing-macros" }
 xai-fsnotify = { path = "../xai-fsnotify" }
-xai-codebase-graph = { path = "../xai-codebase-graph" }
 xai-hunk-tracker = { path = "../xai-hunk-tracker" }
 xai-agent-lifecycle = { workspace = true }
 xai-interjection-core = { workspace = true }
@@ -341,12 +339,6 @@ required-features = ["test-support"]
 
 [lints]
 workspace = true
-[build-dependencies]
-# build.rs only downloads ripgrep — no rmcp involvement. Workspace reqwest
-# (0.12) is plenty.
-reqwest = { workspace = true, features = ["blocking"] }
-flate2 = { workspace = true }
-tar = { workspace = true }
 
 [[bin]]
 name = "chat-history-downgrade"

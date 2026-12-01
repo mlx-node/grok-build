@@ -704,29 +704,20 @@ fn inline_feedback_sends_immediately_while_a_turn_runs() {
     assert!(last_system_text(&app, id).contains("Thanks for the feedback"));
 }
 /// Typed bare `/feedback` must not drain composer images until the modal opens: every refusal
-/// (voice owning the prompt, no session, a blocker) keeps the composer text, its chip, and the
+/// (no session, a blocker) keeps the composer text, its chip, and the
 /// staged temp file that FeedbackImages Drop would otherwise unlink, and is visible.
 #[test]
 fn refused_bare_feedback_keeps_the_composer_image_and_is_visible() {
-    use crate::app::app_view::{Partial, VoiceState, VoiceTarget};
     use strum::IntoEnumIterator as _;
     #[derive(Debug, Clone, Copy, strum::EnumIter)]
     enum Refusal {
-        Voice,
         NoSession,
         Blocker,
     }
     let id = AgentId(0);
-    let recording = VoiceState::Recording {
-        hold: false,
-        target: VoiceTarget::Agent(id),
-        partial: Partial::Shown("dictated text".to_owned()),
-        route: Some(xai_grok_voice::VoiceRoute::Streaming),
-    };
     for refusal in Refusal::iter() {
         let mut app = test_app_with_agent();
         match refusal {
-            Refusal::Voice => app.voice_state = recording.clone(),
             Refusal::NoSession => {
                 app.agents.get_mut(&id).unwrap().session.session_id = None;
             }
@@ -774,12 +765,6 @@ fn refused_bare_feedback_keeps_the_composer_image_and_is_visible() {
             "{refusal:?}: the refusal must preserve the staged image"
         );
         match refusal {
-            Refusal::Voice => {
-                assert_eq!(
-                    app.voice_state, recording,
-                    "{refusal:?}: voice input keeps the prompt"
-                );
-            }
             Refusal::Blocker => {
                 assert!(
                     agent.plan_approval_view.is_some(),
@@ -793,31 +778,6 @@ fn refused_bare_feedback_keeps_the_composer_image_and_is_visible() {
             "{refusal:?}: the refusal must be visible"
         );
     }
-}
-/// Minimal cannot show a toast, so the voice refusal lands in scrollback and the modal stays closed.
-#[test]
-fn minimal_voice_refusal_is_a_scrollback_block() {
-    use crate::app::app_view::{Partial, VoiceState, VoiceTarget};
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    app.screen_mode = crate::app::ScreenMode::Minimal;
-    app.voice_state = VoiceState::Recording {
-        hold: false,
-        target: VoiceTarget::Agent(id),
-        partial: Partial::Shown("dictated text".to_owned()),
-        route: Some(xai_grok_voice::VoiceRoute::Streaming),
-    };
-    app.agents
-        .get_mut(&id)
-        .unwrap()
-        .prompt
-        .set_text("/feedback ");
-    let effects = dispatch(Action::SendPrompt("/feedback ".to_owned()), &mut app);
-    assert!(effects.is_empty(), "{effects:?}");
-    let agent = test_agent(&app, id);
-    assert!(agent.feedback_modal.is_none());
-    assert!(agent.toast.is_none(), "toasts are invisible in minimal");
-    assert!(last_system_text(&app, id).contains("Stop voice input"));
 }
 /// Minimal hosts the form in its live band: a typed bare `/feedback` with a bound session opens it, lists
 /// drafts like the full TUI, and the `/btw` panel yields the band while it is open.
@@ -1037,18 +997,14 @@ fn feedback_modal_open_refuses_visibly_on_dashboard() {
     assert_eq!(dashboard.error_toast.as_deref(), Some(expected.as_str()));
     assert!(agent_ref(&app, AgentId(0)).feedback_modal.is_none());
 }
-/// The palette route refuses visibly under every other input owner (voice in any live state, a
+/// The palette route refuses visibly under every other input owner (a
 /// question card, a line viewer, a plan approval) without touching the owner or the main draft.
 #[test]
 fn feedback_modal_open_refuses_visibly_under_every_input_owner() {
-    use crate::app::app_view::{Partial, VoiceState, VoiceTarget};
     use crate::views::question_view::QuestionViewState;
     use strum::IntoEnumIterator as _;
     #[derive(Debug, Clone, Copy, strum::EnumIter)]
     enum Owner {
-        VoiceColdStart,
-        VoiceRecording,
-        VoiceStopping,
         QuestionCard,
         LineViewer,
         PlanApproval,
@@ -1065,27 +1021,6 @@ fn feedback_modal_open_refuses_visibly_under_every_input_owner() {
             .prompt
             .set_text("main draft");
         match owner {
-            Owner::VoiceColdStart => {
-                app.voice_state = VoiceState::ColdStart {
-                    hold: false,
-                    target: VoiceTarget::Agent(id),
-                };
-            }
-            Owner::VoiceRecording => {
-                app.voice_state = VoiceState::Recording {
-                    hold: false,
-                    target: VoiceTarget::Agent(id),
-                    partial: Partial::Shown("partial".to_owned()),
-                    route: Some(xai_grok_voice::VoiceRoute::Streaming),
-                };
-            }
-            Owner::VoiceStopping => {
-                app.voice_state = VoiceState::Stopping {
-                    target: VoiceTarget::Agent(id),
-                    partial: Partial::Shown("partial".to_owned()),
-                    route: Some(xai_grok_voice::VoiceRoute::Streaming),
-                };
-            }
             Owner::QuestionCard => {
                 let agent = app.agents.get_mut(&id).unwrap();
                 let stashed = agent.prompt.stash();
@@ -1127,10 +1062,7 @@ fn feedback_modal_open_refuses_visibly_under_every_input_owner() {
                     "{owner:?}: the blocker is untouched"
                 );
             }
-            Owner::VoiceColdStart
-            | Owner::VoiceRecording
-            | Owner::VoiceStopping
-            | Owner::LineViewer => {}
+            Owner::LineViewer => {}
         }
         assert!(
             agent.toast.is_some(),

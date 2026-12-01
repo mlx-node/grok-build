@@ -50,7 +50,6 @@ fn registered_settings() {
             ("web_fetch", ("GROK_WEB_FETCH", false)),
             ("session_recap", ("GROK_SESSION_RECAP", true)),
             ("ask_user_question", ("GROK_ASK_USER_QUESTION", true)),
-            ("voice_mode", ("GROK_VOICE_MODE", true)),
             ("write_file", ("GROK_WRITE_FILE", true)),
             ("feedback", ("GROK_FEEDBACK_ENABLED", true)),
             ("feedback_trace_card", ("GROK_FEEDBACK_TRACE_CARD", false)),
@@ -94,7 +93,6 @@ fn every_registered_feature_reads_its_own_remote_setting() {
             Feature::WebFetch => settings.web_fetch_enabled = Some(value),
             Feature::SessionRecap => settings.session_recap = Some(value),
             Feature::AskUserQuestion => settings.ask_user_question_enabled = Some(value),
-            Feature::VoiceMode => settings.voice_mode_enabled = Some(value),
             Feature::WriteFile => settings.write_file_enabled = Some(value),
             Feature::Feedback => settings.feedback_enabled = Some(value),
             Feature::FeedbackTraceCard => settings.feedback_trace_card_enabled = Some(value),
@@ -290,23 +288,4 @@ fn config_layers_split_the_config_tier_around_the_user_file() {
     layers.user_requirements = Some(doc(true));
     let split = feature.config_layers(&layers, &[]);
     assert_eq!(split.pin, Some(true));
-}
-
-#[test]
-fn a_withheld_capability_turns_its_feature_off_over_every_source() {
-    let on = || FeatureSources {
-        pin: Some(true),
-        env: Some(true),
-        config: Some(true),
-        remote: Some(true),
-    };
-    let withheld =
-        Feature::VoiceMode.resolve_as(Distribution::withholding(&[Capability::Voice]), on());
-    assert!(!withheld.value);
-    assert_eq!(ConfigSource::Default, withheld.source);
-    assert!(
-        Feature::VoiceMode
-            .resolve_as(Distribution::STOCK, on())
-            .value
-    );
 }

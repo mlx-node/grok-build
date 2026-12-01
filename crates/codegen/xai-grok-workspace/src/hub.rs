@@ -99,9 +99,6 @@ pub(crate) struct HubHandle {
     status_publisher_task: Option<JoinHandle<()>>,
     /// Background task that listens for `session.bind` and creates workspace sessions.
     session_bind_task: Option<JoinHandle<()>>,
-    /// Background codebase-index event forwarder.
-    /// Tracked so shutdown aborts it (it holds the `events` sender and cannot self-terminate).
-    codebase_index_forwarder_task: Option<JoinHandle<()>>,
     /// Background client ext-notification forwarder.
     client_ext_forwarder_task: Option<JoinHandle<()>>,
     /// Background tool-definitions event forwarder.
@@ -159,14 +156,6 @@ impl std::fmt::Debug for HubHandle {
             .field(
                 "session_bind_task",
                 if self.session_bind_task.is_some() {
-                    &"Some(<running>)"
-                } else {
-                    &"None"
-                },
-            )
-            .field(
-                "codebase_index_forwarder_task",
-                if self.codebase_index_forwarder_task.is_some() {
                     &"Some(<running>)"
                 } else {
                     &"None"
@@ -287,7 +276,6 @@ impl HubHandle {
             activity_feed_task: None,
             status_publisher_task: None,
             session_bind_task: None,
-            codebase_index_forwarder_task: None,
             client_ext_forwarder_task: None,
             tool_defs_forwarder_task: None,
             fs_change_producer_task: None,
@@ -312,10 +300,6 @@ impl HubHandle {
     /// Attach the background status publisher task.
     pub(crate) fn set_status_publisher_task(&mut self, task: JoinHandle<()>) {
         self.status_publisher_task = Some(task);
-    }
-    /// Attach the background codebase-index event forwarder task.
-    pub(crate) fn set_codebase_index_forwarder_task(&mut self, task: JoinHandle<()>) {
-        self.codebase_index_forwarder_task = Some(task);
     }
     /// Attach the background client ext-notification forwarder task.
     pub(crate) fn set_client_ext_forwarder_task(&mut self, task: JoinHandle<()>) {
@@ -362,10 +346,6 @@ impl HubHandle {
             let _ = task.await;
         }
         if let Some(task) = self.session_bind_task {
-            task.abort();
-            let _ = task.await;
-        }
-        if let Some(task) = self.codebase_index_forwarder_task {
             task.abort();
             let _ = task.await;
         }

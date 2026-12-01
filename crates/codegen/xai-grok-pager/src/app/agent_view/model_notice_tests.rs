@@ -42,13 +42,7 @@ fn agent_on(current: &str) -> AgentView {
         .set_current(acp::ModelId::new(current), None);
     agent
 }
-fn draw(
-    agent: &mut AgentView,
-    width: u16,
-    height: u16,
-    tip: Option<&str>,
-    listening: bool,
-) -> Vec<String> {
+fn draw(agent: &mut AgentView, width: u16, height: u16, tip: Option<&str>) -> Vec<String> {
     let area = Rect::new(0, 0, width, height);
     let mut buf = Buffer::empty(area);
     let banner = BannerSlotParams {
@@ -66,11 +60,7 @@ fn draw(
         banner,
         false,
         &mut Vec::new(),
-        AppRenderParams {
-            voice_available: listening,
-            voice_listening: listening,
-            ..Default::default()
-        },
+        AppRenderParams::default(),
     );
     (0..height)
         .map(|y| {
@@ -102,7 +92,7 @@ fn row_of(rows: &[String], needle: &str) -> Option<usize> {
 fn selected_model_notice_shows_in_full_at_common_widths() {
     for (width, height) in [(80, 24), (100, 40), (120, 40)] {
         let mut agent = agent_on(RESTRICTED_ID);
-        let rows = draw(&mut agent, width, height, None, false);
+        let rows = draw(&mut agent, width, height, None);
         assert_eq!(
             Some(RESTRICTED_TEXT.to_owned()),
             painted_notice(&rows),
@@ -114,34 +104,29 @@ fn selected_model_notice_shows_in_full_at_common_widths() {
 #[test]
 fn notice_follows_the_current_model() {
     let mut agent = agent_on(RESTRICTED_ID);
-    assert!(painted_notice(&draw(&mut agent, 100, 40, None, false)).is_some());
+    assert!(painted_notice(&draw(&mut agent, 100, 40, None)).is_some());
     agent
         .session
         .models
         .set_current(acp::ModelId::new(PLAIN_ID), None);
-    let rows = draw(&mut agent, 100, 40, None, false);
+    let rows = draw(&mut agent, 100, 40, None);
     assert_eq!(None, painted_notice(&rows), "{}", rows.join("\n"));
     agent
         .session
         .models
         .set_current(acp::ModelId::new(RESTRICTED_ID), None);
-    assert!(painted_notice(&draw(&mut agent, 100, 40, None, false)).is_some());
+    assert!(painted_notice(&draw(&mut agent, 100, 40, None)).is_some());
 }
 #[test]
-fn notice_keeps_the_tip_and_record_rows_visible() {
+fn notice_keeps_the_tip_row_visible() {
     for (width, height) in [(80, 24), (100, 40)] {
         let mut agent = agent_on(RESTRICTED_ID);
-        let rows = draw(&mut agent, width, height, Some(TIP), true);
+        let rows = draw(&mut agent, width, height, Some(TIP));
         let dump = rows.join("\n");
         let tip = row_of(&rows, TIP).unwrap_or_else(|| panic!("tip row is visible:\n{dump}"));
         let notice =
             row_of(&rows, "! Reminder:").unwrap_or_else(|| panic!("notice is visible:\n{dump}"));
-        let recording =
-            row_of(&rows, "Recording").unwrap_or_else(|| panic!("record row is visible:\n{dump}"));
-        assert!(
-            tip < notice && notice < recording,
-            "tip, notice, record row in order:\n{dump}"
-        );
+        assert!(tip < notice, "tip, notice in order:\n{dump}");
         assert_eq!(
             Some(RESTRICTED_TEXT.to_owned()),
             painted_notice(&rows),

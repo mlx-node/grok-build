@@ -18,7 +18,7 @@ impl SlashCommand for CompactCommand {
 
     /// Refusing here, before the send path runs, also keeps an edited queue row in place
     /// (`EditedCommandGate` pre-checks this hook).
-    fn submission_refusal(&self, args: &str, _voice_owns_prompt: bool) -> Option<&'static str> {
+    fn submission_refusal(&self, args: &str) -> Option<&'static str> {
         (!args.trim().is_empty()).then_some(NO_ARGS)
     }
 

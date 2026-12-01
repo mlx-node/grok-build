@@ -2161,7 +2161,7 @@ fn dispatch_mouse_drag_selects_text() {
     let mut buf = Buffer::empty(Rect::new(0, 0, 80, 10));
     let _ = state
         .dispatch
-        .draw(&mut buf, rect, None, &style, None, None);
+        .draw(&mut buf, rect, None, &style, None);
     for (kind, column) in [
         (MouseEventKind::Down(MouseButton::Left), 4),
         (MouseEventKind::Drag(MouseButton::Left), 12),

@@ -1037,17 +1037,12 @@ async fn test_run_session_spawns_launch_dream() {
             let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
             let (_chat_tx, chat_rx) = mpsc::unbounded_channel();
             let (_event_tx, event_rx) = mpsc::unbounded_channel();
-            let codebase_indexes = std::sync::Arc::new(parking_lot::Mutex::new(
-                xai_grok_workspace::file_system::CodebaseIndexManager::new(),
-            ));
             tokio::task::spawn_local(super::run_session(
                 actor.clone(),
                 cmd_rx,
                 chat_rx,
                 event_rx,
                 None,
-                codebase_indexes,
-                std::path::PathBuf::from("/tmp"),
                 crate::session::fs_watch::FsWatchCapabilities::none(),
             ));
             let mut ran = false;

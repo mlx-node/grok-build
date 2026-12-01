@@ -215,18 +215,6 @@ pub struct McpInitProgress {
     pub total: u32,
     pub connected: u32,
 }
-/// Current voice record-dot pulse: `(filled, brightness)`.
-/// A smooth sine "breathing" on a fixed ~0.7s wall-clock period (not the animation tick), so the dot animates like a studio recording light and never speeds up or syncs with streaming-text redraws. `filled` picks the FISHEYE/BULLSEYE glyph; `brightness` (0.4–1.0) fades the red color.
-fn record_dot_pulse() -> (bool, f32) {
-    use std::sync::OnceLock;
-    use std::time::Instant;
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    let epoch = EPOCH.get_or_init(Instant::now);
-    let phase = (epoch.elapsed().as_secs_f32() / 0.7).fract();
-    let s = (phase * std::f32::consts::TAU).sin();
-    let brightness = 0.4 + 0.6 * (0.5 + 0.5 * s);
-    (s >= 0.0, brightness)
-}
 /// Painted kill hit. A click is ignored unless this identity still occupies the cell.
 #[derive(Clone, Debug)]
 pub struct CachedDockStop {
@@ -1101,8 +1089,6 @@ pub struct AgentView {
     /// (click opens its link; nulled under dropdowns / occluders like the
     /// banner CTA).
     pub hit_upgrade_cta: HitArea,
-    /// Stop button in the voice record indicator row (`[stop]`), far right.
-    pub hit_voice_stop_button: HitArea,
     /// Scrollbar track for the scrollback pane (for click-to-jump / drag).
     pub hit_scrollbar: HitArea,
     /// Whether a scrollbar drag is in progress on the scrollback scrollbar.
@@ -1133,8 +1119,6 @@ pub struct AgentView {
         Option<std::sync::mpsc::Receiver<crate::prompt_images::ImageLoadResult>>,
     /// Active video viewer popup (Esc to close, Space to pause).
     pub(crate) video_viewer: Option<crate::prompt_images::VideoViewerState>,
-    /// Active `/gboom` easter-egg game modal.
-    pub(crate) gboom: Option<crate::gboom::GboomState>,
     /// Protocol-prepared image bytes keyed by file path. Used for dimension
     /// decoding and iTerm2 re-sends. Kitty transmits once and re-places.
     pub(crate) inline_media_cache: std::collections::HashMap<std::path::PathBuf, Vec<u8>>,
@@ -1957,13 +1941,6 @@ fn resolve_action(action_id: Option<ActionId>) -> Option<InputOutcome> {
         ActionId::ToggleMultiline => return None,
         ActionId::InterjectPrompt => return None,
         ActionId::StashPrompt => return None,
-        ActionId::EnableVoiceMode => Action::EnableVoiceMode,
-        ActionId::VoiceToggle => {
-            if !crate::app::voice_keybind_enabled() {
-                return None;
-            }
-            Action::VoiceToggle
-        }
         ActionId::ShortcutsHelp => return None,
         ActionId::OpenSettings => return None,
         ActionId::ToggleTodos
@@ -3408,25 +3385,6 @@ mod dropdown_chrome_tests {
                 );
             }
         }
-    }
-}
-#[cfg(test)]
-mod voice_keybind_gate_tests {
-    use super::*;
-    /// The per-pane chord route drops `VoiceToggle` while the Voice shortcut
-    /// setting is off (the event-loop intercept skips the chord in that state,
-    /// so this route is what would otherwise leak it through).
-    #[test]
-    fn resolve_action_honors_voice_keybind_gate() {
-        let prev = crate::app::voice_keybind_enabled();
-        crate::app::set_voice_keybind_enabled_for_test(false);
-        assert!(resolve_action(Some(ActionId::VoiceToggle)).is_none());
-        crate::app::set_voice_keybind_enabled_for_test(true);
-        assert!(matches!(
-            resolve_action(Some(ActionId::VoiceToggle)),
-            Some(InputOutcome::Action(Action::VoiceToggle))
-        ));
-        crate::app::set_voice_keybind_enabled_for_test(prev);
     }
 }
 #[cfg(test)]

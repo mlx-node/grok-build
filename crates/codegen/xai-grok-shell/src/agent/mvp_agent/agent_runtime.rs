@@ -3,7 +3,7 @@
 //! Each method delegates to `MvpAgent`'s inherent method of the same name;
 //! inherent methods win name resolution, so these are delegations, not recursion.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_client_protocol as acp;
@@ -13,7 +13,6 @@ use xai_grok_login::AuthManager;
 use crate::agent::mvp_agent::MvpAgent;
 use crate::agent::session_registry_client::SessionRegistryClient;
 use crate::extensions::agent_runtime::AgentRuntime;
-use crate::extensions::code_nav::CodeNavEligibility;
 use crate::session::SessionHandle;
 use crate::session::worktree::BackgroundCopyContext;
 use crate::util::config::{RemoteSettings, WorktreeType};
@@ -53,22 +52,6 @@ impl AgentRuntime for MvpAgent {
         session_id: &acp::SessionId,
     ) -> Option<SessionHandle> {
         self.session_handle_waiting_for_load(session_id).await
-    }
-
-    fn code_nav_eligibility_for_request(
-        &self,
-        session_id: Option<&acp::SessionId>,
-        cwd: &Path,
-    ) -> Result<(), CodeNavEligibility> {
-        self.code_nav_eligibility_for_request(session_id, cwd)
-    }
-
-    fn start_codebase_index_for_code_nav(
-        &self,
-        session_id: Option<&acp::SessionId>,
-        cwd: &Path,
-    ) -> Option<(Arc<xai_codebase_graph::IndexManagerHandle>, bool)> {
-        self.start_codebase_index_for_code_nav(session_id, cwd)
     }
 
     fn background_copy_context(&self) -> BackgroundCopyContext {

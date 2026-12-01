@@ -21,8 +21,6 @@ pub enum Feature {
     SessionRecap,
     /// The `ask_user_question` tool.
     AskUserQuestion,
-    /// Voice dictation (speech to text).
-    VoiceMode,
     /// The `write_file` tool.
     WriteFile,
     /// Heuristic feedback popups and the `/feedback` command.
@@ -189,15 +187,6 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: true,
         remote: Some(|settings| settings.ask_user_question_enabled),
         capability: None,
-    },
-    FeatureSpec {
-        id: Feature::VoiceMode,
-        key: "voice_mode",
-        path: "features.voice_mode",
-        env: "GROK_VOICE_MODE",
-        default_enabled: true,
-        remote: Some(|settings| settings.voice_mode_enabled),
-        capability: Some(Capability::Voice),
     },
     FeatureSpec {
         id: Feature::WriteFile,

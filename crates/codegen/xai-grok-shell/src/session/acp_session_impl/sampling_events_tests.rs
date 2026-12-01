@@ -1440,17 +1440,12 @@ async fn reasoning_only_doomloop_turn_captures_every_generation_as_segments() {
             // The command finalizes the uncommitted generations for upload
             let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<SessionCommand>();
             let (_chat_tx, chat_rx) = mpsc::unbounded_channel::<xai_chat_state::ChatStateEvent>();
-            let codebase_indexes = Arc::new(parking_lot::Mutex::new(
-                xai_grok_workspace::file_system::CodebaseIndexManager::new(),
-            ));
             tokio::task::spawn_local(super::run_session(
                 actor.clone(),
                 cmd_rx,
                 chat_rx,
                 event_rx,
                 None,
-                codebase_indexes,
-                std::path::PathBuf::from("/tmp"),
                 crate::session::fs_watch::FsWatchCapabilities::none(),
             ));
 

@@ -220,17 +220,12 @@ pub(crate) fn push_block_behind_live_stream(
 
 /// Close user-opened overlays minimal never paints (they would keep owning input while invisible); agent-initiated prompts are left alone.
 pub(crate) fn dismiss_fullscreen_only_surfaces(app: &mut AppView) {
-    let writer = app.escape_writer.clone();
     for agent in app.agents.values_mut() {
-        dismiss_agent_surfaces(agent, &writer);
+        dismiss_agent_surfaces(agent);
     }
 }
 
-fn dismiss_agent_surfaces(agent: &mut AgentView, writer: &crate::render::draw::EscapeWriter) {
-    if agent.gboom.take().is_some() {
-        // Pop the game's kitty layer or later keys carry unexpected release events.
-        super::pop_gboom_keyboard_flags(writer);
-    }
+fn dismiss_agent_surfaces(agent: &mut AgentView) {
     agent.image_viewer = None;
     agent.video_viewer = None;
     agent.line_viewer = None;
@@ -239,7 +234,7 @@ fn dismiss_agent_surfaces(agent: &mut AgentView, writer: &crate::render::draw::E
     agent.agents_modal = None;
     agent.show_goal_detail = false;
     for child in agent.subagent_views.values_mut() {
-        dismiss_agent_surfaces(child, writer);
+        dismiss_agent_surfaces(child);
     }
 }
 

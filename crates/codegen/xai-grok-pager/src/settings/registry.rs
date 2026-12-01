@@ -368,9 +368,6 @@ pub struct PagerLocalSnapshot {
     /// `[toolset.ask_user_question].timeout_enabled` mirror (effective TOML merge, like `show_tips`).
     /// `None` means unset in TOML, so the default `true` applies.
     pub ask_user_question_timeout_enabled: Option<bool>,
-    /// Live `voice_config.language` at snapshot time.
-    /// Lets the modal show the language actually in effect when `[ui].voice_stt_language` is unset but an explicit `[voice].language` applies.
-    pub voice_stt_language: String,
     /// Mirrors `AppView::subagent_model_inheritance` at snapshot time.
     pub subagent_model_inheritance: FeatureOverrideState,
 }
@@ -395,30 +392,11 @@ impl Default for PagerLocalSnapshot {
             respect_manual_folds: crate::appearance::ScrollConfig::default().respect_manual_folds,
             auto_mode_gate: false,
             ask_user_question_timeout_enabled: None,
-            voice_stt_language: xai_grok_voice::STT_LANGUAGE_DEFAULT.to_string(),
             subagent_model_inheritance: FeatureOverrideState::new(
                 Feature::SubagentModelInheritance,
             ),
         }
     }
-}
-
-/// Canonicalize a raw voice-capture mode to a registry choice.
-/// Case-insensitive and trimmed; unknown, blank, and `None` all fall back to the `hold` default.
-pub fn canonical_voice_capture_mode(value: Option<&str>) -> &'static str {
-    let raw = value.unwrap_or_default().trim();
-    if raw.eq_ignore_ascii_case("toggle") {
-        "toggle"
-    } else {
-        "hold"
-    }
-}
-
-/// Canonicalize a raw voice STT language to a settings choice. Delegates to
-/// [`xai_grok_voice::canonicalize_stt_language`] so the pager and the STT client share one catalog. The catalog is
-/// the official Grok STT languages plus the client-only `auto`.
-pub fn canonical_voice_stt_language(value: Option<&str>) -> &'static str {
-    xai_grok_voice::canonicalize_stt_language(value)
 }
 
 /// Canonicalize a raw hunk-tracker mode to a registry choice.
@@ -657,22 +635,6 @@ pub fn current_value_for(
         "screen_mode" => Some(SettingValue::Enum(canonical_screen_mode(
             ui.screen_mode.as_deref(),
         ))),
-        // SHELL: whether the Ctrl+Space or F8 chord is active; None means true
-        "voice_keybind_enabled" => {
-            Some(SettingValue::Bool(ui.voice_keybind_enabled.unwrap_or(true)))
-        }
-        // SHELL: canonicalized from `[ui].voice_capture_mode`; None falls back to "hold"
-        "voice_capture_mode" => Some(SettingValue::Enum(canonical_voice_capture_mode(
-            ui.voice_capture_mode.as_deref(),
-        ))),
-        // SHELL: canonicalized from `[ui].voice_stt_language`
-        // When unset, fall back to the live `voice_config.language` (snapshot mirror)
-        // That way an explicit `[voice].language` shows as the current choice instead of the registry default
-        "voice_stt_language" => Some(SettingValue::Enum(canonical_voice_stt_language(Some(
-            ui.voice_stt_language
-                .as_deref()
-                .unwrap_or(&pager.voice_stt_language),
-        )))),
         // Theme: unknown disk values fall through to the canonical default
         // auto_dark_theme and auto_light_theme additionally filter out "auto" (a circular reference)
         "theme" => Some(SettingValue::Enum(
@@ -1114,38 +1076,6 @@ mod tests {
                     };
                     assert_eq!(*default, expected);
                 }
-                // voice_keybind_enabled: Option<bool>; None reads as true
-                ("voice_keybind_enabled", SettingKind::Bool { default }) => {
-                    assert_eq!(
-                        *default,
-                        ui.voice_keybind_enabled.unwrap_or(true),
-                        "voice_keybind_enabled default drifts from UiConfig::default()",
-                    );
-                }
-                // voice_capture_mode: Option<String>; None reads as "hold"
-                ("voice_capture_mode", SettingKind::Enum { default, .. }) => {
-                    assert_eq!(
-                        ui.voice_capture_mode, None,
-                        "test assumes UiConfig::default().voice_capture_mode is None",
-                    );
-                    assert_eq!(
-                        *default,
-                        canonical_voice_capture_mode(ui.voice_capture_mode.as_deref()),
-                        "voice_capture_mode default drifts from UiConfig::default()",
-                    );
-                }
-                // voice_stt_language: Option<String>; None reads as "en"
-                ("voice_stt_language", SettingKind::Enum { default, .. }) => {
-                    assert_eq!(
-                        ui.voice_stt_language, None,
-                        "test assumes UiConfig::default().voice_stt_language is None",
-                    );
-                    assert_eq!(
-                        *default,
-                        canonical_voice_stt_language(ui.voice_stt_language.as_deref()),
-                        "voice_stt_language default drifts from UiConfig::default()",
-                    );
-                }
                 // hunk_tracker_mode: Option<String>; None reads as "off"
                 ("hunk_tracker_mode", SettingKind::Enum { default, .. }) => {
                     assert_eq!(
@@ -1366,102 +1296,6 @@ mod tests {
         let ui = UiConfig::default();
         let pager = PagerLocalSnapshot::default();
         assert!(current_value_for("never-registered-key-xyzzy", &ui, &pager).is_none());
-    }
-
-    #[test]
-    fn canonical_voice_capture_mode_maps_unknowns_to_hold() {
-        assert_eq!(canonical_voice_capture_mode(Some("toggle")), "toggle");
-        assert_eq!(canonical_voice_capture_mode(Some("hold")), "hold");
-        // Case-insensitive and whitespace-tolerant
-        assert_eq!(canonical_voice_capture_mode(Some("  TOGGLE ")), "toggle");
-        // Unknown, blank, and None all fall back to the default `hold`
-        assert_eq!(canonical_voice_capture_mode(Some("hold_send")), "hold");
-        assert_eq!(canonical_voice_capture_mode(Some("")), "hold");
-        assert_eq!(canonical_voice_capture_mode(None), "hold");
-    }
-
-    /// With the UI key unset, `current_value_for` shows the live language.
-    /// That is the snapshot mirror of `voice_config.language`, e.g. an explicit `[voice].language`.
-    /// A set UI key wins.
-    #[test]
-    fn voice_stt_language_current_value_falls_back_to_live_config() {
-        let pager = PagerLocalSnapshot {
-            voice_stt_language: "es".into(),
-            ..Default::default()
-        };
-        let ui = UiConfig::default();
-        assert_eq!(
-            current_value_for("voice_stt_language", &ui, &pager),
-            Some(SettingValue::Enum("es")),
-        );
-        let ui_set = UiConfig {
-            voice_stt_language: Some("ja".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            current_value_for("voice_stt_language", &ui_set, &pager),
-            Some(SettingValue::Enum("ja")),
-        );
-    }
-
-    /// Spot-check the delegation to `xai_grok_voice::canonicalize_stt_language`.
-    /// Exhaustive alias and locale coverage lives in the voice crate's tests.
-    #[test]
-    fn canonical_voice_stt_language_delegates_to_voice_crate() {
-        assert_eq!(canonical_voice_stt_language(Some("auto")), "auto");
-        assert_eq!(canonical_voice_stt_language(Some("tl")), "fil");
-        assert_eq!(canonical_voice_stt_language(None), "en");
-    }
-
-    /// Settings enum choices (minus the client-only `auto`) must equal the voice crate's official STT catalog.
-    /// This prevents offering unsupported codes or omitting newly documented languages.
-    #[test]
-    fn voice_stt_language_settings_match_voice_crate_catalog() {
-        use std::collections::HashSet;
-
-        let reg = SettingsRegistry::defaults();
-        let meta = reg
-            .find("voice_stt_language")
-            .expect("voice_stt_language must be registered");
-        let SettingKind::Enum {
-            choices, default, ..
-        } = &meta.kind
-        else {
-            panic!("voice_stt_language must be Enum");
-        };
-        assert_eq!(*default, "en");
-
-        let mut setting_codes: HashSet<&str> = HashSet::new();
-        let mut saw_auto = false;
-        for c in choices.iter() {
-            if c.canonical == "auto" {
-                saw_auto = true;
-                assert_eq!(c.display, "System");
-                continue;
-            }
-            assert!(
-                setting_codes.insert(c.canonical),
-                "duplicate settings language code {}",
-                c.canonical
-            );
-            let lang = xai_grok_voice::stt_language_by_code(c.canonical)
-                .unwrap_or_else(|| panic!("settings offers unsupported STT code {}", c.canonical));
-            assert_eq!(
-                c.display, lang.name,
-                "display name for {} must match voice crate",
-                c.canonical
-            );
-        }
-        assert!(saw_auto, "settings must offer System (auto)");
-
-        let crate_codes: HashSet<&str> = xai_grok_voice::STT_LANGUAGES
-            .iter()
-            .map(|l| l.code)
-            .collect();
-        assert_eq!(
-            setting_codes, crate_codes,
-            "settings concrete languages must match xai_grok_voice::STT_LANGUAGES exactly"
-        );
     }
 
     #[test]

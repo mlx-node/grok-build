@@ -274,7 +274,6 @@ telemetry_event!(
     "prompt_latency"
 );
 telemetry_event!(CancellationCompleted, "cancellation_completed");
-telemetry_event!(HeapThresholdCrossed, "heap_threshold_crossed");
 telemetry_event!(ProcessResourceUsage, "process_resource_usage");
 telemetry_event!(ProcessResourceLimits, "process_resource_limits");
 telemetry_event!(

@@ -2,8 +2,8 @@
 //!
 //! `ToolConfigEntry` is serialized into session-bind metadata and backend
 //! JSONB config storage. These tests pin the exact JSON shape so a
-//! field rename/retype in `grok-tools.proto` cannot silently break those
-//! wire contracts (the producer and consumer live in separate services).
+//! field rename/retype cannot silently break those wire contracts (the
+//! producer and consumer live in separate services).
 
 use xai_grok_tools_api::ToolConfigEntry;
 
@@ -18,19 +18,6 @@ fn full_entry() -> ToolConfigEntry {
         )]),
         behavior_version: Some("legacy-0.4.10".to_owned()),
         description_override: Some("Search the codebase".to_owned()),
-    }
-}
-
-fn finalize_request_minimal() -> xai_grok_tools_api::FinalizeToolServerConfigRequest {
-    xai_grok_tools_api::FinalizeToolServerConfigRequest {
-        tools: vec![],
-        truncation: None,
-        system_reminders_enabled: false,
-        initial_tool_state_json: None,
-        behavior_preset: None,
-        client_callback_addr: None,
-        session_id: None,
-        client_callback_secret: None,
     }
 }
 
@@ -112,39 +99,4 @@ fn explicit_null_map_is_rejected() {
         result.is_err(),
         "null params_name_overrides must be rejected (omit the key or send {{}})"
     );
-}
-
-#[test]
-fn finalize_request_callback_fields_are_optional_and_snake_case() {
-    let mut req = finalize_request_minimal();
-    req.client_callback_addr = Some("http://127.0.0.1:50051".to_owned());
-    req.session_id = Some("session-123".to_owned());
-    req.client_callback_secret = Some("secret-123".to_owned());
-
-    let value = serde_json::to_value(&req).expect("serialize");
-    assert_eq!(
-        value.get("client_callback_addr"),
-        Some(&serde_json::json!("http://127.0.0.1:50051"))
-    );
-    assert_eq!(
-        value.get("session_id"),
-        Some(&serde_json::json!("session-123"))
-    );
-    assert_eq!(
-        value.get("client_callback_secret"),
-        Some(&serde_json::json!("secret-123"))
-    );
-}
-
-#[test]
-fn finalize_request_callback_fields_default_when_absent() {
-    let back: xai_grok_tools_api::FinalizeToolServerConfigRequest =
-        serde_json::from_value(serde_json::json!({
-            "tools": [],
-            "system_reminders_enabled": false,
-        }))
-        .expect("deserialize sparse finalize request");
-    assert_eq!(back.client_callback_addr, None);
-    assert_eq!(back.session_id, None);
-    assert_eq!(back.client_callback_secret, None);
 }

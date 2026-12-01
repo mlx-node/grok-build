@@ -450,19 +450,6 @@ pub(super) fn dispatch_manage_billing(app: &mut AppView) -> Vec<Effect> {
     )
 }
 
-/// Commit a one-line "update available" notice into the active agent's scrollback.
-/// Minimal mode has no welcome screen (where the full TUI shows updates), so the background update check's result is shown here instead.
-/// No-op when there is no active agent.
-pub(crate) fn commit_minimal_update_notice(app: &mut AppView, latest_version: &str) {
-    if let ActiveView::Agent(id) = app.active_view
-        && let Some(agent) = app.agents.get_mut(&id)
-    {
-        agent.scrollback.push_block(RenderBlock::system(format!(
-            "Update available: v{latest_version}. Restart to apply."
-        )));
-    }
-}
-
 /// `/queue`: commit a read-only list of the queued prompts as a system block.
 /// The text is built by [`crate::app::status_blocks::queue_block_text`]; this just resolves the active agent and pushes it.
 /// Works in every render mode; in minimal, which has no interactive `QueuePane`, it is the primary way to inspect the queue.
@@ -486,36 +473,6 @@ pub(super) fn dispatch_show_tasks(app: &mut AppView) -> Vec<Effect> {
         let text = crate::app::status_blocks::tasks_block_text(agent);
         agent.scrollback.push_block(RenderBlock::system(text));
     }
-    vec![]
-}
-
-/// Open the hidden `/gboom` easter egg as a modal over the active agent view.
-/// Requires a graphics-capable terminal (kitty protocol or iTerm2); otherwise a toast explains why nothing happened.
-/// On session-less views (dashboard, welcome) this is a silent no-op.
-pub(super) fn dispatch_open_gboom(app: &mut AppView) -> Vec<Effect> {
-    use crate::terminal::image::{GraphicsProtocol, detect_graphics_protocol};
-    let ActiveView::Agent(id) = app.active_view else {
-        return vec![];
-    };
-    let Some(agent) = app.agents.get_mut(&id) else {
-        return vec![];
-    };
-    if detect_graphics_protocol() == GraphicsProtocol::None {
-        agent.show_toast(
-            "No demons here: GBOOM needs a graphics-capable terminal \
-             (kitty, Ghostty, WezTerm, iTerm2)",
-        );
-        return vec![];
-    }
-    // Close other media modals: they share the kitty placement id
-    // Drop the image viewer's in-flight loader too (its close path clears both; a leaked rx would mis-feed the next image viewer's poll loop)
-    agent.image_viewer = None;
-    agent.image_load_rx = None;
-    agent.video_viewer = None;
-    let mut game = crate::gboom::GboomState::new();
-    // Deliberately `kitty_flags_pushed`, not `kitty_releases_reported`: the game pushes its own REPORT_ALL_KEYS layer over a downgraded base
-    game.set_release_aware(crate::terminal::kitty_flags_pushed());
-    agent.gboom = Some(game);
     vec![]
 }
 

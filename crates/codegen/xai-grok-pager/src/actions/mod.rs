@@ -39,12 +39,6 @@ pub enum ActionId {
     InterjectPrompt,
     /// Stash the composer draft; on an empty composer, pop the newest stash.
     StashPrompt,
-    /// Enable voice mode and start recording (`/voice`).
-    /// Not a toggle: it never turns voice mode off; capture is controlled by [`Self::VoiceToggle`].
-    EnableVoiceMode,
-    /// Start/stop mic capture (Ctrl+Space / Esc).
-    /// Starting also enables voice mode and spawns the pipeline if needed; `/voice` is not a prerequisite.
-    VoiceToggle,
 
     // Navigation
     ScrollUp,
@@ -902,19 +896,6 @@ mod tests {
             None
         );
         assert_eq!(registry.lookup(&ctrl_shift_m, When::Always), None);
-        // Voice capture is bound to BOTH Ctrl+Space and F8, and is global (`When::Always`)
-        // It resolves on the agent screen and the dashboard alike (distinct from the Ctrl+M model picker / multiline)
-        // It is not agent-scoped, so an exact AgentScreen lookup misses
-        assert_eq!(
-            registry.lookup(&ctrl_space, When::Always),
-            Some(ActionId::VoiceToggle)
-        );
-        assert_eq!(registry.lookup(&ctrl_space, When::AgentScreen), None);
-        let f8 = KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE);
-        assert_eq!(
-            registry.lookup(&f8, When::Always),
-            Some(ActionId::VoiceToggle)
-        );
     }
 
     #[test]

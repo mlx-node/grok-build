@@ -1546,7 +1546,6 @@ impl MvpAgent {
         self.sync_collection_config_gate();
         self.emit_settings_update_notification();
         self.emit_announcements(AnnouncementsPushMode::IfChanged);
-        self.reconfigure_heap_profile_monitor();
     }
     /// Re-evaluates the official-marketplace auto-register gate now that remote settings exist.
     /// `init_process` ran the same gate at boot without them, so a settings-targeted (not env-set) team would otherwise never register.
@@ -1780,7 +1779,6 @@ impl MvpAgent {
         self.sync_collection_config_gate();
         self.emit_settings_update_notification();
         self.emit_announcements(AnnouncementsPushMode::Force);
-        self.reconfigure_heap_profile_monitor();
     }
     /// Spawns a background task coalesced on `in_flight`: a request while one is in flight is dropped.
     /// The task is bounded by `SETTINGS_REAPPLY_TIMEOUT`.
@@ -2418,7 +2416,6 @@ impl MvpAgent {
             auth_manager,
             interactive_auth: Default::default(),
             client_type: RefCell::new(ClientType::default()),
-            code_nav_enabled: std::cell::Cell::new(false),
             interactive_trust_client: std::cell::Cell::new(false),
             interactive_trust_prompted: Rc::new(
                 RefCell::new(std::collections::HashSet::new()),
@@ -2438,9 +2435,6 @@ impl MvpAgent {
             relay_sync_enabled,
             buffering_settings: RefCell::new(None),
             background_copy_context: BackgroundCopyContext::new(),
-            codebase_indexes: Arc::new(
-                parking_lot::Mutex::new(CodebaseIndexManager::new()),
-            ),
             search_index: crate::session::storage::search::SharedSearchIndex::default(),
             worktree_type,
             restore_code,
@@ -2485,10 +2479,7 @@ impl MvpAgent {
             announcements_gen: std::cell::Cell::new(0),
             last_emitted_announcements: RefCell::new(Vec::new()),
             announcements_refresh_started: std::cell::Cell::new(false),
-            heap_profile_monitor: RefCell::new(
-                crate::heap_profile::HeapProfileMonitor::new(),
-            ),
-            heap_profile_started: std::cell::Cell::new(false),
+            resource_telemetry_started: std::cell::Cell::new(false),
             #[cfg(test)]
             finalize_spy: RefCell::new(Vec::new()),
             #[cfg(test)]
@@ -3624,7 +3615,6 @@ impl MvpAgent {
             rewind_points_file_path,
             initial_total_tokens,
             origin_client: _origin_client,
-            client_code_nav_enabled,
             client_terminal,
             client_fs_read,
             client_fs_write,
@@ -4322,7 +4312,6 @@ impl MvpAgent {
             let fs_watch_caps = crate::session::fs_watch::FsWatchCapabilities::resolve(crate::session::fs_watch::CapabilityInputs {
                 client_notify: fs_notify_config.is_some(),
                 hunk_tracking: hunk_plan.enabled(),
-                code_nav: client_code_nav_enabled,
                 git_head_changed,
             });
             tool_ctx.live_orphan_heal_lock = self
@@ -4363,8 +4352,6 @@ impl MvpAgent {
                     two_pass_enabled,
                     buffering_settings,
                     origin_client.clone(),
-                    self.codebase_indexes.clone(),
-                    client_code_nav_enabled,
                     fs_watch_caps,
                     client_caps,
                     feedback_proxy_url,
@@ -4480,7 +4467,6 @@ impl MvpAgent {
         super::test_hooks::pause_at(super::test_hooks::AttachPause::AfterSpawn).await;
         self.set_session_live_state(&session_info.id, SessionLiveState::IdleResident);
         self.ensure_session_supervisor();
-        self.heap_profile_set_session_id(&session_info.id.0);
         self.push_roster_delta_upserted(&session_info.id);
         if chat_history.is_empty() {
             let _timer = crate::instrumentation_timer!("session.system_prompt_inject");

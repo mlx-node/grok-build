@@ -492,7 +492,6 @@ fn workspace_event_round_trips_for_every_variant() {
             server: "rust".into(),
             status: LspServerStatus::Failed,
         },
-        WorkspaceEvent::CodebaseIndexUpdated { files_indexed: 99 },
         WorkspaceEvent::ProjectConfigChanged,
         WorkspaceEvent::PermissionPolicyChanged,
         WorkspaceEvent::ToolsChanged {
@@ -556,10 +555,12 @@ fn tool_call_args_uses_snake_case_field_names() {
 
 #[test]
 fn workspace_event_inline_struct_variants_use_snake_case() {
-    let ev = WorkspaceEvent::CodebaseIndexUpdated { files_indexed: 7 };
+    let ev = WorkspaceEvent::ToolsChanged {
+        session_id: "s".into(),
+    };
     let json = serde_json::to_string(&ev).unwrap();
-    assert!(json.contains("\"files_indexed\""), "got {json}");
-    assert!(!json.contains("\"filesIndexed\""), "got {json}");
+    assert!(json.contains("\"session_id\""), "got {json}");
+    assert!(!json.contains("\"sessionId\""), "got {json}");
 }
 
 #[test]

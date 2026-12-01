@@ -56,7 +56,7 @@ use crate::config::StorageMode;
 use crate::extensions::notification::{SessionNotification, SessionUpdate};
 use xai_grok_telemetry::id::{agent_id, agent_instance_id};
 use xai_grok_telemetry::session_ctx::log_event;
-use xai_grok_workspace::file_system::{AcpSessionFs, CodebaseIndexManager, LocalFs};
+use xai_grok_workspace::file_system::{AcpSessionFs, LocalFs};
 use xai_grok_workspace::permission::{ClientType, PermissionEvent};
 use crate::sampling::Client as OaiCompatClient;
 use crate::sampling::error::map_sampling_err_to_acp;
@@ -215,7 +215,6 @@ pub(crate) struct SessionSpawnOptions<'a> {
     pub rewind_points_file_path: Option<std::path::PathBuf>,
     pub initial_total_tokens: u64,
     pub origin_client: Option<crate::http::OriginClientInfo>,
-    pub client_code_nav_enabled: bool,
     pub client_terminal: bool,
     pub client_fs_read: bool,
     pub client_fs_write: bool,
@@ -367,7 +366,6 @@ pub(crate) fn chat_session_spawn_options<'a>(
         rewind_points_file_path: None,
         initial_total_tokens: 0,
         origin_client: None,
-        client_code_nav_enabled: false,
         client_terminal: false,
         client_fs_read: false,
         client_fs_write: false,
@@ -613,8 +611,6 @@ const IDLE_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis
 /// Retained state instead survives an unload and is freed only at removal.
 #[derive(Default)]
 struct ResidentResources {
-    /// Strong ref pinning the code-nav index; the manager holds only a `Weak`.
-    codebase_index: Option<std::sync::Arc<xai_codebase_graph::IndexManagerHandle>>,
     is_headless: bool,
     require_gateway: bool,
 }
@@ -682,11 +678,7 @@ pub struct MvpAgent {
     /// **Known limitation (leader mode)**: with multiple concurrent clients, the last `initialize` call wins and overwrites the global value.
     /// Per-client telemetry attribution (AB experiments, analytics, worktree-pool eligibility) then uses whichever client most recently initialized. That may not be the client that owns the current session. This is considered acceptable because `client_type` is used only for non-safety-critical telemetry and experiment filtering.
     client_type: RefCell<ClientType>,
-    /// Whether the current client advertised `x.ai/codeNavigation.enabled`.
-    /// Updated on every `initialize()` call, with the same last-client-wins rule as `client_type`.
-    /// Using `Cell<bool>` (not `RefCell`) so `.get()` is a plain copy with no borrow that could be held across an await point.
-    code_nav_enabled: std::cell::Cell<bool>,
-    /// Whether the current client advertised `x.ai/folderTrust.interactive` (it can render the interactive folder-trust prompt). Set on every `initialize()` (last-client-wins, like `code_nav_enabled`).
+    /// Whether the current client advertised `x.ai/folderTrust.interactive` (it can render the interactive folder-trust prompt). Set on every `initialize()` (last-client-wins).
     /// Gates the DORMANT agent-to-client trust round-trip in `new_session`/`load_session`. `Cell<bool>` so `.get()` is a borrow-free copy across await points.
     interactive_trust_client: std::cell::Cell<bool>,
     /// Workspaces (canonical `workspace_key`) already prompted/decided for the interactive folder-trust round-trip this process. Dedups re-prompts on `load_session` reconnect and concurrent same-workspace sessions.
@@ -734,8 +726,6 @@ pub struct MvpAgent {
     buffering_settings: RefCell<Option<update_chunk_merge::BufferingSettings>>,
     /// Context for managing background copy operations (e.g., copying ignored files)
     pub(crate) background_copy_context: BackgroundCopyContext,
-    /// LEADER-SAFE(shared): agent-level code-nav index manager, keyed by cwd, no per-client state.
-    codebase_indexes: Arc<parking_lot::Mutex<CodebaseIndexManager>>,
     /// LEADER-SAFE(init-once): one index for the process.
     /// Empty until [`MvpAgent::start_search_index_once`] decides, so reading cannot decide.
     search_index: crate::session::storage::search::SharedSearchIndex,
@@ -839,10 +829,8 @@ pub struct MvpAgent {
     /// Idempotency guard: the periodic announcements refresh task is spawned at most once (on the first `initialize`).
     /// See `spawn_announcements_refresh`.
     announcements_refresh_started: std::cell::Cell<bool>,
-    /// Threshold jemalloc heap-profile monitor (agent process only).
-    heap_profile_monitor: RefCell<crate::heap_profile::HeapProfileMonitor>,
-    /// Idempotency guard for the heap-profile poll / kill-switch loop.
-    heap_profile_started: std::cell::Cell<bool>,
+    /// Idempotency guard for the periodic resource telemetry loop.
+    resource_telemetry_started: std::cell::Cell<bool>,
     /// Test-only spy recording every session id whose cloud replica was finalized via `finalize_session_replica`.
     /// Lets the no-evict tests assert that `finalize()` does NOT fire on a mere client disconnect (only on a terminal/explicit close).
     #[cfg(test)]
@@ -1220,9 +1208,7 @@ impl Drop for SessionLoadGuard<'_> {
 }
 mod agent_directory;
 mod agent_runtime;
-mod code_nav;
 mod folder_trust_prompt;
-mod heap_profile;
 mod resource_telemetry;
 mod session_registry;
 mod session_lifecycle;

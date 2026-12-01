@@ -99,10 +99,7 @@ impl GrokAuthCredentials {
         } else if let Some(ref token) = self.user_token {
             builder
                 .header("Authorization", format!("Bearer {}", token))
-                .header(
-                    obfstr::obfstr!("X-XAI-Token-Auth"),
-                    obfstr::obfstr!("xai-grok-cli"),
-                )
+                .header("X-XAI-Token-Auth", "xai-grok-cli")
         } else {
             builder
         };

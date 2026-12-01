@@ -221,15 +221,6 @@ impl acp::Agent for MvpAgent {
         }
         *self.client_type.borrow_mut() = client_type;
         tracing::info!("Client type set to: {:?}", client_type);
-        let code_nav_enabled = Self::parse_code_nav_capability(&arguments);
-        self.code_nav_enabled.set(code_nav_enabled);
-        tracing::info!(
-            code_nav_enabled,
-            client_type = ?client_type,
-            event = "code_nav_capability_parsed",
-            "code-nav capability initialized from initialize request; \
-             index will start lazily on first x.ai/code/* request if eligible"
-        );
         let interactive_trust_client = Self::parse_interactive_trust_capability(
             &arguments,
         );
@@ -535,7 +526,7 @@ impl acp::Agent for MvpAgent {
             });
         }
         self.spawn_announcements_refresh();
-        self.spawn_heap_profile_monitor();
+        self.spawn_resource_telemetry_monitor();
         let init_model_state = {
             let _t = xai_grok_telemetry::instrumentation::timer(
                 "startup.acp_initialize.model_state",
@@ -620,7 +611,6 @@ impl acp::Agent for MvpAgent {
                     // A disabled feature produces zero `x.ai/recap` traffic
                     "sessionRecap": self.cfg.borrow().is_session_recap_enabled(),
                     "feedbackTraceOffer": self.feedback_trace_offer(),
-                    "voiceMode": self.cfg.borrow().is_voice_mode_enabled(),
                 })
                         .as_object()
                         .cloned()
@@ -2005,10 +1995,6 @@ impl acp::Agent for MvpAgent {
             }
             s if s.starts_with("x.ai/bundle/") => {
                 crate::extensions::bundle::handle(self, &args).await
-            }
-            s if s.starts_with("x.ai/code/") => {
-                let ops = self.resolve_workspace_ops()?;
-                crate::extensions::code_nav::handle(self, &ops, &args).await
             }
             crate::extensions::workflows::WORKFLOWS_STOP_METHOD => {
                 crate::extensions::workflows::handle(self, &args).await

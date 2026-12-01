@@ -6,7 +6,6 @@ use super::ScreenMode;
 use crate::acp::model_state::ModelState;
 use crate::actions::{ActionId, ActionRegistry, When};
 use crate::app::consent::ConsentState;
-pub use crate::app::voice_state::{Partial, VoiceState, VoiceTarget};
 use crate::appearance::AppearanceConfig;
 use crate::input::KeyboardNormalizer;
 use crate::input::key::KeyShortcut;
@@ -449,8 +448,7 @@ fn parse_esc_ttl(raw: Option<String>) -> Duration {
 /// Slash commands unavailable on the free and X Basic subscription tiers.
 /// To restrict another command for these tiers, add its canonical name (no leading `/`) here.
 /// Matching covers aliases automatically via [`crate::slash::registry::CommandRegistry::set_restricted_commands`].
-pub(crate) const TIER_RESTRICTED_COMMANDS: &[&str] =
-    &["usage", "imagine", "imagine-video", "voice"];
+pub(crate) const TIER_RESTRICTED_COMMANDS: &[&str] = &["usage", "imagine", "imagine-video"];
 /// Whether a subscription-tier display name is a tier with restricted commands: the free tier and X Basic.
 /// Free covers no subscription (`None`) or an explicit "Free"; X Basic covers CCP display name "X Basic" with JWT claim fallback "x_basic".
 /// The pager's *cosmetic* slash-command gate treats an absent tier (`None`) as restricted (it recovers live on the next settings update).
@@ -1026,11 +1024,6 @@ pub struct AppView {
     pub startup_warnings: Vec<crate::startup::StartupWarning>,
     /// Whether the user authenticated with an API key (shown in the version badge).
     pub is_api_key_auth: bool,
-    /// Latest version string from a background update check.
-    /// Set when a newer version is detected; rendered as a notification on the welcome screen.
-    pub pending_update_version: Option<String>,
-    /// When true, the event loop should exit so the user can relaunch to pick up the downloaded update.
-    pub quit_for_update: bool,
     /// Printed to stderr after terminal restore when Welcome yes could not save trust.
     pub trust_quit_error: Option<String>,
     /// Generation and state for detecting a foreign session to resume, run once per launch.
@@ -1069,36 +1062,8 @@ pub struct AppView {
     ///
     /// New event consumers that bypass `AppView::handle_input` will not get rescued modifiers unless they also normalize.
     pub(crate) keyboard_normalizer: KeyboardNormalizer,
-    /// Voice gate (GA default on at startup resolution).
-    /// When false (remote kill switch or `GROK_VOICE_MODE=0`) the STT pipeline is not started and session voice mode cannot turn on.
-    /// Unit tests leave this false until they call [`Self::apply_voice_mode_enabled`].
-    pub voice_mode_enabled: bool,
     /// What this build may do. Tests set it; everything else takes [`Distribution::current`].
     pub distribution: xai_grok_config::Distribution,
-    /// Session UI mode from `/voice` (this CLI process only, not in config.toml).
-    /// When true and the pipeline is up, the in-prompt dictation overlay can show and capture may start.
-    /// Cleared on exit or when the remote flag turns off.
-    pub voice_ui_active: bool,
-    /// Optional `[voice]` overrides from config (`api_base`, `language`, …).
-    pub voice_config: xai_grok_voice::VoiceConfig,
-    /// Auth for STT (OAuth session via shell `AuthManager`, or `XAI_API_KEY`).
-    /// `None` until the pipeline is first started (lazy on `/voice`).
-    pub voice_auth: Option<xai_grok_voice::SharedVoiceAuth>,
-    /// Commands into the voice pipeline (start/stop capture; toggle, not hold).
-    pub voice_cmd_tx: Option<tokio::sync::mpsc::Sender<xai_grok_voice::VoiceCommand>>,
-    /// The dictation state (idle / queued / recording / stopping), including the live interim transcript.
-    /// One state at a time, so inconsistent combinations are unrepresentable.
-    /// Production mutates it only through the `AppView::voice_*` transition methods.
-    pub voice_state: VoiceState,
-    /// Minted per press; the pipeline stamps events with it and [`crate::voice::handle_tagged_voice_event`] drops
-    /// older ones.
-    pub voice_session: xai_grok_voice::VoiceSessionId,
-    /// The session the last press superseded while it was stopping, and its target: its one trailing final is
-    /// still let through (the last sentence of the previous dictation), where every other stale event is dropped.
-    pub voice_trailing_final: Option<(xai_grok_voice::VoiceSessionId, VoiceTarget)>,
-    /// When an outstanding clip (stopped or uploading) is given up on if its final never arrives; see
-    /// [`AppView::voice_expire_outstanding_clip`].
-    pub voice_clip_deadline: Option<Instant>,
 }
 /// Reshow window elapsed? None or 0 means never. Unparseable ack fails open (show).
 fn privacy_banner_reshow_elapsed(acked_at: &str, reshow_days: Option<u64>) -> bool {
@@ -1277,7 +1242,6 @@ impl AppView {
         }
         self.subscription_tier = meta.subscription_tier.clone();
         self.backend_billed = meta.backend_billed;
-        let was_api_key = self.is_api_key_auth;
         self.is_api_key_auth = meta.auth_mode.as_deref().is_some_and(is_api_key_label)
             || meta
                 .subscription_tier
@@ -1286,13 +1250,6 @@ impl AppView {
         self.usage_visible = self.team_name.is_none() && self.consumer_account();
         self.sync_billing_surface_to_agents();
         self.apply_tier_restrictions();
-        if self.is_api_key_auth {
-            self.ensure_voice_for_api_key();
-        } else if was_api_key && is_restricted_tier(self.subscription_tier.as_deref()) {
-            self.voice_reset();
-            self.voice_ui_active = false;
-            self.apply_voice_mode_enabled(false);
-        }
         if let Some(show) = meta.show_resolved_model {
             self.show_resolved_model = show;
         }
@@ -1325,16 +1282,6 @@ impl AppView {
             dash.peek_reply
                 .slash_controller
                 .set_usage_command_visible(usage_cmd);
-        }
-    }
-    /// Force voice on for API-key sessions when only a remote rule left it off.
-    /// Requirement / env / config pins still win.
-    pub(crate) fn ensure_voice_for_api_key(&mut self) {
-        if !self.is_api_key_auth || self.voice_mode_enabled {
-            return;
-        }
-        if crate::app::resolve_voice_mode_live(None, false) {
-            self.apply_voice_mode_enabled(true);
         }
     }
     /// Create a new AppView with the given ACP connection details.
@@ -1552,10 +1499,8 @@ impl AppView {
             reconnect_pending: false,
             startup_warnings: Vec::new(),
             is_api_key_auth: false,
-            pending_update_version: None,
             foreign_resume_launch_generation: 0,
             foreign_resume_launch: None,
-            quit_for_update: false,
             trust_quit_error: None,
             relaunch: None,
             has_claude_import: false,
@@ -1593,16 +1538,7 @@ impl AppView {
             dashboard_return: None,
             dashboard_persisted: None,
             keyboard_normalizer: KeyboardNormalizer::from_terminal_context(),
-            voice_mode_enabled: false,
             distribution: xai_grok_config::Distribution::current(),
-            voice_ui_active: false,
-            voice_config: xai_grok_voice::VoiceConfig::default(),
-            voice_auth: None,
-            voice_cmd_tx: None,
-            voice_state: VoiceState::Idle,
-            voice_session: xai_grok_voice::VoiceSessionId::default(),
-            voice_trailing_final: None,
-            voice_clip_deadline: None,
         }
     }
     /// Seed `deferred_model_switch` from CLI `-m`.
@@ -1614,48 +1550,6 @@ impl AppView {
             effort: None,
             prev_model_id: None,
         })
-    }
-    /// Voice capture is available: the in-prompt dictation overlay can show and Ctrl+Space can start capture.
-    /// Requires the voice gate, session `/voice` mode, and a live pipeline.
-    /// Stopping capture remains allowed when the kill switch flips mid-record (see `dispatch_voice_toggle`).
-    pub fn voice_available(&self) -> bool {
-        self.voice_mode_enabled && self.voice_ui_active && self.voice_cmd_tx.is_some()
-    }
-    /// Whether launch may spawn the background STT pipeline (independent of `/voice`).
-    /// Gated on the voice gate and a build that compiled in audio capture.
-    /// Free-tier upsell is separate ([`Self::is_voice_tier_restricted`]).
-    pub fn voice_can_start_pipeline(&self) -> bool {
-        self.voice_mode_enabled && xai_grok_voice::AUDIO_SUPPORTED
-    }
-    /// Whether `/voice` should be offered in slash completion menus.
-    pub fn voice_command_visible(&self) -> bool {
-        self.voice_mode_enabled && xai_grok_voice::AUDIO_SUPPORTED
-    }
-    /// Sync voice availability into slash surfaces, cheatsheet, and settings.
-    /// Mirrors `apply_session_recap_available` for `/recap`.
-    pub fn apply_voice_mode_enabled(&mut self, enabled: bool) {
-        self.voice_mode_enabled = enabled;
-        crate::app::VOICE_MODE_ENABLED.store(enabled, std::sync::atomic::Ordering::Release);
-        let slash_visible = self.voice_command_visible();
-        for agent in self.agents.values_mut() {
-            agent.set_voice_mode_available(slash_visible);
-            match agent.active_modal.as_mut() {
-                Some(crate::views::modal::ActiveModal::Settings { state }) => {
-                    state.rebuild_rows();
-                }
-                Some(crate::views::modal::ActiveModal::ResetSettingsConfirm {
-                    settings_state,
-                    ..
-                }) => {
-                    settings_state.rebuild_rows();
-                }
-                _ => {}
-            }
-        }
-        self.welcome_prompt.set_voice_visible(slash_visible);
-        if let Some(dashboard) = self.dashboard.as_mut() {
-            dashboard.set_voice_visible(slash_visible);
-        }
     }
     /// Sync the auto permission-mode feature gate into every slash surface.
     /// `/auto` is hard-hidden when `self.auto_mode_gate` is off; otherwise both `/always-approve` and `/auto` stay offered as true toggles.
@@ -1698,12 +1592,6 @@ impl AppView {
     pub(super) fn consumer_account(&self) -> bool {
         !self.backend_billed && !self.is_api_key_auth && !self.has_external_auth_provider
     }
-    /// Whether voice mode is withheld for the current subscription tier (free / X Basic personal accounts).
-    /// Derived from the computed [`Self::tier_restricted_commands`] deny list so it stays in lockstep with the slash-command gate.
-    /// Used to gate the Ctrl+Space / F8 voice keybinding, which bypasses the slash registry entirely (see [`crate::app::dispatch::voice`]).
-    pub fn is_voice_tier_restricted(&self) -> bool {
-        self.tier_restricted_commands.iter().any(|c| c == "voice")
-    }
     /// Draw-time expiry can flip the live-announcement predicate between pushes.
     /// Resync the slash gate only when it diverges from the stored flags (checked per frame, fan-out runs only on change).
     pub fn resync_announcement_slash_gate_on_divergence(&mut self) {
@@ -1730,94 +1618,6 @@ impl AppView {
             for child in agent.subagent_views.values_mut() {
                 child.set_has_session_announcements(has);
             }
-        }
-    }
-    /// Whether the active view still owns the bound dictation `target`: the box dictation started in is the one currently on screen and selected.
-    /// The target is bound at capture start.
-    /// On the dashboard, dispatch requires no peek open, and a peek reply requires the *same* top-level row still peeked.
-    fn voice_target_on_active_surface(&self) -> bool {
-        let Some(target) = self.voice_recording_target() else {
-            return false;
-        };
-        if matches!(self.active_view, ActiveView::AgentDashboard)
-            && self
-                .dashboard
-                .as_ref()
-                .is_some_and(|d| d.attached_agent.is_some())
-        {
-            return false;
-        }
-        let peeked_top_level = self
-            .dashboard
-            .as_ref()
-            .and_then(|d| match d.peek.as_ref()?.row {
-                crate::views::dashboard::DashboardRowId::TopLevel(id) => Some(id),
-                _ => None,
-            });
-        match (self.active_view, target) {
-            (ActiveView::Agent(active), VoiceTarget::Agent(rec)) => active == rec,
-            (ActiveView::AgentDashboard, VoiceTarget::DashboardDispatch) => {
-                self.dashboard.as_ref().is_none_or(|d| d.peek.is_none())
-            }
-            (ActiveView::AgentDashboard, VoiceTarget::DashboardPeekReply(rec)) => {
-                peeked_top_level == Some(rec)
-            }
-            _ => false,
-        }
-    }
-    /// Auto-release the mic if the user navigates away from the box that started recording (another agent / dashboard popup / a changed peek row).
-    /// Keeps stop controls and the recording session aligned.
-    /// Run by the event loop each tick; no-op unless recording.
-    pub fn enforce_voice_session_bound(&mut self) {
-        let in_flight = self.voice_state.is_listening() || self.voice_state.blocks_new_capture();
-        if !in_flight || self.voice_target_on_active_surface() {
-            return;
-        }
-        self.voice_reset();
-    }
-    /// Esc handling shared by the agent and dashboard surfaces.
-    /// While voice is active, Esc aborts it (and consumes the key) rather than falling into the surface's own Esc behaviour.
-    /// Gated on voice state only (not the remote flag) so Esc can always abort.
-    fn voice_esc_outcome(
-        &mut self,
-        key_event: Option<&crossterm::event::KeyEvent>,
-    ) -> Option<InputOutcome> {
-        let key = key_event?;
-        if key.code != KeyCode::Esc || !key.modifiers.is_empty() {
-            return None;
-        }
-        if self.voice_listening() {
-            Some(InputOutcome::Action(Action::VoiceToggle))
-        } else if self.voice_state.is_pending_cold_start() {
-            self.voice_reset();
-            Some(InputOutcome::Changed)
-        } else if self.voice_state.blocks_new_capture() {
-            self.voice_reset();
-            self.show_toast(crate::voice::RECORDING_DISCARDED_TOAST);
-            Some(InputOutcome::Changed)
-        } else {
-            None
-        }
-    }
-    /// Commit interim on real send keys only (not multiline bare Enter).
-    fn maybe_commit_voice_interim_before_submit_key(&mut self, key: &crossterm::event::KeyEvent) {
-        if self.registry.matches_id(ActionId::InterjectPrompt, key) {
-            let _ = crate::voice::commit_interim_into_prompt(self);
-            return;
-        }
-        let multiline = match self.active_view {
-            ActiveView::Agent(id) => self.agents.get(&id).is_some_and(|a| a.multiline_mode),
-            ActiveView::AgentDashboard => self.dashboard.as_ref().is_some_and(|d| d.multiline_mode),
-            _ => false,
-        };
-        let is_send = if multiline {
-            crate::input::is_mod_enter(key)
-        } else {
-            matches!(key.code, KeyCode::Enter)
-                || self.registry.matches_id(ActionId::SendPrompt, key)
-        };
-        if is_send {
-            let _ = crate::voice::commit_interim_into_prompt(self);
         }
     }
     /// The agent tab on screen.
@@ -2391,7 +2191,6 @@ impl AppView {
                     welcome_doc_viewer: &mut self.welcome_doc_viewer,
                     changelog_markdown: &self.changelog_markdown,
                     show_changelog_action: self.welcome_show_changelog_action,
-                    has_pending_update: self.pending_update_version.is_some(),
                     has_foreign_resume,
                     cwd_has_git_ancestor: self.cwd_has_git_ancestor,
                     session_picker_grouped: self.session_picker_grouped,
@@ -2577,14 +2376,6 @@ impl AppView {
                     }
                     return InputOutcome::Unchanged;
                 }
-                if let Some(outcome) = self.voice_esc_outcome(key_event) {
-                    return outcome;
-                }
-                if let Event::Key(key) = ev
-                    && key.kind != KeyEventKind::Release
-                {
-                    self.maybe_commit_voice_interim_before_submit_key(key);
-                }
                 if self.screen_mode.is_minimal()
                     && let Event::Key(key) = ev
                     && key.kind != KeyEventKind::Release
@@ -2629,9 +2420,6 @@ impl AppView {
             }
             ActiveView::AgentDashboard => {
                 self.close_dashboard_send_echo_window(key_event);
-                if let Some(outcome) = self.voice_esc_outcome(key_event) {
-                    return outcome;
-                }
                 if let Some(outcome) = self.handle_dashboard_session_picker_input(ev) {
                     if matches!(outcome, InputOutcome::Unchanged) {
                         return self.handle_unconsumed_input(
@@ -2641,11 +2429,6 @@ impl AppView {
                         );
                     }
                     return outcome;
-                }
-                if let Event::Key(key) = ev
-                    && key.kind != KeyEventKind::Release
-                {
-                    self.maybe_commit_voice_interim_before_submit_key(key);
                 }
                 let attached_raw = self.dashboard.as_ref().and_then(|d| d.attached_agent);
                 let attached = attached_raw.filter(|id| self.agents.contains_key(id));
@@ -2906,12 +2689,6 @@ impl AppView {
                 git_ref: None,
             },
             ActionId::OpenDashboard => Action::OpenDashboard,
-            ActionId::VoiceToggle => {
-                if !self.current_ui.voice_keybind_enabled.unwrap_or(true) {
-                    return InputOutcome::Unchanged;
-                }
-                Action::VoiceToggle
-            }
             _ => return InputOutcome::Unchanged,
         };
         if def.requires_confirmation
@@ -3053,8 +2830,7 @@ struct WelcomeInputCtx<'a> {
     changelog_markdown: &'a Option<String>,
     /// Whether the welcome menu currently includes a "Changelog" row (above Quit), so index-to-action mapping accounts for it.
     show_changelog_action: bool,
-    has_pending_update: bool,
-    /// A recent foreign session is available to resume when no update is pending.
+    /// A recent foreign session is available to resume.
     has_foreign_resume: bool,
     cwd_has_git_ancestor: bool,
     session_picker_grouped: bool,
@@ -3611,9 +3387,6 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
                 && !crate::input::key::is_text_input_key(key)
             {
                 return InputOutcome::ActionThenForward(Action::LeaveHome);
-            }
-            if ctx.has_pending_update && key!('u', CONTROL).matches(key) {
-                return InputOutcome::Action(Action::QuitForUpdate);
             }
             if ctx.has_foreign_resume && key!('u', CONTROL).matches(key) {
                 return InputOutcome::Action(Action::ResumeForeignSession);
@@ -4268,12 +4041,6 @@ impl AppView {
         let zdr_blocked_for_draw = self.is_zdr_blocked();
         let has_access = self.has_access();
         let privacy_banner = self.privacy_banner_should_show();
-        let voice_available = self.voice_available();
-        let voice_on_surface = self.voice_target_on_active_surface();
-        let voice_listening = voice_on_surface && self.voice_listening();
-        let voice_interim = voice_on_surface
-            .then(|| self.voice_interim().map(str::to_owned))
-            .flatten();
         let scroll_debug_panel = self.scroll_debug_panel();
         let dev_fps_rows = self.dev_fps_rows();
         let fps_overlay = self.fps_hud.overlay(dev_fps_rows);
@@ -4449,7 +4216,6 @@ impl AppView {
                                 compact,
                                 pending_hint,
                                 startup_warnings: &self.startup_warnings,
-                                pending_update_version: self.pending_update_version.as_deref(),
                                 foreign_resume_hint: foreign_resume_hint.as_ref(),
                                 session_picker_content_results: self
                                     .session_picker_content_results
@@ -4713,9 +4479,6 @@ impl AppView {
                                     overlay_active,
                                     link_spans,
                                     AppRenderParams {
-                                        voice_available,
-                                        voice_listening,
-                                        voice_interim: voice_interim.as_deref(),
                                         status_line: status_line_frame.clone(),
                                         workspace_dashboard_enabled: self
                                             .workspace_dashboard_enabled,
@@ -4768,8 +4531,6 @@ impl AppView {
                         }
                         ActiveView::AgentDashboard => {
                             if let Some(dashboard) = self.dashboard.as_mut() {
-                                dashboard.voice_listening = voice_listening;
-                                dashboard.voice_interim = voice_interim.clone();
                                 if let Some(id) = dashboard.attached_agent
                                     && !agents.contains_key(&id)
                                 {
@@ -5372,10 +5133,6 @@ impl AppView {
             if let Some(ref mut viewer) = agent.video_viewer {
                 needs_redraw |= viewer.tick();
             }
-            if let Some(ref mut gboom) = agent.gboom {
-                gboom.tick();
-                needs_redraw = true;
-            }
             if let Some(ref rx) = agent.video_load_rx
                 && let Ok(result) = rx.try_recv()
             {
@@ -5451,45 +5208,8 @@ impl AppView {
         }
         needs_redraw
     }
-    /// Whether the `/gboom` easter egg is open on the active agent view.
-    /// While active it owns input, so the event loop preserves key-release events for it and bypasses paste coalescing.
-    pub(crate) fn gboom_active(&self) -> bool {
-        matches!(self.active_view, ActiveView::Agent(id)
-            if self.agents.get(&id).is_some_and(|a| a.gboom.is_some()))
-    }
-    /// Un-latch held movement on every open `/gboom` game.
-    /// In release-aware (Kitty) mode a key stays latched until its release event arrives.
-    /// On window focus loss the active game's release may be dropped, so clear all games' holds to stop runaway motion.
-    pub(crate) fn gboom_release_all_games(&mut self) {
-        for agent in self.agents.values_mut() {
-            if let Some(gboom) = agent.gboom.as_mut() {
-                gboom.release_all();
-            }
-        }
-    }
-    /// Only the active game receives release events.
-    /// That would leave the backgrounded game walking or turning with no key down when it is next reopened.
-    /// It thus holds regardless of which view becomes active or whether the shared keyboard layer stays pushed.
-    pub(crate) fn gboom_release_backgrounded_games(&mut self) {
-        let active = match self.active_view {
-            ActiveView::Agent(id) => Some(id),
-            _ => None,
-        };
-        for (id, agent) in self.agents.iter_mut() {
-            if Some(*id) != active
-                && let Some(gboom) = agent.gboom.as_mut()
-            {
-                gboom.release_all();
-            }
-        }
-    }
     /// Tick-interval ceiling requested by the current view state, if any.
-    /// The `/gboom` easter egg targets ~30 fps even when the user configured a lower `animation.fps`.
-    /// The simulation steps with wall-clock `dt`, so this only affects smoothness, never game speed.
     pub fn tick_interval_ceiling(&self) -> Option<std::time::Duration> {
-        if self.gboom_active() {
-            return Some(std::time::Duration::from_millis(33));
-        }
         if self.minimal_state.transcript.is_some() {
             return Some(std::time::Duration::from_millis(16));
         }
@@ -5585,9 +5305,6 @@ impl AppView {
         if self.deferred_notification.is_some() {
             return TickDemand::Fast;
         }
-        if self.voice_listening() {
-            return TickDemand::Fast;
-        }
         if self.session_picker_content_loading {
             return TickDemand::Fast;
         }
@@ -5639,7 +5356,6 @@ impl AppView {
                     || agent.image_viewer.as_ref().is_some_and(|v| v.loading)
                     || agent.image_load_rx.is_some()
                     || agent.video_viewer.as_ref().is_some_and(|v| v.playing)
-                    || agent.gboom.is_some()
                     || agent.inline_video.as_ref().is_some_and(|v| !v.finished)
                     || agent.video_load_rx.is_some()
                     || agent.mermaid_needs_tick()

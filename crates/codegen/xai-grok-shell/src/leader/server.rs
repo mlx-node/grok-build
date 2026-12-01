@@ -672,7 +672,6 @@ fn inject_session_request_context(
         && !capabilities.auto_mode
         && !has_model
         && client_type.is_empty()
-        && !capabilities.code_nav_enabled
         && !capabilities.terminal
         && !capabilities.fs_read
         && !capabilities.fs_write
@@ -726,14 +725,6 @@ fn inject_session_request_context(
                     serde_json::json!(client_id.0),
                 );
             }
-            meta_obj.insert(
-                "codeNavEnabled".to_string(),
-                serde_json::json!(capabilities.code_nav_enabled),
-            );
-            debug!(
-                code_nav_enabled = capabilities.code_nav_enabled,
-                "Injected codeNavEnabled into session request"
-            );
             meta_obj.insert(
                 "clientTerminal".to_string(),
                 serde_json::json!(capabilities.terminal),

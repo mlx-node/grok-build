@@ -22,8 +22,6 @@ pub enum Capability {
     AccountLogin,
     /// Controlling this machine from other devices.
     RemoteControl,
-    /// Voice dictation, whose speech goes to a speech-to-text service.
-    Voice,
 }
 impl Capability {
     const fn bit(self) -> u32 {
@@ -62,7 +60,6 @@ impl Distribution {
                  given.",
             ),
             Capability::RemoteControl => Some("Remote Control is off in this build."),
-            Capability::Voice => Some("Voice dictation is off in this build."),
             Capability::Telemetry | Capability::ErrorReporting | Capability::RemoteFetch => None,
         }
     }

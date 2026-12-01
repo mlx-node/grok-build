@@ -306,12 +306,6 @@ pub(super) fn follow_ups_ext_with_prompt(
         });
     acp_fixtures::ext_notification("x.ai/follow_ups", &params)
 }
-pub(super) fn voice_settings_update(enabled: bool) -> acp::ExtNotification {
-    acp_fixtures::ext_notification(
-        "x.ai/settings/update",
-        &serde_json::json!({ "voice_mode_enabled": enabled }),
-    )
-}
 pub(super) fn tier_settings_update(tier: &str) -> acp::ExtNotification {
     acp_fixtures::ext_notification(
         "x.ai/settings/update",

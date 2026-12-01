@@ -1384,7 +1384,6 @@ mod scroll_granularity_tests {
             None,
             &PromptStyle::default(),
             None,
-            None,
         );
         for i in 0..30 {
             agent
@@ -1418,7 +1417,6 @@ mod scroll_granularity_tests {
             agent.pane_areas.prompt,
             None,
             &PromptStyle::default(),
-            None,
             None,
         );
         for i in 0..30 {

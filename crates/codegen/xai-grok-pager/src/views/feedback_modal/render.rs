@@ -73,7 +73,7 @@ impl FeedbackModalState {
         }
         let prompt_result =
             self.composer
-                .draw(buf, content, Some(area), &Self::prompt_style(), None, None);
+                .draw(buf, content, Some(area), &Self::prompt_style(), None);
         if let Some(error) = self.error.as_deref()
             && areas.footer.height > 1
         {

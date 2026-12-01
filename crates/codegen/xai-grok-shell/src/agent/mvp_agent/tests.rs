@@ -7,7 +7,6 @@ use super::*;
 use crate::agent::config::TraceUploadEndpoints;
 use crate::agent::config::{EndpointsConfig, ModelEntry};
 use crate::agent::handlers::model_switch::SwitchContextWindow;
-use crate::extensions::code_nav::CodeNavEligibility;
 use std::num::NonZeroU64;
 /// Build an unsigned JWT with a `tier` claim (header.payload.sig base64url).
 fn jwt_with_tier(tier: u64) -> String {
@@ -1051,7 +1050,6 @@ pub(super) fn make_test_handle(
             product: s.to_string(),
             version: None,
         }),
-        code_nav_enabled: false,
         ask_user_question_enabled: true,
         non_interactive: false,
         plan_mode: std::sync::Arc::new(parking_lot::Mutex::new(
@@ -1755,91 +1753,6 @@ async fn drain_respects_deadline() {
         "should have timed out waiting for the hung thread"
     );
     assert!(!thread.is_finished(), "thread should still be running");
-}
-#[test]
-fn parse_code_nav_capability_present_and_true() {
-    let mut meta = serde_json::Map::new();
-    meta.insert(
-        "x.ai/codeNavigation".to_string(),
-        serde_json::json!({ "enabled": true }),
-    );
-    let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
-        acp::ClientCapabilities::new()
-            .fs(acp::FileSystemCapabilities::new())
-            .terminal(false)
-            .meta(meta),
-    );
-    assert!(MvpAgent::parse_code_nav_capability(&init));
-}
-#[test]
-fn parse_code_nav_capability_absent_returns_false() {
-    let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
-        acp::ClientCapabilities::new()
-            .fs(acp::FileSystemCapabilities::new())
-            .terminal(false),
-    );
-    assert!(!MvpAgent::parse_code_nav_capability(&init));
-}
-#[test]
-fn parse_code_nav_capability_false_returns_false() {
-    let mut meta = serde_json::Map::new();
-    meta.insert(
-        "x.ai/codeNavigation".to_string(),
-        serde_json::json!({ "enabled": false }),
-    );
-    let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
-        acp::ClientCapabilities::new()
-            .fs(acp::FileSystemCapabilities::new())
-            .terminal(false)
-            .meta(meta),
-    );
-    assert!(!MvpAgent::parse_code_nav_capability(&init));
-}
-/// Verify that two session handles with different code-nav state produce independent eligibility outcomes, the key leader-mode isolation test.
-/// This tests the `code_nav_eligibility_for_request` lookup path directly by inspecting the per-handle fields rather than building a full agent.
-/// That mirrors what the method actually reads at runtime.
-#[tokio::test]
-async fn test_per_session_code_nav_isolation() {
-    let web_handle = {
-        let mut h = make_test_handle("model", false, Some("grok-web"));
-        h.code_nav_enabled = true;
-        h
-    };
-    let tui_handle = {
-        let mut h = make_test_handle("model", false, Some("grok-tui"));
-        h.code_nav_enabled = false;
-        h
-    };
-    let check = |handle: &crate::session::SessionHandle| {
-        let ct = crate::http::client_type_from_origin(handle.origin_client.as_ref());
-        if !matches!(ct, ClientType::GrokWeb) {
-            return Err(CodeNavEligibility::ClientNotWeb);
-        }
-        if !handle.code_nav_enabled {
-            return Err(CodeNavEligibility::CapabilityNotAdvertised);
-        }
-        Ok(())
-    };
-    assert!(
-        check(&web_handle).is_ok(),
-        "web session with capability should pass client-type and capability gates"
-    );
-    assert_eq!(
-        check(&tui_handle),
-        Err(CodeNavEligibility::ClientNotWeb),
-        "tui session should be rejected at gate 1"
-    );
-    let mut web_no_cap = web_handle.clone();
-    web_no_cap.code_nav_enabled = false;
-    assert_eq!(
-        check(&web_no_cap),
-        Err(CodeNavEligibility::CapabilityNotAdvertised),
-        "web session without capability should be rejected at gate 2"
-    );
-    assert!(
-        check(&web_handle).is_ok(),
-        "original web handle must be unaffected"
-    );
 }
 #[tokio::test(flavor = "current_thread")]
 async fn ext_method_routes_auth_cleared_and_refreshes_resident_sessions() {
@@ -3044,101 +2957,6 @@ fn parse_ext_body(resp: &acp::ExtResponse) -> serde_json::Value {
         .get("result")
         .cloned()
         .unwrap_or_else(|| panic!("ExtResponse has no 'result' key; full JSON: {outer}"))
-}
-/// Replicate the lookup logic of code_nav_eligibility_for_request so we can test it with a plain sessions HashMap.
-fn check_nav_eligibility_from_sessions(
-    sessions: &HashMap<acp::SessionId, crate::session::SessionHandle>,
-    session_id: Option<&acp::SessionId>,
-) -> Result<(), CodeNavEligibility> {
-    let session_id = match session_id {
-        Some(sid) => sid,
-        None => return Err(CodeNavEligibility::SessionRequired),
-    };
-    let Some(handle) = sessions.get(session_id) else {
-        return Err(CodeNavEligibility::SessionRequired);
-    };
-    let ct = crate::http::client_type_from_origin(handle.origin_client.as_ref());
-    if !matches!(ct, ClientType::GrokWeb) {
-        return Err(CodeNavEligibility::ClientNotWeb);
-    }
-    if !handle.code_nav_enabled {
-        return Err(CodeNavEligibility::CapabilityNotAdvertised);
-    }
-    Ok(())
-}
-/// This is the "happy path" that allows lazy index startup on the first code-nav request.
-#[tokio::test]
-async fn test_web_session_with_capability_is_eligible() {
-    let sid = acp::SessionId::new("sess-web");
-    let mut handle = make_test_handle("model", false, Some("grok-web"));
-    handle.code_nav_enabled = true;
-    let sessions = [(sid.clone(), handle)].into();
-    assert!(
-        check_nav_eligibility_from_sessions(&sessions, Some(&sid)).is_ok(),
-        "web session with code-nav capability must be eligible"
-    );
-}
-/// TUI session is rejected at gate 1 (client type) regardless of capability.
-#[tokio::test]
-async fn test_tui_session_is_rejected() {
-    let sid = acp::SessionId::new("sess-tui");
-    let mut handle = make_test_handle("model", false, Some("grok-tui"));
-    handle.code_nav_enabled = true;
-    let sessions = [(sid.clone(), handle)].into();
-    assert_eq!(
-        check_nav_eligibility_from_sessions(&sessions, Some(&sid)),
-        Err(CodeNavEligibility::ClientNotWeb),
-        "TUI client must be rejected at gate 1 (client type)"
-    );
-}
-/// Web session without capability is rejected at gate 2.
-#[tokio::test]
-async fn test_web_session_without_capability_is_rejected() {
-    let sid = acp::SessionId::new("sess-web-no-cap");
-    let mut handle = make_test_handle("model", false, Some("grok-web"));
-    handle.code_nav_enabled = false;
-    let sessions = [(sid.clone(), handle)].into();
-    assert_eq!(
-        check_nav_eligibility_from_sessions(&sessions, Some(&sid)),
-        Err(CodeNavEligibility::CapabilityNotAdvertised),
-        "web client without capability must be rejected at gate 2"
-    );
-}
-/// Leader-mode isolation: two sessions with different code-nav state return independent results.
-#[tokio::test]
-async fn test_leader_mode_two_sessions_stay_isolated() {
-    let web_sid = acp::SessionId::new("web");
-    let tui_sid = acp::SessionId::new("tui");
-    let mut web_handle = make_test_handle("model", false, Some("grok-web"));
-    web_handle.code_nav_enabled = true;
-    let mut tui_handle = make_test_handle("model", false, Some("grok-tui"));
-    tui_handle.code_nav_enabled = false;
-    let sessions = [(web_sid.clone(), web_handle), (tui_sid.clone(), tui_handle)].into();
-    assert!(
-        check_nav_eligibility_from_sessions(&sessions, Some(&web_sid)).is_ok(),
-        "web session must be eligible"
-    );
-    assert_eq!(
-        check_nav_eligibility_from_sessions(&sessions, Some(&tui_sid)),
-        Err(CodeNavEligibility::ClientNotWeb),
-        "tui session must remain ineligible even when web session is eligible"
-    );
-}
-/// This is the stale/evicted session path: a session ID that no longer exists in the sessions map gets SessionRequired.
-/// It must not inherit the last-initialized client's eligibility.
-#[tokio::test]
-async fn test_unknown_session_id_returns_session_required() {
-    let known_sid = acp::SessionId::new("known");
-    let mut known_handle = make_test_handle("model", false, Some("grok-web"));
-    known_handle.code_nav_enabled = true;
-    let sessions = [(known_sid.clone(), known_handle)].into();
-    let stale_sid = acp::SessionId::new("stale-or-evicted");
-    assert_eq!(
-        check_nav_eligibility_from_sessions(&sessions, Some(&stale_sid)),
-        Err(CodeNavEligibility::SessionRequired),
-        "stale/evicted sessionId must not fall back to global state"
-    );
-    assert!(check_nav_eligibility_from_sessions(&sessions, Some(&known_sid)).is_ok());
 }
 mod parse_json_object_env_tests {
     use crate::util::parse_json_object_env;
@@ -4436,7 +4254,6 @@ fn chat_session_spawn_options_matches_thin_profile() {
     );
     assert!(opts.mcp_servers.is_empty());
     assert!(opts.initial_client_mcp_servers.is_empty());
-    assert!(!opts.client_code_nav_enabled);
     assert!(!opts.client_terminal);
     assert!(!opts.client_fs_read);
     assert!(!opts.client_fs_write);

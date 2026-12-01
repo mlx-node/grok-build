@@ -250,8 +250,6 @@ pub(crate) async fn spawn_session_actor(
     two_pass_enabled: bool,
     buffering_settings: Option<BufferingSettings>,
     origin_client: Option<crate::http::OriginClientInfo>,
-    codebase_indexes: std::sync::Arc<parking_lot::Mutex<CodebaseIndexManager>>,
-    code_nav_enabled: bool,
     fs_watch_caps: fs_watch::FsWatchCapabilities,
     client_caps: crate::session::notifications::SessionClientCaps,
     feedback_proxy_url: Option<String>,
@@ -688,9 +686,6 @@ pub(crate) async fn spawn_session_actor(
     tool_context.task_completion_reservations = Some(task_completion_reservations.clone());
     tool_context.task_wake_suppressed = Some(task_wake_suppressed.clone());
     let mut tool_context = tool_context.with_file_state_handle(file_state_handle);
-    let index_root_for_session =
-        xai_grok_workspace::session::git::find_git_root_from_path(tool_context.cwd.as_path())
-            .unwrap_or_else(|_| tool_context.cwd.to_path_buf());
     let chat_state_handle_for_handle = chat_state_handle.clone();
     let hunk_tracker_handle_for_bridge = tool_context.hunk_tracker_handle.clone();
     let hunk_tracker_handle = tool_context.hunk_tracker_handle.clone();
@@ -2430,8 +2425,6 @@ pub(crate) async fn spawn_session_actor(
                 chat_state_event_rx,
                 event_rx,
                 fs_notify_config,
-                codebase_indexes,
-                index_root_for_session,
                 fs_watch_caps,
             ),
         )
@@ -2468,7 +2461,6 @@ pub(crate) async fn spawn_session_actor(
         context_window_selection,
         yolo_mode: session_yolo_mode,
         origin_client: origin_client.clone(),
-        code_nav_enabled,
         ask_user_question_enabled,
         non_interactive: session_non_interactive,
         plan_mode: plan_mode.clone(),
@@ -2589,8 +2581,6 @@ pub(crate) async fn spawn_session_on_thread(
     two_pass_enabled: bool,
     buffering_settings: Option<BufferingSettings>,
     origin_client: Option<crate::http::OriginClientInfo>,
-    codebase_indexes: std::sync::Arc<parking_lot::Mutex<CodebaseIndexManager>>,
-    code_nav_enabled: bool,
     fs_watch_caps: fs_watch::FsWatchCapabilities,
     client_caps: crate::session::notifications::SessionClientCaps,
     feedback_proxy_url: Option<String>,
@@ -2796,8 +2786,6 @@ pub(crate) async fn spawn_session_on_thread(
                     two_pass_enabled,
                     buffering_settings,
                     origin_client,
-                    codebase_indexes,
-                    code_nav_enabled,
                     fs_watch_caps,
                     client_caps,
                     feedback_proxy_url,

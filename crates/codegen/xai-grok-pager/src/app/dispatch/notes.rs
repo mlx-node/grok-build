@@ -40,7 +40,7 @@ fn feedback_notice(app: &mut AppView, message: &str) {
 }
 
 /// Open the feedback modal (every screen mode; minimal hosts it in its live band).
-/// Every refusal is visible (voice notice, blocker notice, or no-session notice); the state is never set invisibly.
+/// Every refusal is visible (blocker notice or no-session notice); the state is never set invisibly.
 /// Early exits drop `open`, whose image owner cleans up the staged temp files.
 pub(super) fn dispatch_open_feedback_modal(
     app: &mut AppView,
@@ -55,13 +55,6 @@ pub(super) fn dispatch_open_feedback_modal(
         }
         return vec![];
     };
-    if matches!(
-        app.voice_recording_target(),
-        Some(crate::app::app_view::VoiceTarget::Agent(target)) if target == id
-    ) {
-        feedback_notice(app, "Stop voice input before opening the feedback form");
-        return vec![];
-    }
     let blocked = {
         let Some(agent) = app.agents.get(&id) else {
             return vec![];

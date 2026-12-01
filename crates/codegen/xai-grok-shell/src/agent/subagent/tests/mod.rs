@@ -209,7 +209,6 @@ fn wedged_child_handle() -> (
         reasoning_effort: None,
         yolo_mode: false,
         origin_client: None,
-        code_nav_enabled: false,
         ask_user_question_enabled: true,
         non_interactive: false,
         plan_mode: std::sync::Arc::new(

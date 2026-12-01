@@ -125,7 +125,6 @@ pub struct AgentViewLayoutParams {
     pub prompt_gap: u16,
     /// The current model's notice row directly above the prompt, 0 when it has none.
     pub model_notice_height: u16,
-    pub voice_recording_height: u16,
     pub shortcuts_height: u16,
     /// Clamped to the rows left over once every other row and the scrollback minimum are counted.
     /// A tall script loses its own rows rather than the prompt or the shortcuts bar losing theirs.
@@ -152,10 +151,8 @@ pub struct AgentViewLayout {
     /// Consolidated panel dock (Subagents/Tasks/Watchers/Queued) directly
     /// above the prompt; zero-area when hidden.
     pub dock: Rect,
-    /// The current model's notice, directly above the record indicator and the prompt.
+    /// The current model's notice, directly above the prompt.
     pub model_notice: Rect,
-    /// Single-row record indicator ("◉ Recording") directly above the prompt, shown only while voice capture is active.
-    pub voice_recording: Rect,
     pub prompt: Rect,
     pub shortcuts: Rect,
     /// Bottom status_line row; zero-area when disabled.
@@ -193,7 +190,6 @@ impl AgentViewLayout {
             dock_height,
             prompt_gap,
             model_notice_height,
-            voice_recording_height,
             shortcuts_height,
             status_line_height,
             compact,
@@ -270,9 +266,6 @@ impl AgentViewLayout {
         }
         if model_notice_height > 0 {
             constraints.push(Constraint::Length(model_notice_height));
-        }
-        if voice_recording_height > 0 {
-            constraints.push(Constraint::Length(voice_recording_height));
         }
         constraints.push(Constraint::Length(prompt_height));
         let pushed = constraints
@@ -359,11 +352,6 @@ impl AgentViewLayout {
         } else {
             Rect::default()
         };
-        let voice_recording = if voice_recording_height > 0 {
-            chunks.next().unwrap_or_default()
-        } else {
-            Rect::default()
-        };
         let prompt = chunks.next().unwrap_or_default();
         if shortcuts_gap > 0 {
             chunks.next();
@@ -408,7 +396,6 @@ impl AgentViewLayout {
             follow_ups,
             dock,
             model_notice,
-            voice_recording,
             prompt,
             shortcuts,
             status_line,
@@ -821,9 +808,6 @@ pub(crate) fn build_hints(
                     || def.id == ActionId::CommandPalette
                     || def.id == ActionId::Quit
                 {
-                    continue;
-                }
-                if def.id == ActionId::EnableVoiceMode || def.id == ActionId::VoiceToggle {
                     continue;
                 }
                 hints.push(def.hint());
@@ -2094,17 +2078,15 @@ mod tests {
         );
     }
     #[test]
-    fn model_notice_row_sits_above_the_record_indicator_and_prompt() {
+    fn model_notice_row_sits_above_the_prompt() {
         let layout = AgentViewLayout::compute(AgentViewLayoutParams {
             prompt_height: 3,
             prompt_gap: 1,
             model_notice_height: 1,
-            voice_recording_height: 1,
             ..base_params(Rect::new(0, 0, 80, 30))
         });
         assert_eq!(1, layout.model_notice.height);
-        assert_eq!(layout.voice_recording.y, layout.model_notice.y + 1);
-        assert_eq!(layout.prompt.y, layout.voice_recording.y + 1);
+        assert_eq!(layout.prompt.y, layout.model_notice.y + 1);
         assert_eq!(layout.prompt.x, layout.model_notice.x);
         assert_eq!(layout.prompt.width, layout.model_notice.width);
     }
@@ -2116,7 +2098,6 @@ mod tests {
             turn_status_height: 1,
             banner_height: 1,
             prompt_gap: 1,
-            voice_recording_height: 1,
             status_line_height: 2,
             ..base_params(Rect::new(0, 0, 80, 40))
         };
@@ -2138,7 +2119,6 @@ mod tests {
         assert_eq!(at_budget.queue.height, 2);
         assert_eq!(at_budget.turn_status.height, 1);
         assert_eq!(at_budget.banner.height, 1);
-        assert_eq!(at_budget.voice_recording.height, 1);
         assert_eq!(
             at_budget.status_line.height, 2,
             "a prompt at its budget leaves the status row whole, got {:?}",

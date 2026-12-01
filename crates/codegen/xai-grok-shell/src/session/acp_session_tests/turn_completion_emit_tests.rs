@@ -2073,17 +2073,12 @@ async fn tool_update_queued_during_cancel_or_send_now_lands_strictly_before_turn
                 let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<SessionCommand>();
                 let (_chat_tx, chat_rx) =
                     mpsc::unbounded_channel::<xai_chat_state::ChatStateEvent>();
-                let codebase_indexes = Arc::new(parking_lot::Mutex::new(
-                    xai_grok_workspace::file_system::CodebaseIndexManager::new(),
-                ));
                 let loop_handle = tokio::task::spawn_local(super::run_session(
                     actor.clone(),
                     cmd_rx,
                     chat_rx,
                     event_rx,
                     None,
-                    codebase_indexes,
-                    dir.path().to_path_buf(),
                     crate::session::fs_watch::FsWatchCapabilities::none(),
                 ));
 
