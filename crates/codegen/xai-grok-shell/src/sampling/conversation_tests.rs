@@ -216,3 +216,19 @@ fn fork_filter_drops_trailing_incomplete_goal_turn_after_reasoning() {
         other => panic!("expected trailing assistant, got {other:?}"),
     }
 }
+#[test]
+fn fork_filter_keeps_the_tagged_session_prefix() {
+    let mut items = vec![
+        ConversationItem::system("system prompt"),
+        ConversationItem::session_prefix("<user_info>x</user_info>"),
+        ConversationItem::system_reminder("skills"),
+        ConversationItem::user("real question"),
+        ConversationItem::assistant("response"),
+    ];
+    fork_filter_chat(&mut items);
+    assert_eq!(items.len(), 4, "{items:?}");
+    assert_eq!(
+        items[1].synthetic_reason(),
+        Some(&xai_grok_sampling_types::SyntheticReason::SessionPrefix)
+    );
+}

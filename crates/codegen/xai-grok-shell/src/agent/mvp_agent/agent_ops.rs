@@ -122,6 +122,7 @@ impl MvpAgent {
                     primary.client_identifier.clone(),
                     primary.max_retries,
                 );
+                cfg.extra_body_effort_gate = Some(self.models_manager.extra_body_effort_gate());
                 cfg
             }
             None => {
@@ -407,6 +408,7 @@ impl MvpAgent {
             cwd,
             trust: xai_grok_hooks::trust::Trust::from_verdict(trusted),
             claude_import: crate::claude_import::import_marker(),
+            compat_env: &xai_grok_config::compat::CompatEnv::from_process(),
         });
         (trusted, disk_config)
     }
@@ -2152,6 +2154,7 @@ impl MvpAgent {
             user_id,
         );
         config.origin_client = origin_client;
+        config.extra_body_effort_gate = Some(self.models_manager.extra_body_effort_gate());
         config
     }
     /// Resolve sampling config for a model by ID, falling back to the global default on resolution failure.
@@ -2273,6 +2276,7 @@ impl MvpAgent {
             alpha_test_key.as_deref(),
             &cfg.base_url,
         );
+        cfg.extra_body_effort_gate = Some(self.models_manager.extra_body_effort_gate());
         Some(cfg)
     }
     /// The caller at the process boundary renders the [`crate::agent::init::BootstrapError`] and exits.
@@ -4423,6 +4427,10 @@ impl MvpAgent {
             .borrow()
             .resolve_long_reasoning_reminder();
         let compaction_tool_choice = self.cfg.borrow().resolve_compaction_tool_choice();
+        let compaction_thinking_budget_tokens = self
+            .cfg
+            .borrow()
+            .resolve_compaction_thinking_budget_tokens();
         let auto_update = self.cfg.borrow().cli.auto_update;
         let client_type = *self.client_type.borrow();
         let buffering_settings = self.buffering_settings.borrow().clone();
@@ -4609,11 +4617,13 @@ impl MvpAgent {
             if servers.is_empty() {
                 let user_path = xai_grok_tools::util::grok_home::grok_home()
                     .join("lsp.json");
-                let project_path = tool_ctx.cwd.as_path().join(".grok").join("lsp.json");
+                let project_path = xai_grok_tools::implementations::lsp::config::project_lsp_path(
+                    tool_ctx.cwd.as_path(),
+                );
                 tracing::debug!(
                     cwd = %tool_ctx.cwd,
                     user_lsp_path = %user_path.display(),
-                    project_lsp_path = %project_path.display(),
+                    project_lsp_path = ?project_path,
                     "LSP tools enabled, but no language servers are configured"
                 );
             } else {
@@ -4891,6 +4901,7 @@ impl MvpAgent {
                     compaction_verbatim_input,
                     long_reasoning_reminder,
                     compaction_tool_choice,
+                    compaction_thinking_budget_tokens,
                     two_pass_enabled,
                     buffering_settings,
                     origin_client.clone(),
@@ -5003,6 +5014,10 @@ impl MvpAgent {
             system_prompt: agent_system_prompt,
             toolset,
         } = init;
+        handle.human_rules = match requested_system_prompt(session_meta, init_meta) {
+            Some(RequestedSystemPrompt::Rules(rules)) => Some(std::sync::Arc::from(rules)),
+            Some(RequestedSystemPrompt::Override(_)) | None => None,
+        };
         #[cfg(test)]
         super::test_hooks::pause_at(super::test_hooks::AttachPause::AfterSpawn).await;
         self.set_session_live_state(&session_info.id, SessionLiveState::IdleResident);

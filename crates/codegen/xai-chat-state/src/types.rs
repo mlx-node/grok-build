@@ -139,6 +139,9 @@ pub struct ConversationCounts {
     pub total: usize,
     /// Number of `User` items.
     pub user: usize,
+    /// Number of `User` items that started a prompt turn: stamped with a `prompt_index`, or, before the first stamped item,
+    /// turn-starting reasons other than the startup prefix slot.
+    pub prompts: usize,
     /// Number of `Assistant` items.
     pub assistant: usize,
     /// Number of `ToolResult` items.

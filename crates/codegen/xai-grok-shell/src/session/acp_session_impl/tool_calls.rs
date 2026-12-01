@@ -307,6 +307,24 @@ pub(super) struct BridgeToolSuccess<'a> {
     pub model_output_override: Option<String>,
 }
 impl SessionActor {
+    /// Every ask a child session sends on the shared manager must carry this, or the client cannot route it to the child.
+    pub(super) fn permission_requester(
+        &self,
+    ) -> Option<xai_grok_workspace::permission::PermissionRequester> {
+        self.startup_hints.is_subagent.then(|| {
+            xai_grok_workspace::permission::PermissionRequester {
+                session_id: self.session_info.id.0.to_string(),
+                label: self
+                    .startup_hints
+                    .subagent_label
+                    .clone()
+                    .unwrap_or_default(),
+                run_id: self.startup_hints.workflow_run_id.clone(),
+                cwd: std::path::PathBuf::from(self.session_info.cwd.as_str()),
+            }
+        })
+    }
+
     /// Merge the canonical `x.ai/tool` identity envelope into a tool-call event's `_meta`, resolving the tool from the live toolset by wire name.
     pub(super) fn stamp_tool_meta(
         &self,
@@ -342,39 +360,46 @@ impl SessionActor {
         }
         let mut final_result: Option<ToolLoop> = None;
         let mut deferred_followups: Vec<ConversationItem> = Vec::new();
-        let tool_calls = self.reject_excess_media_gen_calls(tool_calls).await?;
-        if !tool_calls.is_empty() {
-            if tool_calls.len() > 1 {
-                let kind_of = |name: &str| self.agent.borrow().tool_bridge().tool_kind(name);
-                let (body, tail) = split_exit_plan_tail(tool_calls, kind_of);
-                if !body.is_empty() {
+        let absent_agent_dirs = self.absent_project_agent_dirs();
+        let round = async {
+            let tool_calls = self.reject_excess_media_gen_calls(tool_calls).await?;
+            if !tool_calls.is_empty() {
+                if tool_calls.len() > 1 {
+                    let kind_of = |name: &str| self.agent.borrow().tool_bridge().tool_kind(name);
+                    let (body, tail) = split_exit_plan_tail(tool_calls, kind_of);
+                    if !body.is_empty() {
+                        self.execute_tool_calls_batch(
+                            body,
+                            &mut deferred_followups,
+                            &mut final_result,
+                            requested_model.as_deref(),
+                        )
+                        .await?;
+                    }
+                    if !tail.is_empty() {
+                        self.execute_tool_calls_batch(
+                            tail,
+                            &mut deferred_followups,
+                            &mut final_result,
+                            requested_model.as_deref(),
+                        )
+                        .await?;
+                    }
+                } else {
                     self.execute_tool_calls_batch(
-                        body,
+                        tool_calls,
                         &mut deferred_followups,
                         &mut final_result,
                         requested_model.as_deref(),
                     )
                     .await?;
                 }
-                if !tail.is_empty() {
-                    self.execute_tool_calls_batch(
-                        tail,
-                        &mut deferred_followups,
-                        &mut final_result,
-                        requested_model.as_deref(),
-                    )
-                    .await?;
-                }
-            } else {
-                self.execute_tool_calls_batch(
-                    tool_calls,
-                    &mut deferred_followups,
-                    &mut final_result,
-                    requested_model.as_deref(),
-                )
-                .await?;
             }
+            Ok::<(), acp::Error>(())
         }
+        .await;
+        Self::adopt_model_made_agent_dirs(absent_agent_dirs);
+        round?;
         {
             let _span = if !deferred_followups.is_empty() {
                 Some(
@@ -397,6 +422,39 @@ impl SessionActor {
             return Ok(final_result);
         }
         Ok(ToolLoop::Continue)
+    }
+    /// The project agent folders absent before a tool round. A tool (the model's `mkdir`, a write) may create one;
+    /// [`Self::adopt_model_made_agent_dirs`] then gives it the `.gitignore` that keeps it out of git.
+    fn absent_project_agent_dirs(&self) -> Vec<std::path::PathBuf> {
+        self.project_agent_dirs
+            .get_or_init(|| {
+                xai_grok_agent::repo::RepoDirChain::resolve(self.tool_context.cwd.as_path())
+                    .dirs
+                    .iter()
+                    .filter_map(|dir| xai_dirs::project_agent_dir(dir))
+                    .collect()
+            })
+            .iter()
+            .filter(|folder| {
+                matches!(
+                    std::fs::symlink_metadata(folder),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn adopt_model_made_agent_dirs(absent: Vec<std::path::PathBuf>) {
+        for folder in absent {
+            if let Err(error) = xai_dirs::adopt_created_project_agent_dir(&folder) {
+                tracing::warn!(
+                    %error,
+                    folder = %folder.display(),
+                    "failed to write the project agent folder's .gitignore"
+                );
+            }
+        }
     }
     /// Per-name media-gen counts that exceed this session's cap.
     pub(super) fn media_gen_over_cap(
@@ -1837,6 +1895,7 @@ impl SessionActor {
             let perm_wait_span = xai_grok_telemetry::region::Region::from_span(
                 tracing::info_span!("permission.wait", wait_ms = tracing::field::Empty),
             );
+            let requester = self.permission_requester();
             let resolution = {
                 let _pending_guard =
                     crate::session::pending_interaction::PendingInteractionGuard::new(
@@ -1851,6 +1910,7 @@ impl SessionActor {
                         path_context,
                         session_id: Some(self.session_info.id.0.to_string()),
                         hook_ask,
+                        requester,
                         ..PermissionRequest::new(access_kind.clone(), tool_call_update)
                     })
                     .await
@@ -3794,6 +3854,14 @@ mod wait_interrupt_tests {
         assert!(!is_interruptible_wait_tool(
             "get_task_output",
             &serde_json::json!({"task_ids": ["t"]})
+        ));
+        assert!(is_interruptible_wait_tool(
+            "get_task_output",
+            &serde_json::json!({"task_ids": ["t"], "timeout_ms": "120000"})
+        ));
+        assert!(!is_interruptible_wait_tool(
+            "get_task_output",
+            &serde_json::json!({"task_ids": ["t"], "timeout_ms": "0"})
         ));
         assert!(is_interruptible_wait_tool(
             "wait_commands_or_subagents",

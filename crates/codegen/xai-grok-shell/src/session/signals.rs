@@ -124,6 +124,10 @@ pub struct TurnDeltaSnapshot {
     /// Last served model fingerprint (upstream `system_fingerprint`). See `turn_input_tokens`.
     #[serde(skip)]
     pub model_fingerprint: Option<String>,
+    /// mlx-node fork: perf counters summed over the turn's model calls. Stamped
+    /// from `TurnSampling` post-snapshot; internal transport like the token sums.
+    #[serde(skip)]
+    pub turn_perf: Option<xai_grok_sampling_types::TurnPerf>,
 }
 
 /// Per-turn delta of counter fields.
@@ -239,6 +243,9 @@ pub struct SessionSignals {
     pub context_tokens_used: u64,
     /// Raw model context window token limit
     pub context_window_tokens: u64,
+    /// Resolved auto-compact threshold (percent of the window) the session runs with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_compact_threshold_percent: Option<u8>,
 
     // === Tool Usage ===
     pub tool_call_count: u32,
@@ -495,6 +502,7 @@ pub enum SignalEvent {
     UpdateContextUsage {
         tokens_used: u64,
         context_window: u64,
+        threshold_percent: u8,
     },
 
     // === Model Events ===
@@ -768,10 +776,16 @@ impl SessionSignalsHandle {
             .send(SignalEvent::RecordCompaction { tokens_before });
     }
 
-    pub fn update_context_usage(&self, tokens_used: u64, context_window: u64) {
+    pub fn update_context_usage(
+        &self,
+        tokens_used: u64,
+        context_window: u64,
+        threshold_percent: u8,
+    ) {
         let _ = self.tx.send(SignalEvent::UpdateContextUsage {
             tokens_used,
             context_window,
+            threshold_percent,
         });
     }
 
@@ -1226,11 +1240,13 @@ impl SessionSignalsActor {
                 SignalEvent::UpdateContextUsage {
                     tokens_used,
                     context_window,
+                    threshold_percent,
                 } => {
                     self.signals.context_window_usage =
                         ((tokens_used * 100) / context_window).min(100) as u8;
                     self.signals.context_tokens_used = tokens_used;
                     self.signals.context_window_tokens = context_window;
+                    self.signals.auto_compact_threshold_percent = Some(threshold_percent);
                 }
 
                 // === Model Events ===
@@ -1476,6 +1492,7 @@ impl SessionSignalsActor {
                         turn_output_tokens: 0,
                         turn_cached_input_tokens: 0,
                         model_fingerprint: self.turn_model_fingerprint.take(),
+                        turn_perf: None,
                     };
 
                     // Store current as baseline for next delta

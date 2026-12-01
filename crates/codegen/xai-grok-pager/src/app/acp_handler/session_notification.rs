@@ -126,6 +126,8 @@ fn synthesize_replay_turn_marker(
     agent_result: Option<&str>,
     error_kind: Option<crate::app::error_display::WireErrorType>,
     elapsed_ms: Option<u64>,
+    // mlx-node fork: the turn's perf counters persisted on `TurnCompleted` replay.
+    perf: Option<xai_grok_shell::extensions::notification::TurnPerf>,
     meta: Option<&serde_json::Value>,
 ) -> Option<crate::scrollback::blocks::SessionEvent> {
     use crate::app::turn_completion::{
@@ -164,6 +166,7 @@ fn synthesize_replay_turn_marker(
             cancellation_category,
             error_kind,
             error_banner_present: banner,
+            perf,
         })
     };
     marker.or_else(|| {
@@ -332,12 +335,26 @@ pub(super) fn handle_session_notification_with_origin(
                 changed
             }
         }
+        // mlx-node fork: live prefill/decode progress from the local MLX server's ping.
+        XaiSessionUpdate::StreamProgress { progress } => {
+            if meta.is_replay
+                || agent.session.loading_replay
+                || agent.running_wake_turn.is_some()
+                || !matches!(agent.session.state, AgentState::TurnRunning)
+            {
+                false
+            } else {
+                agent.session.set_stream_progress(progress);
+                true
+            }
+        }
         XaiSessionUpdate::TurnCompleted {
             prompt_id,
             stop_reason,
             agent_result,
             error_kind,
             elapsed_ms,
+            perf,
             ..
         } => {
             let error_kind = crate::app::error_display::wire_error_kind(error_kind.as_deref());
@@ -352,6 +369,7 @@ pub(super) fn handle_session_notification_with_origin(
                         agent_result.as_deref(),
                         error_kind,
                         elapsed_ms,
+                        perf,
                         session_notif.meta.as_ref(),
                     )
                 {
@@ -412,6 +430,7 @@ pub(super) fn handle_session_notification_with_origin(
                                 session_notif.meta.as_ref(),
                                 super::super::turn_completion::CANCELLATION_CATEGORY_KEY,
                             ),
+                            perf,
                         },
                     );
                     true
@@ -449,6 +468,7 @@ pub(super) fn handle_session_notification_with_origin(
                                 m.get(super::super::turn_completion::CANCELLATION_CONTEXT_KEY)
                             }),
                             error_kind,
+                            perf,
                         },
                     ));
                 false
@@ -1526,12 +1546,33 @@ pub(super) fn handle_child_session_notification(
             sync_subagent_activity(agent, child_sid, activity_label);
             true
         }
+        // mlx-node fork: each subagent row shows its own child's prefill/decode progress.
+        XaiSessionUpdate::StreamProgress { progress } => {
+            let Some(child_view) = agent.subagent_views.get_mut(child_sid) else {
+                return false;
+            };
+            if child_view.session.loading_replay {
+                return false;
+            }
+            let row_live = agent
+                .subagent_sessions
+                .get(child_sid)
+                .is_some_and(|info| info.is_running());
+            if !row_live {
+                return false;
+            }
+            child_view.session.set_stream_progress(progress);
+            let activity_label = subagent_activity_label(child_view);
+            sync_subagent_activity(agent, child_sid, activity_label);
+            true
+        }
         XaiSessionUpdate::TurnCompleted {
             prompt_id,
             stop_reason,
             agent_result,
             error_kind,
             elapsed_ms,
+            perf,
             ..
         } => {
             if NotificationMeta::from_json(meta.and_then(|v| v.as_object())).is_replay {
@@ -1561,6 +1602,7 @@ pub(super) fn handle_child_session_notification(
                         error_kind: crate::app::error_display::wire_error_kind(
                             error_kind.as_deref(),
                         ),
+                        perf,
                     },
                     elapsed_ms,
                 );

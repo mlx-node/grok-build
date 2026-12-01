@@ -100,7 +100,7 @@ The `monitor` tool streams events from a long-running script. Each line of outpu
 
 ### Script Guidelines
 
-- **Always use `grep --line-buffered` in pipes.** Without it, pipe buffering delays events by minutes.
+- **Always use `rg --no-config --line-buffered` in pipes** (`grep --line-buffered` if `rg` is not installed). Plain `rg` and `grep` buffer and delay events by minutes.
 - **Handle transient failures in poll loops** (`curl ... || true`). One failed request should not stop the monitor.
 - **Use selective filters.** Every line becomes a message, so never pipe raw logs.
 - **Set poll intervals to match the source.** Use 30 seconds or more for remote APIs to respect rate limits, and 0.5 to 1 second for local checks.
@@ -110,6 +110,8 @@ The `monitor` tool streams events from a long-running script. Each line of outpu
 
 ```bash
 # Watch for errors in a log file
+tail -f /var/log/app.log | rg --no-config --line-buffered "ERROR"
+# The same without rg
 tail -f /var/log/app.log | grep --line-buffered "ERROR"
 
 # Monitor file changes in a directory
@@ -137,7 +139,7 @@ Stop persistent monitors with `kill_command_or_subagent(task_id)`.
 
 ### Volume Control
 
-If a monitor produces too many events, Grok stops it automatically. When this happens, restart the monitor with a tighter filter. Prefer `grep --line-buffered`, `awk`, or a wrapper script that emits only the events you care about.
+If a monitor produces too many events, Grok stops it automatically. When this happens, restart the monitor with a tighter filter. Prefer `rg --no-config --line-buffered` (or `grep --line-buffered`), `awk`, or a wrapper script that emits only the events you care about.
 
 ---
 
@@ -228,7 +230,8 @@ Use `monitor` to watch for specific events:
 
 ```
 Monitor the application log for ERROR and WARN entries. Use:
-tail -f /var/log/app.log | grep --line-buffered -E "ERROR|WARN"
+tail -f /var/log/app.log | rg --no-config --line-buffered "ERROR|WARN"
+(or grep --line-buffered -E "ERROR|WARN" if rg is not installed)
 ```
 
 Each error or warning appears as a notification in the conversation.
@@ -247,6 +250,6 @@ Each error or warning appears as a notification in the conversation.
 - **Use `/loop` for periodic checks** (CI status, test runs, health checks)
 - **Use `monitor` for real-time event streams** (log tailing, file watching)
 - **Use `scheduler_create` with `recurring: false`** for delayed one-shot tasks
-- **Keep monitor filters tight** — prefer `grep --line-buffered` over raw log streams
+- **Keep monitor filters tight** — prefer `rg --no-config --line-buffered` (or `grep --line-buffered`) over raw log streams
 - **Do not use sleep loops** in normal commands to poll — use `get_command_or_subagent_output` with `timeout_ms` instead
 - **Set reasonable poll intervals** — 30s+ for remote APIs to avoid rate limits, shorter for local checks

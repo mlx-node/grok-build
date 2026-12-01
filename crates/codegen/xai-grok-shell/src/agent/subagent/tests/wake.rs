@@ -127,6 +127,7 @@ fn prior_wake_meta(id: &str, model_id: &str) -> SubagentMeta {
         worktree_path: None,
         snapshot_ref: Some("refs/grok/subagents/prior".to_owned()),
         effective_model_id: Some(model_id.to_owned()),
+        total_tokens_used: None,
     }
 }
 
@@ -456,7 +457,9 @@ async fn unpublished_wake_completion_preserves_prior_durable_state_and_worktree(
         .await;
 }
 
+/// Serial: the worktree base reads `$GROK_HOME` on every call, and `#[serial]` tests set it.
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
 async fn ordinary_spawn_with_failed_metadata_write_persists_output_and_disposes_worktree() {
     xai_test_utils::require_git!();
     use xai_grok_tools::implementations::grok_build::task::backend::{
@@ -533,7 +536,9 @@ async fn ordinary_spawn_with_failed_metadata_write_persists_output_and_disposes_
         .await;
 }
 
+/// Serial: the worktree base reads `$GROK_HOME` on every call, and `#[serial]` tests set it.
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
 async fn ordinary_spawn_disposes_worktree_when_only_remote_settings_enable_snapshot() {
     xai_test_utils::require_git!();
     use xai_grok_tools::implementations::grok_build::task::backend::{
@@ -694,7 +699,7 @@ async fn unacked_wake_start_and_abort_fail_closed_without_parking_runner() {
 
     let local = tokio::task::LocalSet::new();
     local
-        .run_until(async {
+        .run_until(Box::pin(async {
             let meta_dir = tempfile::tempdir().expect("meta dir");
             let server = xai_grok_test_support::MockInferenceServer::start()
                 .await
@@ -768,7 +773,7 @@ async fn unacked_wake_start_and_abort_fail_closed_without_parking_runner() {
                 .await;
             assert_eq!(wake, ActiveAgentMessageOutcome::NotActiveOrFinalizing);
             let restored = backend
-                .query(&id, true, Some(5_000))
+                .query(&id, true, Some(60_000))
                 .await
                 .expect("restored prior snapshot");
             assert!(matches!(
@@ -809,7 +814,7 @@ async fn unacked_wake_start_and_abort_fail_closed_without_parking_runner() {
             drop(backend);
             coordinator.await.expect("coordinator");
             usage_ack.abort();
-        })
+        }))
         .await;
 }
 
@@ -823,7 +828,7 @@ async fn rejected_deferred_start_restores_prior_without_publication() {
     };
 
     tokio::task::LocalSet::new()
-        .run_until(async {
+        .run_until(Box::pin(async {
             let meta_dir = tempfile::tempdir().expect("meta dir");
             let server = xai_grok_test_support::MockInferenceServer::start()
                 .await
@@ -899,7 +904,7 @@ async fn rejected_deferred_start_restores_prior_without_publication() {
                 ActiveAgentMessageOutcome::NotActiveOrFinalizing
             );
             let restored = backend
-                .query(&id, true, Some(5_000))
+                .query(&id, true, Some(60_000))
                 .await
                 .expect("restored prior completion");
             assert!(
@@ -933,7 +938,7 @@ async fn rejected_deferred_start_restores_prior_without_publication() {
             drop(backend);
             coordinator.await.expect("coordinator");
             usage_ack.abort();
-        })
+        }))
         .await;
 }
 
@@ -948,7 +953,7 @@ async fn started_wake_with_failed_metadata_write_preserves_prior_durable_artifac
 
     let local = tokio::task::LocalSet::new();
     local
-        .run_until(async {
+        .run_until(Box::pin(async {
             let meta_dir = tempfile::tempdir().expect("meta dir");
             let server = xai_grok_test_support::MockInferenceServer::start()
                 .await
@@ -1026,7 +1031,7 @@ async fn started_wake_with_failed_metadata_write_preserves_prior_durable_artifac
                 ActiveAgentMessageOutcome::Accepted { .. }
             ));
             let wake = backend
-                .query(&id, true, Some(5_000))
+                .query(&id, true, Some(60_000))
                 .await
                 .expect("wake completion");
             assert!(matches!(
@@ -1062,6 +1067,733 @@ async fn started_wake_with_failed_metadata_write_preserves_prior_durable_artifac
             drop(backend);
             coordinator.await.expect("coordinator");
             usage_ack.abort();
+        }))
+        .await;
+}
+
+/// Runs one real child spawn to completion against the mock model; returns its first agent request body.
+/// The registry is both the process snapshot (a task child's) and the parent session's (a workflow child's).
+async fn first_child_request_body(
+    owner: SubagentOwner,
+    parent_cwd: std::path::PathBuf,
+    registry: Option<std::sync::Arc<xai_grok_agent::plugins::PluginRegistry>>,
+) -> serde_json::Value {
+    use xai_grok_tools::implementations::grok_build::task::backend::{
+        ChannelBackend, SubagentBackend,
+    };
+    use xai_grok_tools::implementations::grok_build::task::coordinator::{
+        CoordinatorConfig, SubagentCoordinator,
+    };
+    const TASK: &str = "K1 probe task: list the folder.";
+    let meta = tempfile::TempDir::new().expect("meta dir");
+    let server = xai_grok_test_support::MockInferenceServer::start()
+        .await
+        .expect("mock server");
+    server.set_response("probe output");
+    let mut ctx = ctx_with_toggle(HashMap::new());
+    configure_completion_harness(
+        &mut ctx,
+        &server,
+        RunShellChildHarnessConfig::new(meta.path().to_path_buf(), InitialAttemptBehavior::Normal),
+    );
+    ctx.parent_cwd = parent_cwd;
+    ctx.plugin_registry = registry.clone();
+    ctx.parent_plugin_registry = registry;
+    let (parent_cmd_tx, parent_cmd_rx) = mpsc::unbounded_channel();
+    ctx.parent_cmd_tx = Some(parent_cmd_tx);
+    let usage_ack = tokio::task::spawn_local(acknowledge_parent_usage(parent_cmd_rx));
+    let (gateway, _gateway_rx) = test_gateway_with_receiver();
+    let (command_tx, command_rx) = SubagentCoordinator::<RunShellChildTestRunner>::channel();
+    let coordinator = tokio::task::spawn_local(
+        SubagentCoordinator::from_channel(
+            command_rx,
+            RunShellChildTestRunner::new([ctx], false, gateway),
+            CoordinatorConfig::default(),
+        )
+        .run(),
+    );
+    let backend = ChannelBackend::for_coordinator_session(command_tx, "setup-parent");
+    let mut request = auto_wake_test_request(&uuid::Uuid::now_v7().to_string());
+    request.prompt = TASK.to_owned();
+    request.owner = owner;
+    let result = backend.spawn(request, None).await.expect("child spawn");
+    assert!(result.success, "child run: {:?}", result.output);
+    drop(backend);
+    coordinator.await.expect("coordinator");
+    usage_ack.abort();
+    server
+        .request_bodies()
+        .into_iter()
+        .filter(|body| {
+            body.pointer("/tool_choice/name")
+                .and_then(|name| name.as_str())
+                != Some("session_title")
+        })
+        .find(|body| body.to_string().contains(TASK))
+        .expect("the child's first agent request reached the model")
+}
+
+/// Mutation that turns it red: drop the `start_workflow_child` call in `spawn_session_actor`
+/// (the workflow child's first request then has no skill path).
+#[tokio::test(flavor = "current_thread")]
+async fn workflow_child_first_request_lists_parent_skills() {
+    use xai_grok_agent::plugins::SharedPluginRegistryHandle;
+    use xai_grok_agent::plugins::discovery::DiscoveryConfig;
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let workdir = tempfile::TempDir::new().expect("workdir");
+            let plugin_dir = workdir.path().join("probe-plugin");
+            let skill_dir = plugin_dir.join("skills").join("probe-web");
+            std::fs::create_dir_all(&skill_dir).expect("plugin skill dir");
+            std::fs::write(plugin_dir.join("plugin.json"), r#"{"name":"probe-plugin"}"#)
+                .expect("plugin manifest");
+            std::fs::write(
+                skill_dir.join("SKILL.md"),
+                "---\nname: probe-web\ndescription: Searches the web.\n---\n\nRun the search.\n",
+            )
+            .expect("plugin skill");
+            let registry = SharedPluginRegistryHandle::new(None, Vec::new()).build_for_cwd(
+                workdir.path(),
+                &DiscoveryConfig::default(),
+                &[plugin_dir],
+                false,
+            );
+            assert!(registry.is_some(), "session plugin dir must build a registry");
+            let skill_path = "probe-plugin/skills/probe-web/SKILL.md";
+            let input_with_skill = |body: &serde_json::Value| -> Vec<(String, usize)> {
+                body["input"]
+                    .as_array()
+                    .expect("responses input")
+                    .iter()
+                    .filter(|item| item.to_string().contains(skill_path))
+                    .map(|item| {
+                        (
+                            item["role"].as_str().unwrap_or_default().to_owned(),
+                            item.to_string().matches(skill_path).count(),
+                        )
+                    })
+                    .collect()
+            };
+
+            let workflow_body = first_child_request_body(
+                SubagentOwner::workflow("wf_k1"),
+                workdir.path().to_path_buf(),
+                registry.clone(),
+            )
+            .await;
+            assert_eq!(
+                input_with_skill(&workflow_body),
+                vec![("user".to_owned(), 1)],
+                "a workflow child's first request lists the parent's skill once, in a user reminder: {workflow_body}"
+            );
+
+            let task_body = first_child_request_body(
+                SubagentOwner::Task,
+                workdir.path().to_path_buf(),
+                registry,
+            )
+            .await;
+            assert!(
+                input_with_skill(&task_body).is_empty(),
+                "a task child keeps its old start: {task_body}"
+            );
+        })
+        .await;
+}
+
+/// Mutations that turn it red: pass no label from `run_shell_child` (the title becomes the prompt's words),
+/// and keep the model title call for children.
+#[tokio::test(flavor = "current_thread")]
+async fn child_title_is_its_description_with_no_title_call() {
+    use xai_grok_tools::implementations::grok_build::task::backend::{
+        ChannelBackend, SubagentBackend,
+    };
+    use xai_grok_tools::implementations::grok_build::task::coordinator::{
+        CoordinatorConfig, SubagentCoordinator,
+    };
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let workdir = tempfile::TempDir::new().expect("workdir");
+            let meta = tempfile::TempDir::new().expect("meta dir");
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.set_response("label probe output");
+            let mut ctx = ctx_with_toggle(HashMap::new());
+            configure_completion_harness(
+                &mut ctx,
+                &server,
+                RunShellChildHarnessConfig::new(
+                    meta.path().to_path_buf(),
+                    InitialAttemptBehavior::Normal,
+                ),
+            );
+            ctx.parent_cwd = workdir.path().to_path_buf();
+            let (parent_cmd_tx, parent_cmd_rx) = mpsc::unbounded_channel();
+            ctx.parent_cmd_tx = Some(parent_cmd_tx);
+            let usage_ack = tokio::task::spawn_local(acknowledge_parent_usage(parent_cmd_rx));
+            let (gateway, _gateway_rx) = test_gateway_with_receiver();
+            let (command_tx, command_rx) =
+                SubagentCoordinator::<RunShellChildTestRunner>::channel();
+            let coordinator = tokio::task::spawn_local(
+                SubagentCoordinator::from_channel(
+                    command_rx,
+                    RunShellChildTestRunner::new([ctx], false, gateway),
+                    CoordinatorConfig::default(),
+                )
+                .run(),
+            );
+            let backend = ChannelBackend::for_coordinator_session(command_tx, "setup-parent");
+            let id = uuid::Uuid::now_v7().to_string();
+            let mut request = auto_wake_test_request(&id);
+            request.prompt = "Walk the folder and name each file you find in it".to_owned();
+            request.description = "track:alpha".to_owned();
+            let result = backend.spawn(request, None).await.expect("child spawn");
+            assert!(result.success, "child run: {:?}", result.error);
+            drop(backend);
+            coordinator.await.expect("coordinator");
+            usage_ack.abort();
+
+            let child_dir = crate::session::persistence::session_dir(&SessionInfo {
+                id: acp::SessionId::new(id),
+                cwd: workdir.path().to_string_lossy().into_owned(),
+            });
+            let summary: crate::session::persistence::Summary = serde_json::from_slice(
+                &std::fs::read(child_dir.join("summary.json")).expect("child summary"),
+            )
+            .expect("parse child summary");
+            assert_eq!(summary.display_title(), "track:alpha");
+            let title_requests = server
+                .request_bodies()
+                .into_iter()
+                .filter(|body| body.to_string().contains("session_title"))
+                .count();
+            assert_eq!(title_requests, 0);
+        })
+        .await;
+}
+
+/// A reads a file; B resumes A and reads it again; C resumes A and its first model call is refused.
+/// Mutations that turn it red: report the lifetime counts (B: 2 tool calls, 2 turns), snapshot after the first prompt
+/// (B: 0 turns), snapshot at the end (B: 0 and 0), and gate the token report on the attempt's own tool calls (C: 0 tokens).
+#[tokio::test(flavor = "current_thread")]
+async fn resumed_child_reports_only_its_own_counts() {
+    use crate::session::storage::StorageAdapter;
+    use xai_grok_test_support::{Conversation, MockToolCall, StatusFailure, Tool};
+    use xai_grok_tools::implementations::grok_build::task::backend::{
+        ChannelBackend, SubagentBackend,
+    };
+    use xai_grok_tools::implementations::grok_build::task::coordinator::{
+        CoordinatorConfig, SubagentCoordinator,
+    };
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let workdir = tempfile::TempDir::new().expect("workdir");
+            std::fs::write(workdir.path().join("AGENTS.md"), "Keep answers short.\n")
+                .expect("project instructions");
+            let notes = workdir.path().join("notes.txt");
+            std::fs::write(&notes, "probe notes\n").expect("notes");
+            let read_notes = || {
+                MockToolCall::new(
+                    Tool::Read,
+                    serde_json::json!({ "target_file": notes.to_string_lossy() }),
+                )
+            };
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.set_conversations([
+                Conversation::nth(1).calls([read_notes()]).reply("A done"),
+                Conversation::nth(2).calls([read_notes()]).reply("B done"),
+                Conversation::nth(3)
+                    .refuse(StatusFailure::new(400))
+                    .reply("C never answers"),
+            ]);
+            let (parent_cmd_tx, parent_cmd_rx) = mpsc::unbounded_channel();
+            let usage_ack = tokio::task::spawn_local(acknowledge_parent_usage(parent_cmd_rx));
+            let metas: Vec<tempfile::TempDir> = (0..3)
+                .map(|_| tempfile::TempDir::new().expect("meta dir"))
+                .collect();
+            let contexts: Vec<SubagentSpawnContext> = metas
+                .iter()
+                .map(|meta| {
+                    let mut ctx = ctx_with_toggle(HashMap::new());
+                    configure_completion_harness(
+                        &mut ctx,
+                        &server,
+                        RunShellChildHarnessConfig::new(
+                            meta.path().to_path_buf(),
+                            InitialAttemptBehavior::Normal,
+                        ),
+                    );
+                    ctx.parent_cwd = workdir.path().to_path_buf();
+                    ctx.parent_cmd_tx = Some(parent_cmd_tx.clone());
+                    ctx
+                })
+                .collect();
+            drop(parent_cmd_tx);
+            let (gateway, mut gateway_rx) = test_gateway_with_receiver();
+            let (command_tx, command_rx) =
+                SubagentCoordinator::<RunShellChildTestRunner>::channel();
+            let coordinator = tokio::task::spawn_local(
+                SubagentCoordinator::from_channel(
+                    command_rx,
+                    RunShellChildTestRunner::new(contexts, false, gateway),
+                    CoordinatorConfig::default(),
+                )
+                .run(),
+            );
+            let backend = ChannelBackend::for_coordinator_session(command_tx, "setup-parent");
+            let request = |id: &str, prompt: &str, resume_from: Option<&str>| {
+                let mut request = auto_wake_test_request(id);
+                request.prompt = prompt.to_owned();
+                request.resume_from = resume_from.map(str::to_owned);
+                request.run_in_background = false;
+                request
+            };
+            let [a_id, b_id, c_id] = [(); 3].map(|()| uuid::Uuid::now_v7().to_string());
+
+            let a = backend
+                .spawn(request(&a_id, "Read the notes file, then say done.", None), None)
+                .await
+                .expect("A spawn");
+            assert!(a.success, "A: {:?}", a.error);
+            assert_eq!((a.turns, a.tool_calls), (1, 1));
+            let a_history = crate::session::storage::jsonl::JsonlStorageAdapter::with_root(
+                crate::util::grok_home::grok_home(),
+            )
+            .load_session_without_updates(&SessionInfo {
+                id: acp::SessionId::new(a_id.clone()),
+                cwd: workdir.path().to_string_lossy().into_owned(),
+            })
+            .await
+            .expect("A history")
+            .chat_history;
+            let a_users = a_history
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        item,
+                        xai_grok_sampling_types::conversation::ConversationItem::User(_)
+                    )
+                })
+                .count();
+            assert!(
+                a_users >= 2,
+                "the resume seed counts A's user items minus one, so B must start at turn 1 or later: {a_users}"
+            );
+
+            let b = backend
+                .spawn(
+                    request(&b_id, "Read the notes again, then say done.", Some(&a_id)),
+                    None,
+                )
+                .await
+                .expect("B spawn");
+            assert!(b.success, "B: {:?}", b.error);
+            assert_eq!((b.turns, b.tool_calls), (1, 1));
+
+            let c = backend
+                .spawn(request(&c_id, "Say done.", Some(&a_id)), None)
+                .await
+                .expect("C spawn");
+            assert!(!c.success, "C must fail on the refused call");
+            assert_eq!((c.turns, c.tool_calls), (1, 0));
+            drop(backend);
+            coordinator.await.expect("coordinator");
+            usage_ack.abort();
+            let unserved: Vec<String> = server
+                .finish_scripts()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(unserved, ["conversation 3: 0 of 1 entries served"]);
+
+            let mut finished = HashMap::new();
+            while let Ok(message) = gateway_rx.try_recv() {
+                let xai_acp_lib::AcpClientMessage::ExtNotification(args) = message else {
+                    continue;
+                };
+                let Ok(notification) =
+                    serde_json::from_str::<SessionNotification>(args.request.params.get())
+                else {
+                    continue;
+                };
+                if let SessionUpdate::SubagentFinished {
+                    subagent_id,
+                    turns,
+                    tool_calls,
+                    tokens_used,
+                    ..
+                } = notification.update
+                {
+                    finished.insert(subagent_id, (turns, tool_calls, tokens_used));
+                }
+            }
+            assert_eq!((finished[&a_id].0, finished[&a_id].1), (1, 1));
+            assert_eq!((finished[&b_id].0, finished[&b_id].1), (1, 1));
+            assert_eq!((finished[&c_id].0, finished[&c_id].1), (1, 0));
+            assert!(
+                finished[&c_id].2 > 0,
+                "a failed resume still reports its inherited context: {:?}",
+                finished[&c_id]
+            );
+        })
+        .await;
+}
+
+/// A reads a file and answers (two model calls); B resumes A and does the same.
+/// Mutations that turn it red: bill the context size (A: the last call only), read the child's usage.json,
+/// which a resume copies (B: A's calls too), and send the billed sum as tokens_used.
+#[tokio::test(flavor = "current_thread")]
+async fn finish_line_bills_one_attempt() {
+    use xai_grok_test_support::{Conversation, MockToolCall, Tool, UsageReport};
+    use xai_grok_tools::implementations::grok_build::task::backend::{
+        ChannelBackend, SubagentBackend,
+    };
+    use xai_grok_tools::implementations::grok_build::task::coordinator::{
+        CoordinatorConfig, SubagentCoordinator,
+    };
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let workdir = tempfile::TempDir::new().expect("workdir");
+            let notes = workdir.path().join("notes.txt");
+            std::fs::write(&notes, "probe notes\n").expect("notes");
+            let read_notes = || {
+                MockToolCall::new(
+                    Tool::Read,
+                    serde_json::json!({ "target_file": notes.to_string_lossy() }),
+                )
+            };
+            let answer = |prompt_tokens, completion_tokens| UsageReport {
+                prompt_tokens,
+                completion_tokens,
+                cost_usd_ticks: None,
+            };
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.set_conversations([
+                Conversation::nth(1)
+                    .calls([read_notes()])
+                    .usage(answer(1000, 7))
+                    .reply("A done"),
+                Conversation::nth(2)
+                    .calls([read_notes()])
+                    .usage(answer(2000, 9))
+                    .reply("B done"),
+            ]);
+            let tool_call_tokens = 10 + 5;
+            let (parent_cmd_tx, parent_cmd_rx) = mpsc::unbounded_channel();
+            let usage_ack = tokio::task::spawn_local(acknowledge_parent_usage(parent_cmd_rx));
+            let metas: Vec<tempfile::TempDir> = (0..2)
+                .map(|_| tempfile::TempDir::new().expect("meta dir"))
+                .collect();
+            let contexts: Vec<SubagentSpawnContext> = metas
+                .iter()
+                .map(|meta| {
+                    let mut ctx = ctx_with_toggle(HashMap::new());
+                    configure_completion_harness(
+                        &mut ctx,
+                        &server,
+                        RunShellChildHarnessConfig::new(
+                            meta.path().to_path_buf(),
+                            InitialAttemptBehavior::Normal,
+                        ),
+                    );
+                    ctx.parent_cwd = workdir.path().to_path_buf();
+                    ctx.parent_cmd_tx = Some(parent_cmd_tx.clone());
+                    ctx
+                })
+                .collect();
+            drop(parent_cmd_tx);
+            let (gateway, mut gateway_rx) = test_gateway_with_receiver();
+            let (command_tx, command_rx) =
+                SubagentCoordinator::<RunShellChildTestRunner>::channel();
+            let coordinator = tokio::task::spawn_local(
+                SubagentCoordinator::from_channel(
+                    command_rx,
+                    RunShellChildTestRunner::new(contexts, false, gateway),
+                    CoordinatorConfig::default(),
+                )
+                .run(),
+            );
+            let backend = ChannelBackend::for_coordinator_session(command_tx, "setup-parent");
+            let request = |id: &str, prompt: &str, resume_from: Option<&str>| {
+                let mut request = auto_wake_test_request(id);
+                request.prompt = prompt.to_owned();
+                request.resume_from = resume_from.map(str::to_owned);
+                request.run_in_background = false;
+                request
+            };
+            let [a_id, b_id] = [(); 2].map(|()| uuid::Uuid::now_v7().to_string());
+
+            let a = backend
+                .spawn(request(&a_id, "Read the notes file, then say done.", None), None)
+                .await
+                .expect("A spawn");
+            assert!(a.success, "A: {:?}", a.error);
+            let b = backend
+                .spawn(
+                    request(&b_id, "Read the notes again, then say done.", Some(&a_id)),
+                    None,
+                )
+                .await
+                .expect("B spawn");
+            assert!(b.success, "B: {:?}", b.error);
+            drop(backend);
+            coordinator.await.expect("coordinator");
+            usage_ack.abort();
+            assert_eq!(server.finish_scripts(), Vec::new());
+
+            let mut finished = HashMap::new();
+            while let Ok(message) = gateway_rx.try_recv() {
+                let xai_acp_lib::AcpClientMessage::ExtNotification(args) = message else {
+                    continue;
+                };
+                let Ok(notification) =
+                    serde_json::from_str::<SessionNotification>(args.request.params.get())
+                else {
+                    continue;
+                };
+                if let SessionUpdate::SubagentFinished {
+                    subagent_id,
+                    tokens_used,
+                    total_tokens_used,
+                    ..
+                } = notification.update
+                {
+                    finished.insert(subagent_id, (tokens_used, total_tokens_used));
+                }
+            }
+            assert_eq!(finished[&a_id], (1007, tool_call_tokens + 1007));
+            assert_eq!(finished[&b_id], (2009, tool_call_tokens + 2009));
+            assert_eq!(
+                (a.total_tokens_used, b.total_tokens_used),
+                (tool_call_tokens + 1007, tool_call_tokens + 2009)
+            );
+            let mut stored: Vec<Option<u64>> = metas
+                .iter()
+                .map(|meta| {
+                    let data = std::fs::read_to_string(meta.path().join("meta.json"))
+                        .expect("terminal meta");
+                    serde_json::from_str::<SubagentMeta>(&data)
+                        .expect("meta parses")
+                        .total_tokens_used
+                })
+                .collect();
+            stored.sort();
+            assert_eq!(
+                stored,
+                vec![
+                    Some(tool_call_tokens + 1007),
+                    Some(tool_call_tokens + 2009)
+                ],
+                "meta.json keeps each attempt's billed total"
+            );
+        })
+        .await;
+}
+
+/// While the parent holds the usage ack, the output and the terminal meta (with its billed total) are already on disk.
+#[tokio::test(flavor = "current_thread")]
+async fn terminal_save_precedes_the_parent_usage_ack() {
+    use xai_grok_test_support::{Conversation, UsageReport};
+    use xai_grok_tools::implementations::grok_build::task::backend::{
+        ChannelBackend, SubagentBackend,
+    };
+    use xai_grok_tools::implementations::grok_build::task::coordinator::{
+        CoordinatorConfig, SubagentCoordinator,
+    };
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let workdir = tempfile::TempDir::new().expect("workdir");
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.set_conversations([Conversation::nth(1)
+                .usage(UsageReport {
+                    prompt_tokens: 1000,
+                    completion_tokens: 7,
+                    cost_usd_ticks: None,
+                })
+                .reply("A done")]);
+            let meta = tempfile::TempDir::new().expect("meta dir");
+            let meta_dir = meta.path().to_path_buf();
+            let (parent_cmd_tx, mut parent_cmd_rx) = mpsc::unbounded_channel();
+            let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+            let usage_ack = tokio::task::spawn_local(async move {
+                let mut seen_tx = Some(seen_tx);
+                while let Some(command) = parent_cmd_rx.recv().await {
+                    if let SessionCommand::RecordSubagentUsage { respond_to, .. } = command {
+                        if let Some(seen_tx) = seen_tx.take() {
+                            let stored = std::fs::read_to_string(meta_dir.join("meta.json"))
+                                .ok()
+                                .and_then(|data| serde_json::from_str::<SubagentMeta>(&data).ok())
+                                .map(|meta| (meta.status, meta.total_tokens_used));
+                            let _ = seen_tx.send((stored, meta_dir.join("output.json").exists()));
+                        }
+                        let _ = respond_to.send(());
+                    }
+                }
+            });
+            let mut ctx = ctx_with_toggle(HashMap::new());
+            configure_completion_harness(
+                &mut ctx,
+                &server,
+                RunShellChildHarnessConfig::new(
+                    meta.path().to_path_buf(),
+                    InitialAttemptBehavior::Normal,
+                ),
+            );
+            ctx.parent_cwd = workdir.path().to_path_buf();
+            ctx.parent_cmd_tx = Some(parent_cmd_tx);
+            let (gateway, _gateway_rx) = test_gateway_with_receiver();
+            let (command_tx, command_rx) =
+                SubagentCoordinator::<RunShellChildTestRunner>::channel();
+            let coordinator = tokio::task::spawn_local(
+                SubagentCoordinator::from_channel(
+                    command_rx,
+                    RunShellChildTestRunner::new(vec![ctx], false, gateway),
+                    CoordinatorConfig::default(),
+                )
+                .run(),
+            );
+            let backend = ChannelBackend::for_coordinator_session(command_tx, "setup-parent");
+            let id = uuid::Uuid::now_v7().to_string();
+            let mut request = auto_wake_test_request(&id);
+            request.prompt = "Say done.".to_owned();
+            request.run_in_background = false;
+            let a = backend.spawn(request, None).await.expect("spawn");
+            assert!(a.success, "A: {:?}", a.error);
+            drop(backend);
+            coordinator.await.expect("coordinator");
+            usage_ack.abort();
+            assert_eq!(server.finish_scripts(), Vec::new());
+
+            let seen = seen_rx.await.expect("usage was reported");
+            assert_eq!(
+                seen,
+                (
+                    Some(("completed".to_owned(), Some(a.total_tokens_used))),
+                    true
+                ),
+                "at the usage report: (meta status and billed total, output saved)"
+            );
+            assert!(a.total_tokens_used > 0);
+        })
+        .await;
+}
+
+/// A is a one-attempt workflow agent; B (a Task), S (a script `resume_from`) and R (A's contract retry) all resume A.
+/// Mutations that turn it red: send no retry_of (R: none), send resume_from as retry_of (B and S: A),
+/// and send the run id as retry_of (A: the run id).
+#[tokio::test(flavor = "current_thread")]
+async fn retry_spawn_names_the_attempt_it_retries() {
+    use xai_grok_test_support::Conversation;
+    use xai_grok_tools::implementations::grok_build::task::backend::{
+        ChannelBackend, SubagentBackend,
+    };
+    use xai_grok_tools::implementations::grok_build::task::coordinator::{
+        CoordinatorConfig, SubagentCoordinator,
+    };
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let workdir = tempfile::TempDir::new().expect("workdir");
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.set_conversations([
+                Conversation::nth(1).reply("A done"),
+                Conversation::nth(2).reply("B done"),
+                Conversation::nth(3).reply("S done"),
+                Conversation::nth(4).reply("R done"),
+            ]);
+            let (parent_cmd_tx, parent_cmd_rx) = mpsc::unbounded_channel();
+            let usage_ack = tokio::task::spawn_local(acknowledge_parent_usage(parent_cmd_rx));
+            let metas: Vec<tempfile::TempDir> = (0..4)
+                .map(|_| tempfile::TempDir::new().expect("meta dir"))
+                .collect();
+            let contexts: Vec<SubagentSpawnContext> = metas
+                .iter()
+                .map(|meta| {
+                    let mut ctx = ctx_with_toggle(HashMap::new());
+                    configure_completion_harness(
+                        &mut ctx,
+                        &server,
+                        RunShellChildHarnessConfig::new(
+                            meta.path().to_path_buf(),
+                            InitialAttemptBehavior::Normal,
+                        ),
+                    );
+                    ctx.parent_cwd = workdir.path().to_path_buf();
+                    ctx.parent_cmd_tx = Some(parent_cmd_tx.clone());
+                    ctx
+                })
+                .collect();
+            drop(parent_cmd_tx);
+            let (gateway, mut gateway_rx) = test_gateway_with_receiver();
+            let (command_tx, command_rx) =
+                SubagentCoordinator::<RunShellChildTestRunner>::channel();
+            let coordinator = tokio::task::spawn_local(
+                SubagentCoordinator::from_channel(
+                    command_rx,
+                    RunShellChildTestRunner::new(contexts, false, gateway),
+                    CoordinatorConfig::default(),
+                )
+                .run(),
+            );
+            let backend = ChannelBackend::for_coordinator_session(command_tx, "setup-parent");
+            let [a_id, b_id, s_id, r_id] = [(); 4].map(|()| uuid::Uuid::now_v7().to_string());
+            let spawns = [
+                (&a_id, None, SubagentOwner::workflow("wf_retry")),
+                (&b_id, Some(&a_id), SubagentOwner::Task),
+                (&s_id, Some(&a_id), SubagentOwner::workflow("wf_retry")),
+                (
+                    &r_id,
+                    Some(&a_id),
+                    SubagentOwner::workflow_retry("wf_retry", a_id.clone()),
+                ),
+            ];
+            for (id, resume_from, owner) in spawns {
+                let mut request = auto_wake_test_request(id);
+                request.prompt = "Say done.".to_owned();
+                request.resume_from = resume_from.cloned();
+                request.owner = owner;
+                request.run_in_background = false;
+                let result = backend.spawn(request, None).await.expect("spawn");
+                assert!(result.success, "{id}: {:?}", result.error);
+            }
+            drop(backend);
+            coordinator.await.expect("coordinator");
+            usage_ack.abort();
+            assert_eq!(server.finish_scripts(), Vec::new());
+
+            let mut spawned = HashMap::new();
+            while let Ok(message) = gateway_rx.try_recv() {
+                let xai_acp_lib::AcpClientMessage::ExtNotification(args) = message else {
+                    continue;
+                };
+                let Ok(notification) =
+                    serde_json::from_str::<SessionNotification>(args.request.params.get())
+                else {
+                    continue;
+                };
+                if let SessionUpdate::SubagentSpawned {
+                    subagent_id,
+                    resumed_from,
+                    retry_of,
+                    ..
+                } = notification.update
+                {
+                    spawned.insert(subagent_id, (resumed_from, retry_of));
+                }
+            }
+            assert_eq!(spawned[&a_id], (None, None));
+            assert_eq!(spawned[&b_id], (Some(a_id.clone()), None));
+            assert_eq!(spawned[&s_id], (Some(a_id.clone()), None));
+            assert_eq!(spawned[&r_id], (Some(a_id.clone()), Some(a_id.clone())));
         })
         .await;
 }

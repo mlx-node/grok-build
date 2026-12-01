@@ -692,6 +692,7 @@ fn collect_pairs_a_reconcile_emitted_finish_with_its_spawn() {
             turns: 0,
             duration_ms: 0,
             tokens_used: 0,
+            total_tokens_used: 0,
             output: None,
             will_wake: false,
         },
@@ -1006,6 +1007,7 @@ fn stream_replay_forwards_xai_updates_in_file_order() {
             tokens_after: 100,
             elapsed_ms: Some(5),
             summary_preview: None,
+            summary_tokens: None,
         },
     );
     let msg = acp_envelope(
@@ -1119,6 +1121,7 @@ fn replay_would_emit_requires_an_emitting_acp_line() {
             tokens_after: 100,
             elapsed_ms: Some(5),
             summary_preview: None,
+            summary_tokens: None,
         },
     );
     assert!(

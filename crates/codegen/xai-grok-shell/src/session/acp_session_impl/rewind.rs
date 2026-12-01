@@ -332,7 +332,7 @@ impl SessionActor {
                             // Replace User(user_info) at index 1 with the original from the checkpoint if available, otherwise keep the current one
                             if let Some(ui0) = replay_result.original_user_info {
                                 conversation.truncate(1); // keep System only
-                                conversation.push(ConversationItem::user(ui0));
+                                conversation.push(ConversationItem::session_prefix(ui0));
                             } else {
                                 conversation.truncate(2); // keep System + current user_info
                             }
@@ -397,7 +397,8 @@ impl SessionActor {
             }
 
             // The rewind may have dropped failed-server reminders with the truncated turns, so still-down servers must re-announce
-            // See rearm_failed_server_announcements for why connected fingerprints stay latched
+            // Connected servers re-announce only when their announcement sat in a removed turn; the rearm below persists that too
+            self.forget_rewound_mcp_announcements(target_index);
             self.rearm_failed_server_announcements().await;
 
             // Append a RewindMarker to updates.jsonl so replay can handle a branched timeline (updates.jsonl is append-only)

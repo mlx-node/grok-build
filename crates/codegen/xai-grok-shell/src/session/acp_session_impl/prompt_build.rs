@@ -489,6 +489,31 @@ mod install_system_prompt_tests {
         );
     }
 }
+#[cfg(test)]
+mod rewrite_zero_turn_prefix_tests {
+    use super::*;
+    use xai_grok_sampling_types::SyntheticReason;
+    #[test]
+    fn replaces_a_tagged_or_untagged_prefix_in_place() {
+        for old in [
+            ConversationItem::session_prefix("old"),
+            ConversationItem::user("old"),
+        ] {
+            let mut conv = vec![
+                ConversationItem::system("s"),
+                old,
+                ConversationItem::project_instructions("agents"),
+            ];
+            SessionActor::rewrite_zero_turn_prefix(&mut conv, "new".into(), false);
+            assert_eq!(conv.len(), 3, "{conv:?}");
+            assert_eq!(conv[1].text_content(), "new");
+            assert_eq!(
+                conv[1].synthetic_reason(),
+                Some(&SyntheticReason::SessionPrefix)
+            );
+        }
+    }
+}
 impl SessionActor {
     /// Rewrite the user-message prefix at conversation index 1.
     /// Caller must guarantee zero turns.
@@ -500,15 +525,15 @@ impl SessionActor {
     ) {
         let is_prefix_slot = matches!(
             conversation.get(1),
-            Some(ConversationItem::User(u)) if u.synthetic_reason.is_human()
+            Some(ConversationItem::User(u)) if u.synthetic_reason.may_be_session_prefix()
         );
         if is_prefix_slot {
             if let Some(slot) = conversation.get_mut(1) {
-                *slot = ConversationItem::user(new_prefix);
+                *slot = ConversationItem::session_prefix(new_prefix);
             }
         } else {
             let insert_at = conversation.len().min(1);
-            conversation.insert(insert_at, ConversationItem::user(new_prefix));
+            conversation.insert(insert_at, ConversationItem::session_prefix(new_prefix));
         }
         if drop_startup_skill_reminder {
             conversation.retain(|item| {

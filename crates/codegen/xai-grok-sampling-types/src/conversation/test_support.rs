@@ -42,6 +42,7 @@ pub(super) fn agent_request(turns: usize) -> serde_json::Value {
     }
     serde_json::to_value(build_messages_request(
         &ConversationRequest::from_items(items).with_model("messages-compatible-model"),
+        false,
     ))
     .unwrap()
 }
@@ -141,6 +142,7 @@ pub(super) fn make_response(message: ConversationItem) -> ConversationResponse {
         message_id: None,
         raw_stop_reason: None,
         stop_sequence: None,
+        perf: None,
     }
 }
 

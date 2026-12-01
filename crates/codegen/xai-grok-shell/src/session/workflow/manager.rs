@@ -1030,6 +1030,35 @@ mod tests {
         }
     }
 
+    /// The manager keeps the subagent sender alive, so a run that ends before it spawns would leave a bare `recv()` waiting forever.
+    async fn spawn_before_outcome(
+        rx: &mut SubagentEventRx,
+        outcome: &mut oneshot::Receiver<WorkflowOutcome>,
+    ) -> xai_grok_tools::implementations::grok_build::task::types::SubagentSpawnRequest {
+        use xai_grok_tools::implementations::grok_build::task::types::SubagentEvent;
+        tokio::select! {
+            biased;
+            event = rx.recv() => match event {
+                Some(SubagentEvent::Spawn(req)) => req,
+                Some(_) => panic!("expected spawn, got a non-spawn event"),
+                None => panic!("expected spawn, channel closed"),
+            },
+            ended = outcome => panic!("the run ended before it spawned its agent: {ended:?}"),
+            () = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                panic!("expected spawn, timed out")
+            }
+        }
+    }
+
+    /// Longer than the watcher's 25 s host-drain bound, so only a stuck run trips it.
+    async fn outcome_within(outcome: oneshot::Receiver<WorkflowOutcome>) -> WorkflowOutcome {
+        match tokio::time::timeout(std::time::Duration::from_secs(60), outcome).await {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(_)) => panic!("the run watcher dropped its outcome"),
+            Err(_) => panic!("the run did not finish within 60 s"),
+        }
+    }
+
     fn complete_spawn(
         req: xai_grok_tools::implementations::grok_build::task::types::SubagentSpawnRequest,
     ) {
@@ -1238,20 +1267,16 @@ mod tests {
 
     #[tokio::test]
     async fn resume_reconciles_agents_used_from_journal_no_double_charge() {
-        use xai_grok_tools::implementations::grok_build::task::types::{
-            SubagentEvent, SubagentResult,
-        };
+        use xai_grok_tools::implementations::grok_build::task::types::SubagentResult;
 
         let dir = tempfile::tempdir().unwrap();
         let (mut manager, mut subagent_rx) = test_manager(Some(dir.path().to_path_buf()));
         let script = "let meta = #{ name: \"t\", description: \"d\" };\nlet r = agent(\"work\");\ncomplete(r.output);";
-        let (run_id, outcome_rx) = manager
+        let (run_id, mut outcome_rx) = manager
             .launch(resolve_inline(script.into()).unwrap(), spec())
             .unwrap();
 
-        let SubagentEvent::Spawn(_first) = subagent_rx.recv().await.expect("first spawn") else {
-            panic!("expected spawn event");
-        };
+        let _first = spawn_before_outcome(&mut subagent_rx, &mut outcome_rx).await;
         assert_eq!(
             manager.tracker.lock().get(&run_id).unwrap().agents_used,
             1,
@@ -1260,7 +1285,7 @@ mod tests {
 
         assert!(manager.pause(&run_id));
         assert!(matches!(
-            outcome_rx.await.unwrap(),
+            outcome_within(outcome_rx).await,
             WorkflowOutcome::Cancelled
         ));
         assert_eq!(
@@ -1269,7 +1294,7 @@ mod tests {
             "cancel tears the host down before the release lands, so the reserved slot leaks in memory"
         );
 
-        let (_resumed_id, outcome_rx) = manager
+        let (_resumed_id, mut outcome_rx) = manager
             .launch(
                 resolve_inline(script.into()).unwrap(),
                 LaunchSpec {
@@ -1278,9 +1303,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let SubagentEvent::Spawn(req) = subagent_rx.recv().await.expect("respawned agent") else {
-            panic!("expected respawn event");
-        };
+        let req = spawn_before_outcome(&mut subagent_rx, &mut outcome_rx).await;
         let id = req.id.clone();
         let _ = req.result_tx.send(SubagentResult {
             success: true,
@@ -1289,7 +1312,7 @@ mod tests {
             ..Default::default()
         });
         assert!(matches!(
-            outcome_rx.await.unwrap(),
+            outcome_within(outcome_rx).await,
             WorkflowOutcome::Completed { .. }
         ));
 
@@ -1504,6 +1527,7 @@ mod tests {
             req.owner.is_workflow(),
             "workflow agent spawns must carry run lifecycle ownership"
         );
+        assert_eq!(req.owner.retry_of(), None);
         assert_eq!(
             req.runtime_overrides.model_override_provenance,
             ModelOverrideProvenance::Tool {
@@ -1723,7 +1747,7 @@ mod tests {
             "let meta = #{ name: \"t\", description: \"d\" };\n\
              let r = agent(\"scan\", #{ output_schema: #{ \"type\": \"object\", \
              \"required\": [\"ok\"], \"properties\": #{ \"ok\": #{ \"type\": \"boolean\" } } } });\n\
-             complete(r.output.ok);"
+             complete(#{ ok: r.output.ok, id: r.agent_id });"
                 .into(),
         )
         .unwrap();
@@ -1749,8 +1773,10 @@ mod tests {
             "prompt must carry the schema contract"
         );
         assert!(req.resume_from.is_none());
+        assert_eq!(req.owner.retry_of(), None);
         assert_eq!(req.runtime_overrides.output_token_budget, None);
         let first_id = req.id.clone();
+        let first_run_id = req.owner.workflow_run_id().map(str::to_owned);
         let _ = req.result_tx.send(SubagentResult {
             success: true,
             output: std::sync::Arc::from("All files scanned, nothing found."),
@@ -1767,6 +1793,8 @@ mod tests {
             panic!("expected retry spawn event");
         };
         assert_eq!(retry.resume_from.as_deref(), Some(first_id.as_str()));
+        assert_eq!(retry.owner.retry_of(), Some(first_id.as_str()));
+        assert_eq!(retry.owner.workflow_run_id(), first_run_id.as_deref());
         assert!(retry.prompt.contains("did not satisfy the output contract"));
         assert_eq!(retry.runtime_overrides.output_token_budget, None);
         let retry_id = retry.id.clone();
@@ -1774,7 +1802,7 @@ mod tests {
             success: true,
             output: std::sync::Arc::from("```json\n{\"ok\": true}\n```"),
             subagent_id: retry_id.clone(),
-            child_session_id: retry_id,
+            child_session_id: retry_id.clone(),
             tokens_used: 50,
             output_tokens_used: 50,
             total_tokens_used: 50,
@@ -1784,13 +1812,70 @@ mod tests {
         let outcome = outcome_rx.await.unwrap();
         match outcome {
             WorkflowOutcome::Completed { result } => {
-                assert_eq!(result, serde_json::json!(true));
+                assert_eq!(result, serde_json::json!({ "ok": true, "id": retry_id }));
             }
             other => panic!("expected Completed, got {other:?}"),
         }
         let state = manager.tracker.lock().list().into_iter().next().unwrap();
         assert_eq!(state.agents_used, 1, "schema retry is one logical agent");
         assert_eq!(state.agent_budget, Some(5));
+    }
+
+    /// Mutation that turns it red: hand the script attempt 1's id (the next agent resumes the rejected answer).
+    #[tokio::test]
+    async fn resume_after_contract_retry_continues_the_retry() {
+        use xai_grok_tools::implementations::grok_build::task::types::{
+            SubagentEvent, SubagentResult, SubagentSpawnRequest,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, mut subagent_rx) = test_manager(Some(dir.path().to_path_buf()));
+        let resolved = resolve_inline(
+            "let meta = #{ name: \"t\", description: \"d\" };\n\
+             let r = agent(\"scan\", #{ output_schema: #{ \"type\": \"object\", \
+             \"required\": [\"ok\"], \"properties\": #{ \"ok\": #{ \"type\": \"boolean\" } } } });\n\
+             let next = agent(\"repeat\", #{ resume_from: r.agent_id });\n\
+             complete(next.output);"
+                .into(),
+        )
+        .unwrap();
+        let (_run_id, outcome_rx) = manager.launch(resolved, spec()).unwrap();
+        let answer = |req: SubagentSpawnRequest, output: &str| {
+            let id = req.id.clone();
+            let _ = req.result_tx.send(SubagentResult {
+                success: true,
+                output: std::sync::Arc::from(output),
+                subagent_id: id.clone(),
+                child_session_id: id.clone(),
+                ..Default::default()
+            });
+            id
+        };
+
+        let SubagentEvent::Spawn(first) = subagent_rx.recv().await.expect("first spawn") else {
+            panic!("expected spawn event");
+        };
+        let first_id = answer(first, "All files scanned, nothing found.");
+        let SubagentEvent::Spawn(retry) = subagent_rx.recv().await.expect("corrective retry")
+        else {
+            panic!("expected retry spawn event");
+        };
+        assert_eq!(retry.resume_from.as_deref(), Some(first_id.as_str()));
+        assert_eq!(retry.owner.retry_of(), Some(first_id.as_str()));
+        let retry_id = answer(retry, "```json\n{\"ok\": true}\n```");
+        let SubagentEvent::Spawn(next) = subagent_rx.recv().await.expect("script resume") else {
+            panic!("expected resume spawn event");
+        };
+        assert_eq!(next.resume_from.as_deref(), Some(retry_id.as_str()));
+        assert_eq!(next.owner.retry_of(), None);
+        answer(next, "repeated");
+
+        match outcome_rx.await.unwrap() {
+            WorkflowOutcome::Completed { result } => {
+                assert_eq!(result, serde_json::json!("repeated"));
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
     }
 
     #[tokio::test]

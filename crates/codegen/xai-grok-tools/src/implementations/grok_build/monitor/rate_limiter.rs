@@ -125,8 +125,8 @@ impl SuppressionTracker {
                             "[Monitor stopped -- your script produced too much output \
                              ({} events suppressed over {secs}s). \
                              Write a new monitor command that filters more aggressively -- \
-                             pipe through grep --line-buffered, awk, or a wrapper script \
-                             that only emits the specific events you need.]",
+                             pipe through `rg --no-config --line-buffered` (or `grep --line-buffered`), \
+                             awk, or a wrapper script that only emits the specific events you need.]",
                             self.suppressed_count
                         ),
                     };
@@ -250,6 +250,23 @@ mod tests {
         tracker.killed = true;
         let outcome = tracker.process(true, "test");
         assert!(matches!(outcome, RateLimitOutcome::Suppressed));
+    }
+
+    #[test]
+    fn auto_kill_names_rg_line_buffered_with_grep_fallback() {
+        let mut tracker = SuppressionTracker::new();
+        tracker.suppression_start =
+            Instant::now().checked_sub(Duration::from_millis(AUTO_KILL_THRESHOLD_MS + 1000));
+        let RateLimitOutcome::AutoKill { message } = tracker.process(false, "test") else {
+            panic!("expected AutoKill");
+        };
+        assert!(
+            message.contains(
+                "pipe through `rg --no-config --line-buffered` (or `grep --line-buffered`), awk, \
+                 or a wrapper script"
+            ),
+            "{message}"
+        );
     }
 
     #[test]

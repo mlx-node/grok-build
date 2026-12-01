@@ -25,7 +25,8 @@ pub struct ConversationRequestTrace {
 /// Keep the "complete turn" definition in sync with `count_complete_turns` in `xai-grok-subagent-resolution/src/context.rs`.
 pub(crate) fn fork_filter_chat(items: &mut Vec<ConversationItem>) {
     items.retain(|item| match item {
-        ConversationItem::User(u) => u.synthetic_reason.is_human(),
+        // The prefix stays: a fork child's first request must keep the bytes it had when the prefix was untagged.
+        ConversationItem::User(u) => u.synthetic_reason.may_be_session_prefix(),
         _ => true,
     });
 

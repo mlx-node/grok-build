@@ -886,6 +886,7 @@ impl SessionActor {
                 None,
                 cancel_elapsed_ms,
                 None,
+                Some(total_tokens),
             )
             .await;
         }

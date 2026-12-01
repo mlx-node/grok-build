@@ -244,3 +244,88 @@ fn removed_from_queue_stamps_completion_kind() {
         Some("removedFromQueue")
     );
 }
+
+fn tokens_line(meta_key: &str, total: Option<u64>) -> String {
+    let meta = match total {
+        Some(n) => format!(r#","{meta_key}":{{"totalTokens":{n}}}"#),
+        None => String::new(),
+    };
+    format!(
+        r#"{{"timestamp":1,"method":"_x.ai/session/update","params":{{"sessionId":"s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"hi"}}}}{meta}}}}}"#
+    )
+}
+
+fn initial_tokens(lines: &[String]) -> u64 {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("updates.jsonl");
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+    super::MvpAgent::extract_initial_tokens_from_updates(&Some(path))
+}
+
+#[test]
+fn no_replay_restart_reads_params_underscore_meta_total_tokens() {
+    assert_eq!(
+        initial_tokens(&[tokens_line("_meta", Some(1200)), tokens_line("_meta", Some(5432))]),
+        5432
+    );
+}
+
+#[test]
+fn no_replay_restart_falls_back_to_previous_line_with_count() {
+    assert_eq!(
+        initial_tokens(&[tokens_line("_meta", Some(777)), tokens_line("_meta", None)]),
+        777
+    );
+}
+
+#[test]
+fn no_replay_restart_ignores_legacy_params_meta_key() {
+    assert_eq!(initial_tokens(&[tokens_line("meta", Some(999))]), 0);
+}
+
+#[test]
+fn no_replay_restart_reads_count_from_tail_of_large_file() {
+    let filler = tokens_line("_meta", None);
+    let mut lines = vec![tokens_line("_meta", Some(11))];
+    while lines.iter().map(|l| l.len() + 1).sum::<usize>() < 70 * 1024 {
+        lines.push(filler.clone());
+    }
+    lines.push(tokens_line("_meta", Some(4242)));
+    lines.push(filler);
+    assert_eq!(initial_tokens(&lines), 4242);
+}
+
+fn rewind_marker_line(target: usize) -> String {
+    format!(
+        r#"{{"timestamp":2,"method":"_x.ai/session/update","params":{{"sessionId":"s","update":{{"sessionUpdate":"rewind_marker","target_prompt_index":{target},"created_at":"2025-01-01T00:00:00Z"}}}}}}"#
+    )
+}
+
+#[test]
+fn no_replay_restart_after_rewind_ignores_the_abandoned_count() {
+    assert_eq!(
+        initial_tokens(&[tokens_line("_meta", Some(150_000)), rewind_marker_line(0)]),
+        0
+    );
+}
+
+#[test]
+fn no_replay_restart_reads_a_count_written_after_the_rewind() {
+    assert_eq!(
+        initial_tokens(&[
+            tokens_line("_meta", Some(150_000)),
+            rewind_marker_line(0),
+            tokens_line("_meta", Some(20_000)),
+        ]),
+        20_000
+    );
+}
+
+#[test]
+fn no_replay_restart_scan_passes_a_user_chunk_naming_rewind_marker() {
+    let user_chunk = r#"{"timestamp":3,"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"what is a rewind_marker?"}}}}"#;
+    assert_eq!(
+        initial_tokens(&[tokens_line("_meta", Some(150_000)), user_chunk.to_owned()]),
+        150_000
+    );
+}
