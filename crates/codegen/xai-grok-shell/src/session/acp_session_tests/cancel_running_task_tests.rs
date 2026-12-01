@@ -308,6 +308,7 @@ async fn persist_ack_waits_for_disk_flush_before_success() {
                 stream_apply_span: parking_lot::Mutex::new(None),
                 current_turn_span_id: parking_lot::Mutex::new(None),
                 turn_stream_drained: parking_lot::Mutex::new(std::collections::HashMap::new()),
+                cancelled_sampling_requests: Default::default(),
                 pending_image_strip: parking_lot::Mutex::new(std::collections::HashMap::new()),
                 image_strip_rewrite_barrier: ImageStripRewriteBarrier::new(),
                 sampler_handle: xai_grok_sampler::SamplerHandle::noop(),
@@ -848,6 +849,7 @@ async fn first_turn_memory_injection_disabled_does_not_persist_to_chat_history()
                 stream_apply_span: parking_lot::Mutex::new(None),
                 current_turn_span_id: parking_lot::Mutex::new(None),
                 turn_stream_drained: parking_lot::Mutex::new(std::collections::HashMap::new()),
+                cancelled_sampling_requests: Default::default(),
                 pending_image_strip: parking_lot::Mutex::new(std::collections::HashMap::new()),
                 image_strip_rewrite_barrier: ImageStripRewriteBarrier::new(),
                 sampler_handle: xai_grok_sampler::SamplerHandle::noop(),
@@ -1202,6 +1204,7 @@ async fn cancel_running_task_teardown_clears_running_and_pending_work() {
                 turn_stream_drained: parking_lot::Mutex::new(
                     std::collections::HashMap::new(),
                 ),
+                cancelled_sampling_requests: Default::default(),
                 pending_image_strip: parking_lot::Mutex::new(
                     std::collections::HashMap::new(),
                 ),
@@ -1435,7 +1438,8 @@ async fn send_now_cancel_arms_no_interrupt_signals_and_resets_wait_depth() {
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
             let (persistence_tx, _persistence_rx) =
                 tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
-            let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+            let (actor, mut event_rx) =
+                create_test_actor_ex(0, 256_000, 85, gateway_tx, persistence_tx).await;
             *actor
                 .current_prompt_id
                 .lock()
@@ -1456,7 +1460,11 @@ async fn send_now_cancel_arms_no_interrupt_signals_and_resets_wait_depth() {
             );
             assert!(!actor.events.has_active_tool());
             let mut replay_buffer = ReplayBuffer::new(None);
-            let _ = actor.cancel_turn_for_send_now(&mut replay_buffer).await;
+            let mut replay = super::updates::ReplayDrain {
+                event_rx: &mut event_rx,
+                replay_buffer: &mut replay_buffer,
+            };
+            let _ = actor.cancel_turn_for_send_now(&mut replay).await;
             assert!(
                 !actor.events.take_pending_interrupt_reminder(),
                 "send-now must not arm the interrupt reminder"
@@ -2760,6 +2768,7 @@ async fn cancel_propagates_to_sampler_handle_so_no_further_emission() {
                 turn_stream_drained: parking_lot::Mutex::new(
                     std::collections::HashMap::new(),
                 ),
+                cancelled_sampling_requests: Default::default(),
                 pending_image_strip: parking_lot::Mutex::new(
                     std::collections::HashMap::new(),
                 ),
@@ -3008,7 +3017,8 @@ async fn send_now_answers_blocking_spawn_with_background_notice() {
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
             let (persistence_tx, _persistence_rx) =
                 tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
-            let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+            let (mut actor, mut session_event_rx) =
+                create_test_actor_ex(0, 256_000, 85, gateway_tx, persistence_tx).await;
             let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<SubagentEvent>();
             let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
             tokio::task::spawn_local(async move {
@@ -3052,7 +3062,11 @@ async fn send_now_answers_blocking_spawn_with_background_notice() {
                 state.pending_inputs.push_back(user_item("running", "test"));
             }
             let mut replay_buffer = ReplayBuffer::new(None);
-            let _ = actor.cancel_turn_for_send_now(&mut replay_buffer).await;
+            let mut replay = super::updates::ReplayDrain {
+                event_rx: &mut session_event_rx,
+                replay_buffer: &mut replay_buffer,
+            };
+            let _ = actor.cancel_turn_for_send_now(&mut replay).await;
             let snapshot = actor
                 .chat_state_handle
                 .snapshot()

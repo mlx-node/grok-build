@@ -556,6 +556,17 @@ impl ChatStateActor {
         items: Vec<ConversationItem>,
         is_compaction: bool,
     ) {
+        self.persistence.replace_history(&items);
+        self.apply_replaced_conversation(items, is_compaction);
+    }
+
+    /// Apply a replacement conversation in memory, re-estimate `total_tokens`, and emit reset events.
+    /// `is_compaction` only marks the turn capture; the reseed math is the same for every rewrite.
+    pub(super) fn apply_replaced_conversation(
+        &mut self,
+        items: Vec<ConversationItem>,
+        is_compaction: bool,
+    ) {
         self.snapshot_turn_slice();
         if is_compaction && let Some(cap) = &mut self.state.turn_capture {
             cap.compaction_occurred = true;
@@ -563,7 +574,6 @@ impl ChatStateActor {
         // `harness_trace_buffer` / `harness_trace_turns` intentionally untouched:
         // the planner/verifier subagents ran, so their sealed trace turns survive
         // a conversation replace (same intent as the `TruncateToPromptIndex` arm).
-        self.persistence.replace_history(&items);
         let base_estimate = super::state::estimate_conversation_tokens(&items);
         let estimated_tokens = self.reseed_total_tokens(base_estimate);
         self.state.conversation = items;

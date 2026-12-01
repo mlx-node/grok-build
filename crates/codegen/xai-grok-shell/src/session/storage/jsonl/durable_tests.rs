@@ -464,3 +464,115 @@ async fn init_session_skips_parent_sync_on_a_populated_resume() {
 fn darwin_fullfsync_seam_reports_invalid_descriptor() {
     assert!(super::super::fullfsync_raw(-1).is_err());
 }
+
+#[test]
+fn atomic_replace_commit_aware_distinguishes_pre_rename_vs_post_rename_sync_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("chat_history.jsonl");
+    std::fs::write(&target, b"old\n").unwrap();
+
+    let pre_rename_err = super::super::write_bytes_atomic_commit_aware_with(
+        &target,
+        b"new\n",
+        |_| Err(io::Error::other("temp file sync failed")),
+        || Ok(()),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            pre_rename_err,
+            crate::session::storage::ReplaceChatError::NotCommitted(_)
+        ),
+        "failure before rename must be NotCommitted: {pre_rename_err}"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"old\n");
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        1,
+        "temp file must be cleaned up on pre-rename failure"
+    );
+
+    let post_rename_err = super::super::write_bytes_atomic_commit_aware_with(
+        &target,
+        b"new\n",
+        |_| Ok(()),
+        || Err(io::Error::other("parent dir sync failed")),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            post_rename_err,
+            crate::session::storage::ReplaceChatError::Committed(_)
+        ),
+        "sync_parent failure after rename must be Committed: {post_rename_err}"
+    );
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        b"new\n",
+        "renamed file must retain the new content"
+    );
+}
+
+#[tokio::test]
+async fn replace_chat_history_commit_aware_reports_committed_when_summary_patch_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let info = info();
+    let adapter = JsonlStorageAdapter::with_explicit_session_dir(dir.path().to_path_buf());
+    adapter
+        .init_session(&info, default_model_id())
+        .await
+        .unwrap();
+    adapter
+        .replace_chat_history(&info, &[ConversationItem::user("before")])
+        .await
+        .unwrap();
+
+    let summary = dir.path().join("summary.json");
+    std::fs::remove_file(&summary).unwrap();
+    std::fs::create_dir(&summary).unwrap();
+
+    let compacted = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user("compacted summary"),
+    ];
+    let error = adapter
+        .replace_chat_history_commit_aware(&info, &compacted)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, crate::session::storage::ReplaceChatError::Committed(_)),
+        "bookkeeping failure after rename must be Committed: {error}"
+    );
+    let on_disk = adapter
+        .read_chat_history_sync(adapter.chat_file(&info), CHAT_FORMAT_VERSION)
+        .unwrap();
+    assert_eq!(on_disk.len(), 2);
+    assert_eq!(on_disk[1].text_content(), "compacted summary");
+}
+
+#[tokio::test]
+async fn replace_chat_history_commit_aware_reports_not_committed_when_rename_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let info = info();
+    let adapter = JsonlStorageAdapter::with_explicit_session_dir(dir.path().to_path_buf());
+    adapter
+        .init_session(&info, default_model_id())
+        .await
+        .unwrap();
+
+    // Replacing a directory with a file via rename fails before commit on all platforms.
+    std::fs::create_dir(adapter.chat_file(&info)).unwrap();
+
+    let error = adapter
+        .replace_chat_history_commit_aware(&info, &[ConversationItem::user("compacted")])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            crate::session::storage::ReplaceChatError::NotCommitted(_)
+        ),
+        "failed rename must be NotCommitted: {error}"
+    );
+    assert!(adapter.chat_file(&info).is_dir());
+}

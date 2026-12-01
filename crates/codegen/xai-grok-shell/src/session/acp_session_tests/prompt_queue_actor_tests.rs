@@ -3385,7 +3385,12 @@ async fn send_now_cancel_flushes_buffered_interjections_as_prompts() {
             });
 
             let mut replay_buffer = ReplayBuffer::new(None);
-            let _ = actor.cancel_turn_for_send_now(&mut replay_buffer).await;
+            let (_event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut replay = super::updates::ReplayDrain {
+                event_rx: &mut event_rx,
+                replay_buffer: &mut replay_buffer,
+            };
+            let _ = actor.cancel_turn_for_send_now(&mut replay).await;
 
             assert!(
                 matches!(

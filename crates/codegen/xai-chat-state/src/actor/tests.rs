@@ -5737,3 +5737,334 @@ async fn get_conversation_counts_prompts_counts_the_last_query_after_compaction(
         .push_user_message(user_with(SyntheticReason::Human, "next", Some(1)));
     assert_eq!(h.handle.get_conversation_counts().await.prompts, 2);
 }
+
+#[tokio::test]
+async fn replace_conversation_for_compaction_and_ack_not_committed_leaves_state_untouched() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let filler = "x".repeat(4_000);
+    let initial = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user(format!("u0 {filler}")),
+        ConversationItem::assistant(format!("a0 {filler}")),
+    ];
+    let mut h = TestHarness::with_manual_persistence_ack(initial.clone());
+    h.handle.record_token_usage(150_000);
+    h.handle
+        .push_tool_result(ConversationItem::tool_result("c1", "extra tool output"));
+    let total_before = h.handle.get_total_tokens().await;
+    let estimated_before = h.handle.get_estimated_total_tokens().await;
+    let conv_before = h.handle.get_conversation().await;
+    assert_eq!(total_before, 150_000);
+    assert!(estimated_before > total_before);
+    h.handle.begin_turn_capture();
+    let _ = h.drain_events();
+    let _ = h.drain_persistence();
+
+    let handle = h.handle.clone();
+    let compacted = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user("short summary"),
+    ];
+    let on_commit_ran = Arc::new(AtomicBool::new(false));
+    let on_commit_flag = Arc::clone(&on_commit_ran);
+    let task = tokio::spawn(async move {
+        handle
+            .replace_conversation_for_compaction_and_ack(
+                compacted,
+                7,
+                Some(Box::new(move || {
+                    on_commit_flag.store(true, Ordering::SeqCst);
+                })),
+            )
+            .await
+    });
+
+    let ack = h
+        .persistence_rx
+        .next_replace_history_ack()
+        .await
+        .expect("replace history ack requested");
+    assert!(!task.is_finished(), "actor ack must wait for persistence");
+    ack.send(Err(crate::ReplaceHistoryError::NotCommitted(
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "read-only dir"),
+    )))
+    .unwrap();
+
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(crate::ReplaceHistoryError::NotCommitted(_))
+    ));
+    assert_eq!(h.handle.get_total_tokens().await, total_before);
+    assert_eq!(h.handle.get_estimated_total_tokens().await, estimated_before);
+    assert_eq!(h.handle.get_conversation().await.len(), conv_before.len());
+    assert_eq!(
+        h.handle.get_last_compaction_prompt_index().await,
+        None,
+        "NotCommitted replace must leave last_compaction_prompt_index untouched"
+    );
+    assert!(
+        !on_commit_ran.load(Ordering::SeqCst),
+        "NotCommitted replace must not invoke on_commit"
+    );
+    assert!(
+        h.drain_events().is_empty(),
+        "failed replace must emit no ConversationReset or TokensUpdated events"
+    );
+    let capture = h
+        .handle
+        .take_turn_messages()
+        .await
+        .expect("turn capture still active");
+    assert!(
+        !capture.compaction_occurred,
+        "failed replace must not mark compaction_occurred"
+    );
+}
+
+#[tokio::test]
+async fn replace_conversation_for_compaction_and_ack_indeterminate_leaves_state_untouched() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let filler = "x".repeat(4_000);
+    let initial = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user(format!("u0 {filler}")),
+        ConversationItem::assistant(format!("a0 {filler}")),
+    ];
+    let mut h = TestHarness::with_manual_persistence_ack(initial);
+    h.handle.record_token_usage(150_000);
+    h.handle
+        .push_tool_result(ConversationItem::tool_result("c1", "extra tool output"));
+    let total_before = h.handle.get_total_tokens().await;
+    let estimated_before = h.handle.get_estimated_total_tokens().await;
+    let len_before = h.handle.get_conversation_len().await;
+    let _ = h.drain_events();
+
+    let handle = h.handle.clone();
+    let compacted = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user("short summary"),
+    ];
+    let on_commit_ran = Arc::new(AtomicBool::new(false));
+    let on_commit_flag = Arc::clone(&on_commit_ran);
+    let task = tokio::spawn(async move {
+        handle
+            .replace_conversation_for_compaction_and_ack(
+                compacted,
+                7,
+                Some(Box::new(move || {
+                    on_commit_flag.store(true, Ordering::SeqCst);
+                })),
+            )
+            .await
+    });
+
+    let ack = h
+        .persistence_rx
+        .next_replace_history_ack()
+        .await
+        .expect("replace history ack requested");
+    drop(ack);
+
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(crate::ReplaceHistoryError::Indeterminate(_))
+    ));
+    assert_eq!(h.handle.get_total_tokens().await, total_before);
+    assert_eq!(h.handle.get_estimated_total_tokens().await, estimated_before);
+    assert_eq!(h.handle.get_conversation_len().await, len_before);
+    assert_eq!(
+        h.handle.get_last_compaction_prompt_index().await,
+        None,
+        "Indeterminate replace must leave last_compaction_prompt_index untouched"
+    );
+    assert!(
+        !on_commit_ran.load(Ordering::SeqCst),
+        "Indeterminate replace must not invoke on_commit"
+    );
+    assert!(h.drain_events().is_empty());
+}
+
+#[tokio::test]
+async fn replace_conversation_for_compaction_and_ack_committed_converges_state_and_reseeds_tokens() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let filler = "x".repeat(16_000);
+    let initial = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user(format!("u0 {filler}")),
+        ConversationItem::assistant(format!("a0 {filler}")),
+    ];
+    let mut h = TestHarness::with_manual_persistence_ack(initial);
+    h.handle.record_token_usage(150_000);
+    h.handle
+        .push_tool_result(ConversationItem::tool_result("c1", "extra tool output"));
+    h.handle.begin_turn_capture();
+    let _ = h.drain_events();
+
+    let handle = h.handle.clone();
+    let compacted = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user("short summary"),
+    ];
+    let on_commit_ran = Arc::new(AtomicBool::new(false));
+    let on_commit_flag = Arc::clone(&on_commit_ran);
+    let task = tokio::spawn(async move {
+        handle
+            .replace_conversation_for_compaction_and_ack(
+                compacted,
+                5,
+                Some(Box::new(move || {
+                    on_commit_flag.store(true, Ordering::SeqCst);
+                })),
+            )
+            .await
+    });
+
+    let ack = h
+        .persistence_rx
+        .next_replace_history_ack()
+        .await
+        .expect("replace history ack requested");
+    ack.send(Err(crate::ReplaceHistoryError::Committed(
+        std::io::Error::other("summary.json patch failed"),
+    )))
+    .unwrap();
+
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(crate::ReplaceHistoryError::Committed(_))
+    ));
+    let conv_after = h.handle.get_conversation().await;
+    assert_eq!(conv_after.len(), 2);
+    assert_eq!(
+        h.handle.get_last_compaction_prompt_index().await,
+        Some(5),
+        "committed replace must atomically record last_compaction_prompt_index"
+    );
+    assert!(
+        on_commit_ran.load(Ordering::SeqCst),
+        "committed replace must invoke on_commit"
+    );
+    let total_after = h.handle.get_total_tokens().await;
+    assert!(
+        total_after > 0 && total_after < 150_000 / 2,
+        "committed replace must reseed total_tokens: {total_after}"
+    );
+    assert_eq!(
+        h.handle.get_estimated_total_tokens().await,
+        total_after,
+        "committed replace must clear estimated_tokens_since_model"
+    );
+    let events = h.drain_events();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ChatStateEvent::ConversationReset { new_len: 2 }
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ChatStateEvent::TokensUpdated { total_tokens } if *total_tokens == total_after
+    )));
+    let capture = h
+        .handle
+        .take_turn_messages()
+        .await
+        .expect("turn capture still active");
+    assert!(
+        capture.compaction_occurred,
+        "committed replace must mark compaction_occurred"
+    );
+}
+
+#[tokio::test]
+async fn replace_conversation_for_compaction_and_ack_commits_atomically_even_if_caller_cancels() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for send_committed_err in [false, true] {
+        let filler = "x".repeat(16_000);
+        let initial = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user(format!("u0 {filler}")),
+            ConversationItem::assistant(format!("a0 {filler}")),
+        ];
+        let mut h = TestHarness::with_manual_persistence_ack(initial);
+        h.handle.record_token_usage(150_000);
+        h.handle
+            .push_tool_result(ConversationItem::tool_result("c1", "extra tool output"));
+        h.handle.begin_turn_capture();
+        let _ = h.drain_events();
+
+        let handle = h.handle.clone();
+        let compacted = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("short summary"),
+        ];
+        let on_commit_calls = Arc::new(AtomicUsize::new(0));
+        let on_commit_counter = Arc::clone(&on_commit_calls);
+        let task = tokio::spawn(async move {
+            handle
+                .replace_conversation_for_compaction_and_ack(
+                    compacted,
+                    9,
+                    Some(Box::new(move || {
+                        on_commit_counter.fetch_add(1, Ordering::SeqCst);
+                    })),
+                )
+                .await
+        });
+
+        let ack = h
+            .persistence_rx
+            .next_replace_history_ack()
+            .await
+            .expect("replace history ack requested");
+        // Abort the caller while ChatStateActor is mid-await on persistence ack.
+        task.abort();
+        let join_err = task.await.expect_err("caller task must be aborted");
+        assert!(join_err.is_cancelled());
+        assert_eq!(
+            on_commit_calls.load(Ordering::SeqCst),
+            0,
+            "on_commit must not run before persistence ack arrives"
+        );
+
+        let reply = if send_committed_err {
+            Err(crate::ReplaceHistoryError::Committed(
+                std::io::Error::other("post-rename sync failed"),
+            ))
+        } else {
+            Ok(())
+        };
+        ack.send(reply).unwrap();
+
+        // Any subsequent actor query runs strictly after the actor finished committing.
+        let snapshot = h.handle.snapshot().await.expect("actor alive");
+        assert_eq!(snapshot.conversation.len(), 2);
+        assert_eq!(
+            snapshot.last_compaction_prompt_index,
+            Some(9),
+            "last_compaction_prompt_index must still be recorded when caller cancelled (committed_err={send_committed_err})"
+        );
+        assert!(
+            snapshot.total_tokens > 0 && snapshot.total_tokens < 150_000 / 2,
+            "total_tokens must reseed when caller cancelled: {}",
+            snapshot.total_tokens
+        );
+        assert_eq!(
+            on_commit_calls.load(Ordering::SeqCst),
+            1,
+            "on_commit must run exactly once even when caller cancelled (committed_err={send_committed_err})"
+        );
+        let capture = h
+            .handle
+            .take_turn_messages()
+            .await
+            .expect("turn capture still active");
+        assert!(capture.compaction_occurred);
+    }
+}

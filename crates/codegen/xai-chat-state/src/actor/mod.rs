@@ -245,6 +245,36 @@ impl ChatStateActor {
             } => {
                 self.replace_conversation(items, is_compaction);
             }
+            ChatStateCommand::ReplaceConversationForCompactionAndAck {
+                items,
+                compaction_prompt_index,
+                on_commit,
+                reply,
+            } => {
+                let persist_rx = self.persistence.replace_history_and_ack(&items);
+                let result = persist_rx.await.unwrap_or_else(|_| {
+                    Err(crate::commands::ReplaceHistoryError::Indeterminate(
+                        std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "compaction history rewrite acknowledgement dropped",
+                        ),
+                    ))
+                });
+                match &result {
+                    Ok(()) | Err(crate::commands::ReplaceHistoryError::Committed(_)) => {
+                        self.apply_replaced_conversation(items, true);
+                        self.state.last_compaction_prompt_index = Some(compaction_prompt_index);
+                        if let Some(callback) = on_commit {
+                            callback();
+                        }
+                    }
+                    Err(
+                        crate::commands::ReplaceHistoryError::NotCommitted(_)
+                        | crate::commands::ReplaceHistoryError::Indeterminate(_),
+                    ) => {}
+                }
+                let _ = reply.send(result);
+            }
             ChatStateCommand::RepairHistory {
                 dry_run,
                 turn_active,

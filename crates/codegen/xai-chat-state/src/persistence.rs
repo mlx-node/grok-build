@@ -10,7 +10,7 @@ use std::io;
 use tokio::sync::{mpsc, oneshot};
 use xai_grok_sampling_types::ConversationItem;
 
-use crate::commands::{StrictAppendAck, StrictAppendError};
+use crate::commands::{ReplaceHistoryError, StrictAppendAck, StrictAppendError};
 
 /// Abstraction over chat-specific persistence. The actor owns this exclusively via `Box<dyn ChatPersistence>`.
 /// Methods take `&mut self` — no interior mutability. The real impl wraps a sender the actor solely owns.
@@ -26,6 +26,12 @@ pub trait ChatPersistence: Send + 'static {
 
     /// Replace the entire chat history (compaction / rewind).
     fn replace_history(&mut self, items: &[ConversationItem]);
+
+    /// Replace the entire chat history and report whether the new history committed on disk.
+    fn replace_history_and_ack(
+        &mut self,
+        items: &[ConversationItem],
+    ) -> oneshot::Receiver<Result<(), ReplaceHistoryError>>;
 
     /// Destructive image-strip rewrite: back up on-disk history, then replace it, acking the disk outcome.
     /// A failed backup gates off the rewrite so recoverability never silently evaporates.
@@ -85,6 +91,8 @@ pub struct MockChatPersistence {
     fail_strip_writes: bool,
     persistence_ack_tx:
         Option<mpsc::UnboundedSender<oneshot::Sender<Result<StrictAppendAck, StrictAppendError>>>>,
+    replace_history_ack_tx:
+        Option<mpsc::UnboundedSender<oneshot::Sender<Result<(), ReplaceHistoryError>>>>,
     persisted_working_directory_switches: Vec<ConversationItem>,
 }
 
@@ -94,6 +102,8 @@ pub struct MockPersistenceReceiver {
     persistence_ack_rx: Option<
         mpsc::UnboundedReceiver<oneshot::Sender<Result<StrictAppendAck, StrictAppendError>>>,
     >,
+    replace_history_ack_rx:
+        Option<mpsc::UnboundedReceiver<oneshot::Sender<Result<(), ReplaceHistoryError>>>>,
 }
 
 impl MockChatPersistence {
@@ -106,11 +116,13 @@ impl MockChatPersistence {
                 tx,
                 fail_strip_writes: false,
                 persistence_ack_tx: None,
+                replace_history_ack_tx: None,
                 persisted_working_directory_switches: Vec::new(),
             },
             MockPersistenceReceiver {
                 rx,
                 persistence_ack_rx: None,
+                replace_history_ack_rx: None,
             },
         )
     }
@@ -127,16 +139,19 @@ impl MockChatPersistence {
     pub fn new_with_manual_persistence_ack() -> (Self, MockPersistenceReceiver) {
         let (tx, rx) = mpsc::unbounded_channel();
         let (persistence_ack_tx, persistence_ack_rx) = mpsc::unbounded_channel();
+        let (replace_history_ack_tx, replace_history_ack_rx) = mpsc::unbounded_channel();
         (
             Self {
                 tx,
                 fail_strip_writes: false,
                 persistence_ack_tx: Some(persistence_ack_tx),
+                replace_history_ack_tx: Some(replace_history_ack_tx),
                 persisted_working_directory_switches: Vec::new(),
             },
             MockPersistenceReceiver {
                 rx,
                 persistence_ack_rx: Some(persistence_ack_rx),
+                replace_history_ack_rx: Some(replace_history_ack_rx),
             },
         )
     }
@@ -157,6 +172,16 @@ impl MockPersistenceReceiver {
         &mut self,
     ) -> Option<oneshot::Sender<Result<StrictAppendAck, StrictAppendError>>> {
         match &mut self.persistence_ack_rx {
+            Some(rx) => rx.recv().await,
+            None => None,
+        }
+    }
+
+    /// Receive the next manual history-replace acknowledgement sender.
+    pub async fn next_replace_history_ack(
+        &mut self,
+    ) -> Option<oneshot::Sender<Result<(), ReplaceHistoryError>>> {
+        match &mut self.replace_history_ack_rx {
             Some(rx) => rx.recv().await,
             None => None,
         }
@@ -219,6 +244,30 @@ impl ChatPersistence for MockChatPersistence {
             .send(PersistenceRecord::ReplaceHistory(items.to_vec()));
     }
 
+    fn replace_history_and_ack(
+        &mut self,
+        items: &[ConversationItem],
+    ) -> oneshot::Receiver<Result<(), ReplaceHistoryError>> {
+        let (reply, receiver) = oneshot::channel();
+        let sent = self
+            .tx
+            .send(PersistenceRecord::ReplaceHistory(items.to_vec()))
+            .map_err(|_| {
+                ReplaceHistoryError::NotCommitted(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "mock persistence closed",
+                ))
+            });
+        if let Err(error) = sent {
+            let _ = reply.send(Err(error));
+        } else if let Some(ack_tx) = &self.replace_history_ack_tx {
+            let _ = ack_tx.send(reply);
+        } else {
+            let _ = reply.send(Ok(()));
+        }
+        receiver
+    }
+
     fn replace_history_for_strip_and_ack(
         &mut self,
         items: &[ConversationItem],
@@ -259,6 +308,14 @@ impl ChatPersistence for NullChatPersistence {
         receiver
     }
     fn replace_history(&mut self, _items: &[ConversationItem]) {}
+    fn replace_history_and_ack(
+        &mut self,
+        _items: &[ConversationItem],
+    ) -> oneshot::Receiver<Result<(), ReplaceHistoryError>> {
+        let (reply, receiver) = oneshot::channel();
+        let _ = reply.send(Ok(()));
+        receiver
+    }
     fn replace_history_for_strip_and_ack(
         &mut self,
         _items: &[ConversationItem],

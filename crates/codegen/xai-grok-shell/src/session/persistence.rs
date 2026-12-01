@@ -256,6 +256,11 @@ pub enum PersistenceMsg {
     },
     /// Replace the entire chat history (used for compaction)
     ReplaceChatHistory(Vec<ConversationItem>),
+    /// Replace the entire chat history (used for compaction) and report whether the new history committed on disk.
+    ReplaceChatHistoryAndAck {
+        messages: Vec<ConversationItem>,
+        respond_to: tokio::sync::oneshot::Sender<Result<(), xai_chat_state::ReplaceHistoryError>>,
+    },
     /// Destructive image-strip rewrite: back up the on-disk history first, and only rewrite if the backup landed.
     /// Acks the combined disk outcome.
     ReplaceChatHistoryForStripAndAck {
@@ -1781,6 +1786,20 @@ impl SessionPersistence {
         }
     }
 
+    fn observe_replace_chat(
+        &mut self,
+        result: &Result<(), crate::session::storage::ReplaceChatError>,
+    ) {
+        match result {
+            Ok(()) => self.clear_disk_full(),
+            Err(
+                crate::session::storage::ReplaceChatError::NotCommitted(error)
+                | crate::session::storage::ReplaceChatError::Committed(error),
+            ) if is_disk_full_io_error(error) => self.mark_disk_full(),
+            Err(_) => {}
+        }
+    }
+
     fn mark_disk_full(&mut self) {
         if !*self.disk_full_tx.borrow() {
             let _ = self.disk_full_tx.send(true);
@@ -2193,6 +2212,59 @@ impl SessionPersistence {
                     self.observe_io(&result);
                     if let Err(e) = result {
                         tracing::warn!(?e, "failed to replace chat history");
+                    }
+                }
+                PersistenceMsg::ReplaceChatHistoryAndAck {
+                    messages,
+                    respond_to,
+                } => {
+                    tracing::info!(
+                        num_messages = messages.len(),
+                        "Replacing chat history (compaction, acknowledged)"
+                    );
+                    let result = self
+                        .storage
+                        .replace_chat_history_file_commit_aware(&self.info, &messages)
+                        .await;
+                    self.observe_replace_chat(&result);
+                    let (committed, mapped) = match result {
+                        Ok(()) => (true, Ok(())),
+                        Err(crate::session::storage::ReplaceChatError::Committed(error)) => {
+                            tracing::warn!(
+                                %error,
+                                "failed to finish chat history replace durability after commit"
+                            );
+                            self.dirty_files.chat = true;
+                            (
+                                true,
+                                Err(xai_chat_state::ReplaceHistoryError::Committed(error)),
+                            )
+                        }
+                        Err(crate::session::storage::ReplaceChatError::NotCommitted(error)) => {
+                            tracing::warn!(%error, "failed to replace chat history");
+                            (
+                                false,
+                                Err(xai_chat_state::ReplaceHistoryError::NotCommitted(error)),
+                            )
+                        }
+                    };
+                    // Acknowledge right after the authoritative chat_history.jsonl rename so
+                    // ChatStateActor (and session commands / Stop / Cancel) never stall behind
+                    // summary.json.lock. Derived summary bookkeeping still finishes below before
+                    // draining the next persistence message, keeping summary patches serialized.
+                    let _ = respond_to.send(mapped);
+                    if committed {
+                        let summary_result = self
+                            .storage
+                            .apply_chat_history_summary_patch(&self.info, &messages)
+                            .await;
+                        self.observe_io(&summary_result);
+                        if let Err(error) = summary_result {
+                            tracing::warn!(
+                                %error,
+                                "failed to patch summary.json after committed chat history replace"
+                            );
+                        }
                     }
                 }
                 PersistenceMsg::ReplaceChatHistoryForStripAndAck {

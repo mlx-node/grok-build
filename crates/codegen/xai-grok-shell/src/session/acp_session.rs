@@ -725,6 +725,25 @@ impl StreamOwnership {
         }
     }
 }
+const MAX_CANCELLED_SAMPLING_REQUESTS: usize = 64;
+#[derive(Default)]
+pub(crate) struct CancelledSamplingRequests {
+    ids: VecDeque<xai_grok_sampler::RequestId>,
+}
+impl CancelledSamplingRequests {
+    pub(crate) fn record(&mut self, id: xai_grok_sampler::RequestId) {
+        if self.ids.contains(&id) {
+            return;
+        }
+        if self.ids.len() >= MAX_CANCELLED_SAMPLING_REQUESTS {
+            self.ids.pop_front();
+        }
+        self.ids.push_back(id);
+    }
+    pub(crate) fn contains(&self, id: &xai_grok_sampler::RequestId) -> bool {
+        self.ids.contains(id)
+    }
+}
 pub(crate) struct StreamApplySpan {
     request_id: xai_grok_sampler::RequestId,
     region: xai_grok_telemetry::region::Region,
@@ -1137,6 +1156,9 @@ pub(crate) struct SessionActor {
     /// Map presence owns the stream; a timeout clears the waiter without invalidating FIFO events already queued, and turn/cancel boundaries revoke abandoned ownership.
     pub(crate) turn_stream_drained:
         parking_lot::Mutex<std::collections::HashMap<xai_grok_sampler::RequestId, StreamOwnership>>,
+    /// Bounded record of sampler request ids revoked by `cancel_active_sampling_requests`.
+    /// Lets late `BackendToolCallCompleted` events for a cancelled request be dropped without breaking unowned non-cancelled completions.
+    pub(crate) cancelled_sampling_requests: parking_lot::Mutex<CancelledSamplingRequests>,
     /// A server-confirmed image strip awaiting proof that the stripped retry helped.
     /// URLs are buffered by request id on `ImagesStripped`.
     /// They persist to stored history only when that request's `Completed` arrives, and drop on `Failed`.

@@ -144,6 +144,19 @@ pub(super) enum SubagentUsageApply {
     /// Sticky report only: do not stain ledgers for "missing" spend.
     SessionOnly,
 }
+/// Guard checked before mutating state or enqueueing a sampler-originated update onto `event_tx`.
+#[derive(Clone, Copy)]
+pub(super) enum SamplingUpdateFence<'a> {
+    /// Request must still be owned in `turn_stream_drained` right before enqueueing on `event_tx`.
+    Owned(&'a xai_grok_sampler::RequestId),
+    /// Request must not have been cancelled via `cancel_active_sampling_requests()`.
+    NotCancelled(&'a xai_grok_sampler::RequestId),
+}
+/// Actor-owned replay queue handles drained synchronously right before emitting a terminal update.
+pub(super) struct ReplayDrain<'a> {
+    pub(super) event_rx: &'a mut tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
+    pub(super) replay_buffer: &'a mut crate::agent::update_chunk_merge::ReplayBuffer,
+}
 impl SessionActor {
     /// Apply subagent usage. `Ok` once the chat-state handle acks; `Err` if the apply failed.
     pub(super) async fn record_subagent_usage(
@@ -246,10 +259,32 @@ impl SessionActor {
         self.clear_subagent_usage_not_applied(prompt_id);
         usage
     }
+    fn sampling_update_allowed(&self, fence: Option<SamplingUpdateFence<'_>>) -> bool {
+        match fence {
+            None => true,
+            Some(SamplingUpdateFence::Owned(req_id)) => {
+                self.turn_stream_drained.lock().contains_key(req_id)
+            }
+            Some(SamplingUpdateFence::NotCancelled(req_id)) => {
+                !self.cancelled_sampling_requests.lock().contains(req_id)
+            }
+        }
+    }
     /// Sends an update to the persistence layer and the gateway.
     /// Optionally includes a `chunk_index` for tracking LLM streaming chunks.
     pub(super) async fn send_update(&self, update: acp::SessionUpdate, chunk_index: Option<u64>) {
-        self.send_update_full(update, chunk_index, None, false)
+        self.send_update_full(update, chunk_index, None, false, None)
+            .await;
+    }
+    /// Sampler-originated `send_update` gated by `fence` across its internal awaits so a cancelled
+    /// request cannot close the next turn's rewind window, burn an `eventId`, or push a late update.
+    pub(super) async fn send_sampling_update(
+        &self,
+        update: acp::SessionUpdate,
+        chunk_index: Option<u64>,
+        fence: SamplingUpdateFence<'_>,
+    ) {
+        self.send_update_full(update, chunk_index, None, false, Some(fence))
             .await;
     }
     async fn send_update_full(
@@ -258,8 +293,20 @@ impl SessionActor {
         chunk_index: Option<u64>,
         agent_timestamp_ms_override: Option<i64>,
         is_replay: bool,
+        fence: Option<SamplingUpdateFence<'_>>,
     ) {
-        self.close_rewind_window().await;
+        if !self.sampling_update_allowed(fence) {
+            return;
+        }
+        if fence.is_some() {
+            let mut state = self.state.lock().await;
+            if !self.sampling_update_allowed(fence) {
+                return;
+            }
+            state.rewindable = false;
+        } else {
+            self.close_rewind_window().await;
+        }
         if let acp::SessionUpdate::ToolCall(tool_call) = &update
             && matches!(tool_call.kind, acp::ToolKind::Edit)
         {
@@ -281,6 +328,9 @@ impl SessionActor {
         }
         let total_tokens = self.chat_state_handle.get_estimated_total_tokens().await;
         let meta_info = self.chat_state_handle.get_notification_meta().await;
+        if !self.sampling_update_allowed(fence) {
+            return;
+        }
         let (stream_start_ms, turn_start_ms) = meta_info
             .map(|m| (m.stream_start_ms, m.turn_start_ms))
             .unwrap_or((None, None));
@@ -327,7 +377,34 @@ impl SessionActor {
     /// For one-shot xAI events (RetryState, ImageCompressed, HookExecution, AutoCompactCompleted, etc.), use `send_xai_notification` instead.
     /// The frequency-based split (`send_buffered_xai_update` vs `send_xai_notification`) mirrors the ACP-side split.
     pub(super) async fn send_buffered_xai_update(&self, update: XaiSessionUpdate) {
-        self.close_rewind_window().await;
+        self.send_buffered_xai_update_fenced(update, None).await;
+    }
+    /// Sampler-originated buffered xAI update gated by `fence` right before enqueueing on `event_tx`.
+    pub(super) async fn send_sampling_buffered_xai_update(
+        &self,
+        update: XaiSessionUpdate,
+        fence: SamplingUpdateFence<'_>,
+    ) {
+        self.send_buffered_xai_update_fenced(update, Some(fence))
+            .await;
+    }
+    async fn send_buffered_xai_update_fenced(
+        &self,
+        update: XaiSessionUpdate,
+        fence: Option<SamplingUpdateFence<'_>>,
+    ) {
+        if !self.sampling_update_allowed(fence) {
+            return;
+        }
+        if fence.is_some() {
+            let mut state = self.state.lock().await;
+            if !self.sampling_update_allowed(fence) {
+                return;
+            }
+            state.rewindable = false;
+        } else {
+            self.close_rewind_window().await;
+        }
         let notification = XaiSessionNotification {
             session_id: self.session_info.id.clone(),
             update,
@@ -351,12 +428,12 @@ impl SessionActor {
             .send(SessionEvent::Notification(notification.into()));
     }
     /// Emit a notification that has come out of the high-frequency streaming path (after the `ReplayBuffer` has decided to flush it).
-    /// ACP (`AgentMessageChunk`, `AgentThoughtChunk`) delegates to `emit_notification_direct` (persists and forwards to the gateway).
+    /// ACP (`AgentMessageChunk`, `AgentThoughtChunk`) delegates to `emit_notification_direct_sync` (persists and forwards to the gateway).
     /// xAI (`ToolCallDeltaChunk`) inlines a gateway forward as `ExtNotification` only, with no persistence and no hook dispatch.
-    pub(super) async fn emit_buffered(&self, notification: SessionNotification) {
+    pub(super) fn emit_buffered_sync(&self, notification: SessionNotification) {
         match notification {
             SessionNotification::Acp(n) => {
-                self.emit_notification_direct(*n).await;
+                self.emit_notification_direct_sync(*n);
             }
             SessionNotification::Xai(n) => {
                 self.log_outbound_xai_buffered(&n);
@@ -375,6 +452,36 @@ impl SessionActor {
                         ));
                 }
             }
+        }
+    }
+    pub(super) async fn emit_buffered(&self, notification: SessionNotification) {
+        self.emit_buffered_sync(notification);
+    }
+    /// Synchronously drain every pending event from `event_rx` through `replay_buffer` and flush the buffer.
+    /// Strictly non-async so no other `LocalSet` task can interleave between draining and emitting a terminal line.
+    pub(super) fn drain_replay_events(&self, drain: &mut ReplayDrain<'_>) {
+        while let Ok(event) = drain.event_rx.try_recv() {
+            match event {
+                SessionEvent::Notification(notification) => {
+                    if let Some((first, second)) = drain.replay_buffer.consume_chunk(notification) {
+                        self.emit_buffered_sync(first);
+                        if let Some(second) = second {
+                            self.emit_buffered_sync(second);
+                        }
+                    }
+                }
+                SessionEvent::FlushReplay { respond_to } => {
+                    if let Some(notification) = drain.replay_buffer.flush() {
+                        self.emit_buffered_sync(notification);
+                    }
+                    if let Some(tx) = respond_to {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+        }
+        if let Some(notification) = drain.replay_buffer.flush() {
+            self.emit_buffered_sync(notification);
         }
     }
     /// Tracing log for buffered xAI notifications emerging from emit_buffered.
@@ -422,7 +529,7 @@ impl SessionActor {
             "Sending session update"
         );
     }
-    pub(crate) async fn emit_notification_direct(
+    pub(super) fn emit_notification_direct_sync(
         &self,
         mut notification: acp::SessionNotification,
     ) {
@@ -461,6 +568,12 @@ impl SessionActor {
                 .gateway
                 .forward_fire_and_forget(notification);
         }
+    }
+    pub(crate) async fn emit_notification_direct(
+        &self,
+        notification: acp::SessionNotification,
+    ) {
+        self.emit_notification_direct_sync(notification);
     }
     /// Send a notification to the live client without persisting it.
     /// Use this for cosmetic/transient UI updates that should NOT be replayed on session reload.
@@ -1031,15 +1144,31 @@ impl SessionActor {
     /// [`Self::send_xai_notification`] with caller-supplied `_meta` keys merged into the standard eventId/timestamp meta.
     /// `durability` picks the persistence rail: `Buffered` rides the merge buffer (page cache until the next barrier).
     /// `Durable` drains pending updates first and fsyncs the record when written.
-    #[tracing::instrument(skip_all)]
     pub(super) async fn send_xai_notification_with_extra_meta(
         &self,
         update: XaiSessionUpdate,
         extra_meta: Option<serde_json::Map<String, serde_json::Value>>,
         durability: crate::session::storage::jsonl::AppendDurability,
     ) {
+        self.send_xai_notification_with_extra_meta_and_replay(update, extra_meta, durability, None)
+            .await;
+    }
+    /// Same as [`Self::send_xai_notification_with_extra_meta`], optionally running a synchronous
+    /// `drain_replay_events` barrier after `close_rewind_window` and before minting `eventId`,
+    /// persisting, and forwarding to the gateway.
+    #[tracing::instrument(skip_all)]
+    pub(super) async fn send_xai_notification_with_extra_meta_and_replay(
+        &self,
+        update: XaiSessionUpdate,
+        extra_meta: Option<serde_json::Map<String, serde_json::Value>>,
+        durability: crate::session::storage::jsonl::AppendDurability,
+        replay: Option<&mut ReplayDrain<'_>>,
+    ) {
         if closes_cancel_rewind_window(&update) {
             self.close_rewind_window().await;
+        }
+        if let Some(drain) = replay {
+            self.drain_replay_events(drain);
         }
         let meta = {
             let mut meta = self.build_notification_meta();

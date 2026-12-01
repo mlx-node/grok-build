@@ -8,7 +8,9 @@ use xai_grok_sampling_types::{
     ToolSpec, TraceContext,
 };
 
-use crate::commands::{ChatStateCommand, RepairHistoryBlocked, StrictAppendAck, StrictAppendError};
+use crate::commands::{
+    ChatStateCommand, RepairHistoryBlocked, ReplaceHistoryError, StrictAppendAck, StrictAppendError,
+};
 use crate::types::{
     AutoCompactTrigger, ChatStateSnapshot, ConversationCounts, Credentials, NotificationMeta,
     TurnCapture,
@@ -269,6 +271,51 @@ impl ChatStateHandle {
     /// Sets `compaction_occurred` on the active turn capture.
     pub fn replace_conversation_for_compaction(&self, items: Vec<ConversationItem>) {
         self.send_replace(items, true);
+    }
+
+    /// Replace conversation history for compaction and await persistence acknowledgement.
+    /// When the rewrite commits on disk (`Ok` or `Committed`), the actor atomically applies
+    /// the replacement, records `compaction_prompt_index`, and runs `on_commit` even if the
+    /// caller cancels while awaiting the reply.
+    pub async fn replace_conversation_for_compaction_and_ack(
+        &self,
+        items: Vec<ConversationItem>,
+        compaction_prompt_index: usize,
+        on_commit: Option<Box<dyn FnOnce() + Send + 'static>>,
+    ) -> Result<(), ReplaceHistoryError> {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(ChatStateCommand::ReplaceConversationForCompactionAndAck {
+                items,
+                compaction_prompt_index,
+                on_commit,
+                reply,
+            })
+            .is_err()
+        {
+            tracing::error!(
+                cmd_name = "ReplaceConversationForCompactionAndAck",
+                "ChatStateActor dead: send failed"
+            );
+            return Err(ReplaceHistoryError::NotCommitted(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "chat state actor unavailable",
+            )));
+        }
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::error!(
+                    cmd_name = "ReplaceConversationForCompactionAndAck",
+                    "ChatStateActor dead: reply dropped"
+                );
+                Err(ReplaceHistoryError::Indeterminate(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "chat state actor dropped compaction replace acknowledgement",
+                )))
+            }
+        }
     }
 
     fn send_replace(&self, items: Vec<ConversationItem>, is_compaction: bool) {

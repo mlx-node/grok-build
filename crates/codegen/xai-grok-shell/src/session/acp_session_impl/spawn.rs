@@ -627,13 +627,18 @@ pub(crate) async fn spawn_session_actor(
         hard_clear_age_turns: session_pruning_config.hard_clear_age_turns,
     };
     let (chat_state_event_tx, chat_state_event_rx) = mpsc::unbounded_channel();
+    let chat_persistence: Box<dyn xai_chat_state::ChatPersistence> = if persistence.is_noop() {
+        Box::new(xai_chat_state::NullChatPersistence)
+    } else {
+        Box::new(super::chat_persistence::ChannelChatPersistence::new(
+            persistence.tx.clone(),
+        ))
+    };
     let chat_state_handle = xai_chat_state::ChatStateActor::spawn_with_pruning(
         conversation.clone(),
         chat_state_sampling_config,
         actor_pruning_config,
-        Box::new(super::chat_persistence::ChannelChatPersistence::new(
-            persistence.tx.clone(),
-        )),
+        chat_persistence,
         chat_state_event_tx,
         tokio_util::sync::CancellationToken::new(),
     );
@@ -1870,7 +1875,7 @@ pub(crate) async fn spawn_session_actor(
             tool_choice: compaction_tool_choice,
             thinking_budget_tokens: compaction_thinking_budget_tokens,
             prefire: crate::session::compaction_config::PrefireState::default(),
-            prefix_released: std::sync::atomic::AtomicBool::new(false),
+            prefix_released: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel: Default::default(),
         },
         long_reasoning_reminder,
@@ -2092,6 +2097,7 @@ pub(crate) async fn spawn_session_actor(
         stream_apply_span: parking_lot::Mutex::new(None),
         current_turn_span_id: parking_lot::Mutex::new(None),
         turn_stream_drained: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        cancelled_sampling_requests: Default::default(),
         pending_image_strip: parking_lot::Mutex::new(std::collections::HashMap::new()),
         image_strip_rewrite_barrier: ImageStripRewriteBarrier::new(),
         sampler_handle,

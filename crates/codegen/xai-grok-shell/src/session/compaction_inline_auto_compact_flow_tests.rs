@@ -279,6 +279,7 @@ async fn create_test_actor(
         stream_apply_span: parking_lot::Mutex::new(None),
         current_turn_span_id: parking_lot::Mutex::new(None),
         turn_stream_drained: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        cancelled_sampling_requests: Default::default(),
         pending_image_strip: parking_lot::Mutex::new(std::collections::HashMap::new()),
         image_strip_rewrite_barrier: ImageStripRewriteBarrier::new(),
         sampler_handle: xai_grok_sampler::SamplerHandle::noop(),
@@ -2547,6 +2548,924 @@ async fn auto_compact_check_records_resolved_threshold_in_signals() {
             let _ = actor.check_auto_compact_needed().await;
             let signals = actor.signals_handle().snapshot().await.expect("signals");
             assert_eq!(signals.auto_compact_threshold_percent, Some(62));
+        })
+        .await;
+}
+
+fn large_compaction_test_history() -> Vec<ConversationItem> {
+    let filler = "x".repeat(16_800);
+    let mut history = vec![ConversationItem::system("sys")];
+    for i in 0..10 {
+        history.push(ConversationItem::user(format!("u{i} {filler}")));
+        history.push(ConversationItem::assistant(format!("a{i} {filler}")));
+    }
+    history.push(ConversationItem::user("final query"));
+    history
+}
+
+fn test_persistence_sampling_client() -> crate::sampling::Client {
+    crate::sampling::Client::new(xai_grok_sampler::SamplerConfig {
+        api_key: Some("test-key".to_owned()),
+        base_url: "http://localhost".to_owned(),
+        model: "test-model".to_owned(),
+        context_window: 262_144,
+        ..Default::default()
+    })
+    .expect("sampling client")
+}
+
+/// When `ReplaceChatHistoryAndAck` returns `NotCommitted`, both manual and auto compaction must
+/// fail without mutating in-memory `ChatState`, without emitting `AutoCompactCompleted` or
+/// `CompactionCheckpoint`, and later `send_update` calls must keep stamping the uncompacted count.
+#[tokio::test(flavor = "current_thread")]
+async fn failed_history_replace_aborts_compaction_and_preserves_uncompacted_token_count() {
+    use crate::extensions::notification::SessionUpdate as XaiSessionUpdate;
+    use crate::session::compaction_config::SUPPRESS_TURN;
+    use crate::session::storage::SessionUpdate;
+
+    async fn run_case(auto: bool) {
+        let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+        let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel();
+        let (actor, mut event_rx) = create_test_actor_with_chat_persistence(
+            0,
+            262_144,
+            90,
+            gateway_tx,
+            persistence_tx.clone(),
+            Box::new(
+                crate::session::chat_persistence::ChannelChatPersistence::new(persistence_tx),
+            ),
+        )
+        .await;
+        let actor = Arc::new(actor);
+        let _server =
+            route_compaction_to_mock_server(&actor, "Summary of prior work. ".repeat(40)).await;
+
+        let initial_history = large_compaction_test_history();
+        let original_len = initial_history.len();
+        actor.chat_state_handle.replace_conversation(initial_history);
+        actor.chat_state_handle.record_token_usage(150_000);
+        assert_eq!(actor.chat_state_handle.get_total_tokens().await, 150_000);
+        // Drain setup messages before starting the failing persistence loop.
+        while persistence_rx.try_recv().is_ok() {}
+        while event_rx.try_recv().is_ok() {}
+
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<PersistenceMsg>::new()));
+        let recorded_bg = Arc::clone(&recorded);
+        let drain_task = tokio::task::spawn_local(async move {
+            while let Some(msg) = persistence_rx.recv().await {
+                match msg {
+                    PersistenceMsg::ReplaceChatHistoryAndAck { respond_to, .. } => {
+                        let _ = respond_to.send(Err(xai_chat_state::ReplaceHistoryError::NotCommitted(
+                            std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "simulated history rewrite failure",
+                            ),
+                        )));
+                    }
+                    other => recorded_bg.lock().unwrap().push(other),
+                }
+            }
+        });
+
+        let result = if auto {
+            actor
+                .run_compact_only(
+                    AutoCompactTriggerInfo {
+                        tokens_used: 150_000,
+                        context_window: 262_144,
+                        percentage: 90,
+                        reason_override: None,
+                    },
+                    false,
+                )
+                .await
+        } else {
+            actor.run_compact().await
+        };
+        assert!(
+            result.is_err(),
+            "compaction must return Err when history replace fails (auto={auto})"
+        );
+        assert_eq!(
+            actor.chat_state_handle.get_total_tokens().await,
+            150_000,
+            "total_tokens must stay at pre-compaction count (auto={auto})"
+        );
+        assert_eq!(
+            actor.chat_state_handle.get_estimated_total_tokens().await,
+            150_000,
+            "estimated_total_tokens must stay at pre-compaction count (auto={auto})"
+        );
+        assert_eq!(
+            actor.chat_state_handle.get_conversation_len().await,
+            original_len,
+            "conversation must remain uncompacted (auto={auto})"
+        );
+
+        // A later update must still stamp `_meta.totalTokens == 150_000`.
+        actor
+            .send_update(
+                acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                    acp::ContentBlock::Text(acp::TextContent::new("follow-up")),
+                )),
+                None,
+            )
+            .await;
+        while let Ok(event) = event_rx.try_recv() {
+            if let crate::session::replay_events::SessionEvent::Notification(notif) = event {
+                actor.emit_buffered(notif).await;
+            }
+        }
+
+        if auto {
+            assert_eq!(
+                actor.compaction.auto_compact_suppressed.load(Relaxed),
+                SUPPRESS_TURN,
+                "auto compaction failure must suppress retries for this turn"
+            );
+        }
+
+        // Drop actor so persistence_tx closes and drain_task finishes cleanly.
+        drop(actor);
+        drain_task.await.unwrap();
+
+        let msgs = recorded.lock().unwrap();
+        let mut completed_count = 0usize;
+        let mut checkpoint_update_count = 0usize;
+        let mut checkpoint_file_count = 0usize;
+        let mut failed_count = 0usize;
+        let mut follow_up_meta_tokens = None;
+
+        for msg in msgs.iter() {
+            match msg {
+                PersistenceMsg::CompactionCheckpoint(_) => checkpoint_file_count += 1,
+                PersistenceMsg::Update(SessionUpdate::Xai(notif)) => match &notif.update {
+                    XaiSessionUpdate::AutoCompactCompleted { .. } => completed_count += 1,
+                    XaiSessionUpdate::CompactionCheckpoint(_) => checkpoint_update_count += 1,
+                    XaiSessionUpdate::AutoCompactFailed { .. } => failed_count += 1,
+                    _ => {}
+                },
+                PersistenceMsg::Update(SessionUpdate::Acp(notif)) => {
+                    if let acp::SessionUpdate::AgentMessageChunk(chunk) = &notif.update
+                        && let acp::ContentBlock::Text(t) = &chunk.content
+                        && t.text == "follow-up"
+                    {
+                        follow_up_meta_tokens = notif
+                            .meta
+                            .as_ref()
+                            .and_then(|m| m.get("totalTokens"))
+                            .and_then(|v| v.as_u64());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(completed_count, 0, "no AutoCompactCompleted (auto={auto})");
+        assert_eq!(
+            checkpoint_update_count, 0,
+            "no CompactionCheckpoint update (auto={auto})"
+        );
+        assert_eq!(
+            checkpoint_file_count, 0,
+            "no CompactionCheckpoint file (auto={auto})"
+        );
+        assert_eq!(
+            follow_up_meta_tokens,
+            Some(150_000),
+            "subsequent send_update must still stamp pre-compaction totalTokens (auto={auto})"
+        );
+        if auto {
+            assert_eq!(
+                failed_count, 1,
+                "auto compaction must emit AutoCompactFailed exactly once"
+            );
+        } else {
+            assert_eq!(
+                failed_count, 0,
+                "manual compaction returns error directly without AutoCompactFailed"
+            );
+        }
+    }
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            run_case(false).await;
+            run_case(true).await;
+        })
+        .await;
+}
+
+/// When `ReplaceChatHistoryAndAck` returns `Committed` (rename landed on disk, post-commit
+/// bookkeeping/sync failed), compaction must succeed so memory and `AutoCompactCompleted`
+/// converge to match the committed `chat_history.jsonl`.
+#[tokio::test(flavor = "current_thread")]
+async fn committed_history_replace_error_converges_memory_and_emits_compacted_count() {
+    use crate::extensions::notification::SessionUpdate as XaiSessionUpdate;
+    use crate::session::storage::SessionUpdate;
+
+    async fn run_case(auto: bool) {
+        let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+        let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel();
+        let (actor, _event_rx) = create_test_actor_with_chat_persistence(
+            0,
+            262_144,
+            90,
+            gateway_tx,
+            persistence_tx.clone(),
+            Box::new(
+                crate::session::chat_persistence::ChannelChatPersistence::new(persistence_tx),
+            ),
+        )
+        .await;
+        let actor = Arc::new(actor);
+        let _server =
+            route_compaction_to_mock_server(&actor, "Summary of prior work. ".repeat(40)).await;
+
+        actor
+            .chat_state_handle
+            .replace_conversation(large_compaction_test_history());
+        actor.chat_state_handle.record_token_usage(150_000);
+        assert_eq!(actor.chat_state_handle.get_total_tokens().await, 150_000);
+        while persistence_rx.try_recv().is_ok() {}
+
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<PersistenceMsg>::new()));
+        let recorded_bg = Arc::clone(&recorded);
+        let drain_task = tokio::task::spawn_local(async move {
+            while let Some(msg) = persistence_rx.recv().await {
+                match msg {
+                    PersistenceMsg::ReplaceChatHistoryAndAck { respond_to, .. } => {
+                        let _ = respond_to.send(Err(
+                            xai_chat_state::ReplaceHistoryError::Committed(std::io::Error::other(
+                                "summary bookkeeping failed after rename",
+                            )),
+                        ));
+                    }
+                    other => recorded_bg.lock().unwrap().push(other),
+                }
+            }
+        });
+
+        let result = if auto {
+            actor
+                .run_compact_only(
+                    AutoCompactTriggerInfo {
+                        tokens_used: 150_000,
+                        context_window: 262_144,
+                        percentage: 90,
+                        reason_override: None,
+                    },
+                    false,
+                )
+                .await
+        } else {
+            actor.run_compact().await
+        };
+        assert!(
+            result.is_ok(),
+            "Committed post-rename error must converge and succeed (auto={auto}): {result:?}"
+        );
+
+        let compacted_tokens = actor.chat_state_handle.get_total_tokens().await;
+        assert!(
+            compacted_tokens > 0 && compacted_tokens < 150_000 / 2,
+            "memory must converge to compacted count (auto={auto}): {compacted_tokens}"
+        );
+        assert_eq!(
+            actor.chat_state_handle.get_estimated_total_tokens().await,
+            compacted_tokens,
+            "estimated total tokens must match compacted count (auto={auto})"
+        );
+
+        drop(actor);
+        drain_task.await.unwrap();
+
+        let msgs = recorded.lock().unwrap();
+        let completed = msgs.iter().find_map(|msg| {
+            if let PersistenceMsg::Update(SessionUpdate::Xai(notif)) = msg
+                && let XaiSessionUpdate::AutoCompactCompleted { tokens_after, .. } = notif.update
+            {
+                let meta_total = notif
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get("totalTokens"))
+                    .and_then(|v| v.as_u64());
+                Some((tokens_after, meta_total))
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            completed,
+            Some((compacted_tokens, Some(compacted_tokens))),
+            "AutoCompactCompleted must report and stamp the compacted count (auto={auto})"
+        );
+    }
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            run_case(false).await;
+            run_case(true).await;
+        })
+        .await;
+}
+
+/// Real `SessionPersistence` + `JsonlStorageAdapter` end-to-end test: when `chat_history.jsonl`
+/// cannot be atomically replaced on disk (read-only session directory), `chat_history.jsonl` keeps
+/// the uncompacted items, `updates.jsonl` records no `AutoCompactCompleted` or
+/// `CompactionCheckpoint`, and both `extract_initial_tokens_from_updates` and in-memory state keep
+/// the uncompacted count even after a subsequent `send_update`.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn real_disk_readonly_history_replace_failure_leaves_disk_updates_and_memory_uncompacted() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    struct RestorePermissionsGuard {
+        path: std::path::PathBuf,
+    }
+    impl Drop for RestorePermissionsGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    async fn flush_persistence(tx: &mpsc::UnboundedSender<PersistenceMsg>) {
+        let (respond_to, rx) = tokio::sync::oneshot::channel();
+        tx.send(PersistenceMsg::FlushAndAck { respond_to })
+            .expect("send FlushAndAck");
+        rx.await.expect("FlushAndAck reply").expect("FlushAndAck ok");
+    }
+
+    async fn run_case(auto: bool) {
+        let session_dir = tempfile::TempDir::new().expect("session dir");
+        let info = SessionInfo {
+            id: acp::SessionId::new(format!("readonly-compact-auto-{auto}")),
+            cwd: session_dir.path().to_string_lossy().into_owned(),
+        };
+        let persistence = crate::session::persistence::new_with_explicit_dir(
+            &info,
+            session_dir.path().to_path_buf(),
+            acp::ModelId::new("test-model"),
+            test_persistence_sampling_client(),
+            "test-model".to_owned(),
+            crate::session::persistence::ExplicitSessionOpen::New {
+                identity: None,
+                next_trace_turn: None,
+            },
+            None,
+        )
+        .await
+        .expect("persistence actor");
+
+        let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+        let (mut actor, mut event_rx) = create_test_actor_with_chat_persistence(
+            0,
+            262_144,
+            90,
+            gateway_tx,
+            persistence.tx.clone(),
+            Box::new(
+                crate::session::chat_persistence::ChannelChatPersistence::new(
+                    persistence.tx.clone(),
+                ),
+            ),
+        )
+        .await;
+        actor.session_info = info.clone();
+        let actor = Arc::new(actor);
+        let _server =
+            route_compaction_to_mock_server(&actor, "Summary of prior work. ".repeat(40)).await;
+
+        let initial_history = large_compaction_test_history();
+        let original_len = initial_history.len();
+        actor.chat_state_handle.replace_conversation(initial_history);
+        actor.chat_state_handle.record_token_usage(150_000);
+        // Barrier on chat-state actor so ReplaceChatHistory has been queued onto persistence.tx.
+        assert_eq!(actor.chat_state_handle.get_total_tokens().await, 150_000);
+        actor
+            .send_update(
+                acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                    acp::ContentBlock::Text(acp::TextContent::new("before-compact")),
+                )),
+                None,
+            )
+            .await;
+        while let Ok(event) = event_rx.try_recv() {
+            if let crate::session::replay_events::SessionEvent::Notification(notif) = event {
+                actor.emit_buffered(notif).await;
+            }
+        }
+        flush_persistence(&persistence.tx).await;
+
+        let chat_path = session_dir.path().join("chat_history.jsonl");
+        let updates_path = session_dir.path().join("updates.jsonl");
+        let before_chat_bytes = std::fs::read(&chat_path).expect("initial chat_history.jsonl");
+        assert!(!before_chat_bytes.is_empty());
+        assert_eq!(
+            crate::agent::mvp_agent::MvpAgent::extract_initial_tokens_from_updates(&Some(
+                updates_path.clone(),
+            )),
+            150_000
+        );
+
+        // Prevent creating sibling temp files inside session_dir so atomic replace fails before rename.
+        std::fs::set_permissions(session_dir.path(), std::fs::Permissions::from_mode(0o500))
+            .expect("chmod 0500");
+        let restore_guard = RestorePermissionsGuard {
+            path: session_dir.path().to_path_buf(),
+        };
+
+        let result = if auto {
+            actor
+                .run_compact_only(
+                    AutoCompactTriggerInfo {
+                        tokens_used: 150_000,
+                        context_window: 262_144,
+                        percentage: 90,
+                        reason_override: None,
+                    },
+                    false,
+                )
+                .await
+        } else {
+            actor.run_compact().await
+        };
+        assert!(
+            result.is_err(),
+            "compaction must fail when chat_history.jsonl cannot be rewritten (auto={auto})"
+        );
+
+        // Restore write permissions and emit a subsequent update to verify both memory and replay
+        // retain the uncompacted count after later updates.
+        drop(restore_guard);
+        actor
+            .send_update(
+                acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                    acp::ContentBlock::Text(acp::TextContent::new("after-failed-compact")),
+                )),
+                None,
+            )
+            .await;
+        while let Ok(event) = event_rx.try_recv() {
+            if let crate::session::replay_events::SessionEvent::Notification(notif) = event {
+                actor.emit_buffered(notif).await;
+            }
+        }
+        flush_persistence(&persistence.tx).await;
+
+        assert_eq!(
+            std::fs::read(&chat_path).expect("chat_history.jsonl after failed compact"),
+            before_chat_bytes,
+            "chat_history.jsonl on disk must retain the uncompacted items (auto={auto})"
+        );
+        assert_eq!(
+            actor.chat_state_handle.get_conversation_len().await,
+            original_len,
+            "in-memory conversation must retain the uncompacted items (auto={auto})"
+        );
+        assert_eq!(
+            actor.chat_state_handle.get_total_tokens().await,
+            150_000,
+            "in-memory total_tokens must remain 150_000 (auto={auto})"
+        );
+        assert_eq!(
+            actor.chat_state_handle.get_estimated_total_tokens().await,
+            150_000,
+            "in-memory estimated_total_tokens must remain 150_000 (auto={auto})"
+        );
+        assert!(
+            !session_dir.path().join("compaction_checkpoints").exists(),
+            "no compaction checkpoint file should be created (auto={auto})"
+        );
+
+        let updates_raw = std::fs::read_to_string(&updates_path).expect("updates.jsonl");
+        assert!(
+            !updates_raw.contains("auto_compact_completed"),
+            "updates.jsonl must not contain auto_compact_completed (auto={auto})"
+        );
+        assert!(
+            !updates_raw.contains("compaction_checkpoint"),
+            "updates.jsonl must not contain compaction_checkpoint (auto={auto})"
+        );
+        assert_eq!(
+            crate::agent::mvp_agent::MvpAgent::extract_initial_tokens_from_updates(&Some(
+                updates_path,
+            )),
+            150_000,
+            "extract_initial_tokens_from_updates must still report 150_000 after later updates (auto={auto})"
+        );
+    }
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            run_case(false).await;
+            run_case(true).await;
+        })
+        .await;
+}
+
+/// Regression (Codex Finding 1): if auto-compaction is aborted mid-await while `ChatStateActor`
+/// is waiting on `ReplaceChatHistoryAndAck` (e.g. Ctrl+C or Send Now aborting `run_task`),
+/// releasing the ack with `Ok(())` must still atomically commit `last_compaction_prompt_index`,
+/// `CompactionSegment` (in `Segments` mode), `CompactionCheckpoint` file, and the
+/// `CompactionCheckpoint` update in `updates.jsonl` so rewind sees the compaction boundary.
+#[tokio::test(flavor = "current_thread")]
+async fn cancelled_auto_compaction_mid_history_ack_still_commits_boundary_checkpoint_and_segment() {
+    use crate::extensions::notification::SessionUpdate as XaiSessionUpdate;
+    use crate::session::storage::{SessionUpdate, SessionUpdateEnvelope};
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+            let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel();
+            let (mut actor, _event_rx) = create_test_actor_with_chat_persistence(
+                0,
+                262_144,
+                90,
+                gateway_tx,
+                persistence_tx.clone(),
+                Box::new(
+                    crate::session::chat_persistence::ChannelChatPersistence::new(persistence_tx),
+                ),
+            )
+            .await;
+            actor.compaction.compaction_mode =
+                xai_chat_state::CompactionMode::Segments(xai_chat_state::CompactionDetail::Balanced);
+            let actor = Arc::new(actor);
+            let _server = route_compaction_to_mock_server(
+                &actor,
+                "Summary of prior work before cancel. ".repeat(30),
+            )
+            .await;
+
+            let initial_history = large_compaction_test_history();
+            let original_len = initial_history.len();
+            actor.chat_state_handle.replace_conversation(initial_history);
+            actor.chat_state_handle.record_token_usage(150_000);
+            let expected_prompt_index = 3usize;
+            for _ in 0..expected_prompt_index {
+                actor.chat_state_handle.increment_prompt_index();
+            }
+            assert_eq!(
+                actor.chat_state_handle.get_prompt_index().await,
+                expected_prompt_index
+            );
+            assert_eq!(
+                actor.chat_state_handle.get_last_compaction_prompt_index().await,
+                None
+            );
+            while persistence_rx.try_recv().is_ok() {}
+
+            let (replace_ack_tx, replace_ack_rx) = tokio::sync::oneshot::channel();
+            let recorded = Arc::new(std::sync::Mutex::new(Vec::<PersistenceMsg>::new()));
+            let recorded_bg = Arc::clone(&recorded);
+            let drain_task = tokio::task::spawn_local(async move {
+                let mut replace_ack_tx = Some(replace_ack_tx);
+                while let Some(msg) = persistence_rx.recv().await {
+                    match msg {
+                        PersistenceMsg::ReplaceChatHistoryAndAck { respond_to, .. } => {
+                            if let Some(tx) = replace_ack_tx.take() {
+                                let _ = tx.send(respond_to);
+                            } else {
+                                let _ = respond_to.send(Ok(()));
+                            }
+                        }
+                        other => recorded_bg.lock().unwrap().push(other),
+                    }
+                }
+            });
+
+            let compact_actor = Arc::clone(&actor);
+            let compact_task = tokio::task::spawn_local(async move {
+                compact_actor
+                    .run_compact_only(
+                        AutoCompactTriggerInfo {
+                            tokens_used: 150_000,
+                            context_window: 262_144,
+                            percentage: 90,
+                            reason_override: None,
+                        },
+                        false,
+                    )
+                    .await
+            });
+
+            let replace_respond_to = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                replace_ack_rx,
+            )
+            .await
+            .expect("timed out waiting for ReplaceChatHistoryAndAck")
+            .expect("replace ack sender dropped");
+
+            // Simulate Ctrl+C / Send Now aborting run_task mid-await on history persistence.
+            compact_task.abort();
+            let join_err = compact_task
+                .await
+                .expect_err("compaction task should be aborted");
+            assert!(join_err.is_cancelled());
+
+            // Now disk rename finishes and persistence acks Ok(()).
+            replace_respond_to.send(Ok(())).expect("send history ack");
+
+            // ChatStateActor must have atomically committed history, tokens, and boundary.
+            let snapshot = actor
+                .chat_state_handle
+                .snapshot()
+                .await
+                .expect("chat state actor alive");
+            assert!(
+                snapshot.conversation.len() < original_len,
+                "conversation must reflect committed compaction: {} vs {original_len}",
+                snapshot.conversation.len()
+            );
+            assert!(
+                snapshot.total_tokens > 0 && snapshot.total_tokens < 150_000 / 2,
+                "total_tokens must be reseeded for compacted history: {}",
+                snapshot.total_tokens
+            );
+            assert_eq!(
+                snapshot.last_compaction_prompt_index,
+                Some(expected_prompt_index),
+                "last_compaction_prompt_index must be recorded atomically with the commit"
+            );
+
+            // Drop actor so persistence_tx closes and drain_task flushes all queued messages.
+            drop(actor);
+            drain_task.await.unwrap();
+
+            let msgs = recorded.lock().unwrap();
+            let mut segment_count = 0usize;
+            let mut checkpoint_files = Vec::new();
+            let mut checkpoint_updates = Vec::new();
+            let mut all_updates = Vec::new();
+
+            for msg in msgs.iter() {
+                match msg {
+                    PersistenceMsg::CompactionSegment(_) => segment_count += 1,
+                    PersistenceMsg::CompactionCheckpoint(file) => {
+                        checkpoint_files.push(file.clone());
+                    }
+                    PersistenceMsg::Update(update) => {
+                        all_updates.push(update.clone());
+                        if let SessionUpdate::Xai(notif) = update
+                            && let XaiSessionUpdate::CompactionCheckpoint(info) = &notif.update
+                        {
+                            assert!(
+                                notif
+                                    .meta
+                                    .as_ref()
+                                    .and_then(|m| m.get("eventId"))
+                                    .and_then(|v| v.as_str())
+                                    .is_some(),
+                                "CompactionCheckpoint update must carry _meta.eventId"
+                            );
+                            assert!(
+                                notif
+                                    .meta
+                                    .as_ref()
+                                    .and_then(|m| m.get("agentTimestampMs"))
+                                    .and_then(|v| v.as_i64())
+                                    .is_some(),
+                                "CompactionCheckpoint update must carry _meta.agentTimestampMs"
+                            );
+                            checkpoint_updates.push((**info).clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            assert_eq!(
+                segment_count, 1,
+                "Segments mode must enqueue CompactionSegment atomically on commit"
+            );
+            assert_eq!(
+                checkpoint_files.len(),
+                1,
+                "CompactionCheckpoint file must be enqueued atomically on commit"
+            );
+            assert_eq!(
+                checkpoint_updates.len(),
+                1,
+                "CompactionCheckpoint update must be enqueued atomically on commit"
+            );
+            let ckpt_file = at(&checkpoint_files, 0);
+            let ckpt_info = at(&checkpoint_updates, 0);
+            assert_eq!(ckpt_file.checkpoint_id, ckpt_info.checkpoint_id);
+            assert_eq!(ckpt_file.prompt_index_at_compaction, expected_prompt_index);
+            assert_eq!(ckpt_info.prompt_index_at_compaction, expected_prompt_index);
+
+            // Verify rewind's checkpoint lookup finds the compaction boundary from updates.jsonl.
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let updates_path = dir.path().join("updates.jsonl");
+            let mut raw = String::new();
+            for update in &all_updates {
+                let env = SessionUpdateEnvelope::from_update(update).expect("envelope");
+                raw.push_str(&serde_json::to_string(&env).expect("serialize envelope"));
+                raw.push('\n');
+            }
+            std::fs::write(&updates_path, raw).expect("write updates.jsonl");
+            let latest =
+                crate::session::helpers::replay::find_latest_compaction_checkpoint(&updates_path)
+                    .expect("find_latest_compaction_checkpoint")
+                    .expect("compaction checkpoint must be discoverable for rewind");
+            assert_eq!(latest.checkpoint_id, ckpt_file.checkpoint_id);
+            assert_eq!(latest.prompt_index_at_compaction, expected_prompt_index);
+        })
+        .await;
+}
+
+/// Regression (Codex Finding 2): holding an exclusive lock on `summary.json.lock` must NOT stall
+/// `ReplaceChatHistoryAndAck`, `run_compact`, `ChatStateActor` queries, or `cancel_running_task`.
+/// Once the lock is released, `SessionPersistence` finishes patching `summary.json` and writing
+/// `updates.jsonl` cleanly on disk.
+#[tokio::test(flavor = "current_thread")]
+async fn stalled_summary_lock_does_not_block_compaction_chat_state_or_cancel() {
+    use fs2::FileExt;
+    use std::time::Duration;
+
+    async fn flush_persistence(tx: &mpsc::UnboundedSender<PersistenceMsg>) {
+        let (respond_to, rx) = tokio::sync::oneshot::channel();
+        tx.send(PersistenceMsg::FlushAndAck { respond_to })
+            .expect("send FlushAndAck");
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("FlushAndAck timed out")
+            .expect("FlushAndAck reply")
+            .expect("FlushAndAck ok");
+    }
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let session_dir = tempfile::TempDir::new().expect("session dir");
+            let info = SessionInfo {
+                id: acp::SessionId::new("stalled-summary-lock-compact"),
+                cwd: session_dir.path().to_string_lossy().into_owned(),
+            };
+            let persistence = crate::session::persistence::new_with_explicit_dir(
+                &info,
+                session_dir.path().to_path_buf(),
+                acp::ModelId::new("test-model"),
+                test_persistence_sampling_client(),
+                "test-model".to_owned(),
+                crate::session::persistence::ExplicitSessionOpen::New {
+                    identity: None,
+                    next_trace_turn: None,
+                },
+                None,
+            )
+            .await
+            .expect("persistence actor");
+
+            let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+            let (mut actor, _event_rx) = create_test_actor_with_chat_persistence(
+                0,
+                262_144,
+                90,
+                gateway_tx,
+                persistence.tx.clone(),
+                Box::new(
+                    crate::session::chat_persistence::ChannelChatPersistence::new(
+                        persistence.tx.clone(),
+                    ),
+                ),
+            )
+            .await;
+            actor.session_info = info.clone();
+            let actor = Arc::new(actor);
+            let _server = route_compaction_to_mock_server(
+                &actor,
+                "Summary while summary.json.lock is held. ".repeat(30),
+            )
+            .await;
+
+            let initial_history = large_compaction_test_history();
+            let original_len = initial_history.len();
+            actor.chat_state_handle.replace_conversation(initial_history);
+            actor.chat_state_handle.record_token_usage(150_000);
+            assert_eq!(actor.chat_state_handle.get_total_tokens().await, 150_000);
+            flush_persistence(&persistence.tx).await;
+
+            let summary_path = session_dir.path().join("summary.json");
+            let summary_before: crate::session::persistence::Summary =
+                serde_json::from_slice(&std::fs::read(&summary_path).expect("summary.json before"))
+                    .expect("parse summary before");
+            assert_eq!(summary_before.num_chat_messages, original_len);
+
+            // Hold an exclusive flock on summary.json.lock on another file handle so any
+            // apply_summary_patch blocks until we release it.
+            let lock_path = session_dir.path().join("summary.json.lock");
+            let summary_lock_guard = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .expect("open summary.json.lock");
+            summary_lock_guard
+                .lock_exclusive()
+                .expect("acquire exclusive summary.json.lock");
+
+            // Compaction must complete promptly without waiting on summary.json.lock.
+            tokio::time::timeout(Duration::from_secs(2), actor.run_compact())
+                .await
+                .expect("run_compact must not block on summary.json.lock")
+                .expect("run_compact should succeed");
+
+            // ChatStateActor queries and cancel_running_task must also complete promptly while
+            // summary.json.lock is STILL held.
+            let compacted_tokens = tokio::time::timeout(
+                Duration::from_secs(2),
+                actor.chat_state_handle.get_total_tokens(),
+            )
+            .await
+            .expect("get_total_tokens must not block on summary.json.lock");
+            assert!(
+                compacted_tokens > 0 && compacted_tokens < 150_000 / 2,
+                "compacted total_tokens should be reseeded: {compacted_tokens}"
+            );
+            let compacted_len = tokio::time::timeout(
+                Duration::from_secs(2),
+                actor.chat_state_handle.get_conversation_len(),
+            )
+            .await
+            .expect("get_conversation_len must not block on summary.json.lock");
+            assert!(
+                compacted_len < original_len,
+                "in-memory conversation should be compacted: {compacted_len} vs {original_len}"
+            );
+
+            let _cancel_outcome = tokio::time::timeout(
+                Duration::from_secs(2),
+                actor.cancel_running_task(crate::session::CancelOptions {
+                    trigger: Some(crate::session::CancelTrigger::CtrlC),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("cancel_running_task must not block on summary.json.lock");
+
+            // Authoritative chat_history.jsonl is already updated on disk, while summary.json is
+            // still held back behind summary.json.lock.
+            let chat_lines = std::fs::read_to_string(session_dir.path().join("chat_history.jsonl"))
+                .expect("chat_history.jsonl")
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count();
+            assert_eq!(
+                chat_lines, compacted_len,
+                "chat_history.jsonl must already reflect compacted history while summary.json.lock is held"
+            );
+            let summary_while_locked: crate::session::persistence::Summary =
+                serde_json::from_slice(&std::fs::read(&summary_path).expect("summary.json locked"))
+                    .expect("parse summary while locked");
+            assert_eq!(
+                summary_while_locked.num_chat_messages, original_len,
+                "summary.json patch must still be blocked on summary.json.lock"
+            );
+
+            // Release summary.json.lock and verify queued summary patch + updates flush cleanly.
+            summary_lock_guard
+                .unlock()
+                .expect("unlock summary.json.lock");
+            drop(summary_lock_guard);
+            flush_persistence(&persistence.tx).await;
+
+            let summary_after: crate::session::persistence::Summary =
+                serde_json::from_slice(&std::fs::read(&summary_path).expect("summary.json after"))
+                    .expect("parse summary after");
+            assert_eq!(
+                summary_after.num_chat_messages, compacted_len,
+                "summary.json must reflect compacted chat_messages after lock release"
+            );
+
+            let updates_path = session_dir.path().join("updates.jsonl");
+            let updates_raw = std::fs::read_to_string(&updates_path).expect("updates.jsonl");
+            assert!(
+                updates_raw.contains("compaction_checkpoint"),
+                "updates.jsonl must contain compaction_checkpoint after flush"
+            );
+            assert!(
+                updates_raw.contains("auto_compact_completed"),
+                "updates.jsonl must contain auto_compact_completed after flush"
+            );
+            assert!(
+                crate::session::helpers::replay::find_latest_compaction_checkpoint(&updates_path)
+                    .expect("find_latest_compaction_checkpoint")
+                    .is_some(),
+                "compaction checkpoint must be readable from updates.jsonl"
+            );
         })
         .await;
 }

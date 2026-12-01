@@ -137,6 +137,20 @@ pub(crate) async fn test_agent_with_user_message_template(
     .await
 }
 #[cfg(test)]
+pub(crate) async fn test_agent_with_terminal_backend(
+    backend: std::sync::Arc<dyn xai_grok_tools::computer::types::TerminalBackend>,
+) -> xai_grok_agent::Agent {
+    test_agent_from_config(
+        xai_grok_tools::registry::types::ToolServerConfig {
+            tools: vec![],
+            behavior_preset: None,
+        },
+        xai_grok_agent::AgentDefinition::default_grok_build(),
+        backend,
+    )
+    .await
+}
+#[cfg(test)]
 async fn test_agent_from_config(
     config: xai_grok_tools::registry::types::ToolServerConfig,
     definition: xai_grok_agent::AgentDefinition,
@@ -534,6 +548,7 @@ async fn create_test_actor_inner(
         stream_apply_span: parking_lot::Mutex::new(None),
         current_turn_span_id: parking_lot::Mutex::new(None),
         turn_stream_drained: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        cancelled_sampling_requests: Default::default(),
         pending_image_strip: parking_lot::Mutex::new(HashMap::new()),
         image_strip_rewrite_barrier: ImageStripRewriteBarrier::new(),
         sampler_handle: xai_grok_sampler::SamplerHandle::noop(),
@@ -1293,7 +1308,7 @@ pub(crate) fn test_compaction_config(
         tool_choice: crate::util::config::CompactionToolChoice::Auto,
         thinking_budget_tokens: crate::util::config::DEFAULT_COMPACTION_THINKING_BUDGET_TOKENS,
         prefire: crate::session::compaction_config::PrefireState::default(),
-        prefix_released: std::sync::atomic::AtomicBool::new(false),
+        prefix_released: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         cancel: Default::default(),
     }
 }

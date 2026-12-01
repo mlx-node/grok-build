@@ -5,37 +5,30 @@
 //! The markdown render sits in `xai-compaction-transcript`, disk I/O in `StorageAdapter`.
 use super::SessionActor;
 use crate::extensions::notification::CompactionSegmentFile;
-use crate::session::persistence::PersistenceMsg;
 use xai_chat_state::CompactionMode;
 use xai_chat_state::compaction_utils::format_compact_summary;
 use xai_compaction_transcript::COMPACTION_DIR;
 use xai_grok_sampling_types::ConversationItem;
 impl SessionActor {
-    /// Persist the per-segment store (`Segments` only; no-op for `Summary` and `Transcript`).
-    /// Queues a write on the persistence channel; storage assigns the index and renders the markdown.
-    /// Returns `true` iff a `CompactionSegmentFile` was queued.
-    pub(crate) fn persist_compaction_segment(
+    /// Build the per-segment store payload (`Segments` only; `None` for `Summary` and `Transcript`).
+    /// Storage assigns the index and renders the markdown once the caller commits and enqueues it.
+    pub(crate) fn build_compaction_segment(
         &self,
         simplified_messages: &[ConversationItem],
         summary: &str,
-    ) -> bool {
-        let Some(detail) = self.compaction.compaction_mode.segment_detail() else {
-            return false;
-        };
+    ) -> Option<CompactionSegmentFile> {
+        let detail = self.compaction.compaction_mode.segment_detail()?;
         let cleaned_summary = format_compact_summary(summary);
         let timestamp = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        self.notifications
-            .persistence_tx
-            .send(PersistenceMsg::CompactionSegment(CompactionSegmentFile {
-                items: simplified_messages.to_vec(),
-                summary: cleaned_summary,
-                detail,
-                timestamp,
-            }))
-            .is_ok()
+        Some(CompactionSegmentFile {
+            items: simplified_messages.to_vec(),
+            summary: cleaned_summary,
+            detail,
+            timestamp,
+        })
     }
     /// Pointer appended to the summary: where pre-compaction history lives (`updates.jsonl` for `Transcript`, the `compaction/` store otherwise).
-    /// No writes; pair with [`SessionActor::persist_compaction_segment`].
+    /// No writes; pair with [`SessionActor::build_compaction_segment`].
     pub(crate) fn transcript_hint(&self) -> Option<String> {
         let mode = self.compaction.compaction_mode;
         let location = match mode {

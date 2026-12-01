@@ -827,8 +827,12 @@ pub(super) async fn run_session(
                                 .await;
                             // An unsettled cancel means another finalization owns the turn; its release will re-kick the queue.
                             let settled = if cancel_for_send_now {
+                                let mut replay = super::updates::ReplayDrain {
+                                    event_rx: &mut event_rx,
+                                    replay_buffer: &mut replay_buffer,
+                                };
                                 session
-                                    .cancel_turn_for_send_now(&mut replay_buffer)
+                                    .cancel_turn_for_send_now(&mut replay)
                                     .await
                                     .settled
                             } else {
@@ -1148,8 +1152,12 @@ pub(super) async fn run_session(
                             let send_now = session.handle_interject_queued_prompt(&id, expected_version, owner.as_deref(), new_text.as_deref()).await;
                             // An unsettled cancel means another finalization owns the turn; its release will re-kick the queue.
                             let settled = if send_now.cancel_running_turn {
+                                let mut replay = super::updates::ReplayDrain {
+                                    event_rx: &mut event_rx,
+                                    replay_buffer: &mut replay_buffer,
+                                };
                                 session
-                                    .cancel_turn_for_send_now(&mut replay_buffer)
+                                    .cancel_turn_for_send_now(&mut replay)
                                     .await
                                     .settled
                             } else {
@@ -1163,12 +1171,13 @@ pub(super) async fn run_session(
                             }
                         }
                         SessionCommand::Cancel(options) => {
-                            // Flush the actor-owned replay buffer before tearing down the running turn.
-                            // Chunks still pending at cancel (notably.
-                            // Ctrl+C It must reach disk before the trace upload snapshots the session directory.
-                            if let Some(notification) = replay_buffer.flush() {
-                                session.emit_buffered(notification).await;
-                            }
+                            // Drain queued replay events and flush the actor-owned replay buffer before tearing down the running turn.
+                            // Chunks still pending at cancel (notably Ctrl+C) must reach disk before the trace upload snapshots the session directory.
+                            let mut replay = super::updates::ReplayDrain {
+                                event_rx: &mut event_rx,
+                                replay_buffer: &mut replay_buffer,
+                            };
+                            session.drain_replay_events(&mut replay);
                             // Clear, don't flush: converting interjections to prompt turns would restart the model after a stop
                             session.pending_interjections.clear();
                             // Do not abort turn summary here.
@@ -1178,7 +1187,9 @@ pub(super) async fn run_session(
                                 &options.history,
                                 crate::session::CancelHistoryDisposition::RewindIfNoOutput { .. }
                             );
-                            let cancel = session.cancel_running_task(options).await;
+                            let cancel = session
+                                .cancel_running_task_with_replay(options, Some(&mut replay))
+                                .await;
                             // A rewind settles on its own rail (`settled` stays false), so it still gets the post-cancel kick.
                             // An unsettled non-rewind cancel lost the finalization claim; the owner's release re-kicks the queue.
                             if cancel.settled || is_rewind {
@@ -2257,12 +2268,13 @@ pub(super) async fn run_session(
                             let end_timer = session_end::SessionEndTimer::new_shared();
                             session.persist_resume_status().await;
                             shutdown_workflows(&session, &end_timer).await;
-                            // Flush the actor-owned replay buffer so streamed chunks still pending at shutdown are committed to updates.jsonl.
+                            // Drain queued replay events and flush the actor-owned replay buffer so streamed chunks still pending at shutdown are committed to updates.jsonl.
                             // The commit must precede the session-directory snapshot for trace upload.
-                            // Mirrors the same flush in the.
-                            if let Some(notification) = replay_buffer.flush() {
-                                session.emit_buffered(notification).await;
-                            }
+                            let mut replay = super::updates::ReplayDrain {
+                                event_rx: &mut event_rx,
+                                replay_buffer: &mut replay_buffer,
+                            };
+                            session.drain_replay_events(&mut replay);
                             // Session is ending: do not leave a side-call holding an Arc into this actor
                             session.abort_turn_summary();
                             session.abort_title_refresh();
@@ -2270,13 +2282,16 @@ pub(super) async fn run_session(
                             if kind == crate::session::ShutdownKind::CancelRunningTurn {
                                 // Shutdown is not a stop gesture: the session-end `Stop` reports this teardown
                                 let _ = session
-                                    .cancel_running_task(crate::session::CancelOptions {
-                                        cancel_subagents: true,
-                                        kill_background_tasks: true,
-                                        history: crate::session::CancelHistoryDisposition::Keep,
-                                        trigger: Some(crate::session::CancelTrigger::Shutdown),
-                                        user_initiated: false,
-                                    })
+                                    .cancel_running_task_with_replay(
+                                        crate::session::CancelOptions {
+                                            cancel_subagents: true,
+                                            kill_background_tasks: true,
+                                            history: crate::session::CancelHistoryDisposition::Keep,
+                                            trigger: Some(crate::session::CancelTrigger::Shutdown),
+                                            user_initiated: false,
+                                        },
+                                        Some(&mut replay),
+                                    )
                                     .await;
                             }
                             session
@@ -2345,12 +2360,14 @@ pub(super) async fn run_session(
                             .await;
                         return;
                     };
-                    // Flush any buffered turn deltas before `handle_completion` emits the durable `TurnCompleted`
+                    // Drain any queued replay events and buffered turn deltas before `handle_completion` emits the durable `TurnCompleted`
                     // `TurnCompleted` then lands in updates.jsonl strictly after the turn's last `session/update` delta
                     // Mirrors the Cancel / Shutdown / FlushComplete arms
-                    if let Some(notification) = replay_buffer.flush() {
-                        session.emit_buffered(notification).await;
-                    }
+                    let mut replay = super::updates::ReplayDrain {
+                        event_rx: &mut event_rx,
+                        replay_buffer: &mut replay_buffer,
+                    };
+                    session.drain_replay_events(&mut replay);
                     let (turn_succeeded, suppress_goal_continuation, infra_pause_message) =
                         SessionActor::post_turn_goal_degradation_plan(&result);
                     // A `RemovedFromQueue` completion never started a turn, so there is nothing to summarize below
@@ -2373,7 +2390,14 @@ pub(super) async fn run_session(
                     };
                     let completed_prompt_id = prompt_id.clone();
                     if !session
-                        .handle_completion(prompt_id, epoch, &task_identity, result, elapsed_ms)
+                        .handle_completion_with_replay(
+                            prompt_id,
+                            epoch,
+                            &task_identity,
+                            result,
+                            elapsed_ms,
+                            Some(&mut replay),
+                        )
                         .await
                     {
                         #[cfg(test)]

@@ -1548,3 +1548,202 @@ async fn stream_progress_rides_buffered_xai_rail_in_order() {
         })
         .await;
 }
+
+/// Regression for Claim 2: a `BackendToolCallCompleted` arriving AFTER `cancel_active_sampling_requests()`
+/// cancelled that `request_id` must be dropped and never enqueued onto `event_tx`, while non-cancelled
+/// unowned completions (covered by `unowned_backend_tool_completion_closes_visible_card`) still pass.
+#[tokio::test(flavor = "current_thread")]
+async fn cancelled_backend_tool_completion_is_dropped_after_cancel_active_sampling_requests() {
+    use xai_grok_sampler::{RequestId, SamplingEvent};
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let mut fixture = make_replay_send_update_fixture().await;
+            let actor = Arc::new(fixture.actor);
+
+            let req = RequestId::random();
+            own_request(&actor, &req);
+            actor.cancel_active_sampling_requests();
+
+            assert!(
+                !actor.turn_stream_drained.lock().contains_key(&req),
+                "cancel_active_sampling_requests must clear turn_stream_drained"
+            );
+            assert!(
+                actor.cancelled_sampling_requests.lock().contains(&req),
+                "cancel_active_sampling_requests must record cancelled request ids"
+            );
+
+            actor
+                .handle_sampling_event(SamplingEvent::BackendToolCallCompleted {
+                    request_id: req,
+                    call_id: "backend-cancelled".to_string(),
+                    name: "web_search".to_string(),
+                    result: Some(serde_json::json!({"status": "completed"})),
+                })
+                .await;
+
+            assert!(
+                fixture.event_rx.try_recv().is_err(),
+                "late BackendToolCallCompleted for a cancelled request must be dropped"
+            );
+        })
+        .await;
+}
+
+/// Regression for Claim 2: in-flight owned `handle_sampling_event` calls (`BackendToolCallCompleted`,
+/// `ChannelToken`, `ToolCallDelta`) suspended inside `send_update_full` / `send_buffered_xai_update`
+/// (both while awaiting `state.lock()` for `close_rewind_window` AND while awaiting `chat_state_handle`)
+/// must be dropped once `cancel_active_sampling_requests()` fires and never push to `event_tx`.
+#[tokio::test(flavor = "current_thread")]
+async fn in_flight_owned_sampling_events_cancelled_mid_send_are_dropped() {
+    use xai_grok_sampler::{RequestId, SamplingChannel, SamplingEvent};
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let mut fixture = make_replay_send_update_fixture().await;
+            let (chat_event_tx, _chat_event_rx) = tokio::sync::mpsc::unbounded_channel();
+            fixture.actor.chat_state_handle = xai_chat_state::ChatStateActor::spawn(
+                vec![],
+                xai_grok_sampling_types::SamplingConfig {
+                    base_url: "http://localhost".to_string(),
+                    model: "test".to_string(),
+                    context_window: std::num::NonZeroU64::new(256_000).unwrap(),
+                    ..Default::default()
+                },
+                Box::new(xai_chat_state::NullChatPersistence),
+                chat_event_tx,
+                tokio_util::sync::CancellationToken::new(),
+            );
+            let actor = Arc::new(fixture.actor);
+
+            // Phase 1: suspend inside `send_update_full` / `send_buffered_xai_update_fenced`
+            // on `self.state.lock().await` (simulating contention with `cancel_running_task`).
+            let req_tool = RequestId::random();
+            let req_text = RequestId::random();
+            let req_delta = RequestId::random();
+            own_request(&actor, &req_tool);
+            own_request(&actor, &req_text);
+            own_request(&actor, &req_delta);
+
+            let mut state_guard = actor.state.lock().await;
+            state_guard.rewindable = true;
+
+            let a1 = Arc::clone(&actor);
+            let t_tool = tokio::task::spawn_local(async move {
+                a1.handle_sampling_event(SamplingEvent::BackendToolCallCompleted {
+                    request_id: req_tool,
+                    call_id: "in-flight-backend".to_string(),
+                    name: "web_search".to_string(),
+                    result: Some(serde_json::json!({"status": "completed"})),
+                })
+                .await;
+            });
+            let a2 = Arc::clone(&actor);
+            let t_text = tokio::task::spawn_local(async move {
+                a2.handle_sampling_event(SamplingEvent::ChannelToken {
+                    request_id: req_text,
+                    channel: SamplingChannel::Text,
+                    text: "late chunk".to_string(),
+                    chunk_index: 0,
+                })
+                .await;
+            });
+            let a3 = Arc::clone(&actor);
+            let t_delta = tokio::task::spawn_local(async move {
+                a3.handle_sampling_event(SamplingEvent::ToolCallDelta {
+                    request_id: req_delta,
+                    tool_index: 0,
+                    id: Some("call-delta".to_string()),
+                    name: Some("bash".to_string()),
+                    arguments_delta: Some("{}".to_string()),
+                })
+                .await;
+            });
+
+            // Let all three pass the initial ownership check and park on `self.state.lock().await`.
+            tokio::task::yield_now().await;
+            assert!(!t_tool.is_finished());
+            assert!(!t_text.is_finished());
+            assert!(!t_delta.is_finished());
+
+            // Cancel while holding `state` (mirroring `cancel.rs`), then release the lock.
+            actor.cancel_active_sampling_requests();
+            drop(state_guard);
+
+            t_tool.await.expect("tool task");
+            t_text.await.expect("text task");
+            t_delta.await.expect("delta task");
+
+            assert!(
+                fixture.event_rx.try_recv().is_err(),
+                "cancelled in-flight sampling updates parked on state lock must never enqueue"
+            );
+            assert!(
+                actor.state.lock().await.rewindable,
+                "cancelled sampling updates must not close a subsequent turn's rewind window"
+            );
+
+            // Phase 2: suspend AFTER `close_rewind_window` (inside `chat_state_handle` awaits)
+            // and cancel before `send_update_full` resumes to enqueue.
+            // Polling the future once synchronously guarantees it progresses through the
+            // uncontended `state.lock()` (`rewindable = false`) and parks deterministically on
+            // `chat_state_handle.get_estimated_total_tokens().await` before `ChatStateActor` runs.
+            let req_post_state = RequestId::random();
+            own_request(&actor, &req_post_state);
+            actor.state.lock().await.rewindable = true;
+
+            let post_state_fut = actor.handle_sampling_event(SamplingEvent::BackendToolCallCompleted {
+                request_id: req_post_state,
+                call_id: "in-flight-post-state".to_string(),
+                name: "web_search".to_string(),
+                result: Some(serde_json::json!({"status": "completed"})),
+            });
+            tokio::pin!(post_state_fut);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(
+                std::future::Future::poll(post_state_fut.as_mut(), &mut cx).is_pending(),
+                "first poll must park on chat_state_handle awaits"
+            );
+            assert!(
+                !actor.state.try_lock().expect("state uncontended").rewindable,
+                "first poll must have progressed past close_rewind_window into chat_state awaits"
+            );
+
+            actor.cancel_active_sampling_requests();
+            post_state_fut.await;
+
+            assert!(
+                fixture.event_rx.try_recv().is_err(),
+                "in-flight sampling update cancelled during chat_state awaits must be dropped"
+            );
+        })
+        .await;
+}
+
+#[test]
+fn cancelled_sampling_requests_is_bounded_and_deduplicates() {
+    use xai_grok_sampler::RequestId;
+
+    let mut cancelled = crate::session::acp_session::CancelledSamplingRequests::default();
+    let first = RequestId::random();
+    cancelled.record(first.clone());
+    cancelled.record(first.clone());
+    assert!(cancelled.contains(&first));
+
+    let mut rest = Vec::new();
+    for _ in 0..64 {
+        let id = RequestId::random();
+        cancelled.record(id.clone());
+        rest.push(id);
+    }
+    assert!(
+        !cancelled.contains(&first),
+        "oldest entry must be evicted once capacity (64) is exceeded"
+    );
+    for id in &rest {
+        assert!(cancelled.contains(id));
+    }
+}

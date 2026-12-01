@@ -169,6 +169,7 @@ impl SessionActor {
 
     /// Returns whether this handler OWNED the completion (it matched and dequeued the front prompt).
     /// `false` means a stale completion for a turn another path (e.g. Cancel) already finalized; callers must not treat it as a turn ending now.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) async fn handle_completion(
         &self,
         prompt_id: String,
@@ -176,6 +177,19 @@ impl SessionActor {
         task_identity: &TaskIdentity,
         result: PromptTurnResult,
         elapsed_ms: Option<u64>,
+    ) -> bool {
+        self.handle_completion_with_replay(prompt_id, epoch, task_identity, result, elapsed_ms, None)
+            .await
+    }
+
+    pub(super) async fn handle_completion_with_replay(
+        &self,
+        prompt_id: String,
+        epoch: TurnEpoch,
+        task_identity: &TaskIdentity,
+        result: PromptTurnResult,
+        elapsed_ms: Option<u64>,
+        replay: Option<&mut super::updates::ReplayDrain<'_>>,
     ) -> bool {
         let Some(mut lease) =
             self.state
@@ -373,6 +387,7 @@ impl SessionActor {
                     .ok()
                     .and_then(|ok| ok.turn_snapshot.as_ref()),
                 Some(total_tokens),
+                replay,
             )
             .await;
         }
@@ -391,6 +406,7 @@ impl SessionActor {
     /// `cancel_trigger` (when `Some`) rides the `_meta` as `cancelTrigger`; `"send_now"` marks a cancel-and-send end (marker suppressed).
     /// `total_tokens` > 0 rides the `_meta` as `totalTokens`, the count the `session/prompt` reply carries (noReplay restarts seed from it).
     /// An answered end passes the measured count; a cancelled or failed end the estimated one, which counts the items since the last response.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn emit_turn_completed(
         &self,
         prompt_id: String,
@@ -402,6 +418,7 @@ impl SessionActor {
         elapsed_ms: Option<u64>,
         snapshot: Option<&TurnDeltaSnapshot>,
         total_tokens: Option<u64>,
+        replay: Option<&mut super::updates::ReplayDrain<'_>>,
     ) {
         let (stop_reason, agent_result, error_kind) =
             crate::sampling::error::prompt_complete_fields(mapped);
@@ -414,7 +431,7 @@ impl SessionActor {
             extra.insert("totalTokens".to_string(), n.into());
         }
         let extra_meta = (!extra.is_empty()).then_some(extra);
-        self.send_xai_notification_with_extra_meta(
+        self.send_xai_notification_with_extra_meta_and_replay(
             crate::session::turn_completion::build_turn_completed(
                 prompt_id.clone(),
                 stop_reason,
@@ -427,6 +444,7 @@ impl SessionActor {
             ),
             extra_meta,
             crate::session::storage::jsonl::AppendDurability::Durable,
+            replay,
         )
         .await;
 

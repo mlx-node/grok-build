@@ -2,14 +2,22 @@ name: Release mlx-agent
 
 # Tag-driven release: push `mlx-agent-vX.Y.Z` (or any v* tag) to build all
 # targets and attach `mlx-agent-<tag>-<platform>-<arch>.tar.gz` assets.
-# The mlx-node CLI downloads `macos`/`linux-musl` assets by that name; the
-# `windows` assets are published for future downloader support.
+# Pushes to `mlx` (the repo's default branch) build without publishing so
+# Swatinem/rust-cache stays warm under `refs/heads/mlx`, which tag builds
+# inherit. The mlx-node CLI downloads `macos`/`linux-musl` assets by that
+# name; the `windows` assets are published for future downloader support.
 on:
   push:
+    branches:
+      - mlx
     tags:
       - "v*"
       - "mlx-agent-*"
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: write
@@ -22,15 +30,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macOS
+          # macOS (Apple Silicon only — MLX does not support Intel macOS)
           - os: macos-15
             target: aarch64-apple-darwin
             asset_platform: macos
             asset_arch: aarch64
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            asset_platform: macos
-            asset_arch: x86_64
           # Linux musl only — the static musl build runs on gnu and musl
           # hosts alike, so the gnu matrix slots are unnecessary.
           - os: ubuntu-latest
@@ -98,9 +102,12 @@ jobs:
             echo "CFLAGS_aarch64_unknown_linux_musl=-D_GNU_SOURCE -Du_int8_t=uint8_t -Du_int16_t=uint16_t -Du_int32_t=uint32_t -Du_int64_t=uint64_t"
           } >> "$GITHUB_ENV"
 
+      # Only the default branch (`mlx`) saves caches; tags inherit from
+      # `refs/heads/mlx` instead of writing unreadable per-tag caches.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/mlx' }}
 
       - name: Build mlx-agent
         # musl drops jemalloc: tikv-jemalloc-sys 0.7.1 fails to detect C11
@@ -118,14 +125,14 @@ jobs:
         shell: bash
 
       - name: Package tarball (unix)
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
         run: |
           mkdir -p dist
           tar -czf "dist/mlx-agent-${{ github.ref_name }}-${{ matrix.asset_platform }}-${{ matrix.asset_arch }}.tar.gz" \
             -C "target/${{ matrix.target }}/release" mlx-agent
 
       - name: Package tarball (windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
         shell: bash
         run: |
           mkdir -p dist
@@ -133,6 +140,7 @@ jobs:
             -C "target/${{ matrix.target }}/release" mlx-agent.exe
 
       - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         with:
           name: asset-${{ matrix.asset_platform }}-${{ matrix.asset_arch }}
           path: dist/*.tar.gz

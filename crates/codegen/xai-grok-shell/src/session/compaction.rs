@@ -876,14 +876,14 @@ impl SessionActor {
     }
     /// Choose the post-compaction history for a forked session.
     /// Re-pin the inherited prefix, or release it when re-pinning would leave the fork at/over the auto-compact threshold.
-    /// A release also sets the sticky flag and records the release span field (this runs within the `run_compact_inner` span).
+    /// Returns `(resolved_history, released_prefix)`; the caller commits the sticky release flag and span field only after persistence acknowledges the history replace.
     async fn resolve_forked_compacted_history(
         &self,
         compacted_history: Vec<ConversationItem>,
         prefix_len: usize,
         tokens_before: u64,
         context_window: u64,
-    ) -> Vec<ConversationItem> {
+    ) -> (Vec<ConversationItem>, bool) {
         let full_conv = self.chat_state_handle.get_conversation().await;
         let compacted_len = compacted_history.len();
         let release_candidate = compacted_history.clone();
@@ -899,17 +899,13 @@ impl SessionActor {
                     context_window,
                     self.compaction.threshold_percent.get(),
                 ) {
-                    self.compaction
-                        .prefix_released
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                    tracing::Span::current().record("compaction_prefix_released", true);
                     tracing::info!(
                         session_id = %self.session_info.id.0,
                         prefix_len,
                         projected_preserved,
                         "compaction: releasing inherited prefix under pressure"
                     );
-                    release_candidate
+                    (release_candidate, true)
                 } else {
                     tracing::info!(
                         session_id = %self.session_info.id.0,
@@ -917,7 +913,7 @@ impl SessionActor {
                         compacted_len,
                         "Preserving inherited prefix across compaction"
                     );
-                    preserved
+                    (preserved, false)
                 }
             }
             Err(original) => {
@@ -927,7 +923,7 @@ impl SessionActor {
                     conversation_len = full_conv.len(),
                     "Inherited prefix invalid, using compacted history as-is"
                 );
-                original
+                (original, false)
             }
         }
     }
@@ -1971,17 +1967,6 @@ impl SessionActor {
         if cancel.is_cancelled() {
             return self.emit_compact_cancelled(auto_trigger).await;
         }
-        let segments_queued = u32::from(
-            self.persist_compaction_segment(&segment_messages, &generate_session_compact),
-        );
-        self.chat_state_handle
-            .record_compaction_at(prompt_index_at_compaction);
-        self.persist_compaction_checkpoint(
-            &compacted_history,
-            prompt_index_at_compaction,
-            auto_continue,
-            original_user_info,
-        );
         let prefix_len = if self
             .compaction
             .prefix_released
@@ -1991,8 +1976,9 @@ impl SessionActor {
         } else {
             self.startup_hints.inherited_prefix_len.unwrap_or(0)
         };
-        let compacted_history = if prefix_len == 0 {
-            compacted_history
+        let checkpoint_history = compacted_history.clone();
+        let (compacted_for_replace, released_prefix) = if prefix_len == 0 {
+            (compacted_history, false)
         } else {
             self.resolve_forked_compacted_history(
                 compacted_history,
@@ -2002,8 +1988,105 @@ impl SessionActor {
             )
             .await
         };
-        self.chat_state_handle
-            .replace_conversation_for_compaction(compacted_history);
+        if cancel.is_cancelled() {
+            return self.emit_compact_cancelled(auto_trigger).await;
+        }
+        let segment_file =
+            self.build_compaction_segment(&segment_messages, &generate_session_compact);
+        let segments_queued = u32::from(segment_file.is_some());
+        let (checkpoint_file_data, checkpoint_info) = Self::build_compaction_checkpoint(
+            checkpoint_history,
+            prompt_index_at_compaction,
+            auto_continue,
+            original_user_info,
+        );
+        let persistence_tx = self.notifications.persistence_tx.clone();
+        let session_id = self.session_info.id.clone();
+        let prefix_released =
+            released_prefix.then(|| std::sync::Arc::clone(&self.compaction.prefix_released));
+        let on_commit: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+            use crate::extensions::notification::{
+                SessionNotification as XaiSessionNotification, SessionUpdate as XaiSessionUpdate,
+            };
+            use crate::session::storage::SessionUpdate;
+            if let Some(flag) = prefix_released {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(segment) = segment_file {
+                let _ = persistence_tx.send(PersistenceMsg::CompactionSegment(segment));
+            }
+            if persistence_tx
+                .send(PersistenceMsg::CompactionCheckpoint(checkpoint_file_data))
+                .is_err()
+            {
+                tracing::warn!("Failed to send compaction checkpoint file to persistence channel");
+            }
+            let meta = serde_json::json!({
+                "eventId": crate::util::event_id::generate_event_id(&session_id.0),
+                "agentTimestampMs": chrono::Utc::now().timestamp_millis(),
+            });
+            let notification = XaiSessionNotification {
+                session_id,
+                update: XaiSessionUpdate::CompactionCheckpoint(Box::new(checkpoint_info)),
+                meta: Some(meta),
+            };
+            if persistence_tx
+                .send(PersistenceMsg::Update(SessionUpdate::Xai(Box::new(
+                    notification,
+                ))))
+                .is_err()
+            {
+                tracing::warn!("Failed to send xAI update to persistence channel");
+            }
+            tracing::info!(
+                prompt_index_at_compaction,
+                "Persisted compaction checkpoint"
+            );
+        });
+        match self
+            .chat_state_handle
+            .replace_conversation_for_compaction_and_ack(
+                compacted_for_replace,
+                prompt_index_at_compaction,
+                Some(on_commit),
+            )
+            .await
+        {
+            Ok(()) => {}
+            Err(xai_chat_state::ReplaceHistoryError::Committed(error)) => {
+                tracing::warn!(
+                    session_id = %self.session_info.id.0,
+                    %error,
+                    "compacted chat_history.jsonl committed on disk, but post-commit sync or summary bookkeeping failed; continuing so session state and updates match committed history"
+                );
+            }
+            Err(
+                error @ (xai_chat_state::ReplaceHistoryError::NotCommitted(_)
+                | xai_chat_state::ReplaceHistoryError::Indeterminate(_)),
+            ) => {
+                let detail = format!("Failed to persist compacted history: {error}");
+                tracing::error!(
+                    session_id = %self.session_info.id.0,
+                    %error,
+                    "compaction aborted: failed to persist compacted history"
+                );
+                tracing::Span::current()
+                    .record("compaction_outcome", CompactionOutcome::Failed.as_ref());
+                if auto_trigger {
+                    self.suppress_auto_compaction(
+                        SuppressReason::Other,
+                        &detail,
+                        tokens_before,
+                        context_window,
+                    )
+                    .await;
+                }
+                return Err(acp::Error::internal_error().data(detail));
+            }
+        }
+        if released_prefix {
+            tracing::Span::current().record("compaction_prefix_released", true);
+        }
         self.reseed_active_goal_after_compaction().await;
         let new_len = self.chat_state_handle.get_conversation_len().await;
         if self.startup_hints.inherited_prefix_len.is_some() {
@@ -2500,39 +2583,30 @@ impl SessionActor {
             );
         }
     }
-    /// Persist a compaction checkpoint.
-    /// Writes the compacted history to a separate file and records a `CompactionCheckpoint` marker in `updates.jsonl`.
+    /// Build a compaction checkpoint file payload and its paired `updates.jsonl` marker info.
     /// `auto_continue` should be `Some` when this compaction was triggered by auto-compact and an auto-continue prompt will follow.
-    fn persist_compaction_checkpoint(
-        &self,
-        compacted_history: &[ConversationItem],
+    fn build_compaction_checkpoint(
+        compacted_history: Vec<ConversationItem>,
         prompt_index_at_compaction: usize,
         auto_continue: Option<crate::extensions::notification::AutoContinueInfo>,
         original_user_info: Option<String>,
+    ) -> (
+        crate::extensions::notification::CompactionCheckpointFile,
+        crate::extensions::notification::CompactionCheckpointInfo,
     ) {
-        use crate::extensions::notification::{
-            CompactionCheckpointFile, CompactionCheckpointInfo, SessionUpdate as XaiSessionUpdate,
-        };
+        use crate::extensions::notification::{CompactionCheckpointFile, CompactionCheckpointInfo};
         let checkpoint_id = uuid::Uuid::new_v4().to_string();
         let checkpoint_file = format!("compaction_checkpoints/{checkpoint_id}.json");
         let created_at = chrono::Utc::now().to_rfc3339();
         let file_data = CompactionCheckpointFile {
             checkpoint_id: checkpoint_id.clone(),
             prompt_index_at_compaction,
-            compacted_history: compacted_history.to_vec(),
+            compacted_history,
             schema_version: 1,
             created_at: created_at.clone(),
             original_user_info,
             reread_file_paths: vec![],
         };
-        if self
-            .notifications
-            .persistence_tx
-            .send(PersistenceMsg::CompactionCheckpoint(file_data))
-            .is_err()
-        {
-            tracing::warn!("Failed to send compaction checkpoint file to persistence channel");
-        }
         let info = CompactionCheckpointInfo {
             checkpoint_id,
             prompt_index_at_compaction,
@@ -2541,11 +2615,7 @@ impl SessionActor {
             schema_version: 1,
             created_at,
         };
-        self.persist_xai_update_only(XaiSessionUpdate::CompactionCheckpoint(Box::new(info)));
-        tracing::info!(
-            prompt_index_at_compaction,
-            "Persisted compaction checkpoint"
-        );
+        (file_data, info)
     }
 }
 #[cfg(test)]

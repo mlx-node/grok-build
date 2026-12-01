@@ -776,7 +776,8 @@ async fn send_now_cancel_in_completion_race_window_still_persists_turn_completed
             let (gateway_tx, _gateway_rx) =
                 mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
             let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel::<PersistenceMsg>();
-            let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+            let (actor, mut event_rx) =
+                create_test_actor_ex(0, 256_000, 85, gateway_tx, persistence_tx).await;
 
             // The pin is already cleared; only the task slot knows the turn
             *actor
@@ -791,7 +792,11 @@ async fn send_now_cancel_in_completion_race_window_still_persists_turn_completed
             }
 
             let mut replay_buffer = ReplayBuffer::new(None);
-            let _ = actor.cancel_turn_for_send_now(&mut replay_buffer).await;
+            let mut replay = super::updates::ReplayDrain {
+                event_rx: &mut event_rx,
+                replay_buffer: &mut replay_buffer,
+            };
+            let _ = actor.cancel_turn_for_send_now(&mut replay).await;
 
             let msgs = drain_persistence(&mut persistence_rx);
             let (prompt_id, stop_reason, _, elapsed_ms) = turn_completed_fields(&msgs)
@@ -817,7 +822,8 @@ async fn send_now_cancel_stamps_cancel_trigger_on_turn_end() {
             let (gateway_tx, mut gateway_rx) =
                 mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
             let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel::<PersistenceMsg>();
-            let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+            let (actor, mut event_rx) =
+                create_test_actor_ex(0, 256_000, 85, gateway_tx, persistence_tx).await;
 
             *actor
                 .current_prompt_id
@@ -832,7 +838,11 @@ async fn send_now_cancel_stamps_cancel_trigger_on_turn_end() {
 
             // The shipped send-now cancel path.
             let mut replay_buffer = ReplayBuffer::new(None);
-            let _ = actor.cancel_turn_for_send_now(&mut replay_buffer).await;
+            let mut replay = super::updates::ReplayDrain {
+                event_rx: &mut event_rx,
+                replay_buffer: &mut replay_buffer,
+            };
+            let _ = actor.cancel_turn_for_send_now(&mut replay).await;
 
             let msgs = drain_persistence(&mut persistence_rx);
             let (prompt_id, stop_reason, _, elapsed_ms) = turn_completed_fields(&msgs)
@@ -1789,4 +1799,746 @@ fn multi_round_turn_posts_one_delta_spanning_every_round() {
             assert_no_turn_delta(&mut delta_rx, "one row per turn, not one per round").await;
         });
     });
+}
+
+fn event_id_seq(event_id: &str) -> u64 {
+    event_id
+        .rsplit('-')
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("expected numeric eventId suffix, got {event_id}"))
+}
+
+fn queued_tool_call_update_event(
+    session_id: &acp::SessionId,
+    call_id: &str,
+    stale_total_tokens: u64,
+) -> SessionEvent {
+    let event_id = crate::util::event_id::generate_event_id(&session_id.0);
+    let update = acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
+        acp::ToolCallId::new(Arc::from(call_id)),
+        acp::ToolCallUpdateFields::new().status(Some(acp::ToolCallStatus::Completed)),
+    ));
+    let meta = serde_json::json!({
+        "totalTokens": stale_total_tokens,
+        "eventId": event_id,
+        "agentTimestampMs": chrono::Utc::now().timestamp_millis(),
+        "updateType": "ToolCallUpdate",
+    });
+    let notification = acp::SessionNotification::new(session_id.clone(), update)
+        .meta(meta.as_object().cloned());
+    SessionEvent::Notification(notification.into())
+}
+
+fn parse_gateway_frame_order(
+    gateway_rx: &mut mpsc::UnboundedReceiver<xai_acp_lib::AcpClientMessage>,
+    call_id: &str,
+) -> (usize, u64, usize, u64) {
+    let mut tool_info: Option<(usize, u64)> = None;
+    let mut turn_completed_info: Option<(usize, u64)> = None;
+    let mut idx = 0usize;
+    while let Ok(msg) = gateway_rx.try_recv() {
+        match msg {
+            xai_acp_lib::AcpClientMessage::SessionNotification(args) => {
+                if let acp::SessionUpdate::ToolCallUpdate(update) = &args.request.update
+                    && update.tool_call_id.0.as_ref() == call_id
+                {
+                    let seq = event_id_seq(
+                        args.request
+                            .meta
+                            .as_ref()
+                            .and_then(|m| m.get("eventId"))
+                            .and_then(|v| v.as_str())
+                            .expect("ToolCallUpdate must carry eventId"),
+                    );
+                    tool_info = Some((idx, seq));
+                }
+            }
+            xai_acp_lib::AcpClientMessage::ExtNotification(args)
+                if args.request.method.as_ref() == "x.ai/session_notification" =>
+            {
+                if let Ok(v) =
+                    serde_json::from_str::<serde_json::Value>(args.request.params.get())
+                    && v.get("update")
+                        .and_then(|u| u.get("sessionUpdate"))
+                        .and_then(|s| s.as_str())
+                        == Some("turn_completed")
+                {
+                    let seq = event_id_seq(
+                        v.get("_meta")
+                            .and_then(|m| m.get("eventId"))
+                            .and_then(|s| s.as_str())
+                            .expect("TurnCompleted must carry eventId"),
+                    );
+                    turn_completed_info = Some((idx, seq));
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    let (tool_idx, tool_seq) = tool_info.expect("gateway must receive ToolCallUpdate");
+    let (tc_idx, tc_seq) = turn_completed_info.expect("gateway must receive TurnCompleted");
+    (tool_idx, tool_seq, tc_idx, tc_seq)
+}
+
+fn parse_updates_jsonl_order(
+    updates_jsonl: &str,
+    call_id: &str,
+) -> (usize, u64, usize, u64, u64) {
+    let mut tool_info: Option<(usize, u64)> = None;
+    let mut turn_completed_info: Option<(usize, u64, u64)> = None;
+    for (idx, line) in updates_jsonl.lines().enumerate() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let params = v.get("params");
+        let update = params.and_then(|p| p.get("update"));
+        let kind = update
+            .and_then(|u| u.get("sessionUpdate"))
+            .and_then(|s| s.as_str());
+        let meta = params.and_then(|p| p.get("_meta"));
+        match kind {
+            Some("tool_call_update")
+                if update
+                    .and_then(|u| u.get("toolCallId"))
+                    .and_then(|s| s.as_str())
+                    == Some(call_id) =>
+            {
+                let seq = event_id_seq(
+                    meta.and_then(|m| m.get("eventId"))
+                        .and_then(|s| s.as_str())
+                        .expect("persisted ToolCallUpdate must carry eventId"),
+                );
+                tool_info = Some((idx, seq));
+            }
+            Some("turn_completed") => {
+                let seq = event_id_seq(
+                    meta.and_then(|m| m.get("eventId"))
+                        .and_then(|s| s.as_str())
+                        .expect("persisted TurnCompleted must carry eventId"),
+                );
+                let total_tokens = meta
+                    .and_then(|m| m.get("totalTokens"))
+                    .and_then(|t| t.as_u64())
+                    .expect("persisted TurnCompleted must carry totalTokens");
+                turn_completed_info = Some((idx, seq, total_tokens));
+            }
+            _ => {}
+        }
+    }
+    let (tool_idx, tool_seq) = tool_info.expect("updates.jsonl must contain ToolCallUpdate");
+    let (tc_idx, tc_seq, tc_tokens) =
+        turn_completed_info.expect("updates.jsonl must contain TurnCompleted");
+    (tool_idx, tool_seq, tc_idx, tc_seq, tc_tokens)
+}
+
+async fn make_persistent_actor_with_large_post_response_tool_result(
+    session_dir: &std::path::Path,
+    session_id: &str,
+    measured_tokens: u64,
+) -> (
+    SessionActor,
+    mpsc::UnboundedReceiver<SessionEvent>,
+    mpsc::UnboundedReceiver<xai_acp_lib::AcpClientMessage>,
+    crate::session::persistence::PersistenceHandle,
+) {
+    let info = crate::session::info::Info {
+        id: acp::SessionId::new(session_id),
+        cwd: session_dir.to_string_lossy().into_owned(),
+    };
+    let sampling_client = crate::sampling::Client::new(xai_grok_sampler::SamplerConfig {
+        api_key: Some("test-key".to_owned()),
+        base_url: "http://localhost".to_owned(),
+        model: "test-model".to_owned(),
+        context_window: 256_000,
+        ..Default::default()
+    })
+    .expect("sampling client");
+    let persistence = crate::session::persistence::new_with_explicit_dir(
+        &info,
+        session_dir.to_path_buf(),
+        acp::ModelId::new("test-model"),
+        sampling_client,
+        "test-model".to_owned(),
+        crate::session::persistence::ExplicitSessionOpen::New {
+            identity: None,
+            next_trace_turn: None,
+        },
+        None,
+    )
+    .await
+    .expect("persistence actor");
+    let (gateway_tx, gateway_rx) = mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+    let (mut actor, event_rx) = create_test_actor_with_chat_persistence(
+        0,
+        256_000,
+        85,
+        gateway_tx,
+        persistence.tx.clone(),
+        Box::new(
+            crate::session::chat_persistence::ChannelChatPersistence::new(persistence.tx.clone()),
+        ),
+    )
+    .await;
+    actor.session_info = info;
+    actor
+        .notifications
+        .gateway_enabled
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    actor.chat_state_handle.push_assistant_response(
+        xai_grok_sampling_types::ConversationItem::assistant_tool_calls(vec![
+            xai_grok_sampling_types::ToolCall {
+                id: "call-big".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+            xai_grok_sampling_types::ToolCall {
+                id: "call-dangling".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            },
+        ]),
+    );
+    actor.chat_state_handle.record_token_usage(measured_tokens);
+    actor.chat_state_handle.push_tool_result(
+        xai_grok_sampling_types::ConversationItem::tool_result("call-big", "z".repeat(132_000)),
+    );
+    (actor, event_rx, gateway_rx, persistence)
+}
+
+/// Regression for Claim 2: a `ToolCallUpdate` queued in `event_tx` DURING `SessionCommand::Cancel`
+/// (both `cancel_subagents: true` and `cancel_subagents: false`) or `send_now` must be drained and
+/// persisted/forwarded strictly BEFORE `TurnCompleted`, with `eventId(ToolCallUpdate) < eventId(TurnCompleted)`,
+/// so `extract_initial_tokens_from_updates` reads `TurnCompleted`'s post-repair estimated `totalTokens`
+/// rather than the tool update's stale token count.
+#[tokio::test(flavor = "current_thread")]
+async fn tool_update_queued_during_cancel_or_send_now_lands_strictly_before_turn_completed() {
+    use xai_grok_tools::implementations::grok_build::task::types::SubagentEvent;
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            const STALE_TOKENS: u64 = 10_000;
+
+            for cancel_subagents in [true, false] {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let session_id = format!("cancel-order-sub-{cancel_subagents}");
+                let (mut actor, event_rx, mut gateway_rx, _persistence) =
+                    make_persistent_actor_with_large_post_response_tool_result(
+                        dir.path(),
+                        &session_id,
+                        STALE_TOKENS,
+                    )
+                    .await;
+
+                // Inject a ToolCallUpdate onto `actor.event_tx` MID-CANCEL when `cancel_running_task`
+                // queries `SubagentEvent::Outstanding` — strictly AFTER the Cancel command's entry
+                // drain has already run and BEFORE `emit_turn_completed` executes.
+                let (sub_tx, mut sub_rx) = mpsc::unbounded_channel::<SubagentEvent>();
+                let inject_tx = actor.event_tx.clone();
+                let inject_session_id = actor.session_info.id.clone();
+                let call_id = format!("late-tool-sub-{cancel_subagents}");
+                let call_id_for_task = call_id.clone();
+                tokio::task::spawn_local(async move {
+                    while let Some(ev) = sub_rx.recv().await {
+                        match ev {
+                            SubagentEvent::HandOffForeground(req) => {
+                                let _ = req.respond_to.send(vec![]);
+                            }
+                            SubagentEvent::Outstanding(req) => {
+                                let _ = inject_tx.send(queued_tool_call_update_event(
+                                    &inject_session_id,
+                                    &call_id_for_task,
+                                    STALE_TOKENS,
+                                ));
+                                let _ = req.respond_to.send(Default::default());
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                actor.tool_context.subagent_event_tx = Some(sub_tx);
+
+                *actor
+                    .current_prompt_id
+                    .lock()
+                    .expect("current_prompt_id mutex poisoned") = Some("p-cancel".to_string());
+                let (item, rpc_rx) = pending_input("p-cancel");
+                {
+                    let mut state = actor.state.lock().await;
+                    state.running_task = Some(running_task_stub("p-cancel"));
+                    state.pending_inputs.push_back(item);
+                }
+
+                let actor = Arc::new(actor);
+                let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<SessionCommand>();
+                let (_chat_tx, chat_rx) =
+                    mpsc::unbounded_channel::<xai_chat_state::ChatStateEvent>();
+                let codebase_indexes = Arc::new(parking_lot::Mutex::new(
+                    xai_grok_workspace::file_system::CodebaseIndexManager::new(),
+                ));
+                let loop_handle = tokio::task::spawn_local(super::run_session(
+                    actor.clone(),
+                    cmd_rx,
+                    chat_rx,
+                    event_rx,
+                    None,
+                    codebase_indexes,
+                    dir.path().to_path_buf(),
+                    crate::session::fs_watch::FsWatchCapabilities::none(),
+                ));
+
+                cmd_tx
+                    .send(SessionCommand::Cancel(crate::session::CancelOptions {
+                        cancel_subagents,
+                        trigger: Some(crate::session::CancelTrigger::CtrlC),
+                        user_initiated: true,
+                        ..Default::default()
+                    }))
+                    .expect("send cancel");
+
+                let reply = tokio::time::timeout(std::time::Duration::from_secs(5), rpc_rx)
+                    .await
+                    .expect("cancel must resolve running prompt")
+                    .expect("prompt responder must not drop")
+                    .expect("cancel resolves Ok(Cancelled)");
+                assert_eq!(reply.stop_reason, acp::StopReason::Cancelled);
+
+                // Let the loop settle any post-cancel turns of event_rx, then flush updates.jsonl.
+                tokio::task::yield_now().await;
+                let (flush_tx, flush_rx) = tokio::sync::oneshot::channel();
+                cmd_tx
+                    .send(SessionCommand::FlushComplete {
+                        respond_to: flush_tx,
+                    })
+                    .expect("send flush");
+                flush_rx
+                    .await
+                    .expect("flush ack channel")
+                    .expect("flush to disk");
+
+                // Snapshot `updates.jsonl` before closing `cmd_tx`.
+                // `reply.total_tokens` is the authoritative post-repair estimated count stamped on
+                // `TurnCompleted` at cancel time (a live `run_session` background watcher like
+                // `reload_skills_from_disk` can append reminders to `chat_state` afterwards).
+                assert!(
+                    reply.total_tokens > STALE_TOKENS + 30_000,
+                    "cancel_subagents={cancel_subagents}: post-repair estimated tokens ({}) must exceed stale {STALE_TOKENS}",
+                    reply.total_tokens
+                );
+                let expected_tokens = reply.total_tokens;
+
+                let updates_path = dir.path().join("updates.jsonl");
+                let contents = std::fs::read_to_string(&updates_path).expect("read updates.jsonl");
+                let (disk_tool_idx, disk_tool_seq, disk_tc_idx, disk_tc_seq, disk_tc_tokens) =
+                    parse_updates_jsonl_order(&contents, &call_id);
+                assert!(
+                    disk_tool_idx < disk_tc_idx,
+                    "cancel_subagents={cancel_subagents}: ToolCallUpdate (line {disk_tool_idx}) must persist strictly before TurnCompleted (line {disk_tc_idx})"
+                );
+                assert!(
+                    disk_tool_seq < disk_tc_seq,
+                    "cancel_subagents={cancel_subagents}: eventId(ToolCallUpdate)={disk_tool_seq} must be < eventId(TurnCompleted)={disk_tc_seq}"
+                );
+                assert_eq!(disk_tc_tokens, expected_tokens);
+                assert_eq!(
+                    crate::agent::mvp_agent::MvpAgent::extract_initial_tokens_from_updates(&Some(
+                        updates_path
+                    )),
+                    expected_tokens,
+                    "cancel_subagents={cancel_subagents}: restart must seed from TurnCompleted's post-repair totalTokens, not ToolCallUpdate's stale count"
+                );
+
+                let (wire_tool_idx, wire_tool_seq, wire_tc_idx, wire_tc_seq) =
+                    parse_gateway_frame_order(&mut gateway_rx, &call_id);
+                assert!(
+                    wire_tool_idx < wire_tc_idx,
+                    "cancel_subagents={cancel_subagents}: ToolCallUpdate must forward to gateway strictly before TurnCompleted"
+                );
+                assert!(wire_tool_seq < wire_tc_seq);
+
+                loop_handle.abort();
+                drop(cmd_tx);
+            }
+
+            // Now verify the `send_now` cancel path (`cancel_turn_for_send_now`) with the exact
+            // same mid-cancel `ToolCallUpdate` injection and real `updates.jsonl`.
+            {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let (mut actor, mut event_rx, mut gateway_rx, persistence) =
+                    make_persistent_actor_with_large_post_response_tool_result(
+                        dir.path(),
+                        "cancel-order-send-now",
+                        STALE_TOKENS,
+                    )
+                    .await;
+
+                let (sub_tx, mut sub_rx) = mpsc::unbounded_channel::<SubagentEvent>();
+                let inject_tx = actor.event_tx.clone();
+                let inject_session_id = actor.session_info.id.clone();
+                let call_id = "late-tool-send-now".to_string();
+                let call_id_for_task = call_id.clone();
+                tokio::task::spawn_local(async move {
+                    while let Some(ev) = sub_rx.recv().await {
+                        match ev {
+                            SubagentEvent::HandOffForeground(req) => {
+                                let _ = req.respond_to.send(vec![]);
+                            }
+                            SubagentEvent::Outstanding(req) => {
+                                let _ = inject_tx.send(queued_tool_call_update_event(
+                                    &inject_session_id,
+                                    &call_id_for_task,
+                                    STALE_TOKENS,
+                                ));
+                                let _ = req.respond_to.send(Default::default());
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                actor.tool_context.subagent_event_tx = Some(sub_tx);
+                *actor
+                    .current_prompt_id
+                    .lock()
+                    .expect("current_prompt_id mutex poisoned") = Some("p-send-now".to_string());
+                let (item, rpc_rx) = pending_input("p-send-now");
+                {
+                    let mut state = actor.state.lock().await;
+                    state.running_task = Some(running_task_stub("p-send-now"));
+                    state.pending_inputs.push_back(item);
+                }
+
+                let mut replay_buffer = ReplayBuffer::new(None);
+                let mut replay = super::updates::ReplayDrain {
+                    event_rx: &mut event_rx,
+                    replay_buffer: &mut replay_buffer,
+                };
+                let outcome = actor.cancel_turn_for_send_now(&mut replay).await;
+                assert!(outcome.settled);
+                assert!(
+                    event_rx.try_recv().is_err(),
+                    "send_now cancel must leave no undrained events in event_rx"
+                );
+                let reply = rpc_rx
+                    .await
+                    .expect("send_now resolves running prompt")
+                    .expect("Ok(Cancelled)");
+                let expected_tokens = actor.chat_state_handle.get_estimated_total_tokens().await;
+                assert!(expected_tokens > STALE_TOKENS + 30_000);
+                assert_eq!(reply.total_tokens, expected_tokens);
+
+                let (flush_tx, flush_rx) = tokio::sync::oneshot::channel();
+                persistence
+                    .tx
+                    .send(PersistenceMsg::FlushAndAck {
+                        respond_to: flush_tx,
+                    })
+                    .expect("send flush");
+                flush_rx.await.expect("flush ack").expect("flush ok");
+
+                let updates_path = dir.path().join("updates.jsonl");
+                let contents = std::fs::read_to_string(&updates_path).expect("read updates.jsonl");
+                let (disk_tool_idx, disk_tool_seq, disk_tc_idx, disk_tc_seq, disk_tc_tokens) =
+                    parse_updates_jsonl_order(&contents, &call_id);
+                assert!(disk_tool_idx < disk_tc_idx);
+                assert!(disk_tool_seq < disk_tc_seq);
+                assert_eq!(disk_tc_tokens, expected_tokens);
+                assert_eq!(
+                    crate::agent::mvp_agent::MvpAgent::extract_initial_tokens_from_updates(&Some(
+                        updates_path
+                    )),
+                    expected_tokens,
+                );
+
+                let (wire_tool_idx, wire_tool_seq, wire_tc_idx, wire_tc_seq) =
+                    parse_gateway_frame_order(&mut gateway_rx, &call_id);
+                assert!(wire_tool_idx < wire_tc_idx);
+                assert!(wire_tool_seq < wire_tc_seq);
+            }
+        })
+        .await;
+}
+
+/// Regression for Claim 2 (`cancel_subagents: false` early abort):
+/// `cancel_running_task` must abort `run_task` BEFORE awaiting `kill_foreground_commands_for_cancel()`
+/// even when `cancel_subagents` is `false`. Otherwise killing the foreground process wakes `run_task`
+/// during the kill await, letting it emit a post-kill `ToolCallUpdate`.
+#[tokio::test(flavor = "current_thread")]
+async fn cancel_keeping_subagents_aborts_turn_task_before_killing_foreground_commands() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use xai_grok_tools::computer::types::{
+        BackgroundHandle, ComputerError, KillOutcome, TaskSnapshot, TerminalBackend,
+        TerminalRunRequest as ToolsTerminalRunRequest, TerminalRunResult as ToolsTerminalRunResult,
+    };
+
+    struct KillSignalsForegroundTerminal {
+        kill_called: Arc<AtomicBool>,
+        notify_killed: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl TerminalBackend for KillSignalsForegroundTerminal {
+        async fn run(
+            &self,
+            _request: ToolsTerminalRunRequest,
+        ) -> Result<ToolsTerminalRunResult, ComputerError> {
+            Err(ComputerError::io("unused in test"))
+        }
+        async fn run_background(
+            &self,
+            _request: ToolsTerminalRunRequest,
+        ) -> Result<BackgroundHandle, ComputerError> {
+            Err(ComputerError::io("unused in test"))
+        }
+        async fn get_task(&self, _task_id: &str) -> Option<TaskSnapshot> {
+            None
+        }
+        async fn kill_task(&self, _task_id: &str) -> KillOutcome {
+            KillOutcome::NotFound
+        }
+        async fn kill_foreground_commands(&self) {
+            self.kill_called.store(true, Ordering::SeqCst);
+            if let Some(tx) = self.notify_killed.lock().take() {
+                let _ = tx.send(());
+            }
+            // Yield repeatedly so an un-aborted `run_task` waiting on the foreground command
+            // would deterministically wake up and emit a post-kill `ToolCallUpdate`.
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+        }
+        async fn wait_for_completion(
+            &self,
+            _task_id: &str,
+            _timeout: Option<std::time::Duration>,
+        ) -> Option<TaskSnapshot> {
+            None
+        }
+        async fn list_tasks(&self) -> Vec<TaskSnapshot> {
+            Vec::new()
+        }
+    }
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, _gateway_rx) =
+                mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+            let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel::<PersistenceMsg>();
+            let (actor, mut event_rx) =
+                create_test_actor_ex(0, 256_000, 85, gateway_tx, persistence_tx).await;
+
+            let kill_called = Arc::new(AtomicBool::new(false));
+            let (killed_tx, killed_rx) = tokio::sync::oneshot::channel::<()>();
+            let backend = Arc::new(KillSignalsForegroundTerminal {
+                kill_called: Arc::clone(&kill_called),
+                notify_killed: parking_lot::Mutex::new(Some(killed_tx)),
+            });
+            *actor.agent.borrow_mut() = test_agent_with_terminal_backend(backend).await;
+
+            let actor = Arc::new(actor);
+            let woke_after_kill = Arc::new(AtomicBool::new(false));
+            let actor_for_task = Arc::clone(&actor);
+            let woke_for_task = Arc::clone(&woke_after_kill);
+            let task_handle = tokio::task::spawn_local(async move {
+                let _ = killed_rx.await;
+                woke_for_task.store(true, Ordering::SeqCst);
+                actor_for_task
+                    .send_update(
+                        acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
+                            acp::ToolCallId::new(Arc::from("post-kill-call")),
+                            acp::ToolCallUpdateFields::new()
+                                .status(Some(acp::ToolCallStatus::Failed)),
+                        )),
+                        None,
+                    )
+                    .await;
+            });
+
+            *actor
+                .current_prompt_id
+                .lock()
+                .expect("current_prompt_id mutex poisoned") = Some("p-fg".to_string());
+            let (item, _rpc_rx) = pending_input("p-fg");
+            {
+                let mut state = actor.state.lock().await;
+                state.running_task = Some(AgentTask::new("p-fg", task_handle.abort_handle()));
+                state.pending_inputs.push_back(item);
+            }
+            // Park `run_task` inside `killed_rx.await` before cancel begins.
+            tokio::task::yield_now().await;
+
+            let mut replay_buffer = ReplayBuffer::new(None);
+            let mut replay = super::updates::ReplayDrain {
+                event_rx: &mut event_rx,
+                replay_buffer: &mut replay_buffer,
+            };
+            let outcome = actor
+                .cancel_running_task_with_replay(
+                    crate::session::CancelOptions {
+                        cancel_subagents: false,
+                        trigger: Some(crate::session::CancelTrigger::CtrlC),
+                        user_initiated: true,
+                        ..Default::default()
+                    },
+                    Some(&mut replay),
+                )
+                .await;
+            assert!(outcome.settled);
+            assert!(
+                kill_called.load(Ordering::SeqCst),
+                "cancel must have invoked kill_foreground_commands"
+            );
+            assert!(
+                !woke_after_kill.load(Ordering::SeqCst),
+                "run_task must be aborted BEFORE kill_foreground_commands_for_cancel().await even when cancel_subagents is false"
+            );
+            assert!(
+                event_rx.try_recv().is_err(),
+                "aborted run_task must not enqueue a post-kill ToolCallUpdate"
+            );
+
+            let msgs = drain_persistence(&mut persistence_rx);
+            assert!(
+                !msgs.iter().any(|m| matches!(
+                    m,
+                    PersistenceMsg::Update(crate::session::storage::SessionUpdate::Acp(n))
+                        if matches!(
+                            &n.update,
+                            acp::SessionUpdate::ToolCallUpdate(u)
+                                if u.tool_call_id.0.as_ref() == "post-kill-call"
+                        )
+                )),
+                "post-kill ToolCallUpdate must never be persisted"
+            );
+            assert!(
+                msgs.iter().any(is_durable_turn_completed),
+                "TurnCompleted must still be persisted"
+            );
+        })
+        .await;
+}
+
+/// Normal/error turn completion (`handle_completion_with_replay`) must synchronously drain any
+/// update queued in `event_rx` during completion awaits strictly before minting `TurnCompleted`'s
+/// `eventId` and writing/forwarding `TurnCompleted`.
+#[tokio::test(flavor = "current_thread")]
+async fn handle_completion_with_replay_drains_mid_completion_update_before_turn_completed() {
+    use xai_grok_tools::implementations::grok_build::task::types::SubagentEvent;
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, mut gateway_rx) =
+                mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+            let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel::<PersistenceMsg>();
+            let (mut actor, mut event_rx) =
+                create_test_actor_ex(25_000, 256_000, 85, gateway_tx, persistence_tx).await;
+            actor
+                .notifications
+                .gateway_enabled
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+
+            // Inject a ToolCallUpdate onto `actor.event_tx` DURING `handle_completion_with_replay`'s
+            // `error_path_usage_fallback` -> `outstanding_reply_for_prompt` await, after any caller
+            // entry drain would already have finished.
+            let (sub_tx, mut sub_rx) = mpsc::unbounded_channel::<SubagentEvent>();
+            let inject_tx = actor.event_tx.clone();
+            let inject_session_id = actor.session_info.id.clone();
+            tokio::task::spawn_local(async move {
+                while let Some(ev) = sub_rx.recv().await {
+                    if let SubagentEvent::Outstanding(req) = ev {
+                        let _ = inject_tx.send(queued_tool_call_update_event(
+                            &inject_session_id,
+                            "mid-completion-call",
+                            1_000,
+                        ));
+                        let _ = req.respond_to.send(Default::default());
+                    }
+                }
+            });
+            actor.tool_context.subagent_event_tx = Some(sub_tx);
+
+            *actor
+                .current_prompt_id
+                .lock()
+                .expect("current_prompt_id mutex poisoned") = Some("p-comp".to_string());
+            let (item, rpc_rx) = pending_input("p-comp");
+            {
+                let mut state = actor.state.lock().await;
+                state.running_task = Some(running_task_stub("p-comp"));
+                state.pending_inputs.push_back(item);
+            }
+
+            let mut replay_buffer = ReplayBuffer::new(None);
+            let mut replay = super::updates::ReplayDrain {
+                event_rx: &mut event_rx,
+                replay_buffer: &mut replay_buffer,
+            };
+            let owned = actor
+                .handle_completion_with_replay(
+                    "p-comp".to_string(),
+                    TurnEpoch::default(),
+                    &completion_identity(&actor),
+                    Err(acp::Error::internal_error().data("boom")),
+                    Some(12),
+                    Some(&mut replay),
+                )
+                .await;
+            assert!(owned);
+            assert!(rpc_rx.await.expect("completion resolves RPC").is_err());
+            assert!(
+                event_rx.try_recv().is_err(),
+                "handle_completion_with_replay must leave no undrained events in event_rx"
+            );
+
+            let msgs = drain_persistence(&mut persistence_rx);
+            let mut tool_pos: Option<(usize, u64)> = None;
+            let mut tc_pos: Option<(usize, u64)> = None;
+            for (idx, msg) in msgs.iter().enumerate() {
+                match msg {
+                    PersistenceMsg::Update(crate::session::storage::SessionUpdate::Acp(n))
+                        if matches!(
+                            &n.update,
+                            acp::SessionUpdate::ToolCallUpdate(u)
+                                if u.tool_call_id.0.as_ref() == "mid-completion-call"
+                        ) =>
+                    {
+                        let seq = event_id_seq(
+                            n.meta
+                                .as_ref()
+                                .and_then(|m| m.get("eventId"))
+                                .and_then(|v| v.as_str())
+                                .expect("ToolCallUpdate eventId"),
+                        );
+                        tool_pos = Some((idx, seq));
+                    }
+                    PersistenceMsg::AppendUpdateDurablyAndAck {
+                        update: crate::session::storage::SessionUpdate::Xai(n),
+                        ..
+                    } if matches!(n.update, XaiSessionUpdate::TurnCompleted { .. }) => {
+                        let seq = event_id_seq(
+                            n.meta
+                                .as_ref()
+                                .and_then(|m| m.get("eventId"))
+                                .and_then(|v| v.as_str())
+                                .expect("TurnCompleted eventId"),
+                        );
+                        tc_pos = Some((idx, seq));
+                    }
+                    _ => {}
+                }
+            }
+            let (tool_idx, tool_seq) = tool_pos.expect("ToolCallUpdate must be persisted");
+            let (tc_idx, tc_seq) = tc_pos.expect("TurnCompleted must be persisted");
+            assert!(tool_idx < tc_idx);
+            assert!(tool_seq < tc_seq);
+
+            let (wire_tool_idx, wire_tool_seq, wire_tc_idx, wire_tc_seq) =
+                parse_gateway_frame_order(&mut gateway_rx, "mid-completion-call");
+            assert!(wire_tool_idx < wire_tc_idx);
+            assert!(wire_tool_seq < wire_tc_seq);
+        })
+        .await;
 }

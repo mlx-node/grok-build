@@ -181,7 +181,7 @@ pub(crate) struct CompactionConfig {
     pub thinking_budget_tokens: u32,
     pub prefire: PrefireState,
     /// Sticky once a forked session releases its inherited prefix under compaction pressure (see `run_compact_inner`), so it stops re-pinning it.
-    pub prefix_released: AtomicBool,
+    pub prefix_released: Arc<AtomicBool>,
     /// User/stop cancel for the current compact generation.
     pub cancel: CompactCancelGate,
 }

@@ -51,6 +51,25 @@ fn write_bytes_atomic_with(
     sync_file: impl Fn(&std::fs::File) -> io::Result<()>,
     sync_parent: impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
+    write_bytes_atomic_commit_aware_with(path, bytes, sync_file, sync_parent)
+        .map_err(ReplaceChatError::into_io_error)
+}
+
+pub(crate) fn write_bytes_atomic_commit_aware(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), ReplaceChatError> {
+    write_bytes_atomic_commit_aware_with(path, bytes, sync_file_durable, || {
+        sync_parent_dir_durable(path)
+    })
+}
+
+pub(crate) fn write_bytes_atomic_commit_aware_with(
+    path: &Path,
+    bytes: &[u8],
+    sync_file: impl Fn(&std::fs::File) -> io::Result<()>,
+    sync_parent: impl Fn() -> io::Result<()>,
+) -> Result<(), ReplaceChatError> {
     let tmp = temp_sibling(path);
     let write_synced = || -> io::Result<()> {
         let mut file = std::fs::File::create(&tmp)?;
@@ -63,10 +82,10 @@ fn write_bytes_atomic_with(
     // Its new entry can vanish on power loss until the parent directory is synced A retry after a rename whose parent sync failed sees the file present and cannot tell create from replace.
     // So every successful rename pays the parent sync.
     match write_synced().and_then(|()| std::fs::rename(&tmp, path)) {
-        Ok(()) => sync_parent(),
+        Ok(()) => sync_parent().map_err(ReplaceChatError::Committed),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
-            Err(e)
+            Err(ReplaceChatError::NotCommitted(e))
         }
     }
 }
@@ -223,6 +242,16 @@ pub(crate) async fn write_bytes_atomic_async(path: &Path, bytes: Vec<u8>) -> io:
         .map_err(io::Error::other)?
 }
 
+pub(crate) async fn write_bytes_atomic_commit_aware_async(
+    path: &Path,
+    bytes: Vec<u8>,
+) -> Result<(), ReplaceChatError> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || write_bytes_atomic_commit_aware(&path, &bytes))
+        .await
+        .map_err(|error| ReplaceChatError::NotCommitted(io::Error::other(error)))?
+}
+
 fn to_jsonl_bytes<T: serde::Serialize>(items: &[T]) -> io::Result<Vec<u8>> {
     let mut content = Vec::new();
     for item in items {
@@ -242,6 +271,14 @@ pub(crate) async fn write_jsonl_atomic_async<T: serde::Serialize>(
     items: &[T],
 ) -> io::Result<()> {
     write_bytes_atomic_async(path, to_jsonl_bytes(items)?).await
+}
+
+pub(crate) async fn write_jsonl_atomic_commit_aware_async<T: serde::Serialize>(
+    path: &Path,
+    items: &[T],
+) -> Result<(), ReplaceChatError> {
+    let bytes = to_jsonl_bytes(items).map_err(ReplaceChatError::NotCommitted)?;
+    write_bytes_atomic_commit_aware_async(path, bytes).await
 }
 
 /// A unique sibling temp path, e.g. `summary.json` becomes `summary.json.<uuid>.tmp`.
@@ -1099,6 +1136,12 @@ pub enum AppendChatError {
 }
 
 #[derive(Debug)]
+pub enum ReplaceChatError {
+    NotCommitted(io::Error),
+    Committed(io::Error),
+}
+
+#[derive(Debug)]
 pub enum AppendCwdSwitchError {
     NotCommitted(io::Error),
     Committed {
@@ -1132,6 +1175,22 @@ impl AppendChatError {
 }
 
 impl std::fmt::Display for AppendChatError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotCommitted(error) | Self::Committed(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl ReplaceChatError {
+    pub fn into_io_error(self) -> io::Error {
+        match self {
+            Self::NotCommitted(error) | Self::Committed(error) => error,
+        }
+    }
+}
+
+impl std::fmt::Display for ReplaceChatError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotCommitted(error) | Self::Committed(error) => error.fmt(formatter),
@@ -1409,6 +1468,36 @@ pub trait StorageAdapter: Send + Sync {
         info: &Info,
         messages: &[ConversationItem],
     ) -> io::Result<()>;
+
+    /// Replace the entire chat history and report whether the new history committed on disk.
+    async fn replace_chat_history_commit_aware(
+        &self,
+        info: &Info,
+        messages: &[ConversationItem],
+    ) -> Result<(), ReplaceChatError> {
+        self.replace_chat_history(info, messages)
+            .await
+            .map_err(ReplaceChatError::NotCommitted)
+    }
+
+    /// Replace only the authoritative chat-history file and report whether the rewrite committed,
+    /// without touching `summary.json` (or acquiring `summary.json.lock`).
+    async fn replace_chat_history_file_commit_aware(
+        &self,
+        info: &Info,
+        messages: &[ConversationItem],
+    ) -> Result<(), ReplaceChatError> {
+        self.replace_chat_history_commit_aware(info, messages).await
+    }
+
+    /// Apply the derived `summary.json` bookkeeping patch after `replace_chat_history_file_commit_aware`.
+    async fn apply_chat_history_summary_patch(
+        &self,
+        _info: &Info,
+        _messages: &[ConversationItem],
+    ) -> io::Result<()> {
+        Ok(())
+    }
 
     /// Copy the on-disk chat history before a destructive image-strip rewrite (first backup wins), mirroring the `*.corrupt` quarantine.
     /// Required, not defaulted: a new adapter must choose explicitly how its data stays recoverable.

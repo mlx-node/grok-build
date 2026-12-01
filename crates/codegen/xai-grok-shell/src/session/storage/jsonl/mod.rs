@@ -1805,7 +1805,22 @@ impl StorageAdapter for JsonlStorageAdapter {
         info: &Info,
         messages: &[ConversationItem],
     ) -> io::Result<()> {
-        self.write_jsonl(self.chat_file(info), messages).await?;
+        self.replace_chat_history_commit_aware(info, messages)
+            .await
+            .map_err(super::ReplaceChatError::into_io_error)
+    }
+    async fn replace_chat_history_file_commit_aware(
+        &self,
+        info: &Info,
+        messages: &[ConversationItem],
+    ) -> Result<(), super::ReplaceChatError> {
+        super::write_jsonl_atomic_commit_aware_async(&self.chat_file(info), messages).await
+    }
+    async fn apply_chat_history_summary_patch(
+        &self,
+        info: &Info,
+        messages: &[ConversationItem],
+    ) -> io::Result<()> {
         let new_count = messages.len();
         let cwd_switch_bookkeeping_generation = messages
             .iter()
@@ -1822,6 +1837,17 @@ impl StorageAdapter for JsonlStorageAdapter {
             },
         )
         .await
+    }
+    async fn replace_chat_history_commit_aware(
+        &self,
+        info: &Info,
+        messages: &[ConversationItem],
+    ) -> Result<(), super::ReplaceChatError> {
+        self.replace_chat_history_file_commit_aware(info, messages)
+            .await?;
+        self.apply_chat_history_summary_patch(info, messages)
+            .await
+            .map_err(super::ReplaceChatError::Committed)
     }
     async fn copy_session_data(
         &self,

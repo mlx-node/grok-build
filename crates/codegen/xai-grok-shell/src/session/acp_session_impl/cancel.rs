@@ -131,11 +131,9 @@ impl SessionActor {
     /// Background tasks, subagents, and the queue are untouched.
     pub(super) async fn cancel_turn_for_send_now(
         &self,
-        replay_buffer: &mut ReplayBuffer,
+        replay: &mut super::updates::ReplayDrain<'_>,
     ) -> CancelOutcome {
-        if let Some(notification) = replay_buffer.flush() {
-            self.emit_buffered(notification).await;
-        }
+        self.drain_replay_events(replay);
         let flushed = self.flush_stranded_interjections().await;
         if flushed > 0 {
             xai_grok_telemetry::unified_log::info(
@@ -145,10 +143,13 @@ impl SessionActor {
             );
         }
         let outcome = self
-            .cancel_running_task(crate::session::CancelOptions {
-                trigger: Some(crate::session::CancelTrigger::SendNow),
-                ..Default::default()
-            })
+            .cancel_running_task_with_replay(
+                crate::session::CancelOptions {
+                    trigger: Some(crate::session::CancelTrigger::SendNow),
+                    ..Default::default()
+                },
+                Some(replay),
+            )
             .await;
         if !outcome.settled {
             return outcome;
@@ -247,10 +248,19 @@ impl SessionActor {
         }
     }
 
-    #[tracing::instrument(name = "session.cancel", skip_all, fields(trigger = ?options.trigger.as_ref().map(crate::session::CancelTrigger::kind)))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) async fn cancel_running_task(
         &self,
         options: crate::session::CancelOptions,
+    ) -> CancelOutcome {
+        self.cancel_running_task_with_replay(options, None).await
+    }
+
+    #[tracing::instrument(name = "session.cancel", skip_all, fields(trigger = ?options.trigger.as_ref().map(crate::session::CancelTrigger::kind)))]
+    pub(super) async fn cancel_running_task_with_replay(
+        &self,
+        options: crate::session::CancelOptions,
+        mut replay: Option<&mut super::updates::ReplayDrain<'_>>,
     ) -> CancelOutcome {
         let kind = options
             .trigger
@@ -446,8 +456,7 @@ impl SessionActor {
                 .running_task
                 .as_ref()
                 .map(|t| elapsed_ms_saturating(t.started_at, std::time::Instant::now()));
-            if cancel_subagents
-                && let Some(epoch) = claimed_turn_epoch
+            if let Some(epoch) = claimed_turn_epoch
                 && let Some(task) = state.running_task.as_ref()
             {
                 self.abort_turn_task(task, epoch);
@@ -471,9 +480,10 @@ impl SessionActor {
         // A send-now redirect is the user continuing, not stopping, so it never kills an in-flight command.
         let send_now = matches!(trigger, Some(crate::session::CancelTrigger::SendNow));
 
-        // Kill all running foreground terminal processes before aborting the task.
-        // Send-now skips this and backgrounds them after the abort.
-        // A narrow race exists: the running task could spawn a new terminal between this call and the abort() below In practice this is negligible; abort() drops the future and any child handle it owns.
+        // Kill all running foreground terminal processes.
+        // Every `Keep` cancel already aborted the turn task above so it cannot wake up and emit post-kill tool updates;
+        // only the `Rewind` fallback aborts below after verifying the front prompt identity.
+        // Send-now skips this and backgrounds foreground commands after teardown.
         if !send_now {
             self.kill_foreground_commands_for_cancel().await;
         }
@@ -889,6 +899,7 @@ impl SessionActor {
                 cancel_elapsed_ms,
                 None,
                 Some(total_tokens),
+                replay.as_deref_mut(),
             )
             .await;
         }

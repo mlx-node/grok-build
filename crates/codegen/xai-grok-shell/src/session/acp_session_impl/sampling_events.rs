@@ -1,12 +1,19 @@
+use super::updates::SamplingUpdateFence;
 use super::*;
 
 impl SessionActor {
-    async fn send_thought_chunk(&self, text: String, chunk_index: u64) {
-        self.send_update(
+    async fn send_thought_chunk(
+        &self,
+        text: String,
+        chunk_index: u64,
+        fence: SamplingUpdateFence<'_>,
+    ) {
+        self.send_sampling_update(
             acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
                 acp::TextContent::new(text),
             ))),
             Some(chunk_index),
+            fence,
         )
         .await;
     }
@@ -108,10 +115,14 @@ impl SessionActor {
     ) {
         use xai_grok_sampler::{SamplingChannel, SamplingEvent};
 
-        let request_owned = self
-            .turn_stream_drained
-            .lock()
-            .contains_key(event.request_id());
+        let (request_owned, request_cancelled) = {
+            let ownership = self.turn_stream_drained.lock();
+            let cancelled = self.cancelled_sampling_requests.lock();
+            (
+                ownership.contains_key(event.request_id()),
+                cancelled.contains(event.request_id()),
+            )
+        };
         let owns_pending_strip = self
             .pending_image_strip
             .lock()
@@ -119,7 +130,8 @@ impl SessionActor {
         // Presence in `turn_stream_drained` means the turn still owns every FIFO event for this request.
         // `None` only means the ordering waiter timed out; queued chunks stay valid until the terminal event or a turn boundary removes the entry.
         // A pending image strip admits only its own strip and terminal events.
-        let closes_backend_tool = matches!(event, SamplingEvent::BackendToolCallCompleted { .. });
+        let closes_backend_tool =
+            !request_cancelled && matches!(event, SamplingEvent::BackendToolCallCompleted { .. });
         let resolves_pending_strip = match &event {
             SamplingEvent::ImagesStripped {
                 stripped_urls,
@@ -202,11 +214,12 @@ impl SessionActor {
                     self.emit_event(crate::session::events::Event::PhaseChanged {
                         phase: crate::session::events::Phase::StreamingText,
                     });
-                    self.send_update(
+                    self.send_sampling_update(
                         acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
                             acp::ContentBlock::Text(acp::TextContent::new(text)),
                         )),
                         Some(chunk_index),
+                        SamplingUpdateFence::Owned(&request_id),
                     )
                     .await;
                 }
@@ -236,7 +249,12 @@ impl SessionActor {
                     self.emit_event(crate::session::events::Event::PhaseChanged {
                         phase: crate::session::events::Phase::StreamingReasoning,
                     });
-                    self.send_thought_chunk(text, chunk_index).await;
+                    self.send_thought_chunk(
+                        text,
+                        chunk_index,
+                        SamplingUpdateFence::Owned(&request_id),
+                    )
+                    .await;
                 }
                 SamplingChannel::Narration => {
                     // Not appended to the capture. The capture already recorded these deltas as reasoning
@@ -248,13 +266,14 @@ impl SessionActor {
                     // A complete block, unlike streaming text deltas: paragraph breaks on both sides keep it
                     // from gluing onto response text or a sibling narration sharing the message entry
                     // (markdown rendering collapses the extra blank lines)
-                    self.send_update(
+                    self.send_sampling_update(
                         acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
                             acp::ContentBlock::Text(acp::TextContent::new(format!(
                                 "\n\n{text}\n\n"
                             ))),
                         )),
                         Some(chunk_index),
+                        SamplingUpdateFence::Owned(&request_id),
                     )
                     .await;
                 }
@@ -279,45 +298,63 @@ impl SessionActor {
                 // A tool call is a token (ttft) but not meaningful text output (ttfm).
                 self.record_turn_first_token(Some(&request_id));
 
-                self.send_buffered_xai_update(XaiSessionUpdate::ToolCallDeltaChunk {
-                    tool_call_id: id,
-                    tool_index,
-                    name,
-                    arguments_delta,
-                })
+                self.send_sampling_buffered_xai_update(
+                    XaiSessionUpdate::ToolCallDeltaChunk {
+                        tool_call_id: id,
+                        tool_index,
+                        name,
+                        arguments_delta,
+                    },
+                    SamplingUpdateFence::Owned(&request_id),
+                )
                 .await;
             }
             SamplingEvent::ResponseStarted {
+                request_id,
                 message_id,
                 model,
                 input_tokens,
                 cache_read_input_tokens,
                 cache_creation_input_tokens,
-                ..
             } => {
                 // Ride the buffered chunk rail (the same FIFO `event_tx` as `send_update`) so this lands ahead of the response's first agent chunk
                 // That lets partial framing in headless mode emit the real `message_start` id and input usage in order
-                self.send_buffered_xai_update(XaiSessionUpdate::ResponseStarted {
-                    message_id: Some(message_id),
-                    model: Some(model),
-                    input_tokens,
-                    cache_read_input_tokens,
-                    cache_creation_input_tokens,
-                })
+                self.send_sampling_buffered_xai_update(
+                    XaiSessionUpdate::ResponseStarted {
+                        message_id: Some(message_id),
+                        model: Some(model),
+                        input_tokens,
+                        cache_read_input_tokens,
+                        cache_creation_input_tokens,
+                    },
+                    SamplingUpdateFence::Owned(&request_id),
+                )
                 .await;
             }
-            SamplingEvent::ReasoningCompleted { signature, .. } => {
+            SamplingEvent::ReasoningCompleted {
+                request_id,
+                signature,
+            } => {
                 // Ride the buffered chunk rail so this lands right after the response's thought chunks and before its text
                 // That lets partial framing in headless mode emit `signature_delta` before the thinking block's `content_block_stop`
-                self.send_buffered_xai_update(XaiSessionUpdate::ReasoningCompleted {
-                    signature: Some(signature),
-                })
+                self.send_sampling_buffered_xai_update(
+                    XaiSessionUpdate::ReasoningCompleted {
+                        signature: Some(signature),
+                    },
+                    SamplingUpdateFence::Owned(&request_id),
+                )
                 .await;
             }
             // mlx-node fork: FIFO with this response's chunks, never persisted
-            SamplingEvent::StreamProgress { progress, .. } => {
-                self.send_buffered_xai_update(XaiSessionUpdate::StreamProgress { progress })
-                    .await;
+            SamplingEvent::StreamProgress {
+                request_id,
+                progress,
+            } => {
+                self.send_sampling_buffered_xai_update(
+                    XaiSessionUpdate::StreamProgress { progress },
+                    SamplingUpdateFence::Owned(&request_id),
+                )
+                .await;
             }
             SamplingEvent::DoomLoopSignals {
                 request_id,
@@ -544,7 +581,7 @@ impl SessionActor {
                 // A backend tool start is a token (ttft) but not meaningful text output (ttfm).
                 self.record_turn_first_token(Some(&request_id));
                 let (title, kind, raw_input) = backend_tool_display(&name);
-                self.send_update(
+                self.send_sampling_update(
                     acp::SessionUpdate::ToolCall(
                         acp::ToolCall::new(
                             acp::ToolCallId::new(Arc::from(call_id.as_str())),
@@ -558,14 +595,15 @@ impl SessionActor {
                         .meta(serde_json::json!({"backend": true}).as_object().cloned()),
                     ),
                     None,
+                    SamplingUpdateFence::Owned(&request_id),
                 )
                 .await;
             }
             SamplingEvent::BackendToolCallCompleted {
+                request_id,
                 call_id,
                 name,
                 result,
-                ..
             } => {
                 // Propagate the backend call's real success or failure: the payload's `status` decides the ACP terminal status
                 // A backend-reported failure lands as `Failed`, reaching the headless `web_search_tool_result_error` branch
@@ -578,7 +616,12 @@ impl SessionActor {
                     }
                 }
                 let (title, _kind, _raw_input) = backend_tool_display(&name);
-                self.send_update(
+                let fence = if request_owned {
+                    SamplingUpdateFence::Owned(&request_id)
+                } else {
+                    SamplingUpdateFence::NotCancelled(&request_id)
+                };
+                self.send_sampling_update(
                     acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
                         acp::ToolCallId::new(Arc::from(call_id.as_str())),
                         acp::ToolCallUpdateFields::new()
@@ -587,6 +630,7 @@ impl SessionActor {
                             .raw_output(result),
                     )),
                     None,
+                    fence,
                 )
                 .await;
             }

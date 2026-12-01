@@ -52,6 +52,48 @@ pub enum StrictAppendError {
     Indeterminate(std::io::Error),
 }
 
+/// Result of a persistence-acknowledged history replacement.
+#[derive(Debug)]
+pub enum ReplaceHistoryError {
+    /// The history file was not replaced (failed before rename). In-memory state stays untouched.
+    NotCommitted(std::io::Error),
+    /// The history file WAS replaced on disk, but post-rename durability or summary bookkeeping failed.
+    /// In-memory state converged to match the committed file.
+    Committed(std::io::Error),
+    /// The persistence or chat-state acknowledgement was dropped; disk state is unknown.
+    Indeterminate(std::io::Error),
+}
+
+impl ReplaceHistoryError {
+    pub fn as_io_error(&self) -> &std::io::Error {
+        match self {
+            Self::NotCommitted(error) | Self::Committed(error) | Self::Indeterminate(error) => {
+                error
+            }
+        }
+    }
+
+    pub fn into_io_error(self) -> std::io::Error {
+        match self {
+            Self::NotCommitted(error) | Self::Committed(error) | Self::Indeterminate(error) => {
+                error
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for ReplaceHistoryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_io_error().fmt(f)
+    }
+}
+
+impl std::error::Error for ReplaceHistoryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.as_io_error())
+    }
+}
+
 /// Commands sent to the ChatStateActor via mpsc channel.
 pub enum ChatStateCommand {
     // ═══ Mutations (fire-and-forget) ═══
@@ -152,6 +194,17 @@ pub enum ChatStateCommand {
     ReplaceConversation {
         items: Vec<ConversationItem>,
         is_compaction: bool,
+    },
+
+    /// Replace conversation history for compaction and acknowledge once persistence
+    /// reports whether the rewrite committed on disk. When committed, the actor atomically
+    /// applies the compacted conversation, records `compaction_prompt_index`, and runs
+    /// `on_commit` even if the caller cancelled while awaiting `reply`.
+    ReplaceConversationForCompactionAndAck {
+        items: Vec<ConversationItem>,
+        compaction_prompt_index: usize,
+        on_commit: Option<Box<dyn FnOnce() + Send + 'static>>,
+        reply: oneshot::Sender<Result<(), ReplaceHistoryError>>,
     },
 
     /// Out-of-band history repair; `dry_run` only reports.
@@ -461,6 +514,13 @@ mod tests {
         let _ = ChatStateCommand::ReplaceConversation {
             items: vec![],
             is_compaction: false,
+        };
+        let (tx, _rx) = oneshot::channel();
+        let _ = ChatStateCommand::ReplaceConversationForCompactionAndAck {
+            items: vec![],
+            compaction_prompt_index: 0,
+            on_commit: None,
+            reply: tx,
         };
         let _ = ChatStateCommand::CachePromptText {
             text: "prompt".to_string(),
