@@ -15,9 +15,6 @@ pub use xai_tracing_macros::{teprintln, timed, tprintln};
 pub mod agent;
 pub mod auth {
     pub use crate::agent::init::run_cli_logout;
-    pub use crate::credential_factory::{
-        build_bootstrap_otel_credentials, build_storage_client_for_proxy,
-    };
     pub use xai_grok_login::*;
 }
 pub mod builtin;
@@ -28,7 +25,6 @@ pub mod cli_models;
 pub mod config;
 #[cfg(all(test, feature = "config-docs"))]
 pub mod config_docs;
-pub mod credential_factory;
 pub use xai_grok_shell_base::cpu_profile;
 pub use xai_grok_shell_base::env;
 pub mod extensions;

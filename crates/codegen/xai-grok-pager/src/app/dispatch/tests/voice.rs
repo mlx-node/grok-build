@@ -694,7 +694,7 @@ fn voice_interim_kept_on_stop_then_cleared_by_final() {
 
 #[test]
 fn voice_toggle_starts_and_stops() {
-    // Starting routes through the `/voice` gate, which requires compiled-in audio capture; skip on builds without a `cpal` backend
+    // Starting routes through the `/voice` gate, which requires compiled-in audio capture; skip on builds without an audio backend
     if !xai_grok_voice::AUDIO_SUPPORTED {
         return;
     }
@@ -764,7 +764,7 @@ fn voice_toggle_starts_without_voice_mode_prereq() {
 
 #[test]
 fn voice_mode_enable_starts_recording_and_stays_on() {
-    // `/voice` gates on compiled-in audio capture; skip when the build has no `cpal` backend (e.g. Bazel or headless), where enabling is a no-op.
+    // `/voice` gates on compiled-in audio capture; skip when the build has no audio backend (e.g. Bazel or headless), where enabling is a no-op.
     if !xai_grok_voice::AUDIO_SUPPORTED {
         return;
     }
@@ -1296,4 +1296,208 @@ fn without_voice_the_chord_is_refused() {
         .refusal(xai_grok_config::Capability::Voice)
         .expect("a build without voice refuses it");
     assert_eq!(refusal, last_system_text(&app, AgentId(0)));
+}
+
+/// Without compiled audio capture, pressing the voice shortcut on the welcome screen (normal or
+/// Always worktree mode) must be a no-op: stay on welcome, create no session or worktree.
+#[test]
+fn voice_shortcut_on_welcome_noop_without_audio() {
+    if xai_grok_voice::AUDIO_SUPPORTED {
+        return;
+    }
+    for always_worktree in [false, true] {
+        for action in [Action::EnableVoiceMode, Action::VoiceToggle] {
+            let mut app = test_app();
+            if always_worktree {
+                app.cwd = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+                app.cwd_has_git_ancestor = true;
+                app.new_session_worktree_mode = crate::app::app_view::WorktreeMode::Always;
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            app.apply_voice_mode_enabled(true);
+            app.voice_cmd_tx = Some(tx);
+
+            let effects = dispatch(action, &mut app);
+
+            assert!(
+                effects.is_empty(),
+                "always_worktree={always_worktree}: expected no effects, got {effects:?}"
+            );
+            assert!(
+                matches!(app.active_view, ActiveView::Welcome),
+                "always_worktree={always_worktree}: must stay on welcome"
+            );
+            assert!(app.agents.is_empty(), "must not create a session");
+            assert!(!app.voice_ui_active);
+            assert!(!app.voice_listening());
+            assert!(rx.try_recv().is_err());
+        }
+    }
+}
+
+/// Without compiled audio capture, invoking voice on a restricted (free) tier must not open a
+/// SuperGrok upsell modal on an agent view or set a SuperGrok error toast on the dashboard.
+#[test]
+fn voice_shortcut_on_restricted_tier_no_upsell_without_audio() {
+    if xai_grok_voice::AUDIO_SUPPORTED {
+        return;
+    }
+    // Agent view
+    for action in [Action::EnableVoiceMode, Action::VoiceToggle] {
+        let mut app = test_app_with_agent();
+        app.apply_voice_mode_enabled(true);
+        app.apply_auth_meta(&xai_grok_login::AuthMeta::default());
+        assert!(app.is_voice_tier_restricted());
+
+        let effects = dispatch(action, &mut app);
+        assert!(effects.is_empty());
+        assert!(
+            app.agents.get(&AgentId(0)).unwrap().question_view.is_none(),
+            "restricted-tier shortcut must not open SuperGrok upsell without audio"
+        );
+        assert!(!app.voice_listening());
+    }
+
+    // Dashboard view
+    for action in [Action::EnableVoiceMode, Action::VoiceToggle] {
+        let mut app = test_app_with_agent();
+        app.active_view = ActiveView::AgentDashboard;
+        ensure_dashboard_state(&mut app);
+        app.apply_voice_mode_enabled(true);
+        app.apply_auth_meta(&xai_grok_login::AuthMeta::default());
+        assert!(app.is_voice_tier_restricted());
+
+        let effects = dispatch(action, &mut app);
+        assert!(effects.is_empty());
+        assert!(
+            app.dashboard.as_ref().unwrap().error_toast.is_none(),
+            "restricted-tier dashboard shortcut must not show SuperGrok upsell toast without audio"
+        );
+        assert!(!app.voice_listening());
+    }
+}
+
+/// Without compiled audio capture, `/voice` is hidden from slash menus and typing `/voice` on the
+/// welcome screen, agent prompt, or dashboard neither leaves welcome / spawns sessions nor shows a
+/// SuperGrok upsell or leaks `/voice` to the model.
+#[test]
+fn typed_voice_slash_noop_without_audio_on_welcome_agent_and_dashboard() {
+    if xai_grok_voice::AUDIO_SUPPORTED {
+        return;
+    }
+
+    // 1. Welcome screen (normal and Always worktree, plus restricted tier)
+    for always_worktree in [false, true] {
+        let mut app = test_app();
+        if always_worktree {
+            app.cwd = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            app.cwd_has_git_ancestor = true;
+            app.new_session_worktree_mode = crate::app::app_view::WorktreeMode::Always;
+        }
+        app.apply_voice_mode_enabled(true);
+        app.apply_auth_meta(&xai_grok_login::AuthMeta::default());
+        assert!(
+            app.welcome_prompt
+                .slash_controller
+                .registry()
+                .get("voice")
+                .is_none(),
+            "/voice must stay hidden from welcome slash menu without audio"
+        );
+        app.welcome_prompt.set_text("/voice");
+
+        let effects = dispatch(Action::SendPrompt("/voice".into()), &mut app);
+
+        assert!(effects.is_empty(), "got unexpected effects: {effects:?}");
+        assert!(matches!(app.active_view, ActiveView::Welcome));
+        assert!(app.agents.is_empty(), "must not create a session");
+        assert!(app.welcome_prompt.text().is_empty());
+    }
+
+    // 2. Agent view (both restricted free tier and paid tier)
+    for restricted in [true, false] {
+        let mut app = test_app_with_agent();
+        app.apply_voice_mode_enabled(true);
+        if restricted {
+            app.apply_auth_meta(&xai_grok_login::AuthMeta::default());
+            assert!(app.is_voice_tier_restricted());
+        } else {
+            app.apply_auth_meta(&xai_grok_login::AuthMeta {
+                subscription_tier: Some("SuperGrok".into()),
+                ..Default::default()
+            });
+            assert!(!app.is_voice_tier_restricted());
+        }
+        assert!(
+            app.agents
+                .get(&AgentId(0))
+                .unwrap()
+                .prompt
+                .slash_controller
+                .registry()
+                .get("voice")
+                .is_none(),
+            "/voice must stay hidden from agent slash menu without audio"
+        );
+        app.agents.get_mut(&AgentId(0)).unwrap().prompt.set_text("/voice");
+
+        let effects = dispatch(Action::SendPrompt("/voice".into()), &mut app);
+
+        assert!(
+            effects.is_empty(),
+            "restricted={restricted}: typed /voice must not send prompt to model, got {effects:?}"
+        );
+        let agent = app.agents.get(&AgentId(0)).unwrap();
+        assert!(
+            agent.question_view.is_none(),
+            "restricted={restricted}: typed /voice must not open SuperGrok upsell without audio"
+        );
+        assert!(agent.prompt.text().is_empty());
+        assert!(!app.voice_listening());
+    }
+
+    // 3. Dashboard dispatch slash (both restricted free tier and paid tier)
+    for restricted in [true, false] {
+        let mut app = test_app_with_agent();
+        app.active_view = ActiveView::AgentDashboard;
+        ensure_dashboard_state(&mut app);
+        app.apply_voice_mode_enabled(true);
+        if restricted {
+            app.apply_auth_meta(&xai_grok_login::AuthMeta::default());
+        } else {
+            app.apply_auth_meta(&xai_grok_login::AuthMeta {
+                subscription_tier: Some("SuperGrok".into()),
+                ..Default::default()
+            });
+        }
+        assert!(
+            app.dashboard
+                .as_ref()
+                .unwrap()
+                .dispatch
+                .slash_controller
+                .registry()
+                .get("voice")
+                .is_none(),
+            "/voice must stay hidden from dashboard slash menu without audio"
+        );
+        app.dashboard.as_mut().unwrap().dispatch.set_text("/voice");
+        let agents_before = app.agents.len();
+
+        let effects = dispatch(
+            Action::DashboardDispatchSlash {
+                text: "/voice".into(),
+            },
+            &mut app,
+        );
+
+        assert!(effects.is_empty(), "got unexpected effects: {effects:?}");
+        assert_eq!(app.agents.len(), agents_before, "must not spawn a session");
+        let d = app.dashboard.as_ref().unwrap();
+        assert!(
+            d.error_toast.is_none(),
+            "restricted={restricted}: typed /voice on dashboard must not show upsell toast"
+        );
+        assert!(d.dispatch.text().is_empty());
+    }
 }

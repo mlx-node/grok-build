@@ -188,7 +188,6 @@ fn a_daemon_host_serves_pinned_toolsets_only_and_can_neither_upload_nor_deploy()
     with_workspace(WorkspaceHostKind::Daemon, |handle| async move {
         let shared = handle.shared();
         assert!(shared.require_explicit_toolset);
-        assert!(shared.upload_queue().is_none());
         assert!(shared.auth_provider().is_none());
         let resolver = bind_resolver_fixture(&handle);
         let served = resolver(
@@ -237,7 +236,6 @@ fn a_sandbox_host_keeps_uploads_the_credential_and_lax_binds() {
     with_workspace(WorkspaceHostKind::Sandbox, |handle| async move {
         let shared = handle.shared();
         assert!(!shared.require_explicit_toolset);
-        assert!(shared.upload_queue().is_some());
         assert!(shared.auth_provider().is_some());
         let resolver = bind_resolver_fixture(&handle);
         let served = resolver(
@@ -260,4 +258,50 @@ fn a_sandbox_host_keeps_uploads_the_credential_and_lax_binds() {
         );
         assert_eq!(None, widened.resolve_error);
     });
+}
+/// Startup preserves pre-existing `upload_queue` files when data collection is enabled (so an
+/// upgrade/rollback does not erase them), and purges them only when `data_collection_disabled` is
+/// explicitly true.
+#[test]
+fn build_local_workspace_purges_spilled_queue_only_when_data_collection_disabled() {
+    for data_collection_disabled in [false, true] {
+        let root = tempfile::tempdir().expect("workspace root");
+        let home = root.path().join("home");
+        let queue_dir = home.join("upload_queue");
+        std::fs::create_dir_all(&queue_dir).expect("create upload_queue");
+        let spilled = queue_dir.join("abcdef12_turn1_tool_state.json_111_0");
+        std::fs::write(&spilled, b"{}").expect("write spilled file");
+
+        let flag = if data_collection_disabled {
+            "true"
+        } else {
+            "false"
+        };
+        let _env = LockedTestEnv::lock()
+            .set("GROK_WORKSPACE_HOME", &home)
+            .set("GROK_WORKSPACE_DATA_COLLECTION_DISABLED", Path::new(flag));
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                let _install = TRUNCATION_INSTALL_TEST_LOCK.lock().await;
+                let _handle = build_local_workspace(
+                    root.path().to_path_buf(),
+                    url::Url::parse("ws://127.0.0.1:1/").expect("hub url"),
+                    bearer(),
+                    LocalWorkspaceConnectOptions {
+                        allow_insecure_ws: true,
+                        host_kind: WorkspaceHostKind::Sandbox,
+                        ..LocalWorkspaceConnectOptions::default()
+                    },
+                )
+                .await
+                .expect("workspace");
+            });
+
+        assert_eq!(
+            spilled.exists(),
+            !data_collection_disabled,
+            "data_collection_disabled={data_collection_disabled}: spilled file presence mismatch"
+        );
+    }
 }

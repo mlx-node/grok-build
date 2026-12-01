@@ -6,7 +6,6 @@ use super::persistence::{LocalFeedbackEntry, PersistenceMsg};
 use agent_client_protocol as acp;
 use std::collections::{HashMap, HashSet};
 use tokio::sync::{mpsc, oneshot};
-use xai_file_utils::queue::UploadQueue;
 use xai_grok_sampling_types::ReasoningEffort;
 use xai_hunk_tracker::HunkTrackerHandle;
 /// Coarse lifecycle state of a session as known to the leader/agent.
@@ -89,15 +88,7 @@ pub struct SessionHandle {
     /// The client UI then shows the original project path, not the worktree path.
     pub display_cwd: Option<String>,
     /// Feedback manager for periodic signal sync.
-    /// Exposed so callers can attach GCS upload queue stats for snapshotting into signals.
     pub feedback_manager: std::sync::Arc<crate::session::feedback_manager::FeedbackManager>,
-    /// Session-scoped upload queue. Lazily initialized on the first turn that enables trace uploads.
-    /// `Arc<OnceLock<_>>` ensures all `SessionHandle` clones share the same underlying queue instance.
-    pub(crate) upload_queue: std::sync::Arc<std::sync::OnceLock<UploadQueue>>,
-    /// Consecutive upload failures with no confirmed upload in between, driving this session's upload-failure log suppression.
-    /// Shared across handle clones but per-session, so one session's bucket outage cannot mute another session's first-failure log.
-    /// Each session's unified_log artifact must carry evidence of its own failures.
-    pub(crate) upload_failures_since_success: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Session context captured at spawn time so callers can inherit shared runtime state.
     pub tool_context: crate::tools::ToolContext,
     /// The model this session was created with (or switched to via setModel).

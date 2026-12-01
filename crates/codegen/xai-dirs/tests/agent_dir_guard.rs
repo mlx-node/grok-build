@@ -10,7 +10,6 @@ const ALLOWED: &[(&str, &str)] = &[
         "*name == \".grok\"",
     ),
     ("xai-grok-sandbox/src/command/protected.rs", "\".grok\","),
-    ("xai-file-utils/src/workspace_classifier.rs", "\".grok\","),
     (
         "xai-grok-shell/src/builtin.rs",
         "content.replace(&home_prefix, \"~/.grok/\")",

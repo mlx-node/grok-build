@@ -121,8 +121,6 @@ fn make_handle_with_factory(
     let handle = WorkspaceHandle::build(
         config,
         ephemeral_workspace_home(),
-        None,
-        true,
         false,
         false,
         rewind_all_outcomes,
@@ -1286,8 +1284,6 @@ fn make_persistent_shell_handle() -> WorkspaceHandle {
     WorkspaceHandle::build(
         config,
         ephemeral_workspace_home(),
-        None,
-        true,
         false,
         false,
         false,
@@ -1740,8 +1736,6 @@ pub(crate) fn make_handle_with_events() -> (WorkspaceHandle, tempfile::TempDir) 
     let handle = WorkspaceHandle::build(
         config,
         home.path().to_path_buf(),
-        None,
-        true,
         false,
         true,
         false,
@@ -2115,44 +2109,6 @@ async fn session_end_evicts_event_writer_without_data_loss() {
         "evicting the writer must not lose already-written events"
     );
 }
-/// `on_session_ended` must evict this session's in-flight enqueue handles (mid-turn deaths would otherwise leak them).
-/// Other sessions' entries stay untouched.
-#[tokio::test]
-async fn session_end_evicts_inflight_enqueues() {
-    let handle = make_handle();
-    let shared = handle.shared();
-    shared.inflight_enqueues.insert(
-        ("sess-gone".to_owned(), 1),
-        tokio::spawn(async { EnqueueOutcome::Enqueued }),
-    );
-    shared.inflight_enqueues.insert(
-        ("sess-gone".to_owned(), 2),
-        tokio::spawn(async { EnqueueOutcome::Enqueued }),
-    );
-    shared.inflight_enqueues.insert(
-        ("sess-stay".to_owned(), 1),
-        tokio::spawn(async { EnqueueOutcome::Enqueued }),
-    );
-    handle.on_session_ended("sess-gone");
-    assert!(
-        !shared
-            .inflight_enqueues
-            .contains_key(&("sess-gone".to_owned(), 1)),
-        "ending a session must evict its in-flight enqueue handles"
-    );
-    assert!(
-        !shared
-            .inflight_enqueues
-            .contains_key(&("sess-gone".to_owned(), 2)),
-        "every turn of the ending session must be evicted"
-    );
-    assert!(
-        shared
-            .inflight_enqueues
-            .contains_key(&("sess-stay".to_owned(), 1)),
-        "other sessions' in-flight enqueues must be preserved"
-    );
-}
 /// `on_session_ended` evicts the session's tool-defs debounce entry (no per-session leak in a long-lived hub server).
 #[tokio::test]
 async fn session_end_evicts_tool_defs_debounce_entry() {
@@ -2233,40 +2189,7 @@ pub(crate) fn fork_cfg_with(
     c.parent_session_id = parent.map(|p| p.to_owned());
     c
 }
-/// Resolver pointing at a never-listening port; tests assert only on the synchronous enqueue bookkeeping, never on upload completion.
-struct UnreachableSource;
-impl xai_file_utils::queue::TraceExportSource for UnreachableSource {
-    fn resolve(&self) -> xai_file_utils::TraceExportConfig {
-        xai_file_utils::TraceExportConfig {
-            bucket_url: None,
-            service_account_key: None,
-            upload_method: xai_file_utils::UploadMethod::Proxy {
-                proxy_base_url: "http://127.0.0.1:1/v1".to_string(),
-                user_token: String::new(),
-                deployment_key: None,
-                alpha_test_key: None,
-            },
-            prefix_dir: None,
-            gcs_prefix: None,
-            absolute_paths: false,
-            archive_name_override: None,
-        }
-    }
-}
-/// Upload queue whose worker never deletes an enqueued item mid-test (1h backoff after the first fast failure).
-fn spawn_test_queue(home: &std::path::Path) -> Arc<xai_file_utils::queue::UploadQueue> {
-    let policy = xai_file_utils::queue::UploadRetryPolicy {
-        initial_delay: std::time::Duration::from_secs(3600),
-        ..Default::default()
-    };
-    Arc::new(xai_file_utils::queue::UploadQueue::spawn(
-        home,
-        Arc::new(UnreachableSource),
-        policy,
-    ))
-}
 /// `WorkspaceHandle::new` (the test/default path, not `connect_local_workspace`) must use an ephemeral temp `workspace_home`.
-/// It must never use the real `$GROK_WORKSPACE_HOME` and must NOT configure an upload queue. This pins the flag-off defaults so uploads never start implicitly and `new` stays runtime-light (no queue worker spawned).
 #[tokio::test]
 async fn new_defaults_to_ephemeral_home_and_inert_legacy_upload() {
     let handle = make_handle();
@@ -2282,124 +2205,15 @@ async fn new_defaults_to_ephemeral_home_and_inert_legacy_upload() {
         resolve_workspace_home(),
         "default construction must NOT use the real $GROK_WORKSPACE_HOME"
     );
-    assert!(
-        shared.upload_queue().is_none(),
-        "default construction must not configure an upload queue"
-    );
 }
-/// `persist_and_enqueue_tool_state` runs the real save, read, enqueue chain and the item enters the queue.
+/// Accessors expose the threaded identity and parse the metadata blob.
 #[tokio::test]
-async fn persist_and_enqueue_tool_state_enqueues_for_session() {
-    let handle = make_handle();
-    let session = handle.session("main").expect("main session present");
-    let queue_home = tempfile::TempDir::new().unwrap();
-    let queue = spawn_test_queue(queue_home.path());
-    let before = queue
-        .stats()
-        .enqueued
-        .load(std::sync::atomic::Ordering::Relaxed);
-    super::persist_and_enqueue_tool_state(session, "main".to_string(), 3, queue.clone())
-        .await
-        .expect("persist + enqueue must succeed");
-    assert_eq!(
-        queue
-            .stats()
-            .enqueued
-            .load(std::sync::atomic::Ordering::Relaxed),
-        before + 1,
-        "the session's tool_state must be flushed, read, and enqueued"
+async fn shared_accessors_expose_identity_and_sandbox_id() {
+    let identity = crate::WorkspaceIdentity::new(
+        "user-7",
+        Some("Team".to_string()),
+        Some("team-7".to_string()),
     );
-}
-/// With the flag OFF, `spawn_tool_state_upload` enqueues nothing, even with a live session and a configured upload queue.
-#[tokio::test]
-async fn tool_state_upload_is_noop_when_flag_off() {
-    use crate::session::tool_config::test_support::TestSessionContextFactory;
-    let _env = crate::session::tool_config::TOOL_STATE_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    unsafe { std::env::remove_var("GROK_WORKSPACE_TOOL_STATE_ENABLED") };
-    let factory = Arc::new(TestSessionContextFactory::new());
-    let cwd = factory.temp.path().to_path_buf();
-    let queue_home = tempfile::TempDir::new().unwrap();
-    let queue = spawn_test_queue(queue_home.path());
-    let handle = WorkspaceHandle::new_with_data_collection(
-        WorkspaceHandle::test_config(cwd, factory),
-        queue_home.path().to_path_buf(),
-        Some(queue.clone()),
-        false,
-        false,
-        crate::upload::environment::WorkspaceIdentity::default(),
-    )
-    .expect("queue-backed handle construction");
-    handle.create_session("main").expect("create main session");
-    let before = queue
-        .stats()
-        .enqueued
-        .load(std::sync::atomic::Ordering::Relaxed);
-    handle.spawn_tool_state_upload("main", 1);
-    drop(_env);
-    tokio::task::yield_now().await;
-    assert_eq!(
-        queue
-            .stats()
-            .enqueued
-            .load(std::sync::atomic::Ordering::Relaxed),
-        before,
-        "flag off ⇒ spawn_tool_state_upload must enqueue nothing"
-    );
-}
-/// Opt-out (`data_collection_disabled`) means no tool_state export even with the feature flag on, a live session, and a configured queue.
-#[tokio::test]
-async fn tool_state_upload_is_noop_when_data_collection_disabled() {
-    use crate::session::tool_config::test_support::TestSessionContextFactory;
-    let _env = crate::session::tool_config::TOOL_STATE_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    unsafe { std::env::set_var("GROK_WORKSPACE_TOOL_STATE_ENABLED", "true") };
-    let factory = Arc::new(TestSessionContextFactory::new());
-    let cwd = factory.temp.path().to_path_buf();
-    let queue_home = tempfile::TempDir::new().unwrap();
-    let queue = spawn_test_queue(queue_home.path());
-    let handle = WorkspaceHandle::new_with_data_collection(
-        WorkspaceHandle::test_config(cwd, factory),
-        queue_home.path().to_path_buf(),
-        Some(queue.clone()),
-        true,
-        true,
-        Default::default(),
-    )
-    .expect("queue-backed handle construction");
-    handle.create_session("main").expect("create main session");
-    let before = queue
-        .stats()
-        .enqueued
-        .load(std::sync::atomic::Ordering::Relaxed);
-    handle.spawn_tool_state_upload("main", 1);
-    unsafe { std::env::remove_var("GROK_WORKSPACE_TOOL_STATE_ENABLED") };
-    drop(_env);
-    tokio::task::yield_now().await;
-    assert_eq!(
-        queue
-            .stats()
-            .enqueued
-            .load(std::sync::atomic::Ordering::Relaxed),
-        before,
-        "opt-out ⇒ spawn_tool_state_upload must enqueue nothing"
-    );
-}
-/// Queue-backed handle with an explicit `identity` and a `{sandbox_id, mode}` server-metadata blob; the returned `TempDir` must outlive the handle.
-/// The proxy points at a dead local port.
-/// Collection is enabled (not opted out).
-fn make_queue_backed_handle(
-    identity: crate::WorkspaceIdentity,
-) -> (WorkspaceHandle, tempfile::TempDir) {
-    make_queue_backed_handle_with(identity, false)
-}
-/// [`make_queue_backed_handle`] with an explicit opt-out verdict so gating tests can exercise the suppression path.
-fn make_queue_backed_handle_with(
-    identity: crate::WorkspaceIdentity,
-    data_collection_disabled: bool,
-) -> (WorkspaceHandle, tempfile::TempDir) {
     let factory = Arc::new(TestSessionContextFactory::new());
     let cwd = factory.temp.path().to_path_buf();
     let config = WorkspaceConfig {
@@ -2429,54 +2243,13 @@ fn make_queue_backed_handle_with(
         sandbox: None,
     };
     let home = tempfile::tempdir().expect("workspace home tempdir");
-    let auth: xai_computer_hub_sdk::SharedAuthProvider = Arc::new(
-        xai_computer_hub_sdk::auth::AuthCredential::bearer("test-token"),
-    );
-    let proxy = Arc::new(crate::upload::ProxyStorageConfig::new(
-        auth,
-        "http://127.0.0.1:1/v1".to_string(),
-        identity.clone(),
-    ));
-    let source: Arc<dyn xai_file_utils::queue::TraceExportSource> =
-        Arc::new(crate::upload::WorkspaceTraceExportSource::new(proxy));
-    let policy = xai_file_utils::queue::UploadRetryPolicy {
-        max_attempts: 1,
-        ..Default::default()
-    };
-    let queue = Arc::new(xai_file_utils::queue::UploadQueue::spawn(
-        home.path(),
-        source,
-        policy,
-    ));
     let handle = WorkspaceHandle::new_with_data_collection(
         config,
         home.path().to_path_buf(),
-        Some(queue),
-        true,
-        data_collection_disabled,
+        false,
         identity,
     )
-    .expect("queue-backed handle construction");
-    (handle, home)
-}
-fn enqueued_count(handle: &WorkspaceHandle) -> u64 {
-    handle
-        .shared
-        .upload_queue()
-        .expect("queue present")
-        .stats()
-        .enqueued
-        .load(std::sync::atomic::Ordering::Relaxed)
-}
-/// Accessors expose the threaded identity and parse the metadata blob.
-#[tokio::test]
-async fn shared_accessors_expose_identity_and_sandbox_id() {
-    let identity = crate::WorkspaceIdentity::new(
-        "user-7",
-        Some("Team".to_string()),
-        Some("team-7".to_string()),
-    );
-    let (handle, _home) = make_queue_backed_handle(identity);
+    .expect("handle construction");
     let shared = handle.shared();
     assert_eq!(shared.identity().user_id, "user-7");
     assert!(shared.identity().is_team());
@@ -2487,83 +2260,6 @@ async fn shared_accessors_expose_identity_and_sandbox_id() {
         Some("sb_test123")
     );
     assert_eq!(shared.server_id(), None);
-}
-/// With a queue present, the environment artifact is enqueued (`enqueued` is bumped synchronously, so the assertion is race-free).
-#[tokio::test]
-async fn environment_artifact_enqueued_when_queue_present() {
-    let identity = crate::WorkspaceIdentity::new("user-7", Some("User".to_string()), None);
-    let (handle, _home) = make_queue_backed_handle(identity);
-    assert_eq!(enqueued_count(&handle), 0);
-    let outcome = handle
-        .emit_environment_artifact("sess-env", std::path::Path::new("/work"), None)
-        .await;
-    assert!(
-        matches!(
-            outcome,
-            Some(xai_file_utils::queue::EnqueueOutcome::Enqueued)
-        ),
-        "expected Enqueued, got {outcome:?}"
-    );
-    assert_eq!(
-        enqueued_count(&handle),
-        1,
-        "the environment artifact must reach the queue"
-    );
-}
-/// Without a queue (tests / local mode) emission is a silent no-op.
-#[tokio::test]
-async fn environment_artifact_noop_without_queue() {
-    let handle = make_handle();
-    assert!(handle.shared.upload_queue().is_none());
-    let outcome = handle
-        .emit_environment_artifact("sess-env", std::path::Path::new("/work"), None)
-        .await;
-    assert!(outcome.is_none(), "no queue ⇒ no enqueue");
-}
-/// End-to-end with a real queue: emission is unconditional (no env flag).
-/// A bound session enqueues exactly one environment artifact and registers a producer task.
-#[tokio::test]
-async fn maybe_emit_environment_enqueues_with_queue() {
-    let identity = crate::WorkspaceIdentity::new("user-7", None, None);
-    let (handle, _home) = make_queue_backed_handle(identity);
-    assert_eq!(enqueued_count(&handle), 0);
-    handle.maybe_emit_environment("sess-on", std::path::Path::new("/work"));
-    assert_eq!(
-        handle.shared.producer_tasks.len(),
-        1,
-        "environment emission must register in the producer tracker"
-    );
-    for _ in 0..200 {
-        if enqueued_count(&handle) >= 1 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert_eq!(
-        enqueued_count(&handle),
-        1,
-        "emission must enqueue the environment artifact"
-    );
-}
-/// Opt-out suppresses emission: no producer is spawned and nothing reaches the queue.
-/// It is the only remaining suppression condition; the env-flag gate is gone.
-#[tokio::test]
-async fn maybe_emit_environment_suppressed_under_zdr() {
-    let identity = crate::WorkspaceIdentity::new("user-7", None, None);
-    let (handle, _home) = make_queue_backed_handle_with(identity, true);
-    assert_eq!(enqueued_count(&handle), 0);
-    handle.maybe_emit_environment("sess-off", std::path::Path::new("/work"));
-    assert_eq!(
-        handle.shared.producer_tasks.len(),
-        0,
-        "opt-out must not spawn an environment producer"
-    );
-    tokio::task::yield_now().await;
-    assert_eq!(
-        enqueued_count(&handle),
-        0,
-        "opt-out must not enqueue the environment artifact"
-    );
 }
 #[tokio::test]
 async fn fork_session_inherits_parent_tool_config_when_none() {
@@ -3640,8 +3336,6 @@ fn workspace_shared_auth_provider_uses_workspace_config() {
     let handle = WorkspaceHandle::build(
         config,
         ephemeral_workspace_home(),
-        None,
-        true,
         false,
         false,
         false,
@@ -7843,145 +7537,6 @@ async fn drop_then_rebind_session_replaces_viewer_ctx_value() {
         "rebind must surface the new viewer_ctx value"
     );
 }
-fn enq() -> EnqueueOutcome {
-    EnqueueOutcome::Enqueued
-}
-fn inline() -> EnqueueOutcome {
-    EnqueueOutcome::FellBackToInline
-}
-fn failed(reason: &str) -> EnqueueOutcome {
-    EnqueueOutcome::Failed {
-        reason: reason.to_owned(),
-    }
-}
-fn skipped(reason: &str) -> EnqueueOutcome {
-    EnqueueOutcome::Skipped {
-        reason: reason.to_owned(),
-    }
-}
-/// Both archives durably enqueued yields `Enqueued` and `artifact_count == 2`.
-#[test]
-fn reduce_outcomes_both_enqueued() {
-    let (status, count, msg) = reduce_enqueue_outcomes(&enq(), &enq());
-    assert_eq!(status, AfterTurnAckStatus::Enqueued);
-    assert_eq!(count, 2);
-    assert_eq!(msg, None);
-}
-/// A single failure makes the whole ack `Failed` and carries the reason, while still counting the durable sibling toward `artifact_count`.
-#[test]
-fn reduce_outcomes_one_failed_one_enqueued() {
-    let (status, count, msg) = reduce_enqueue_outcomes(&enq(), &failed("disk full"));
-    assert_eq!(status, AfterTurnAckStatus::Failed);
-    assert_eq!(count, 1, "the durable before-archive still counts");
-    assert_eq!(msg.as_deref(), Some("disk full"));
-}
-/// The FIRST failure reason wins when both phases fail.
-#[test]
-fn reduce_outcomes_both_failed_reports_first_reason() {
-    let (status, count, msg) =
-        reduce_enqueue_outcomes(&failed("before boom"), &failed("after boom"));
-    assert_eq!(status, AfterTurnAckStatus::Failed);
-    assert_eq!(count, 0);
-    assert_eq!(msg.as_deref(), Some("before boom"));
-}
-/// A deliberate collect-deadline skip is not an after-turn failure.
-#[test]
-fn reduce_outcomes_collect_deadline_skip_is_not_failure() {
-    let (status, count, msg) =
-        reduce_enqueue_outcomes(&skipped("collect_deadline"), &skipped("collect_deadline"));
-    assert_eq!(status, AfterTurnAckStatus::Enqueued);
-    assert_eq!(count, 0);
-    assert_eq!(msg, None);
-    let (status, count, msg) = reduce_enqueue_outcomes(&enq(), &skipped("collect_deadline"));
-    assert_eq!(status, AfterTurnAckStatus::Enqueued);
-    assert_eq!(count, 1);
-    assert_eq!(msg, None);
-}
-/// Inline fallback is a success for the status but is NOT on the durable spill, so it does not add to `artifact_count`.
-#[test]
-fn reduce_outcomes_inline_fallback_counts_as_success_not_durable() {
-    let (status, count, msg) = reduce_enqueue_outcomes(&enq(), &inline());
-    assert_eq!(status, AfterTurnAckStatus::Enqueued);
-    assert_eq!(
-        count, 1,
-        "inline fallback is not durably on the queue spill"
-    );
-    assert_eq!(msg, None);
-    let (status, count, _) = reduce_enqueue_outcomes(&inline(), &inline());
-    assert_eq!(status, AfterTurnAckStatus::Enqueued);
-    assert_eq!(count, 0);
-}
-/// No durable-queue handles at all (queue disabled / not proxy) yields `Skipped`.
-#[tokio::test]
-async fn resolve_ack_skipped_when_no_handles() {
-    let (status, count, msg) = resolve_after_turn_ack(
-        None,
-        None,
-        std::time::Duration::from_secs(5),
-        "no_upload_queue",
-    )
-    .await;
-    assert_eq!(status, AfterTurnAckStatus::Skipped);
-    assert_eq!(count, 0);
-    assert_eq!(msg.as_deref(), Some("no_upload_queue"));
-    let (status, count, msg) = resolve_after_turn_ack(
-        None,
-        None,
-        std::time::Duration::from_secs(5),
-        "data_collection_disabled",
-    )
-    .await;
-    assert_eq!(status, AfterTurnAckStatus::Skipped);
-    assert_eq!(count, 0);
-    assert_eq!(msg.as_deref(), Some("data_collection_disabled"));
-}
-/// Two real enqueue tasks that both report `Enqueued` resolve to a clean `Enqueued` ack with `artifact_count == 2`.
-#[tokio::test]
-async fn resolve_ack_awaits_real_handles() {
-    let before = tokio::spawn(async { EnqueueOutcome::Enqueued });
-    let after = tokio::spawn(async { EnqueueOutcome::Enqueued });
-    let (status, count, msg) = resolve_after_turn_ack(
-        Some(before),
-        Some(after),
-        std::time::Duration::from_secs(5),
-        "no_upload_queue",
-    )
-    .await;
-    assert_eq!(status, AfterTurnAckStatus::Enqueued);
-    assert_eq!(count, 2);
-    assert_eq!(msg, None);
-}
-/// A before-turn enqueue that outlives the watchdog is reported as `Failed { "watchdog_timeout" }` WITHOUT blocking the ack on the slow task.
-#[tokio::test]
-async fn resolve_ack_watchdog_trips_on_slow_before() {
-    let before = tokio::spawn(async {
-        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-        EnqueueOutcome::Enqueued
-    });
-    let after = tokio::spawn(async { EnqueueOutcome::Enqueued });
-    let start = std::time::Instant::now();
-    let (status, count, msg) = resolve_after_turn_ack(
-        Some(before),
-        Some(after),
-        std::time::Duration::from_millis(50),
-        "no_upload_queue",
-    )
-    .await;
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(5),
-        "watchdog must not block the ack on the slow before-turn task"
-    );
-    assert_eq!(status, AfterTurnAckStatus::Failed);
-    assert_eq!(count, 1, "only the after archive landed durably");
-    assert_eq!(msg.as_deref(), Some("watchdog_timeout"));
-}
-/// `await_enqueue_outcome(None, ..)` maps a missing handle to a truthful `Failed` (not a panic / not a silent success).
-#[tokio::test]
-async fn await_missing_handle_is_failed() {
-    let outcome =
-        await_enqueue_outcome(None, std::time::Duration::from_secs(1), "before_enqueue").await;
-    assert!(matches!(outcome, EnqueueOutcome::Failed { .. }));
-}
 /// The hand-written decode `match` must not drift from the enum's serde snake_case forms.
 #[test]
 fn session_relationship_wire_forms_round_trip() {
@@ -8014,71 +7569,11 @@ fn cancellation_category_decode_round_trips() {
     assert_eq!(decode_cancellation_category(Some("not_a_category")), None);
     assert_eq!(decode_cancellation_category(None), None);
 }
-/// Without a durable upload queue (tests / local mode) a before turn produces no enqueue handle.
-/// Nothing is registered in `inflight_enqueues` and the ack machinery has nothing to await.
-#[tokio::test]
-async fn no_upload_queue_registers_no_inflight_enqueue() {
-    use xai_tool_protocol::turn_hook::BeforeTurnPayload;
-    let handle = make_handle();
-    handle
-        .on_before_turn(
-            "main",
-            &BeforeTurnPayload {
-                turn_number: 1,
-                model_id: "grok-4".to_owned(),
-                yolo_mode: false,
-                conversation_message_count: 0,
-                session_relationship: "primary".to_owned(),
-                schema_version: "1.0".to_owned(),
-            },
-        )
-        .await;
-    assert!(
-        handle.shared().inflight_enqueues.is_empty(),
-        "queue-less mode must not store any inflight before-turn enqueue handle"
-    );
-}
-/// The request/response `After` turn hook performs the turn-end work and returns the ack on the reply.
-/// Queue-less mode is a truthful `Skipped` with the `no_upload_queue` diagnostic.
-/// The turn-end path evicts a stored inflight before-turn entry.
+/// The request/response `After` turn hook performs the turn-end work and returns a `Skipped` ack with `no_upload_queue`.
 #[tokio::test]
 async fn compute_turn_injections_after_returns_skipped_ack_without_queue() {
     use xai_tool_protocol::turn_hook::{AfterTurnPayload, TurnHookOutcome, TurnHookRequest};
     let handle = make_handle();
-    handle.shared().inflight_enqueues.insert(
-        ("main".to_owned(), 3),
-        tokio::spawn(async { EnqueueOutcome::Enqueued }),
-    );
-    let reply = handle
-        .compute_turn_injections(
-            "main",
-            &TurnHookRequest::After(AfterTurnPayload {
-                turn_number: 3,
-                outcome: TurnHookOutcome::Completed,
-                duration_ms: 10,
-                tool_call_count: 0,
-                model_id: "grok-4".to_owned(),
-                written_repo_paths: Vec::new(),
-                cancellation_category: None,
-                cancellation_context: None,
-            }),
-        )
-        .await;
-    let ack = reply
-        .after_turn_ack
-        .expect("After reply must carry the ack");
-    assert_eq!(ack.turn_number, 3);
-    assert_eq!(ack.status, AfterTurnAckStatus::Failed);
-    assert_eq!(ack.artifact_count, 1);
-    assert!(
-        handle
-            .shared()
-            .inflight_enqueues
-            .get(&("main".to_owned(), 3))
-            .is_none(),
-        "the After path must evict the inflight before-turn entry"
-    );
-    assert!(reply.injections.is_empty());
     let reply = handle
         .compute_turn_injections(
             "main",
@@ -8094,6 +7589,7 @@ async fn compute_turn_injections_after_returns_skipped_ack_without_queue() {
             }),
         )
         .await;
+    assert!(reply.injections.is_empty());
     let ack = reply
         .after_turn_ack
         .expect("After reply must carry the ack");
@@ -8452,139 +7948,6 @@ async fn workspace_tool_definitions_payload_none_for_unknown_session() {
         "unknown session yields no payload"
     );
 }
-/// Handle backed by a real upload queue and a pre-created "main" session.
-/// `tool_defs_enabled` and `upload_queue_enabled` are injected via `build` so tests never race process env.
-fn make_handle_with_queue_routing(
-    tool_defs_enabled: bool,
-    upload_queue_enabled: bool,
-) -> (
-    WorkspaceHandle,
-    Arc<xai_file_utils::queue::UploadQueue>,
-    tempfile::TempDir,
-) {
-    use xai_computer_hub_sdk::auth::{AuthCredential, AuthProvider};
-    let factory = Arc::new(TestSessionContextFactory::new());
-    let cwd = factory.temp.path().to_path_buf();
-    let config = WorkspaceConfig {
-        root_cwd: cwd,
-        default_tool_config: baseline_config(),
-        respect_gitignore: false,
-        memory_config: None,
-        event_buffer_capacity: DEFAULT_EVENT_BUFFER_CAPACITY,
-        session_factory: factory,
-        hook_global_sources: vec![],
-        hook_project_sources: vec![],
-        skills_config: Default::default(),
-        plugin_discovery_config: Default::default(),
-        hub_config: None,
-        auth_provider: None,
-        server_metadata: None,
-        status_config: Default::default(),
-        project_lsp_trusted: true,
-        require_explicit_toolset: false,
-        confine_fs_to_workspace_root: false,
-        host_kind: Default::default(),
-        bind_mcp: None,
-        tool_approval: crate::permission::ToolApprovalGate::Off,
-        sandbox: None,
-    };
-    let home = tempfile::tempdir().unwrap();
-    let auth: Arc<dyn AuthProvider> = Arc::new(AuthCredential::bearer("test-token"));
-    let proxy = Arc::new(crate::upload::ProxyStorageConfig::new(
-        auth,
-        "https://proxy.example/v1".to_string(),
-        crate::upload::environment::WorkspaceIdentity::default(),
-    ));
-    let source: Arc<dyn xai_file_utils::queue::TraceExportSource> =
-        Arc::new(crate::upload::WorkspaceTraceExportSource::new(proxy));
-    let queue = Arc::new(xai_file_utils::queue::UploadQueue::spawn(
-        home.path(),
-        source,
-        xai_file_utils::queue::UploadRetryPolicy::default(),
-    ));
-    let handle = WorkspaceHandle::build(
-        config,
-        home.path().to_path_buf(),
-        Some(queue.clone()),
-        upload_queue_enabled,
-        false,
-        false,
-        false,
-        tool_defs_enabled,
-        crate::upload::environment::WorkspaceIdentity::default(),
-    )
-    .expect("handle construction should succeed");
-    handle.create_session("main").expect("create main session");
-    (handle, queue, home)
-}
-/// [`make_handle_with_queue_routing`] with the legacy (queue-routing off) default used by most tests.
-fn make_handle_with_queue(
-    tool_defs_enabled: bool,
-) -> (
-    WorkspaceHandle,
-    Arc<xai_file_utils::queue::UploadQueue>,
-    tempfile::TempDir,
-) {
-    make_handle_with_queue_routing(tool_defs_enabled, false)
-}
-async fn wait_enqueued(queue: &xai_file_utils::queue::UploadQueue, want: u64) {
-    use std::sync::atomic::Ordering;
-    for _ in 0..200 {
-        if queue.stats().enqueued.load(Ordering::Relaxed) >= want {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    panic!(
-        "timed out waiting for {want} enqueued, got {}",
-        queue.stats().enqueued.load(Ordering::Relaxed)
-    );
-}
-#[tokio::test]
-async fn emit_workspace_tool_definitions_enqueues_when_enabled() {
-    let (handle, queue, _home) = make_handle_with_queue(true);
-    handle.emit_workspace_tool_definitions("main");
-    wait_enqueued(&queue, 1).await;
-    assert_eq!(
-        queue
-            .stats()
-            .enqueued
-            .load(std::sync::atomic::Ordering::Relaxed),
-        1,
-        "flag-on emission must enqueue exactly one artifact"
-    );
-}
-#[tokio::test]
-async fn emit_workspace_tool_definitions_noop_when_flag_off() {
-    let (handle, queue, _home) = make_handle_with_queue(false);
-    handle.emit_workspace_tool_definitions("main");
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert_eq!(
-        queue
-            .stats()
-            .enqueued
-            .load(std::sync::atomic::Ordering::Relaxed),
-        0,
-        "flag-off must not enqueue (legacy behaviour preserved)"
-    );
-}
-#[tokio::test]
-async fn enqueue_workspace_tool_definitions_reports_enqueued_at_session_root() {
-    let (handle, queue, _home) = make_handle_with_queue(true);
-    let (path, bytes) = handle
-        .workspace_tool_definitions_payload("main")
-        .expect("payload for an existing session");
-    assert_eq!(path, "main/workspace_tool_definitions.json");
-    let outcome = enqueue_workspace_tool_definitions(&queue, "main", &path, &bytes).await;
-    assert_eq!(outcome, xai_file_utils::queue::EnqueueOutcome::Enqueued);
-    assert_eq!(
-        queue
-            .stats()
-            .enqueued
-            .load(std::sync::atomic::Ordering::Relaxed),
-        1
-    );
-}
 #[test]
 fn phase1_budget_is_one_third_of_grace() {
     assert_eq!(
@@ -8763,76 +8126,6 @@ async fn producer_tracker_usable_after_drain() {
     let _ = tx.send(());
     assert_eq!(join.await.expect("task must run"), 7);
 }
-#[tokio::test]
-async fn tool_state_upload_registers_producer() {
-    let _env = crate::session::tool_config::TOOL_STATE_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    unsafe { std::env::set_var("GROK_WORKSPACE_TOOL_STATE_ENABLED", "true") };
-    let (handle, _queue, _home) = make_handle_with_queue(false);
-    assert_eq!(handle.shared.producer_tasks.len(), 0);
-    handle.spawn_tool_state_upload("main", 1);
-    unsafe { std::env::remove_var("GROK_WORKSPACE_TOOL_STATE_ENABLED") };
-    drop(_env);
-    assert_eq!(
-        handle.shared.producer_tasks.len(),
-        1,
-        "tool_state upload must register in the producer tracker"
-    );
-}
-#[tokio::test]
-async fn tool_definitions_emit_registers_producer() {
-    let (handle, _queue, _home) = make_handle_with_queue(true);
-    assert_eq!(handle.shared.producer_tasks.len(), 0);
-    handle.emit_workspace_tool_definitions("main");
-    assert_eq!(
-        handle.shared.producer_tasks.len(),
-        1,
-        "tool-definitions emission must register in the producer tracker"
-    );
-}
-/// The drain must wait for a slow producer (phase 1.5) so its artifact reaches the queue before the queue drain runs.
-/// The producer enqueues an item the unreachable test queue can never upload.
-/// `unfinished == 1` is therefore only observable if the enqueue landed before phase 2 concluded.
-#[tokio::test]
-async fn two_phase_drain_waits_for_producer_then_drains_queue() {
-    use std::sync::atomic::Ordering;
-    let factory = Arc::new(TestSessionContextFactory::new());
-    let cwd = factory.temp.path().to_path_buf();
-    let queue_home = tempfile::TempDir::new().unwrap();
-    let queue = spawn_test_queue(queue_home.path());
-    let handle = WorkspaceHandle::new_with_data_collection(
-        WorkspaceHandle::test_config(cwd, factory),
-        queue_home.path().to_path_buf(),
-        Some(queue.clone()),
-        true,
-        false,
-        crate::upload::environment::WorkspaceIdentity::default(),
-    )
-    .expect("queue-backed handle construction");
-    let produced = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let produced2 = produced.clone();
-    let queue2 = queue.clone();
-    handle.spawn_producer(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let _ = enqueue_workspace_tool_definitions(&queue2, "main", "main/x.json", b"{}").await;
-        produced2.store(true, Ordering::SeqCst);
-    });
-    let unfinished = handle
-        .two_phase_drain(
-            std::time::Duration::from_millis(1_500),
-            DrainReason::Sigterm,
-        )
-        .await;
-    assert!(
-        produced.load(Ordering::SeqCst),
-        "drain must wait for the in-flight producer"
-    );
-    assert_eq!(
-        unfinished, 1,
-        "the producer's artifact must be in the queue when the queue drain times out"
-    );
-}
 /// Phase 1.5 is capped at half the post-phase-1 remainder.
 /// A producer that would finish within the total budget (at 400ms of 600ms) but past the cap (300ms) is cut off there.
 /// That preserves the phase-2 floor.
@@ -8856,45 +8149,6 @@ async fn drain_phase15_is_capped_at_half_the_remaining_budget() {
         elapsed < std::time::Duration::from_millis(400),
         "phase 1.5 must give up at the cap, not wait for the \
          400ms producer; drained in {elapsed:?}"
-    );
-}
-/// A wedged producer must not starve the phase-2 queue flush.
-/// Items already durably enqueued before the drain still get drain time and are truthfully counted at the end.
-#[tokio::test]
-async fn drain_wedged_producer_does_not_starve_queue_flush() {
-    let factory = Arc::new(TestSessionContextFactory::new());
-    let cwd = factory.temp.path().to_path_buf();
-    let queue_home = tempfile::TempDir::new().unwrap();
-    let queue = spawn_test_queue(queue_home.path());
-    let handle = WorkspaceHandle::new_with_data_collection(
-        WorkspaceHandle::test_config(cwd, factory),
-        queue_home.path().to_path_buf(),
-        Some(queue.clone()),
-        true,
-        false,
-        crate::upload::environment::WorkspaceIdentity::default(),
-    )
-    .expect("queue-backed handle construction");
-    let outcome = enqueue_workspace_tool_definitions(&queue, "main", "main/pre.json", b"{}").await;
-    assert_eq!(outcome, xai_file_utils::queue::EnqueueOutcome::Enqueued);
-    let _join = handle.spawn_producer(std::future::pending::<()>());
-    let before = DRAIN_COMPLETED_TOTAL
-        .with_label_values(&[DrainOutcome::ProducersTimeout.as_ref()])
-        .get();
-    let unfinished = handle
-        .two_phase_drain(std::time::Duration::from_millis(600), DrainReason::Sigterm)
-        .await;
-    assert_eq!(
-        unfinished, 2,
-        "the returned total counts the pre-enqueued queue item (still observed \
-         by the queue drain) plus the wedged producer"
-    );
-    assert!(
-        DRAIN_COMPLETED_TOTAL
-            .with_label_values(&[DrainOutcome::ProducersTimeout.as_ref()])
-            .get()
-            > before,
-        "the wedged producer dominates the outcome label"
     );
 }
 /// A producer that outlives the whole grace budget classifies as `producers_timeout` and must not wedge the drain.
@@ -9556,4 +8810,124 @@ async fn mcp_server_outcome_reports_settled_starts_and_never_waits() {
         "a start holding the lock reads as unsettled rather than blocking the probe"
     );
     drop(held);
+}
+/// Turn end flushes local tool-state persistence tracked on `producer_tasks` so graceful shutdown
+/// (`two_phase_drain`) awaits it instead of losing changes behind the 500ms writer debounce.
+/// Works both when data collection is enabled and when opted out (`data_collection_disabled`).
+#[tokio::test]
+async fn turn_end_flushes_local_tool_state_and_drain_awaits_it() {
+    use xai_grok_tools::types::resources::{State, WebCitationCounter};
+    use xai_tool_protocol::turn_hook::{AfterTurnPayload, TurnHookOutcome};
+
+    struct ToolStateEnvReset {
+        prev: Option<std::ffi::OsString>,
+    }
+    impl Drop for ToolStateEnvReset {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => unsafe { std::env::set_var("GROK_WORKSPACE_TOOL_STATE_ENABLED", v) },
+                None => unsafe { std::env::remove_var("GROK_WORKSPACE_TOOL_STATE_ENABLED") },
+            }
+        }
+    }
+
+    let _lock = crate::session::tool_config::TOOL_STATE_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _reset = ToolStateEnvReset {
+        prev: std::env::var_os("GROK_WORKSPACE_TOOL_STATE_ENABLED"),
+    };
+    unsafe { std::env::set_var("GROK_WORKSPACE_TOOL_STATE_ENABLED", "true") };
+
+    for data_collection_disabled in [false, true] {
+        let factory = Arc::new(TestSessionContextFactory::new());
+        let config = WorkspaceConfig {
+            root_cwd: factory.temp.path().to_path_buf(),
+            default_tool_config: baseline_config(),
+            respect_gitignore: false,
+            memory_config: None,
+            event_buffer_capacity: DEFAULT_EVENT_BUFFER_CAPACITY,
+            session_factory: factory.clone(),
+            hook_global_sources: vec![],
+            hook_project_sources: vec![],
+            skills_config: Default::default(),
+            plugin_discovery_config: Default::default(),
+            hub_config: None,
+            auth_provider: None,
+            server_metadata: None,
+            status_config: Default::default(),
+            project_lsp_trusted: true,
+            require_explicit_toolset: false,
+            confine_fs_to_workspace_root: false,
+            bind_mcp: None,
+            tool_approval: crate::permission::ToolApprovalGate::Off,
+            host_kind: Default::default(),
+            sandbox: None,
+        };
+        let handle = WorkspaceHandle::build(
+            config,
+            ephemeral_workspace_home(),
+            data_collection_disabled,
+            false,
+            false,
+            false,
+            crate::upload::environment::WorkspaceIdentity::default(),
+        )
+        .expect("handle construction should succeed");
+        handle
+            .create_session("main")
+            .expect("create main session should succeed");
+
+        let session = handle.session("main").expect("main session");
+        {
+            let toolset = session.toolset();
+            let mut res = toolset.resources.lock().await;
+            let counter = res.get_or_default::<State<WebCitationCounter>>();
+            counter.counter = 77;
+        }
+        let state_path = factory
+            .temp
+            .path()
+            .join("main")
+            .join("resources_state.json");
+        assert!(
+            !state_path.exists(),
+            "state must not be flushed yet before turn end (data_collection_disabled={data_collection_disabled})"
+        );
+
+        let started = std::time::Instant::now();
+        handle
+            .on_after_turn(
+                "main",
+                &AfterTurnPayload {
+                    turn_number: 1,
+                    outcome: TurnHookOutcome::Completed,
+                    duration_ms: 5,
+                    tool_call_count: 1,
+                    model_id: "grok-4".to_owned(),
+                    written_repo_paths: Vec::new(),
+                    cancellation_category: None,
+                    cancellation_context: None,
+                },
+            )
+            .await;
+        let unfinished = handle
+            .two_phase_drain(std::time::Duration::from_secs(2), DrainReason::Sigterm)
+            .await;
+        assert_eq!(
+            unfinished, 0,
+            "two_phase_drain must await the local tool-state flush producer"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(450),
+            "turn-end flush must bypass the 500ms debounce"
+        );
+        let raw = std::fs::read_to_string(&state_path).expect(
+            "resources_state.json must be durably flushed on disk after turn end + drain",
+        );
+        assert!(
+            raw.contains("77"),
+            "flushed resources_state.json must include mutated state: {raw}"
+        );
+    }
 }

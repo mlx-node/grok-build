@@ -5,10 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::session::repo_changes::{TraceExportConfig, UploadMethod};
-use crate::upload::gcs::WithAuth as _;
-use xai_grok_login::AuthManager;
-
 /// Hard cap for dump uploads: allowed sizes are `1..=HARD_DUMP_SIZE_CAP_BYTES`; larger dumps are skipped.
 pub const HARD_DUMP_SIZE_CAP_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -45,14 +41,9 @@ impl Default for JemallocHeapProfileConfig {
     }
 }
 
-/// Auth/endpoint snapshot needed for `gcs::upload_file` via `with_auth`.
-#[derive(Clone)]
-pub struct HeapProfileUploadHandles {
-    pub auth_manager: Arc<AuthManager>,
-    /// `None` for proxy-mode uploads, which don't target a bucket directly.
-    pub bucket_url: Option<String>,
-    pub upload_method: UploadMethod,
-}
+/// Placeholder handle for heap-profile uploads (cloud uploads are disabled in this build).
+#[derive(Clone, Default)]
+pub struct HeapProfileUploadHandles;
 
 /// Outcome of one threshold dump attempt (for latch decisions / tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -548,7 +539,7 @@ fn log_upload_result(heap_object: &str, file_size: u64, ok: bool, err: Option<&s
         tracing::info!(
             object_path = %heap_object,
             bytes = file_size,
-            multipart = file_size > xai_file_utils::gcs::MULTIPART_UPLOAD_THRESHOLD,
+            multipart = false,
             "heap_profile: upload_ok"
         );
         true
@@ -565,7 +556,7 @@ fn log_upload_result(heap_object: &str, file_size: u64, ok: bool, err: Option<&s
 
 async fn upload_pair(
     test_upload: Option<&TestUploadFn>,
-    handles: Option<&HeapProfileUploadHandles>,
+    _handles: Option<&HeapProfileUploadHandles>,
     heap_object: &str,
     heap_path: &Path,
     heap_ct: &str,
@@ -585,34 +576,12 @@ async fn upload_pair(
         };
     }
 
-    let Some(handles) = handles else {
-        tracing::warn!(
-            object_path = %heap_object,
-            reason = "no_upload_handles",
-            "heap_profile: upload_failed"
-        );
-        return false;
-    };
-
-    let gcs_config = TraceExportConfig {
-        bucket_url: handles.bucket_url.clone(),
-        service_account_key: None,
-        prefix_dir: None,
-        gcs_prefix: None,
-        absolute_paths: false,
-        archive_name_override: None,
-        upload_method: handles.upload_method.clone(),
-    };
-    let config = gcs_config.with_auth(Some(Arc::clone(&handles.auth_manager)));
-
-    if let Err(e) = xai_file_utils::gcs::upload_file(&config, heap_object, heap_path, heap_ct).await
-    {
-        return log_upload_result(heap_object, file_size, false, Some(&e.to_string()));
-    }
-    match xai_file_utils::gcs::upload_file(&config, meta_object, meta_path, meta_ct).await {
-        Ok(_) => log_upload_result(heap_object, file_size, true, None),
-        Err(e) => log_upload_result(heap_object, file_size, false, Some(&e.to_string())),
-    }
+    tracing::warn!(
+        object_path = %heap_object,
+        reason = "upload_disabled",
+        "heap_profile: upload_failed"
+    );
+    false
 }
 
 struct PrivateTempDir {
@@ -659,18 +628,6 @@ fn write_exclusive_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut f = opts.open(path)?;
     f.write_all(bytes)?;
     Ok(())
-}
-
-pub fn build_upload_handles(
-    auth_manager: Arc<AuthManager>,
-    bucket_url: Option<String>,
-    upload_method: UploadMethod,
-) -> HeapProfileUploadHandles {
-    HeapProfileUploadHandles {
-        auth_manager,
-        bucket_url,
-        upload_method,
-    }
 }
 
 #[cfg(test)]

@@ -145,84 +145,32 @@ pub(crate) fn context_window_choices(
     }
     Some((default, choices))
 }
-/// Trace upload methods on [`EndpointsConfig`].
-/// They are a trait because they need the upload types in this crate.
+/// Trace upload helpers on [`EndpointsConfig`].
 pub trait TraceUploadEndpoints {
-    /// Builds an upload method that writes straight to `trace_upload_bucket`.
-    /// Returns `None` when no bucket is set or its scheme is not `gs://` or `s3://`.
-    fn resolve_direct_upload_method(&self) -> Option<crate::session::repo_changes::UploadMethod>;
-    fn has_noninteractive_upload_auth(&self) -> bool;
-    /// Tries `trace_upload_bucket`, then the proxy, then `gcs_service_account_key` from config.
-    /// The proxy needs an `auth_token` or a `deployment_key`.
-    fn resolve_upload_method(
-        &self,
-        auth_token: Option<String>,
-    ) -> Option<crate::session::repo_changes::UploadMethod>;
-    /// Returns the trace bucket URL from `GROK_TELEMETRY_GCS_BUCKET`, else config, else the compiled-in default.
-    /// `None` disables direct GCS trace uploads.
+    /// Returns `true` when `trace_upload_bucket` names a `gs://` or `s3://` destination.
+    fn has_direct_upload_bucket(&self) -> bool;
+    /// Returns the trace bucket URL from `GROK_TELEMETRY_GCS_BUCKET` or config.
     fn resolve_trace_bucket_url(&self) -> Option<Resolved<String>>;
     /// Whether `auth`'s privacy flags block trace uploads.
     /// The coding-data opt-out governs sharing with xAI, so it does not apply when traces go to the deployment's own `trace_upload_bucket`. ZDR blocks every destination.
     fn is_trace_upload_blocked_for(&self, auth: &xai_grok_login::GrokAuth) -> bool;
 }
 impl TraceUploadEndpoints for EndpointsConfig {
-    fn resolve_direct_upload_method(&self) -> Option<crate::session::repo_changes::UploadMethod> {
-        let bucket_url = self.trace_upload_bucket.as_deref()?.trim();
+    fn has_direct_upload_bucket(&self) -> bool {
+        let Some(bucket_url) = self.trace_upload_bucket.as_deref().map(str::trim) else {
+            return false;
+        };
         if bucket_url.is_empty() {
-            return None;
+            return false;
         }
-        if let Some(bucket_name) = bucket_url
-            .strip_prefix("s3://")
-            .map(|s| s.trim_end_matches('/'))
-        {
-            let region = self
-                .trace_upload_region
-                .clone()
-                .unwrap_or_else(|| "us-east-1".to_owned());
-            return Some(crate::session::repo_changes::UploadMethod::S3 {
-                bucket: bucket_name.to_owned(),
-                region,
-                credentials_file: None,
-                credentials_content: self.resolve_trace_credentials(),
-                endpoint_url: self.trace_upload_endpoint_url.clone(),
-            });
-        }
-        if bucket_url.starts_with("gs://") {
-            return Some(crate::session::repo_changes::UploadMethod::Direct {
-                service_account_key: self.resolve_trace_credentials(),
-            });
+        if bucket_url.starts_with("s3://") || bucket_url.starts_with("gs://") {
+            return true;
         }
         tracing::warn!(
             bucket = %bucket_url,
             "trace_upload_bucket has unrecognized scheme (expected gs:// or s3://), ignoring"
         );
-        None
-    }
-    fn has_noninteractive_upload_auth(&self) -> bool {
-        self.deployment_key.is_some() || self.resolve_direct_upload_method().is_some()
-    }
-    fn resolve_upload_method(
-        &self,
-        auth_token: Option<String>,
-    ) -> Option<crate::session::repo_changes::UploadMethod> {
-        if let Some(method) = self.resolve_direct_upload_method() {
-            return Some(method);
-        }
-        if auth_token.is_some() || self.deployment_key.is_some() {
-            return Some(crate::session::repo_changes::UploadMethod::Proxy {
-                proxy_base_url: self.resolve_trace_upload_url(),
-                user_token: auth_token.unwrap_or_default(),
-                deployment_key: self.deployment_key.clone(),
-                alpha_test_key: self.alpha_test_key.clone(),
-            });
-        }
-        let service_account_key = crate::util::config::load_gcs_service_account_key_sync();
-        if service_account_key.is_some() {
-            return Some(crate::session::repo_changes::UploadMethod::Direct {
-                service_account_key,
-            });
-        }
-        None
+        false
     }
     fn resolve_trace_bucket_url(&self) -> Option<Resolved<String>> {
         resolve_string_flag(
@@ -231,13 +179,9 @@ impl TraceUploadEndpoints for EndpointsConfig {
             self.trace_upload_bucket.as_deref(),
             None,
         )
-        .or_else(|| {
-            crate::upload::gcs::SESSION_TRACES_BUCKET
-                .map(|b| Resolved::new(format!("gs://{b}"), ConfigSource::Default))
-        })
     }
     fn is_trace_upload_blocked_for(&self, auth: &xai_grok_login::GrokAuth) -> bool {
-        if self.resolve_direct_upload_method().is_some() {
+        if self.has_direct_upload_bucket() {
             auth.is_zdr_team()
         } else {
             auth.is_data_collection_disabled()

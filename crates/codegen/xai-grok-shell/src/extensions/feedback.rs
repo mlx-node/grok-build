@@ -219,7 +219,8 @@ async fn handle_feedback(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult 
                     crate::session::feedback_manager::SubmitOutcome::Submitted
                 )
                 && agent.feedback_trace_offer())
-            .then(|| agent.issue_feedback_trace_upload_grant(session_id));
+            .then(|| agent.issue_feedback_trace_upload_grant(session_id))
+            .flatten();
             let value = serde_json::to_value(FeedbackResponse {
                 success,
                 outcome: response_outcome,

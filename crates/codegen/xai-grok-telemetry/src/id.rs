@@ -58,15 +58,19 @@ fn load_or_compute_agent_id() -> String {
     }
 
     let cache_path = xai_grok_config::grok_home().join("agent_id");
-    let should_persist = match read_agent_id_cache(&cache_path) {
+    load_or_compute_agent_id_at(&cache_path)
+}
+
+fn load_or_compute_agent_id_at(cache_path: &std::path::Path) -> String {
+    let should_persist = match read_agent_id_cache(cache_path) {
         Ok(Some(cached)) => {
-            tighten_agent_id_cache_perms(&cache_path);
+            tighten_agent_id_cache_perms(cache_path);
             return cached;
         }
         // Missing, empty, dangling leaf, or invalid UTF-8: persist a repaired id.
         Ok(None) => true,
         Err(e) => {
-            let replaceable = cache_error_is_replaceable_leaf(&e, &cache_path);
+            let replaceable = cache_error_is_replaceable_leaf(&e, cache_path);
             tracing::warn!(
                 path = %cache_path.display(),
                 error = %e,
@@ -77,10 +81,27 @@ fn load_or_compute_agent_id() -> String {
         }
     };
 
-    let hash = compute_machine_hash();
-    let id = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, hash.as_bytes()).to_string();
+    let id = uuid::Uuid::new_v4().to_string();
     if should_persist {
-        let _ = write_agent_id_cache(&cache_path, &id);
+        // Publish via hard_link (`write_atomically_if_absent`) so concurrent first launches
+        // against a fresh GROK_HOME converge on the winner's ID instead of clobbering each other.
+        if let Some(parent) = cache_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match xai_grok_config::fs_atomic::write_atomically_if_absent(cache_path, &id, Some(0o600)) {
+            Ok(()) => return id,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(Some(winner)) = read_agent_id_cache(cache_path) {
+                    tighten_agent_id_cache_perms(cache_path);
+                    return winner;
+                }
+                // Existing slot is empty, invalid UTF-8, or a broken leaf: repair via atomic rename.
+                let _ = write_agent_id_cache(cache_path, &id);
+            }
+            Err(_) => {
+                let _ = write_agent_id_cache(cache_path, &id);
+            }
+        }
     }
     id
 }
@@ -169,23 +190,6 @@ fn is_eloop_os_error(e: &std::io::Error) -> bool {
         }
         Some(1921) if cfg!(windows) => true,
         _ => false,
-    }
-}
-
-/// - macOS: mid uses unique hardware IDs (serial, UUID, SEID).
-/// - Linux: /etc/machine-id is shared across containers from the same base image, so include $HOSTNAME (container/host name) for uniqueness.
-/// - Fallback: random UUIDv4 if mid or hostname are unavailable.
-fn compute_machine_hash() -> String {
-    if cfg!(target_os = "linux") {
-        match std::env::var("HOSTNAME") {
-            Ok(hostname) if !hostname.is_empty() => {
-                let key = format!("agent_id:{hostname}");
-                mid::get(&key).unwrap_or_else(|_| uuid::Uuid::new_v4().to_string())
-            }
-            _ => uuid::Uuid::new_v4().to_string(),
-        }
-    } else {
-        mid::get("agent_id").unwrap_or_else(|_| uuid::Uuid::new_v4().to_string())
     }
 }
 
@@ -365,6 +369,33 @@ mod tests {
                 .expect("enoent")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn concurrent_first_launches_converge_on_single_agent_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = std::sync::Arc::new(dir.path().join("agent_id"));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let path = std::sync::Arc::clone(&path);
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    load_or_compute_agent_id_at(&path)
+                })
+            })
+            .collect();
+        let ids: Vec<String> = handles
+            .into_iter()
+            .map(|h| h.join().expect("thread"))
+            .collect();
+        let stored = std::fs::read_to_string(&*path).expect("stored");
+        assert!(!stored.trim().is_empty());
+        assert_eq!(mode(&path), 0o600);
+        for id in &ids {
+            assert_eq!(id, stored.trim(), "all concurrent launchers must converge");
+        }
     }
 }
 

@@ -54,6 +54,44 @@ fn a_zdr_config_without_a_bucket_restricts_video_on_every_host() {
     assert!(zdr_video_output_s3.is_none());
 }
 
+/// When S3 presigning is unavailable in this build, even a valid `[tools.zdr_video_output_s3]`
+/// bucket must keep ZDR video generation restricted so capability resolution does not advertise a
+/// path that always fails in the presigner.
+#[test]
+fn a_zdr_config_with_s3_bucket_stays_restricted_when_presign_unsupported() {
+    let cfg = config(
+        r#"
+[tools]
+disable_zdr_incompatible_tools = true
+
+[tools.zdr_video_output_s3]
+bucket = "team-videos"
+endpoint = "https://s3.example.com"
+region = "us-east-1"
+
+[tools.zdr_video_output_s3.read_write]
+access_key_id = "AKIA..."
+secret_access_key = "secret"
+"#,
+    );
+
+    let VideoGenConfig::Enabled {
+        zdr_restricted,
+        zdr_video_output_s3,
+        ..
+    } = video_gen_config(&cfg, &credentials(None))
+    else {
+        panic!("video stays advertised under ZDR so the call can explain itself");
+    };
+    if xai_grok_tools::implementations::grok_build::video_gen::ZDR_S3_PRESIGN_SUPPORTED {
+        assert!(!zdr_restricted);
+        assert!(zdr_video_output_s3.is_some());
+    } else {
+        assert!(zdr_restricted);
+        assert!(zdr_video_output_s3.is_none());
+    }
+}
+
 #[test]
 fn media_headers_identify_build_traffic() {
     let cfg = config("");

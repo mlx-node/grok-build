@@ -143,10 +143,9 @@ impl Clone for SpawnRootSpan {
 
 impl SpawnRootSpan {
     pub fn new(span: tracing::Span) -> Self {
-        let traceparent = xai_grok_otel::span_traceparent(&span);
         Self {
             span: Some(span),
-            traceparent,
+            traceparent: None,
         }
     }
 

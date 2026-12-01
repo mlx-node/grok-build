@@ -98,7 +98,6 @@ xai-grok-update = { path = "../xai-grok-update", default-features = false }
 agent-client-protocol = { workspace = true }
 xai-acp-lib = { workspace = true }
 xai-chat-state = { path = "../xai-chat-state", optional = true }
-xai-file-utils = { path = "../xai-file-utils" }
 # Crash-recovery registry of open TUI sessions.
 xai-grok-active-sessions = { workspace = true }
 xai-grok-config = { workspace = true }
@@ -108,11 +107,8 @@ xai-grok-sampling-types = { path = "../xai-grok-sampling-types", optional = true
 xai-tool-types = { workspace = true }
 xai-dirs = { workspace = true }
 xai-grok-dashboard-store = { workspace = true }
-# Voice dictation. `audio` (mic capture) is enabled on every target. On
-# macOS/Windows it links cpal; on Linux it compiles a subprocess-recorder
-# backend instead, so cpal -> alsa-sys never reaches the static musl binary
-# (cpal is target-gated to non-Linux inside xai-grok-voice).
-xai-grok-voice = { path = "../xai-grok-voice", default-features = false, features = ["audio"] }
+# Voice dictation (audio capture disabled in this build).
+xai-grok-voice = { path = "../xai-grok-voice", default-features = false }
 xai-grok-login = { workspace = true }
 xai-grok-cloud-config = { workspace = true }
 xai-grok-shell = { path = "../xai-grok-shell", default-features = false }
@@ -125,7 +121,6 @@ xai-grok-workspace = { workspace = true }
 xai-grok-foreign-sessions = { workspace = true }
 xai-token-estimation = { workspace = true }
 xai-grok-telemetry = { workspace = true }
-xai-grok-otel = { workspace = true }
 xai-fast-worktree = { path = "../xai-fast-worktree", features = ["metadata"] }
 gethostname = { workspace = true, optional = true }
 backon = { workspace = true }

@@ -1627,13 +1627,18 @@ impl AppView {
     pub fn voice_can_start_pipeline(&self) -> bool {
         self.voice_mode_enabled && xai_grok_voice::AUDIO_SUPPORTED
     }
+    /// Whether `/voice` should be offered in slash completion menus.
+    pub fn voice_command_visible(&self) -> bool {
+        self.voice_mode_enabled && xai_grok_voice::AUDIO_SUPPORTED
+    }
     /// Sync voice availability into slash surfaces, cheatsheet, and settings.
     /// Mirrors `apply_session_recap_available` for `/recap`.
     pub fn apply_voice_mode_enabled(&mut self, enabled: bool) {
         self.voice_mode_enabled = enabled;
         crate::app::VOICE_MODE_ENABLED.store(enabled, std::sync::atomic::Ordering::Release);
+        let slash_visible = self.voice_command_visible();
         for agent in self.agents.values_mut() {
-            agent.set_voice_mode_available(enabled);
+            agent.set_voice_mode_available(slash_visible);
             match agent.active_modal.as_mut() {
                 Some(crate::views::modal::ActiveModal::Settings { state }) => {
                     state.rebuild_rows();
@@ -1647,9 +1652,9 @@ impl AppView {
                 _ => {}
             }
         }
-        self.welcome_prompt.set_voice_visible(enabled);
+        self.welcome_prompt.set_voice_visible(slash_visible);
         if let Some(dashboard) = self.dashboard.as_mut() {
-            dashboard.set_voice_visible(enabled);
+            dashboard.set_voice_visible(slash_visible);
         }
     }
     /// Sync the auto permission-mode feature gate into every slash surface.

@@ -1,21 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use xai_grok_login::GrokAuth;
 use xai_grok_shell::agent::config::Config as AgentConfig;
 use xai_grok_shell::agent::config::TraceUploadEndpoints;
-use xai_grok_shell::session::repo_changes::UploadMethod;
-use xai_grok_shell::upload::trace_turns::{
-    TraceTurnsReport, TraceTurnsRequest, upload_trace_turns,
-};
 use xai_grok_shell::util::grok_home::grok_home;
-
-/// The whole-session bundle; also the canary the per-turn upload expects its existence probe to see.
-const TRACE_BUNDLE_FILENAME: &str = "trace_export.tar.gz";
 
 #[derive(Debug, clap::Args, Clone)]
 pub struct TraceArgs {
-    /// Session ID to export/upload
+    /// Session ID to export
     pub session_id: String,
     /// Save locally only, skip remote upload
     #[arg(long)]
@@ -38,8 +30,6 @@ struct TraceResult {
     local_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    turns: Option<TraceTurnsReport>,
     /// `gs://{bucket}/{sid}/`, where the per-turn folders live.
     #[serde(skip_serializing_if = "Option::is_none")]
     turn_prefix: Option<String>,
@@ -49,37 +39,31 @@ struct TraceResult {
 }
 
 pub async fn run(args: TraceArgs, agent_config: &AgentConfig) -> Result<()> {
+    if !args.local {
+        let msg =
+            "Trace uploads are disabled in this build; pass --local to export an archive locally.";
+        tracing::warn!(session_id = %args.session_id, "trace_cmd: {msg}");
+        if args.json {
+            let result = TraceResult {
+                session_id: args.session_id.clone(),
+                status: "error",
+                url: None,
+                local_path: None,
+                error: Some(msg.to_owned()),
+                turn_prefix: None,
+                fallback_reason: Some("trace_upload_disabled"),
+            };
+            println!("{}", serde_json::to_string(&result)?);
+        }
+        anyhow::bail!("{msg}");
+    }
+
     let session_dir = find_session_dir(&args.session_id)?;
     if !args.json {
         eprintln!("Found session at: {}", session_dir.display());
     }
 
-    if args.local {
-        return run_export(&args, &session_dir, agent_config, None).await;
-    }
-
-    if !agent_config.is_trace_upload_enabled() {
-        tracing::warn!(
-            session_id = %args.session_id,
-            "trace_cmd: trace uploads disabled in config"
-        );
-        if !args.json {
-            eprintln!(
-                "Trace uploads disabled. Set [telemetry] trace_upload = true in {}",
-                crate::util::display_user_grok_path(xai_grok_config::USER_CONFIG_FILENAME)
-            );
-            eprintln!("Falling back to local export.");
-        }
-        return run_export(
-            &args,
-            &session_dir,
-            agent_config,
-            Some("trace_upload_disabled"),
-        )
-        .await;
-    }
-
-    run_upload(&args, &session_dir, agent_config).await
+    run_export(&args, &session_dir, agent_config, None).await
 }
 
 pub fn build_session_tar(
@@ -193,10 +177,7 @@ fn build_trace_config_snapshot(agent_config: &AgentConfig) -> TraceConfigSnapsho
             Some(resolved) => format!("{}", resolved.source),
             None => "unconfigured".to_owned(),
         },
-        direct_upload_configured: agent_config
-            .endpoints
-            .resolve_direct_upload_method()
-            .is_some(),
+        direct_upload_configured: agent_config.endpoints.has_direct_upload_bucket(),
         has_bucket_configured: agent_config.endpoints.trace_upload_bucket.is_some(),
         has_region_configured: agent_config.endpoints.trace_upload_region.is_some(),
         has_custom_endpoint: agent_config.endpoints.trace_upload_endpoint_url.is_some(),
@@ -268,84 +249,6 @@ fn add_directory_to_tar<W: std::io::Write>(
     Ok(count)
 }
 
-/// Show first and last `n` chars with `***` in between. Char-safe (no byte-boundary panics).
-/// Returns the full string if it's short enough that redacting would be pointless.
-fn redact_middle(s: &str, n: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= n * 2 + 3 {
-        return s.to_owned();
-    }
-    let Some(prefix_chars) = chars.get(..n) else {
-        return s.to_owned();
-    };
-    let suffix_start = chars.len().checked_sub(n);
-    let Some(suffix_chars) = suffix_start.and_then(|i| chars.get(i..)) else {
-        return s.to_owned();
-    };
-    let prefix: String = prefix_chars.iter().collect();
-    let suffix: String = suffix_chars.iter().collect();
-    format!("{prefix}***{suffix}")
-}
-
-pub struct UploadMethodDisplay<'a> {
-    pub method: &'a UploadMethod,
-    pub bucket_url: &'a str,
-}
-
-impl std::fmt::Display for UploadMethodDisplay<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.method {
-            UploadMethod::Direct {
-                service_account_key,
-            } => {
-                let auth = if service_account_key.is_some() {
-                    "service account key"
-                } else {
-                    "ambient credentials"
-                };
-                writeln!(f, "  Method:   Direct GCS")?;
-                writeln!(f, "  Bucket:   {}", self.bucket_url)?;
-                write!(f, "  Auth:     {auth}")
-            }
-            UploadMethod::Proxy {
-                proxy_base_url,
-                deployment_key,
-                ..
-            } => {
-                let deploy = deployment_key
-                    .as_deref()
-                    .map(|k| redact_middle(k, 4))
-                    .unwrap_or_else(|| "none".to_string());
-                writeln!(f, "  Method:   Proxy")?;
-                writeln!(f, "  Proxy:    {proxy_base_url}")?;
-                write!(f, "  Deploy:   {deploy}")
-            }
-            UploadMethod::S3 {
-                bucket,
-                region,
-                endpoint_url,
-                credentials_content,
-                credentials_file,
-                ..
-            } => {
-                let endpoint = endpoint_url.as_deref().unwrap_or("(default AWS)");
-                let creds = if credentials_content.is_some() {
-                    "inline credentials"
-                } else if credentials_file.is_some() {
-                    "credentials file"
-                } else {
-                    "ambient credentials"
-                };
-                writeln!(f, "  Method:   S3")?;
-                writeln!(f, "  Bucket:   {bucket}")?;
-                writeln!(f, "  Region:   {region}")?;
-                writeln!(f, "  Endpoint: {endpoint}")?;
-                write!(f, "  Auth:     {creds}")
-            }
-        }
-    }
-}
-
 pub(crate) fn find_session_dir(session_id: &str) -> Result<PathBuf> {
     xai_grok_shell::session::persistence::find_session_dir_by_id(session_id).with_context(|| {
         format!(
@@ -359,23 +262,32 @@ pub fn trace_exports_dir() -> PathBuf {
     grok_home().join("trace-exports")
 }
 
-/// Creates parent directory if needed.
+/// Creates parent directory if needed (owner-only for default exports) and publishes the bundle
+/// atomically with owner-only (`0600`) permissions on Unix.
 pub fn save_local_bundle(
     archive: &[u8],
     session_id: &str,
     output: Option<&Path>,
 ) -> Result<PathBuf> {
+    let is_default_dir = output.is_none();
     let output_path = match output {
         Some(p) => p.to_path_buf(),
         None => trace_exports_dir().join(format!("{session_id}.tar.gz")),
     };
 
-    if let Some(parent) = output_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create {}", parent.display()))?;
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        if is_default_dir {
+            xai_grok_shell::util::grok_home::create_dir_all_owner_only(parent)
+                .with_context(|| format!("Failed to create {}", parent.display()))?;
+        } else {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Failed to create {}", parent.display()))?;
+        }
     }
 
-    std::fs::write(&output_path, archive)
+    write_bundle_owner_only_atomic(&output_path, archive)
         .with_context(|| format!("Failed to write {}", output_path.display()))?;
 
     tracing::info!(
@@ -386,6 +298,44 @@ pub fn save_local_bundle(
     );
 
     Ok(output_path)
+}
+
+fn write_bundle_owner_only_atomic(dest: &Path, archive: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut tmp_name = dest
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("trace.tar.gz"));
+    tmp_name.push(format!(".{}.tmp", uuid::Uuid::now_v7()));
+    let tmp = dest.with_file_name(tmp_name);
+
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open.mode(0o600);
+    }
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = open.open(&tmp)?;
+        file.write_all(archive)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    Ok(())
 }
 
 async fn run_export(
@@ -409,7 +359,6 @@ async fn run_export(
             url: None,
             local_path: Some(output_path.display().to_string()),
             error: None,
-            turns: None,
             turn_prefix: None,
             fallback_reason,
         };
@@ -423,330 +372,45 @@ async fn run_export(
     Ok(())
 }
 
-/// Prints upload URL to stdout on success; saves local bundle and returns Err on failure.
-async fn run_upload(
-    args: &TraceArgs,
-    session_dir: &Path,
-    agent_config: &AgentConfig,
-) -> Result<()> {
-    let session_id = args.session_id.as_str();
-    let output = args.output.as_deref();
-    let json = args.json;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let upload_method = match resolve_upload_gate(agent_config).await {
-        UploadGate::Ready(method) => method,
-        UploadGate::DataCollectionDisabled => {
-            if !json {
-                eprintln!(
-                    "Trace upload is off for this account (data retention opted out or not yet \
-                     confirmed); exporting locally."
-                );
-            }
-            return run_export(
-                args,
-                session_dir,
-                agent_config,
-                Some("data_collection_disabled"),
-            )
-            .await;
-        }
-        UploadGate::NoCredentials => {
-            if !json {
-                eprintln!(
-                    "No upload credentials for this account (run `grok login` or set a deployment \
-                     key); exporting locally."
-                );
-            }
-            return run_export(args, session_dir, agent_config, Some("no_credentials")).await;
-        }
-    };
-
-    if !json {
-        eprintln!("Building session trace archive...");
-    }
-    let archive = build_session_tar(session_dir, session_id, agent_config)?;
-    let archive_size = archive.len();
-
-    // Proxy-mode uploads don't need a bucket (the proxy owns the destination); direct GCS uploads do
-    let bucket_url = agent_config
-        .endpoints
-        .resolve_trace_bucket_url()
-        .map(|r| r.value);
-    if bucket_url.is_none()
-        && matches!(
-            upload_method,
-            xai_grok_shell::session::repo_changes::UploadMethod::Direct { .. }
-        )
-    {
-        anyhow::bail!(
-            "No trace upload bucket configured. Set `GROK_TELEMETRY_GCS_BUCKET`, \
-             `GROK_TRACE_UPLOAD_BUCKET`, or `endpoints.trace_upload_bucket` in \
-             config for direct GCS uploads."
-        );
-    }
-    let bucket_display = bucket_url.as_deref().unwrap_or("proxy-managed");
-    let object_path = format!("{session_id}/{TRACE_BUNDLE_FILENAME}");
-    let method_desc = UploadMethodDisplay {
-        method: &upload_method,
-        bucket_url: bucket_display,
-    }
-    .to_string();
-
-    let upload_config = xai_grok_shell::session::repo_changes::TraceExportConfig {
-        bucket_url: bucket_url.clone(),
-        service_account_key: None,
-        prefix_dir: None,
-        gcs_prefix: Some(session_id.to_string()),
-        absolute_paths: false,
-        archive_name_override: None,
-        upload_method,
-    };
-
-    tracing::info!(
-        session_id = %session_id,
-        object_path = %object_path,
-        archive_bytes = archive_size,
-        bucket_url = bucket_display,
-        "trace_cmd: starting upload"
-    );
-    if !json {
-        let size_kb = archive_size / 1024;
-        eprintln!("Uploading session trace ({size_kb} KB)...");
-        eprintln!("{method_desc}");
-    }
-
-    match upload_with_retries(&upload_config, &object_path, &archive).await {
-        Ok(url) => {
-            tracing::info!(session_id = %session_id, url = %url, "trace_cmd: upload succeeded");
-            // The viewer only lists `turn_N/` folders, so the bundle alone renders nothing
-            let turns = upload_trace_turns(TraceTurnsRequest {
-                session_id,
-                session_dir,
-                upload_config: &upload_config,
-                canary_object_path: &object_path,
-                bundle_archive: archive.as_slice(),
-                client_version: xai_grok_version::VERSION.to_owned(),
-            })
-            .await;
-            // The prefix only means something once at least one per-turn object is known to be there
-            let turn_prefix = url
-                .strip_suffix(TRACE_BUNDLE_FILENAME)
-                .filter(|_| turns.artifacts_uploaded + turns.artifacts_skipped_existing > 0)
-                .map(str::to_owned);
-            if json {
-                let result = TraceResult {
-                    session_id: session_id.to_owned(),
-                    status: "uploaded",
-                    url: Some(url),
-                    local_path: None,
-                    error: None,
-                    turns: Some(turns),
-                    turn_prefix,
-                    fallback_reason: None,
-                };
-                println!("{}", serde_json::to_string(&result)?);
-            } else {
-                eprintln!();
-                eprintln!("Session trace uploaded successfully.");
-                eprintln!("  {url}");
-                match turns.skipped_reason {
-                    Some(reason) => eprintln!("Per-turn trace skipped: {}", reason.user_message()),
-                    None => {
-                        let in_flight_note = if turns.turns_in_flight > 0 {
-                            " (newest turn still in progress; run again once it finishes)"
-                        } else {
-                            ""
-                        };
-                        eprintln!(
-                            "Per-turn trace: {} of {} turns reconstructed; {} artifacts uploaded, \
-                             {} already present, {} skipped (size), {} failed{in_flight_note}",
-                            turns.turns_reconstructed,
-                            turns.turns_total,
-                            turns.artifacts_uploaded,
-                            turns.artifacts_skipped_existing,
-                            turns.artifacts_skipped_oversize,
-                            turns.artifacts_failed
-                        );
-                        if let Some(prefix) = &turn_prefix {
-                            eprintln!("  {prefix}");
-                        }
-                    }
-                }
-                println!("{url}");
-            }
-            Ok(())
-        }
-        Err(e) => {
-            let attempt = UploadAttempt {
-                session_id,
-                archive: &archive,
-                output,
-                method_desc: &method_desc,
-                object_path: &object_path,
-                bucket_url: bucket_display,
-                json,
-            };
-            Err(attempt.handle_failure(&e))
-        }
-    }
-}
-
-pub struct UploadAttempt<'a> {
-    pub session_id: &'a str,
-    pub archive: &'a [u8],
-    pub output: Option<&'a Path>,
-    pub method_desc: &'a str,
-    pub object_path: &'a str,
-    pub bucket_url: &'a str,
-    pub json: bool,
-}
-
-impl UploadAttempt<'_> {
-    /// Saves local bundle and debug log, prints diagnostics.
-    pub fn handle_failure(&self, error: &anyhow::Error) -> anyhow::Error {
-        let export_dir = trace_exports_dir();
-        std::fs::create_dir_all(&export_dir).ok();
-
-        let export_path = save_local_bundle(self.archive, self.session_id, self.output)
-            .unwrap_or_else(|write_err| {
-                eprintln!("Failed to save local bundle: {write_err}");
-                export_dir.join(format!("{}.tar.gz", self.session_id))
-            });
-
-        let log_path = self.write_debug_log(error, &export_dir);
-
-        if self.json {
-            let result = TraceResult {
-                session_id: self.session_id.to_owned(),
-                status: "failed",
-                url: None,
-                local_path: Some(export_path.display().to_string()),
-                error: Some(format!("{error}")),
-                turns: None,
-                turn_prefix: None,
-                fallback_reason: None,
-            };
-            println!("{}", serde_json::to_string(&result).unwrap_or_default());
-        } else {
-            eprintln!();
-            eprintln!("Trace upload failed: {error}");
-            eprintln!("  Bundle: {}", export_path.display());
-            eprintln!("  Log:    {}", log_path.display());
-            eprintln!("  Retry:  grok trace {}", self.session_id);
-            println!("{}", export_path.display());
-        }
-
-        anyhow::anyhow!("Trace upload failed for session {}", self.session_id)
-    }
-
-    fn write_debug_log(&self, error: &anyhow::Error, output_dir: &Path) -> PathBuf {
-        use std::fmt::Write;
-
-        let log_path = output_dir.join(format!("{}.upload.log", self.session_id));
-        let mut log = String::new();
-        let _ = writeln!(log, "Trace upload debug log");
-        let _ = writeln!(log, "======================");
-        let _ = writeln!(log, "Timestamp:    {}", chrono::Utc::now().to_rfc3339());
-        let _ = writeln!(log, "Grok version: {}", xai_grok_version::full_version());
-        let _ = writeln!(
-            log,
-            "OS:           {} {}",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        );
-        let _ = writeln!(log, "Session ID:   {}", self.session_id);
-        let _ = writeln!(log, "Archive size: {} bytes", self.archive.len());
-        let _ = writeln!(log, "Object path:  {}", self.object_path);
-        let _ = writeln!(log);
-        let _ = writeln!(log, "Upload configuration:");
-        let _ = writeln!(log, "{}", self.method_desc);
-        let _ = writeln!(log);
-        let _ = writeln!(log, "Error:\n  {error}");
-        let _ = writeln!(log);
-        let _ = writeln!(log, "Full error chain:\n  {error:?}");
-
-        if let Err(e) = std::fs::write(&log_path, &log) {
-            eprintln!("  Warning: failed to write debug log: {e}");
-        }
-        log_path
-    }
-}
-
-const UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-
-async fn upload_with_retries(
-    config: &xai_grok_shell::session::repo_changes::TraceExportConfig,
-    object_path: &str,
-    archive: &[u8],
-) -> anyhow::Result<String> {
-    use backon::{ExponentialBuilder, Retryable};
-
-    let backoff = ExponentialBuilder::default()
-        .with_min_delay(std::time::Duration::from_secs(2))
-        .with_max_delay(std::time::Duration::from_secs(8))
-        .with_max_times(3);
-
-    (|| async {
-        tokio::time::timeout(
-            UPLOAD_TIMEOUT,
-            xai_file_utils::gcs::upload_bytes(config, object_path, archive, "application/gzip"),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("Upload timed out after {}s", UPLOAD_TIMEOUT.as_secs()))?
-    })
-    .retry(backoff)
-    .notify(|err, dur| {
-        tracing::warn!(error = %err, retry_in = ?dur, "trace_cmd: upload attempt failed, retrying");
-        eprintln!("  Upload failed, retrying in {}s...", dur.as_secs());
-    })
-    .await
-}
-
-pub(crate) enum UploadGate {
-    Ready(UploadMethod),
-    /// ZDR team, or a data-retention opt-out with no deployment-owned bucket: session content never leaves the machine.
-    DataCollectionDisabled,
-    NoCredentials,
-}
-
-/// Same privacy gate as the live agent ([`TraceUploadEndpoints::is_trace_upload_blocked_for`]), checked before
-/// method resolution. An opted-out account still uploads to a configured `trace_upload_bucket`; a ZDR team never does.
-pub(crate) async fn resolve_upload_gate(agent_config: &AgentConfig) -> UploadGate {
-    // On login failure, fall back to ambient creds rather than erroring.
-    let auth = xai_grok_login::ensure_authenticated_or_noninteractive(
-        &agent_config.grok_com_config,
-        agent_config.login_device_flow,
-        agent_config.endpoints.proxy_url(),
-        agent_config.endpoints.has_noninteractive_upload_auth(),
-        Some("Authentication required for trace upload."),
-    )
-    .await
-    .inspect_err(
-        |e| tracing::info!(error = %e, "trace_cmd: auth failed, trying ambient credentials"),
-    )
-    .ok()
-    .flatten();
-
-    if let Some(auth) = &auth
-        && agent_config.endpoints.is_trace_upload_blocked_for(auth)
-    {
-        // The opt-out flag defaults to true until `/user` enrichment fills it (hence "not yet confirmed")
-        let reason = if auth.is_zdr_team() {
-            "zdr_team"
-        } else {
-            "data_retention_opt_out"
+    #[tokio::test]
+    async fn run_without_local_rejects_instead_of_writing_archive() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("unexpected.tar.gz");
+        let args = TraceArgs {
+            session_id: "nonexistent-session".to_string(),
+            local: false,
+            output: Some(out.clone()),
+            json: false,
         };
-        tracing::info!(reason, "trace_cmd: data collection disabled; no upload");
-        return UploadGate::DataCollectionDisabled;
+        let err = run(args, &AgentConfig::default())
+            .await
+            .expect_err("upload disabled must require --local");
+        assert!(
+            err.to_string().contains("--local"),
+            "unexpected error: {err}"
+        );
+        assert!(!out.exists(), "must not create an archive without --local");
     }
 
-    // Only a first-party credential authenticates the proxy; other keys fall through to deployment/SA keys
-    let auth_token = auth.filter(GrokAuth::is_xai_auth).map(|auth| auth.key);
-    match agent_config.endpoints.resolve_upload_method(auth_token) {
-        Some(method) => UploadGate::Ready(method),
-        None => {
-            tracing::warn!("trace_cmd: no upload method available");
-            UploadGate::NoCredentials
-        }
+    #[cfg(unix)]
+    #[test]
+    fn save_local_bundle_writes_owner_only_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("export.tar.gz");
+        let saved = save_local_bundle(b"archive-bytes", "sess-1", Some(&out)).expect("save");
+        assert_eq!(saved, out);
+        assert_eq!(std::fs::read(&saved).expect("read"), b"archive-bytes");
+        let mode = std::fs::metadata(&saved)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "exported trace bundle must be owner-only");
     }
 }

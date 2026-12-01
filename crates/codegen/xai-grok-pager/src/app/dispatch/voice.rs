@@ -100,19 +100,19 @@ pub(super) fn dispatch_enable_voice_mode(app: &mut AppView, from_hold: bool) -> 
         app.show_toast(TRANSCRIBING_TOAST);
         return vec![];
     }
+    // Audio capture is unavailable in this build: stay a silent no-op before tier upsell
+    // and before leaving the welcome screen / creating a session or worktree.
+    if !xai_grok_voice::AUDIO_SUPPORTED {
+        return vec![];
+    }
     // Tier gate: free / X Basic personal users can't use voice (the server zero-limits these tiers)
     // The Ctrl+Space / F8 keybinding bypasses the slash registry, so this is the enforcement point for it
     // Show the SuperGrok upsell instead of starting a doomed session (`/voice` itself is separately hidden and upsold via the deny list)
     if app.is_voice_tier_restricted() {
         return open_voice_tier_upsell(app);
     }
-    // Leave home after the flag / tier gates so a disabled or restricted press stays a no-op.
-    // Deliberately before the audio gate: the audio-less Bazel build is the only CI that runs
-    // these dispatch tests, and it must still cover leave-home (Always isolation) from voice.
+    // Leave home after the flag / audio / tier gates so an unavailable, disabled, or restricted press stays a no-op.
     let effects = super::session::lifecycle::leave_welcome_for_session(app);
-    if !xai_grok_voice::AUDIO_SUPPORTED {
-        return effects;
-    }
 
     // Bind the dictation target at press time (the cold-start path defers capture to the event loop, where the view could have changed)
     // `None` means a view with no box (occluded dashboard, or a welcome the gate kept closed), so stay a silent no-op

@@ -149,7 +149,6 @@ fn spawn_agent_local(
     });
     tokio::task::spawn_local(
         GatewayReceiver::new(gw_rx, conn)
-            .with_on_meta(xai_grok_otel::span_from_meta_traceparent)
             .run(),
     );
     handle_io
@@ -231,10 +230,6 @@ pub async fn run_stdio_agent(
         );
     }
     xai_grok_telemetry::unified_log::set_version(xai_grok_version::VERSION);
-    xai_file_utils::queue::cleanup_orphaned_uploads(
-        &grok_home::grok_home(),
-        xai_file_utils::queue::DEFAULT_MAX_AGE,
-    );
     if let Ok(version) = std::env::var("GROK_CLIENT_VERSION") {
         crate::unified_log::info(
             "GROK_CLIENT_VERSION",
@@ -323,10 +318,6 @@ pub async fn run_headless(
     use tokio_util::sync::CancellationToken;
     const HEADLESS_NO_SESSION: &str = "Headless mode requires a grok.com session. \
         Run `grok login` to sign in, or use `grok agent stdio` for API-key access.";
-    xai_file_utils::queue::cleanup_orphaned_uploads(
-        &grok_home::grok_home(),
-        xai_file_utils::queue::DEFAULT_MAX_AGE,
-    );
     let mut agent_config = agent_config.clone();
     agent_config.mode = crate::agent::config::AgentMode::Headless;
     let ctx = &agent_config.grok_com_config;
@@ -482,7 +473,6 @@ pub async fn run_headless(
                 );
                 tokio::task::spawn_local(
                     GatewayReceiver::new(gw_rx, conn)
-                        .with_on_meta(xai_grok_otel::span_from_meta_traceparent)
                         .run(),
                 );
                 if let Err(e) = handle_io.await {
@@ -768,12 +758,6 @@ pub async fn run_leader(
     }
     lock.cleanup_socket()?;
     info!("Leader server starting");
-    tokio::task::spawn_blocking(|| {
-        xai_file_utils::queue::cleanup_orphaned_uploads(
-            &grok_home::grok_home(),
-            xai_file_utils::queue::DEFAULT_MAX_AGE,
-        );
-    });
     let (ipc_to_agent_tx, mut ipc_to_agent_rx) = mpsc::unbounded_channel::<String>();
     let (agent_to_ipc_tx, agent_to_ipc_rx) = mpsc::unbounded_channel::<String>();
     let (ws_to_agent_tx, mut ws_to_agent_rx) = mpsc::unbounded_channel::<String>();
@@ -971,7 +955,6 @@ pub async fn run_leader(
                 );
                 tokio::task::spawn_local(
                     GatewayReceiver::new(gw_rx, conn)
-                        .with_on_meta(xai_grok_otel::span_from_meta_traceparent)
                         .run(),
                 );
                 if let Err(e) = handle_io.await {

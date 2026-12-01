@@ -668,7 +668,6 @@ impl ToolServerBuilder {
             disconnect_epoch,
             admission,
             cancels: Arc::new(DashMap::new()),
-            donation_pumps: parking_lot::Mutex::new(DonationPumps::default()),
         });
         Ok(ToolServer { inner: Some(inner) })
     }
@@ -793,19 +792,6 @@ struct ToolServerInner {
     /// drained-and-cancelled on `unbind_session` / `shutdown` so detached
     /// `execute_call` tasks wind down promptly.
     cancels: Arc<DashMap<SessionId, Arc<CancelRegistry>>>,
-    /// Trace/log/metric donation pump senders, fenced by
-    /// [`ToolServer::flush_donations`] on unbind/shutdown.
-    donation_pumps: parking_lot::Mutex<DonationPumps>,
-}
-
-/// The three symmetric donation pump senders. Each is fenced
-/// independently by `flush_donations_inner` so a teardown never abandons
-/// a queued batch.
-#[derive(Default)]
-struct DonationPumps {
-    traces: Option<mpsc::Sender<crate::donate_pump::PumpMsg>>,
-    logs: Option<mpsc::Sender<crate::donate_pump::PumpMsg>>,
-    metrics: Option<mpsc::Sender<crate::donate_pump::PumpMsg>>,
 }
 
 impl Clone for ToolServer {
@@ -1875,71 +1861,11 @@ impl ToolServer {
         Ok(())
     }
 
-    pub(crate) fn set_donation_pump(&self, tx: mpsc::Sender<crate::donate_pump::PumpMsg>) {
-        self.inner().donation_pumps.lock().traces = Some(tx);
-    }
-
-    pub(crate) fn set_log_donation_pump(&self, tx: mpsc::Sender<crate::donate_pump::PumpMsg>) {
-        self.inner().donation_pumps.lock().logs = Some(tx);
-    }
-
-    #[cfg(feature = "metrics")]
-    pub(crate) fn set_metric_donation_pump(&self, tx: mpsc::Sender<crate::donate_pump::PumpMsg>) {
-        self.inner().donation_pumps.lock().metrics = Some(tx);
-    }
-
-    /// Clone of the connection's shutdown token so the periodic metric
-    /// reporter (the only perpetually-running donation task) can stop on
-    /// teardown instead of gathering and sending forever.
-    #[cfg(feature = "metrics")]
-    pub(crate) fn shutdown_token(&self) -> CancellationToken {
-        self.inner().borrow.shutdown_token().clone()
-    }
-
-    /// Flush each producer and fence its donation pump; no-op without a
-    /// pump. Drives all three signals so a teardown never abandons a batch.
-    pub async fn flush_donations(&self) {
-        flush_donations_inner(self.inner().as_ref(), false).await;
-    }
+    /// No-op flush (OTLP donation removed).
+    pub async fn flush_donations(&self) {}
 }
 
-/// Fence each donation pump. `clear_pumps` only from `shutdown` / `Drop`.
-async fn flush_donations_inner(inner: &ToolServerInner, clear_pumps: bool) {
-    let (traces, logs, metrics) = {
-        let pumps = inner.donation_pumps.lock();
-        (
-            pumps.traces.clone(),
-            pumps.logs.clone(),
-            pumps.metrics.clone(),
-        )
-    };
-    if let Some(tx) = traces {
-        fastrace::flush();
-        crate::donate_pump::drain_via(&tx).await;
-    }
-    if let Some(tx) = logs {
-        crate::log_donate::flush_log_layer();
-        crate::donate_pump::drain_via(&tx).await;
-    }
-    if let Some(tx) = metrics {
-        #[cfg(feature = "metrics")]
-        crate::metric_donate::gather_and_send();
-        crate::donate_pump::drain_via(&tx).await;
-    }
-
-    // Teardown only: drop pump senders so pump tasks exit. Keep them on
-    // while-running unbind flushes (`clear_pumps = false`).
-    if clear_pumps {
-        {
-            let mut pumps = inner.donation_pumps.lock();
-            pumps.traces = None;
-            pumps.logs = None;
-            pumps.metrics = None;
-        }
-        #[cfg(feature = "metrics")]
-        crate::metric_donate::clear_active_exporter();
-    }
-}
+async fn flush_donations_inner(_inner: &ToolServerInner, _clear_pumps: bool) {}
 
 impl Drop for ToolServer {
     fn drop(&mut self) {

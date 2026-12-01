@@ -204,12 +204,8 @@ impl WorkspaceSession {
 }
 impl WorkspaceHandle {
     /// Fan-out for turn/prompt boundaries. `None` drives activity; `Some` drives rewind capture.
-    /// `workspace_rewind_all_outcomes` also finalizes the open FS checkpoint on non-`Completed` turn-ends. Turn-hook ends return the ack handle.
-    pub(crate) async fn on_turn_boundary(
-        &self,
-        session_id: &str,
-        boundary: TurnBoundary,
-    ) -> Option<tokio::task::JoinHandle<xai_file_utils::queue::EnqueueOutcome>> {
+    /// `workspace_rewind_all_outcomes` also finalizes the open FS checkpoint on non-`Completed` turn-ends.
+    pub(crate) async fn on_turn_boundary(&self, session_id: &str, boundary: TurnBoundary) {
         match boundary {
             TurnBoundary::Start {
                 prompt_index: Some(idx),
@@ -228,7 +224,6 @@ impl WorkspaceHandle {
                         }
                     }
                 }
-                None
             }
             TurnBoundary::Start {
                 prompt_index: None,
@@ -237,7 +232,6 @@ impl WorkspaceHandle {
                 self.shared
                     .activity_tracker
                     .turn_started(session_id, turn_number);
-                None
             }
             TurnBoundary::End {
                 prompt_index: Some(idx),
@@ -276,7 +270,6 @@ impl WorkspaceHandle {
                         }
                     }
                 }
-                None
             }
             TurnBoundary::End {
                 prompt_index: None,
@@ -302,10 +295,7 @@ impl WorkspaceHandle {
                         }
                     }
                 }
-                let handle = {
-                    let _ = written;
-                    None
-                };
+                let _ = written;
                 if self.shared.workspace_rewind_all_outcomes
                     && outcome != TurnHookOutcome::Completed
                     && let Some(session) = self.session(session_id)
@@ -341,7 +331,6 @@ impl WorkspaceHandle {
                         crate::handle::record_non_completed_finalize_canary(outcome);
                     }
                 }
-                handle
             }
         }
     }

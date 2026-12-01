@@ -93,8 +93,6 @@ async fn run_turn_attached(
         actor.process_conversation_turn_with_recovery(
             "req-transient-loop-test",
             None,
-            None,
-            None,
             &mut length_salvage::LengthSalvage::new(None),
             &mut Default::default(),
         ),
@@ -313,8 +311,6 @@ fn dead_loopback_server_without_the_cap_keeps_the_full_sampler_ladder() {
                 actor.process_conversation_turn_with_recovery(
                     "req-dead-loopback-test",
                     None,
-                    None,
-                    None,
                     &mut length_salvage::LengthSalvage::new(None),
                     &mut Default::default(),
                 ),
@@ -379,8 +375,6 @@ fn prompt_budget_spans_turn_loop_reentries() {
                     actor.process_conversation_turn_with_recovery(
                         &format!("req-reentry-{entry}"),
                         None,
-                        None,
-                        None,
                         &mut length_salvage::LengthSalvage::new(None),
                         &mut Default::default(),
                     ),
@@ -424,8 +418,6 @@ fn turn_phase_prompt_latency_invariants() {
                 Duration::from_secs(300),
                 actor.process_conversation_turn_with_recovery(
                     "req-turn-phase-invariant",
-                    None,
-                    None,
                     None,
                     &mut length_salvage::LengthSalvage::new(None),
                     &mut Default::default(),

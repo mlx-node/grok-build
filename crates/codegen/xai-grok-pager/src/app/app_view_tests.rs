@@ -2205,6 +2205,9 @@ fn assert_tier_restricted_commands_absent(app: &AppView) {
 fn assert_tier_restricted_commands_present(app: &AppView) {
     let reg = app.welcome_prompt.slash_controller.registry();
     for name in TIER_RESTRICTED_COMMANDS {
+        if *name == "voice" && !xai_grok_voice::AUDIO_SUPPORTED {
+            continue;
+        }
         assert!(
             reg.get(name).is_some(),
             "/{name} must be available when not tier-restricted (tools advertised)"

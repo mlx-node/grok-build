@@ -1277,6 +1277,12 @@ fn voice_on_welcome_honors_always_worktree() {
     app.voice_mode_enabled = true;
     app.voice_cmd_tx = Some(tx);
     let effects = dispatch(Action::EnableVoiceMode, &mut app);
+    if !xai_grok_voice::AUDIO_SUPPORTED {
+        assert!(effects.is_empty(), "no worktree session without audio, got {effects:?}");
+        assert!(matches!(app.active_view, ActiveView::Welcome));
+        assert!(app.agents.is_empty());
+        return;
+    }
     assert!(
         effects
             .iter()
@@ -1296,18 +1302,23 @@ fn voice_on_welcome_after_exit_starts_a_session() {
     assert!(matches!(app.active_view, ActiveView::Welcome));
     assert!(!app.agents.is_empty(), "exit leaves the prior agent");
     assert!(app.home_session_agent.is_none());
+    let agents_before = app.agents.len();
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
     app.voice_mode_enabled = true;
     app.voice_cmd_tx = Some(tx);
-    dispatch(Action::EnableVoiceMode, &mut app);
+    let effects = dispatch(Action::EnableVoiceMode, &mut app);
+    if !xai_grok_voice::AUDIO_SUPPORTED {
+        assert!(effects.is_empty());
+        assert!(matches!(app.active_view, ActiveView::Welcome));
+        assert_eq!(app.agents.len(), agents_before);
+        return;
+    }
     assert!(
         matches!(app.active_view, ActiveView::Agent(_)),
         "voice after /exit must start a session, got {:?}",
         app.active_view
     );
-    if xai_grok_voice::AUDIO_SUPPORTED {
-        assert!(app.voice_listening(), "capture must start");
-    }
+    assert!(app.voice_listening(), "capture must start");
 }
 #[test]
 fn worktree_create_failure_restores_queued_prompt_to_welcome() {

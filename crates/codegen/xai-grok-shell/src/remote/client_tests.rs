@@ -1020,3 +1020,78 @@ async fn auth_headers_do_not_collide_with_json() {
         assert_eq!(count, 1, "duplicate header {name}");
     }
 }
+/// Regression: without signed-URL fallback, an oversized transcript (HTTP 413 from `save_session_data`)
+/// must fail `share_session` instead of proceeding to create a public share link for an empty session.
+#[tokio::test(flavor = "current_thread")]
+async fn share_session_propagates_413_without_creating_share_link() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let share_link_called = Arc::new(AtomicBool::new(false));
+    let share_link_flag = share_link_called.clone();
+    let app = Router::new()
+        .route(
+            "/sessions/{id}",
+            axum::routing::put(|| async { StatusCode::OK }),
+        )
+        .route(
+            "/sessions/{id}/data",
+            axum::routing::post(|| async { (StatusCode::PAYLOAD_TOO_LARGE, "payload too large") }),
+        )
+        .route(
+            "/sessions/{id}/share",
+            axum::routing::post(move || {
+                let share_link_flag = share_link_flag.clone();
+                async move {
+                    share_link_flag.store(true, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({ "permissionId": "perm-1" })),
+                    )
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let client = BackendClient::with_base_url(format!("http://{addr}"))
+        .with_auth_manager(test_auth_manager());
+    let session = ExportedSession {
+        session_id: "sess-oversized".to_string(),
+        messages: vec![ExportedMessage {
+            content: "x".repeat(1024),
+            timestamp: None,
+        }],
+        metadata: ExportedMetadata {
+            title: Some("big".to_string()),
+            cwd: "/tmp".to_string(),
+            model_id: None,
+            created_at: None,
+            updated_at: None,
+            total_messages: Some(1),
+            parent_session_id: None,
+            agent_id: None,
+            session_kind: None,
+            subagent_type: None,
+            subagent_persona: None,
+            subagent_role: None,
+            fork_context_source: None,
+            subagent_depth: None,
+            title_is_manual: None,
+        },
+    };
+
+    let err = client
+        .share_session(&session, "agent-1")
+        .await
+        .expect_err("HTTP 413 must fail share_session");
+    assert!(
+        matches!(err, BackendError::RequestFailed { status: 413, .. }),
+        "expected 413 RequestFailed, got: {err:?}"
+    );
+    assert!(
+        !share_link_called.load(Ordering::SeqCst),
+        "create_share_link must not be called after 413"
+    );
+    server.abort();
+}

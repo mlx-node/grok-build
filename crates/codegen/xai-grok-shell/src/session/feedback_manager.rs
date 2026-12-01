@@ -292,10 +292,6 @@ pub struct FeedbackManager {
     feedback_client: Option<FeedbackClient>,
     config: FeedbackManagerConfig,
     config_loaded: Arc<AtomicBool>,
-    /// GCS upload queue stats for periodic snapshots into signals.
-    /// Set once after the first upload queue is created via `set_upload_queue_stats()`.
-    /// `OnceLock` because `FeedbackManager` is behind `Arc` and this is set after construction.
-    upload_queue_stats: std::sync::OnceLock<Arc<xai_file_utils::queue::UploadQueueStats>>,
     /// Turn deltas post from one worker in send order, so the backend's append-only rows arrive
     /// in turn order and [`Self::shutdown`] can wait for an exit cancel's row. `None` without a client.
     turn_delta_tx: Option<mpsc::Sender<TurnDeltaJob>>,
@@ -393,20 +389,12 @@ impl FeedbackManager {
             feedback_client,
             config,
             config_loaded: Arc::new(AtomicBool::new(false)),
-            upload_queue_stats: std::sync::OnceLock::new(),
             turn_delta_tx,
         }
     }
 
     pub fn local_only(session_id: impl Into<String>) -> Self {
         Self::new(session_id, None, FeedbackManagerConfig::default())
-    }
-
-    pub(crate) fn set_upload_queue_stats(
-        &self,
-        stats: Arc<xai_file_utils::queue::UploadQueueStats>,
-    ) {
-        let _ = self.upload_queue_stats.set(stats);
     }
 
     pub fn signals_handle(&self) -> SessionSignalsHandle {
@@ -775,10 +763,6 @@ impl FeedbackManager {
             return Ok(());
         }
 
-        if let Some(stats) = self.upload_queue_stats.get() {
-            self.signals_handle.snapshot_gcs_queue(stats);
-        }
-
         let Some(signals) = self.signals_handle.snapshot().await else {
             return Ok(());
         };
@@ -942,59 +926,15 @@ impl FeedbackManager {
         }
     }
 
-    /// Shutdown: turn-delta flush and final signal sync (one shared budget), optional upload drain, then signals actor stop.
-    /// For an empty session (no turns or tool calls), `sync_signals_inner(force)` skips the analytics POST; drain is skipped when pending is also 0.
-    /// Non-empty drains use `min(config.drain_timeout, cap)` (default cap 5s, `GROK_SESSION_EXIT_DRAIN_SECS` up to hard max 7s).
-    pub async fn shutdown(&self, queue: Option<&xai_file_utils::queue::UploadQueue>) {
-        let pending = queue
-            .map(|q| q.stats().pending.load(Ordering::Relaxed))
-            .unwrap_or(0);
-        // Snapshot before final sync/shutdown so drain can still see activity after the signals actor is torn down later
-        let reportable = match self.signals_handle.snapshot().await {
-            Some(s) => signals_are_reportable(&s),
-            None => false,
-        };
-
+    /// Shutdown: turn-delta flush and final signal sync (one shared budget), then signals actor stop.
+    /// For an empty session (no turns or tool calls), `sync_signals_inner(force)` skips the analytics POST.
+    pub async fn shutdown(&self) {
         // (1) Queued turn deltas (an exit cancel's row is the last one), then the final force-sync,
         // under one budget so exit stays inside the agent join grace.
         // The telemetry-off and empty-session checks live in sync_signals_inner.
         let deadline = tokio::time::Instant::now() + SHUTDOWN_SIGNAL_SYNC_TIMEOUT;
         self.flush_turn_deltas(deadline).await;
         self.bounded_final_sync(deadline).await;
-
-        // (2) Drain only when needed: an empty session with zero pending is skipped
-        if let Some(queue) = queue {
-            if pending == 0 && !reportable {
-                tracing::debug!(
-                    session_id = %self.session_id,
-                    "Skipping upload drain on empty session with nothing pending"
-                );
-            } else {
-                let budget = if pending == 0 {
-                    SHUTDOWN_EMPTY_DRAIN_TIMEOUT
-                } else {
-                    nonempty_drain_budget(self.config.drain_timeout)
-                };
-                let remaining = queue.drain(budget).await;
-                if remaining > 0 {
-                    let pending_bytes = queue.stats().pending_bytes.load(Ordering::Relaxed);
-                    tracing::warn!(
-                        session_id = %self.session_id,
-                        remaining,
-                        pending_bytes,
-                        budget_ms = budget.as_millis() as u64,
-                        "Upload queue drain incomplete, {} items deferred to next-session recovery ({} bytes pending)",
-                        remaining,
-                        pending_bytes
-                    );
-                } else {
-                    tracing::debug!(
-                        session_id = %self.session_id,
-                        "Upload queue drained successfully"
-                    );
-                }
-            }
-        }
 
         self.signals_handle.shutdown();
     }
@@ -1233,7 +1173,7 @@ mod tests {
             crate::session::feedback::FeedbackTier::Tier1
         );
 
-        manager.shutdown(None).await;
+        manager.shutdown().await;
     }
 
     #[test]
@@ -1330,7 +1270,7 @@ mod tests {
         let request = manager.maybe_request_feedback(None).await;
         assert!(request.is_none());
 
-        manager.shutdown(None).await;
+        manager.shutdown().await;
     }
 
     #[tokio::test]
@@ -1338,45 +1278,7 @@ mod tests {
         // This tests the None path in the drain logic.
         let manager = FeedbackManager::local_only("test-session-no-queue");
 
-        manager.shutdown(None).await;
-
-        let snapshot = manager.signals_handle().snapshot().await;
-        assert!(snapshot.is_none(), "Signals actor should be shut down");
-    }
-
-    #[tokio::test]
-    async fn test_shutdown_with_upload_queue_drains() {
-        use crate::session::repo_changes::{TraceExportConfig, UploadMethod};
-        use std::sync::Arc;
-        use xai_file_utils::queue::{TraceExportSource, UploadQueue, UploadRetryPolicy};
-
-        struct MockResolver;
-        impl TraceExportSource for MockResolver {
-            fn resolve(&self) -> TraceExportConfig {
-                TraceExportConfig {
-                    bucket_url: Some("gs://test-bucket".to_string()),
-                    service_account_key: None,
-                    upload_method: UploadMethod::Direct {
-                        service_account_key: None,
-                    },
-                    prefix_dir: None,
-                    gcs_prefix: None,
-                    absolute_paths: false,
-                    archive_name_override: None,
-                }
-            }
-        }
-
-        let temp = tempfile::TempDir::new().unwrap();
-        let queue = UploadQueue::spawn(
-            temp.path(),
-            Arc::new(MockResolver),
-            UploadRetryPolicy::default(),
-        );
-
-        let manager = FeedbackManager::local_only("test-session-with-queue");
-
-        manager.shutdown(Some(&queue)).await;
+        manager.shutdown().await;
 
         let snapshot = manager.signals_handle().snapshot().await;
         assert!(snapshot.is_none(), "Signals actor should be shut down");
@@ -1517,7 +1419,7 @@ mod tests {
         // No increment_turn / record_tool_call, so the session is empty
 
         let started = Instant::now();
-        manager.shutdown(None).await;
+        manager.shutdown().await;
         let elapsed = started.elapsed();
         assert!(
             elapsed < Duration::from_millis(500),
@@ -1546,7 +1448,7 @@ mod tests {
         manager.signals_handle().increment_turn();
 
         let started = Instant::now();
-        manager.shutdown(None).await;
+        manager.shutdown().await;
         let elapsed = started.elapsed();
         assert!(
             elapsed < Duration::from_millis(500),
@@ -1578,7 +1480,7 @@ mod tests {
         manager.signals_handle().increment_turn();
 
         let started = Instant::now();
-        manager.shutdown(None).await;
+        manager.shutdown().await;
         let elapsed = started.elapsed();
         // Outer budget is 2s; allow generous slack for slow CI hosts, but never approach the 60s client timeout
         assert!(
@@ -1650,7 +1552,7 @@ mod tests {
                 .await;
         }
 
-        manager.shutdown(None).await;
+        manager.shutdown().await;
 
         let mut seen = Vec::new();
         while let Ok(turn) = seen_rx.try_recv() {
@@ -1660,147 +1562,6 @@ mod tests {
             seen,
             vec![1, 2, 3, 4, 5],
             "every queued delta posted, in order"
-        );
-    }
-
-    /// Empty upload queue uses the short worker-exit budget.
-    #[tokio::test]
-    async fn test_shutdown_empty_queue_uses_short_drain_budget() {
-        use crate::session::repo_changes::{TraceExportConfig, UploadMethod};
-        use std::sync::Arc;
-        use std::time::Instant;
-        use xai_file_utils::queue::{TraceExportSource, UploadQueue, UploadRetryPolicy};
-
-        struct MockResolver;
-        impl TraceExportSource for MockResolver {
-            fn resolve(&self) -> TraceExportConfig {
-                TraceExportConfig {
-                    bucket_url: Some("gs://test-bucket".to_string()),
-                    service_account_key: None,
-                    upload_method: UploadMethod::Direct {
-                        service_account_key: None,
-                    },
-                    prefix_dir: None,
-                    gcs_prefix: None,
-                    absolute_paths: false,
-                    archive_name_override: None,
-                }
-            }
-        }
-
-        let temp = tempfile::TempDir::new().unwrap();
-        let queue = UploadQueue::spawn(
-            temp.path(),
-            Arc::new(MockResolver),
-            UploadRetryPolicy::default(),
-        );
-        let manager = FeedbackManager::local_only("test-session-empty-drain");
-
-        let started = Instant::now();
-        manager.shutdown(Some(&queue)).await;
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "empty-queue shutdown must finish well under the non-empty budget, got {elapsed:?}"
-        );
-    }
-
-    /// Non-empty queue drain is clamped to the process-exit cap (default 5s), not left open-ended at the 30s config default.
-    /// Abandoned durable-pair items stay on disk for next-session orphan recovery.
-    #[tokio::test]
-    async fn test_shutdown_nonempty_queue_clamps_drain_and_leaves_durable_pair() {
-        use crate::session::repo_changes::{TraceExportConfig, UploadMethod};
-        use axum::{Router, body::Body, http::StatusCode, response::IntoResponse, routing::post};
-        use std::sync::Arc;
-        use std::time::Instant;
-        use xai_file_utils::queue::{TraceExportSource, UploadQueue, UploadRetryPolicy};
-
-        async fn slow_handler(_body: Body) -> impl IntoResponse {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            (StatusCode::OK, "ok")
-        }
-
-        let app = Router::new().route("/v1/storage", post(slow_handler));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.ok();
-        });
-
-        struct SlowProxyResolver {
-            base: String,
-        }
-        impl TraceExportSource for SlowProxyResolver {
-            fn resolve(&self) -> TraceExportConfig {
-                TraceExportConfig {
-                    bucket_url: Some("gs://test-bucket".to_string()),
-                    service_account_key: None,
-                    upload_method: UploadMethod::Proxy {
-                        proxy_base_url: self.base.clone(),
-                        user_token: "test-token".to_string(),
-                        deployment_key: None,
-                        alpha_test_key: None,
-                    },
-                    prefix_dir: None,
-                    gcs_prefix: None,
-                    absolute_paths: false,
-                    archive_name_override: None,
-                }
-            }
-        }
-
-        let temp = tempfile::TempDir::new().unwrap();
-        let policy = UploadRetryPolicy {
-            max_attempts: 1,
-            ..Default::default()
-        };
-        let queue = UploadQueue::spawn_with_concurrency(
-            temp.path(),
-            Arc::new(SlowProxyResolver {
-                base: format!("http://{addr}/v1"),
-            }),
-            policy,
-            1,
-        );
-        queue
-            .enqueue(
-                b"payload",
-                "session/turn_0/slow.json",
-                "application/json",
-                "slow",
-                "sess-shutdown-clamp",
-                0,
-            )
-            .await
-            .expect("enqueue");
-        // Let the worker pick up the item so drain waits on a stuck upload.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(
-            queue.stats().pending.load(Ordering::Relaxed) > 0,
-            "item must still be pending against the slow handler"
-        );
-
-        let manager = FeedbackManager::local_only("test-session-nonempty-drain");
-        let started = Instant::now();
-        manager.shutdown(Some(&queue)).await;
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(8),
-            "non-empty drain must clamp near 5s (+slack), got {elapsed:?}"
-        );
-        assert!(
-            elapsed >= Duration::from_secs(4),
-            "expected to wait most of the non-empty budget, got {elapsed:?}"
-        );
-
-        let queue_dir = temp.path().join("upload_queue");
-        let leftover: Vec<_> = std::fs::read_dir(&queue_dir)
-            .expect("queue dir")
-            .filter_map(|e| e.ok())
-            .collect();
-        assert!(
-            !leftover.is_empty(),
-            "abandoned durable-pair artifacts must remain for startup recovery"
         );
     }
 

@@ -3,7 +3,6 @@ use super::*;
 use super::super::resume_window::resume_inherited_prefix_len;
 use crate::session::storage::UnfinishedSubagent;
 use crate::test_support::lsp_runtime::{ctx_with_toggle, test_gateway};
-use crate::upload::trace::SubagentSpawnedRef;
 use xai_grok_sampling_types::SyntheticReason;
 use xai_grok_tools::implementations::grok_build::task::backend::ChannelBackend;
 #[test]
@@ -2123,39 +2122,6 @@ fn notification_subagent_spawned_includes_resumed_from() {
     assert!(json.get("resumed_from").is_none());
     assert!(json.get("role").is_none());
     assert!(json.get("model").is_none());
-}
-#[test]
-fn upload_ref_includes_resumed_from() {
-    let ref_resumed = SubagentSpawnedRef {
-        subagent_id: "sa-r".into(),
-        child_session_id: "child-r".into(),
-        subagent_type: "general-purpose".into(),
-        description: "goal achievement skeptic".into(),
-        persona: Some("implementer".into()),
-        resumed_from: Some("prev-agent".into()),
-    };
-    let json = serde_json::to_value(&ref_resumed).unwrap();
-    assert_eq!(
-            json.get("resumed_from").and_then(|v| v.as_str()),
-            Some("prev-agent")
-        );
-    assert_eq!(
-            json.get("description").and_then(|v| v.as_str()),
-            Some("goal achievement skeptic")
-        );
-    let ref_fresh = SubagentSpawnedRef {
-        subagent_id: "sa-f".into(),
-        child_session_id: "child-f".into(),
-        subagent_type: "explore".into(),
-        description: String::new(),
-        persona: None,
-        resumed_from: None,
-    };
-    let json = serde_json::to_value(&ref_fresh).unwrap();
-    assert!(json.get("resumed_from").is_none());
-    assert!(json.get("description").is_none());
-    let parsed: SubagentSpawnedRef = serde_json::from_value(json).unwrap();
-    assert!(parsed.description.is_empty());
 }
 fn ctx_with_parent_chat_state(
     session_model_id: &str,

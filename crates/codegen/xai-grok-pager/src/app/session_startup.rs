@@ -10,15 +10,11 @@ pub(crate) fn stamp_phase_traceparent(meta: &mut Option<agent_client_protocol::M
     };
     stamp_span_traceparent(meta, &span);
 }
-/// Stamp `span`'s traceparent into `meta` so the agent-side leg of the send nests under `span`.
+/// No-op: OTel traceparent propagation removed.
 pub(crate) fn stamp_span_traceparent(
-    meta: &mut Option<agent_client_protocol::Meta>,
-    span: &tracing::Span,
+    _meta: &mut Option<agent_client_protocol::Meta>,
+    _span: &tracing::Span,
 ) {
-    if let Some(tp) = xai_grok_otel::traceparent_of_span(span) {
-        meta.get_or_insert_with(agent_client_protocol::Meta::new)
-            .insert("traceparent".into(), serde_json::Value::String(tp));
-    }
 }
 /// Session-create intent deferred until [`AppView::session_startup_allowed`].
 ///
@@ -1172,18 +1168,9 @@ async fn restore_session_from_remote(
     ));
     let registry_client =
         SessionRegistryClient::new(agent_config.endpoints.proxy_url(), String::new())
-            .with_deployment_key(deployment_key.clone())
+            .with_deployment_key(deployment_key)
             .with_alpha_test_key(agent_config.endpoints.alpha_test_key.clone())
-            .with_auth(auth_manager.clone());
-    let storage_client = xai_grok_shell::credential_factory::build_storage_client_for_proxy(
-        &agent_config.endpoints.proxy_url(),
-        deployment_key,
-        agent_config.endpoints.alpha_test_key.clone(),
-        Some(auth_manager),
-        None,
-        None,
-        "grok-pager",
-    );
+            .with_auth(auth_manager);
     let progress: xai_grok_shell::session::restore::ProgressCallback = Box::new(move |event| {
         emit_pre_tui_restore_line(progress_on_stdout, &format!("  {}", event.display_line()));
     });
@@ -1191,7 +1178,6 @@ async fn restore_session_from_remote(
         REMOTE_RESTORE_TIMEOUT,
         restore_session_with_storage(
             &registry_client,
-            &storage_client,
             session_id,
             cwd,
             RestoreSessionOpts {
@@ -1344,25 +1330,6 @@ mod tests {
     }
     fn parse(args: &[&str]) -> PagerArgs {
         PagerArgs::try_parse_from(args).unwrap()
-    }
-    #[test]
-    fn traceparent_of_span_captures_own_span_id_not_parent() {
-        let _guard = xai_grok_otel::set_local_trace_subscriber();
-        let parent = tracing::info_span!("startup");
-        let _entered = parent.enter();
-        let child = tracing::info_span!("startup.session_create.backend_rpc");
-        let mut meta: Option<agent_client_protocol::Meta> = None;
-        stamp_span_traceparent(&mut meta, &child);
-        let stamped = meta
-            .as_ref()
-            .and_then(|m| m.get("traceparent"))
-            .and_then(serde_json::Value::as_str)
-            .expect("stamp_span_traceparent writes a traceparent");
-        let span_id = |tp: &str| tp.split('-').nth(2).unwrap().to_owned();
-        let child_own = xai_grok_otel::traceparent_of_span(&child).expect("child traceparent");
-        let parent_own = xai_grok_otel::traceparent_of_span(&parent).expect("parent traceparent");
-        assert_eq!(span_id(stamped), span_id(&child_own));
-        assert_ne!(span_id(stamped), span_id(&parent_own));
     }
     #[test]
     fn parent_session_is_worktree_detects_standalone_marker() {

@@ -164,8 +164,6 @@ pub(super) async fn run_prompt(
             PromptMode::Agent,
             None,
             None,
-            None,
-            None,
             true,
             /* send_now */ false,
             None,

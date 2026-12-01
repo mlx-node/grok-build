@@ -89,7 +89,7 @@ pub(super) fn ensure_dashboard_state(app: &mut AppView) {
     state.adopt_command_tags(app.command_tags.clone());
     state.set_screen_mode(app.screen_mode);
     state.set_recap_visible(app.session_recap_available);
-    state.set_voice_visible(app.voice_mode_enabled);
+    state.set_voice_visible(app.voice_command_visible());
     state.set_restricted_commands(&app.tier_restricted_commands);
     let billing = app.usage_visible;
     let usage_cmd = !app.has_external_auth_provider;
@@ -192,7 +192,7 @@ pub(super) fn dispatch_open_dashboard(app: &mut AppView) -> Vec<Effect> {
         let workspace = app.workspace_membership.view();
         d.gc_stale_refs(&dashboard_alive_fn(&app.agents, workspace.as_ref()));
         d.set_recap_visible(app.session_recap_available);
-        d.set_voice_visible(app.voice_mode_enabled);
+        d.set_voice_visible(app.voice_mode_enabled && xai_grok_voice::AUDIO_SUPPORTED);
         d.set_restricted_commands(&app.tier_restricted_commands);
     }
     let agent_cwds: Vec<(AgentId, std::path::PathBuf)> = app
@@ -1152,6 +1152,13 @@ pub(super) fn dispatch_dashboard_dispatch_slash(app: &mut AppView, text: String)
         let Some(invocation) = parse_invocation(trimmed.as_str()) else {
             return vec![];
         };
+        if !xai_grok_voice::AUDIO_SUPPORTED && invocation.token.eq_ignore_ascii_case("voice") {
+            if let Some(d) = app.dashboard.as_mut() {
+                d.dispatch.set_text("");
+            }
+            let _ = super::ctx::refuse_withheld(app, xai_grok_config::Capability::Voice);
+            return vec![];
+        }
         let Some(dashboard) = app.dashboard.as_ref() else {
             return vec![];
         };

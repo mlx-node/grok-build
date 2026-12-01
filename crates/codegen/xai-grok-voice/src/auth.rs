@@ -10,9 +10,6 @@ use std::future::{Future, ready};
 use std::pin::Pin;
 use std::sync::Arc;
 
-#[cfg(feature = "audio")]
-use crate::error::VoiceError;
-
 /// Why there is no bearer for `wss://api.x.ai/v1/stt`; neither variant is a cue to try another credential.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum VoiceAuthError {
@@ -31,15 +28,8 @@ pub trait VoiceAuthProvider: std::fmt::Debug + Send + Sync + 'static {
 /// Shared provider handed to the voice pipeline.
 pub type SharedVoiceAuth = Arc<dyn VoiceAuthProvider>;
 
-#[cfg(feature = "audio")]
-pub(crate) async fn require_bearer(auth: &SharedVoiceAuth) -> Result<String, VoiceError> {
-    auth.bearer()
-        .await
-        .map_err(|error| VoiceError::Auth(error.to_string()))
-}
-
 /// A fixed bearer that never refreshes.
-/// Used by the standalone `voice-probe` binary and tests, where there is no `AuthManager`, only a raw `XAI_API_KEY`.
+/// Used in tests where there is no `AuthManager`, only a raw `XAI_API_KEY`.
 pub struct StaticVoiceAuth(pub String);
 
 impl std::fmt::Debug for StaticVoiceAuth {

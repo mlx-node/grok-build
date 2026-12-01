@@ -67,7 +67,7 @@ async fn add_bundle_fetch_headers(
             crate::http::process_client_mode(),
         );
 
-    xai_grok_otel::inject_trace_context_into_request(builder)
+    builder
 }
 
 /// Fetch the bundled subagent cache payload from cli-chat-proxy `GET /v1/subagents/bundle`.
@@ -371,9 +371,8 @@ impl BackendClient {
         &self.base_url
     }
 
-    /// The session data (`save_session_data`) is sent inline to the backend.
-    /// If the backend responds with 413 (payload too large), the error is logged as a warning and the share continues.
-    /// The caller is expected to have already uploaded the data to GCS via a signed URL as a fallback.
+    /// Upsert the session, save its transcript inline to the backend, and create a public share link.
+    /// Any `save_session_data` failure (including HTTP 413 payload too large) aborts before creating a link.
     pub async fn share_session(
         &self,
         session: &ExportedSession,
@@ -382,24 +381,12 @@ impl BackendClient {
         self.upsert_session(&session.session_id, &session.metadata, agent_id)
             .await?;
 
-        match self
-            .save_session_data(
-                &session.session_id,
-                &session.messages,
-                Some(&session.metadata),
-            )
-            .await
-        {
-            Ok(()) => {}
-            Err(BackendError::RequestFailed { status: 413, .. }) => {
-                tracing::warn!(
-                    session_id = %session.session_id,
-                    "Backend returned 413 for save_session_data; \
-                     session data should already be in GCS via signed URL"
-                );
-            }
-            Err(e) => return Err(e),
-        }
+        self.save_session_data(
+            &session.session_id,
+            &session.messages,
+            Some(&session.metadata),
+        )
+        .await?;
 
         let share_response = self.create_share_link(&session.session_id).await?;
         Ok(share_url(&share_response.permission_id))
@@ -449,10 +436,8 @@ impl BackendClient {
         builder: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, BackendError> {
         let headers = self.auth_header_map().await?;
-        let builder = xai_grok_otel::inject_trace_context_into_request(
-            // Per-request timeout so the bound holds on any stored client (the shared_client fallback has no client-level timeout)
-            builder.timeout(DEFAULT_TIMEOUT).headers(headers),
-        );
+        // Per-request timeout so the bound holds on any stored client (the shared_client fallback has no client-level timeout)
+        let builder = builder.timeout(DEFAULT_TIMEOUT).headers(headers);
         let request = builder.build()?;
         self.client.execute(request).await.map_err(|e| match e {
             reqwest_middleware::Error::Reqwest(e) => BackendError::Network(e),

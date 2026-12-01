@@ -11,8 +11,7 @@
 //! 1. [`xai_grok_telemetry::unified_log::warn`] for the local
 //!    `~/.grok/logs/unified.jsonl` file (best-effort; ships to GCS
 //!    only on OIDC refresh failure via `auth/refresh.rs`).
-//! 2. A discrete `tracing::warn_span!("auth_401_attribution", ...)` captured by the OTel layer in `util/otel_layer.rs` and shipped
-//!    via OTLP export to the configured telemetry backend (queryable by span name `auth_401_attribution`).
+//! 2. A discrete `tracing::warn_span!("auth_401_attribution", ...)` for local tracing diagnostics.
 //!
 //! # Schema (every emit)
 //!
@@ -249,9 +248,7 @@ pub fn record_auth_401(
         Some(payload.clone()),
     );
 
-    // Sink 2: discrete OTel span exported via OTLP (util/otel_layer.rs) The schema fields below become OTel span attributes under `attributes.custom.<name>` per the tracing-opentelemetry bridge
-    // The OTel layer attaches plain events to the currently-entered span only So a `tracing::warn!` from a `spawn_blocking` closure (idle-resume model refresh) or a background sync task is silently dropped
-    // A `warn_span!` itself is always emitted by the layer's `on_new_span`/`on_close` hooks regardless of parent context Its `duration` is a few microseconds and it is logically a one-shot record, not a wrapping context for any other work
+    // Sink 2: discrete tracing span for local diagnostic logs.
     let _attribution_span = tracing::warn_span!(
         "auth_401_attribution",
         // String fields

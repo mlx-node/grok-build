@@ -1543,8 +1543,6 @@ impl SessionActor {
                     plan.directive,
                 ))],
                 prompt_mode: crate::session::plan_mode::PromptMode::Agent,
-                trace_gcs_config: None,
-                artifact_tracker: None,
                 client_identifier: None,
                 screen_mode: None,
                 verbatim: true,

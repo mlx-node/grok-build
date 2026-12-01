@@ -6,9 +6,6 @@ pub mod fastrace;
 pub mod http_client;
 pub mod tokio;
 
-#[cfg(test)]
-mod testing;
-
 pub use dispatch::*;
 pub use fastrace::*;
 pub use grpc_client::*;

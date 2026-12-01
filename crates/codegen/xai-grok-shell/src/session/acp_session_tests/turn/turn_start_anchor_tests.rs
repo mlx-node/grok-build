@@ -28,8 +28,6 @@ fn host_turn_stamps_fresh_turn_start() {
                 PromptMode::Agent,
                 None,
                 None,
-                None,
-                None,
                 false,
                 false,
                 None,

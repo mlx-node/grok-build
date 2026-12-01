@@ -142,7 +142,6 @@ fn spawn_agent_local(agent_config: AgentConfig) -> AgentPipes {
         });
     tokio::task::spawn_local(
         GatewayReceiver::new(gw_rx, agent_conn)
-            .with_on_meta(xai_grok_otel::span_from_meta_traceparent)
             .run(),
     );
     tokio::task::spawn_local(agent_io);

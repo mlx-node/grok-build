@@ -49,7 +49,7 @@ pub struct BeforeTurnPayload {
     #[serde(default)]
     pub conversation_message_count: usize,
     /// Snake-case mirror of `Event::TurnStarted::session_relationship`
-    /// (`"primary"` | `"subagent"`). A `String`, not the `xai-file-utils`
+    /// (`"primary"` | `"subagent"`). A `String`, not the session-events
     /// enum, to avoid a dependency cycle; decoded by the workspace at emit time.
     #[serde(default = "default_session_relationship")]
     pub session_relationship: String,
@@ -104,7 +104,7 @@ pub struct AfterTurnPayload {
     /// Snake-case mirror of `Event::TurnEnded::cancellation_category` (e.g.
     /// `"doom_loop_repetition"`). Carried as a `String` for the same
     /// dep-cycle-avoidance reason as `BeforeTurnPayload::session_relationship`;
-    /// the workspace decodes it into the `xai-file-utils`
+    /// the workspace decodes it into the session-events
     /// `CancellationCategory` enum at emit time. `None` for non-cancelled turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancellation_category: Option<String>,

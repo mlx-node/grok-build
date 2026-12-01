@@ -29,13 +29,21 @@ fn voice_on_welcome_creates_session_and_records() {
     app.voice_mode_enabled = true;
     app.voice_cmd_tx = Some(tx);
     assert!(app.agents.is_empty());
-    dispatch(Action::EnableVoiceMode, &mut app);
+    let effects = dispatch(Action::EnableVoiceMode, &mut app);
+    if !xai_grok_voice::AUDIO_SUPPORTED {
+        assert!(effects.is_empty(), "must not emit effects without audio");
+        assert!(
+            matches!(app.active_view, ActiveView::Welcome),
+            "must stay on welcome without audio"
+        );
+        assert!(app.agents.is_empty(), "must not create a session without audio");
+        assert!(!app.voice_listening());
+        assert!(rx.try_recv().is_err());
+        return;
+    }
     let ActiveView::Agent(id) = app.active_view else {
         panic!("voice on welcome must create and switch to a session");
     };
-    if !xai_grok_voice::AUDIO_SUPPORTED {
-        return;
-    }
     assert!(app.voice_listening(), "capture starts into the new session");
     assert_eq!(app.voice_recording_target(), Some(VoiceTarget::Agent(id)));
     assert!(matches!(

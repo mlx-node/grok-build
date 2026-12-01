@@ -73,12 +73,20 @@ pub fn video_gen_config(cfg: &Config, credentials: &MediaToolCredentials) -> Vid
     if !cfg.resolve_video_gen().value {
         return VideoGenConfig::Disabled;
     }
-    let zdr_video_output_s3 = cfg
-        .disable_zdr_incompatible_tools
-        .then(|| cfg.zdr_video_output_s3.clone())
-        .flatten()
-        .filter(|s3| s3.is_valid());
-    // ZDR with no output bucket: advertised but fails at call time with ZDR_RESTRICTED_MESSAGE, not silently dropped
+    let zdr_video_output_s3 = if xai_grok_tools::implementations::grok_build::video_gen::ZDR_S3_PRESIGN_SUPPORTED {
+        cfg.disable_zdr_incompatible_tools
+            .then(|| cfg.zdr_video_output_s3.clone())
+            .flatten()
+            .filter(|s3| s3.is_valid())
+    } else {
+        if cfg.disable_zdr_incompatible_tools && cfg.zdr_video_output_s3.is_some() {
+            tracing::warn!(
+                "tools.zdr_video_output_s3 is configured, but ZDR S3 presigning is not available in this build; keeping video_gen zdr-restricted"
+            );
+        }
+        None
+    };
+    // ZDR with no usable output bucket: advertised but fails at call time with ZDR_RESTRICTED_MESSAGE, not silently dropped
     let zdr_restricted = cfg.disable_zdr_incompatible_tools && zdr_video_output_s3.is_none();
     if zdr_restricted {
         tracing::info!("video_gen zdr-restricted by tools.disable_zdr_incompatible_tools");

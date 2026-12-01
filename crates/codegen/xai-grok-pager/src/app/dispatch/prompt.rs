@@ -658,6 +658,29 @@ pub(super) fn dispatch_send_prompt_submission(
         return vec![];
     }
 
+    // Without compiled audio capture, typed `/voice` must neither leave the welcome screen /
+    // spawn a session or worktree, nor trigger a SuperGrok upsell or leak `/voice` to the model.
+    if !literal
+        && !xai_grok_voice::AUDIO_SUPPORTED
+        && text.trim().starts_with('/')
+        && crate::slash::parse_invocation(text.trim())
+            .is_some_and(|inv| inv.token.eq_ignore_ascii_case("voice"))
+    {
+        if consume_input {
+            match app.active_view {
+                ActiveView::Welcome => app.welcome_prompt.set_text(""),
+                ActiveView::Agent(id) => {
+                    if let Some(agent) = app.agents.get_mut(&id) {
+                        agent.prompt.set_text("");
+                    }
+                }
+                _ => {}
+            }
+        }
+        let _ = super::ctx::refuse_withheld(app, xai_grok_config::Capability::Voice);
+        return vec![];
+    }
+
     let mut prelude = Vec::new();
     if matches!(app.active_view, ActiveView::Welcome) {
         prelude = super::session::lifecycle::leave_welcome_for_session(app);

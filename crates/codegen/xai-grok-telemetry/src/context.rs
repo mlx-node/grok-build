@@ -3,10 +3,11 @@ pub struct GitContext {
 }
 
 pub fn collect_git_context(cwd: &str) -> GitContext {
-    use git2::Repository;
     use std::path::Path;
 
     GitContext {
-        is_git_repo: Repository::discover(Path::new(cwd)).is_ok(),
+        is_git_repo: Path::new(cwd)
+            .ancestors()
+            .any(|p| p.join(".git").exists()),
     }
 }

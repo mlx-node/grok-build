@@ -1,18 +1,11 @@
 //! Voice input for Grok Build CLI: an xAI streaming STT client and the [`run_voice_pipeline`] task that emits [`VoiceEvent`]s for the pager.
 //!
 //! Voice is dictation only: the mic streams to STT and the transcript lands in the prompt box.
-//!
-//! On macOS and Linux the mic is opened in a short-lived subprocess, so the long-lived TUI never pays the audio stack's permanent memory cost.
-//! See [`audio`] and [`maybe_run_capture_subprocess`].
+//! Audio capture is disabled in this build (`AUDIO_SUPPORTED == false`).
 
 #![deny(clippy::indexing_slicing)]
 
-#[cfg(feature = "audio")]
-pub mod audio;
 pub mod auth;
-// The clip route only runs with capture compiled in; its tests need no device.
-#[cfg(any(test, feature = "audio"))]
-mod clip;
 pub mod config;
 pub mod error;
 pub mod event;
@@ -21,8 +14,6 @@ pub mod pipeline;
 pub mod probe;
 pub mod stt;
 pub mod transcriber;
-#[cfg(any(test, feature = "audio"))]
-mod wav;
 
 pub use auth::{SharedVoiceAuth, StaticVoiceAuth, VoiceAuthError, VoiceAuthProvider};
 pub use config::VoiceConfig;
@@ -33,8 +24,6 @@ pub use language::{
     language_for_api, stt_language_by_code,
 };
 pub use pipeline::{SttRoutes, VoiceCommand, run_voice_pipeline};
-#[cfg(feature = "audio")]
-pub use probe::run_mic_only_probe;
 pub use probe::{
     InputDeviceInfo, VoiceProbeOptions, VoiceProbeReport, format_probe_report, input_device_info,
     run_streaming_probe,
@@ -43,47 +32,28 @@ pub use transcriber::{
     AudioClip, ClipTranscriber, FINAL_TIMEOUT, SharedClipTranscriber, TranscribeError,
 };
 
-/// Linux shells out to a system recorder (`pw-record`/`parec`/`arecord`) so the static-musl binary links no audio
-/// library. On Linux a `true` value means capture is *compiled in*; whether a recorder is actually installed is reported
-/// when a session starts. Consumers gate voice on this so a no-audio build never advertises a mic it can't open.
+/// Microphone capture is not compiled into this build.
+/// Consumers gate voice on this so a no-audio build never advertises a mic it can't open.
 /// The [`ClipTranscriber`] seam is exported regardless; without capture nothing ever calls it.
-pub const AUDIO_SUPPORTED: bool = cfg!(feature = "audio");
+pub const AUDIO_SUPPORTED: bool = false;
 
-/// Hidden subcommand consumers re-exec themselves with to capture microphone audio in a short-lived helper process on macOS.
-/// See [`audio::capture_subprocess`](audio) for why capture is out of process.
-/// Intercepted via [`maybe_run_capture_subprocess`] at the very top of `main`, before any TUI/agent/tokio init, so the child stays minimal.
+/// Hidden subcommand name for the mic-capture helper intercept.
 pub const MIC_CAPTURE_SUBCOMMAND: &str = "__mic-capture";
 
-/// If this process was re-exec'd as the hidden mic-capture helper, run it and return `Some(exit_code)`; otherwise `None` (a normal invocation).
-/// Call at the very top of `main` in every binary that links this crate with `audio` (the pager composition root and `voice-probe`).
-/// This mirrors the pager's mermaid render child intercept.
+/// If this process was invoked with the hidden mic-capture helper subcommand, report it unavailable
+/// and return `Some(2)`; otherwise return `None` (a normal invocation).
 pub fn maybe_run_capture_subprocess() -> Option<i32> {
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if !is_capture_subcommand(&argv) {
         return None;
     }
-    #[cfg(all(feature = "audio", not(target_os = "linux")))]
-    {
-        // Skip argv[0] (binary) and argv[1] (subcommand); the rest are flags.
-        let args: Vec<String> = argv
-            .into_iter()
-            .skip(2)
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        Some(audio::run_capture_child_cli(args))
-    }
-    #[cfg(not(all(feature = "audio", not(target_os = "linux"))))]
-    {
-        // This build's own parent backend never spawns the helper (Linux uses system recorders; no-audio builds have no capture)
-        // Only a hand-typed invocation reaches here
-        // `write!` instead of `println!` so a closed pipe never panics
-        use std::io::Write;
-        let _ = writeln!(
-            std::io::stdout(),
-            "ERR mic-capture helper unavailable in this build"
-        );
-        Some(2)
-    }
+    // `write!` instead of `println!` so a closed pipe never panics.
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stdout(),
+        "ERR mic-capture helper unavailable in this build"
+    );
+    Some(2)
 }
 
 /// Whether `argv` (the full process argv, including argv[0]) invokes the hidden mic-capture helper, i.e. argv[1] is [`MIC_CAPTURE_SUBCOMMAND`].

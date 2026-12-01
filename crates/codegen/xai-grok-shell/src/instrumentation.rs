@@ -32,7 +32,6 @@ pub fn finalize_and_exit(code: i32) -> ! {
     if let Some(path) = xai_grok_telemetry::span_profile::finalize() {
         eprintln!("span profile written to {}", path.display());
     }
-    xai_grok_telemetry::otel_layer::shutdown_otel();
     // Flush the --debug log stream; exiting via process::exit bypasses main's flush
     xai_grok_telemetry::debug_log::flush();
     std::process::exit(code);

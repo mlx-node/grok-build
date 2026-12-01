@@ -20,6 +20,9 @@
 
 #![deny(clippy::indexing_slicing)]
 
+pub mod workspace_classifier;
+pub use workspace_classifier::is_project_dir;
+
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};

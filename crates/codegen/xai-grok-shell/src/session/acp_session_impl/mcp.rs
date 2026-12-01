@@ -1232,10 +1232,8 @@ impl SessionActor {
         }
     }
     fn mcp_startup_reroot_span(&self) -> Option<tracing::Span> {
-        let tp = self.startup_hints.take_mcp_reroot_traceparent()?;
-        let span = tracing::info_span!("session.mcp_startup", session_id = %self.session_info.id.0);
-        xai_grok_otel::link_span_to_meta(&span, &serde_json::json!({ "traceparent": tp }))
-            .then_some(span)
+        let _ = self.startup_hints.take_mcp_reroot_traceparent()?;
+        None
     }
     async fn claim_init(&self) -> Option<InitClaim> {
         let mut mcp_state = self.mcp_state.lock().await;

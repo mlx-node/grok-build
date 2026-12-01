@@ -28,7 +28,6 @@ pub enum InstrumentationMode {
     Disabled,
     Log,
     Chrome,
-    Server,
 }
 
 static INSTRUMENTATION_MODE: OnceLock<InstrumentationMode> = OnceLock::new();
@@ -44,8 +43,7 @@ fn mode() -> InstrumentationMode {
                     Some(InstrumentationMode::Log)
                 }
                 "chrome" | "trace" | "trace.json" => Some(InstrumentationMode::Chrome),
-                "server" => Some(InstrumentationMode::Server),
-                "" | "0" | "false" | "off" | "disabled" | "none" => {
+                "" | "0" | "false" | "off" | "disabled" | "none" | "server" => {
                     Some(InstrumentationMode::Disabled)
                 }
                 _ => Some(InstrumentationMode::Log),
@@ -53,12 +51,7 @@ fn mode() -> InstrumentationMode {
             Err(_) => None,
         };
 
-        if let Some(mode) = env_mode {
-            return mode;
-        }
-
-        // Send instrumentation to the configured OpenTelemetry endpoint by default
-        InstrumentationMode::Server
+        env_mode.unwrap_or(InstrumentationMode::Disabled)
     })
 }
 
@@ -82,10 +75,7 @@ fn default_output_path(mode: InstrumentationMode) -> PathBuf {
     let root = grok_home().join(DEFAULT_LOG_DIR);
     match mode {
         InstrumentationMode::Chrome => root.join(DEFAULT_TRACE_FILE),
-        // Server uses OTLP export, not file output
-        InstrumentationMode::Log | InstrumentationMode::Disabled | InstrumentationMode::Server => {
-            root.join(DEFAULT_LOG_FILE)
-        }
+        InstrumentationMode::Log | InstrumentationMode::Disabled => root.join(DEFAULT_LOG_FILE),
     }
 }
 
@@ -311,10 +301,7 @@ where
     match mode {
         InstrumentationMode::Chrome => build_chrome_layer(),
         InstrumentationMode::Log => build_log_layer(mode),
-        // Server uses the OTEL layer in tracing.rs, not this instrumentation layer
-        InstrumentationMode::Disabled | InstrumentationMode::Server => {
-            build_log_layer(InstrumentationMode::Disabled)
-        }
+        InstrumentationMode::Disabled => build_log_layer(InstrumentationMode::Disabled),
     }
 }
 

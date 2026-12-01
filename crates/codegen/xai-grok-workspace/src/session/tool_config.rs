@@ -301,7 +301,7 @@ fn sanitize_session_id(session_id: &str) -> String {
         modified = true;
     }
     if modified {
-        let digest = xai_file_utils::sha256_hex(session_id.as_bytes());
+        let digest = crate::handle::sha256_hex(session_id.as_bytes());
         safe.push('-');
         if let Some(prefix) = digest.get(..8) {
             safe.push_str(prefix);

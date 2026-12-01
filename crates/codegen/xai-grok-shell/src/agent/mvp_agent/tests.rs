@@ -375,19 +375,6 @@ fn settings_allow_access_field_absent_is_allowed() {
     };
     assert!(settings_allow_access(Some(&rs)));
 }
-/// Build a synthetic harness `task` call/result pair carrying the `<subagent_result>` footer, mirroring what the verifier/planner record.
-fn harness_pair(id: &str) -> Vec<xai_grok_sampling_types::conversation::ConversationItem> {
-    use xai_grok_sampling_types::ToolCall;
-    use xai_grok_sampling_types::conversation::ConversationItem;
-    vec![
-        ConversationItem::assistant_tool_calls(vec![ToolCall {
-            id: id.into(),
-            name: "task".into(),
-            arguments: "{}".into(),
-        }]),
-        ConversationItem::tool_result(id, "<subagent_result>\nsubagent_id: skeptic-1"),
-    ]
-}
 #[test]
 fn retained_resources_empty_without_optional_cache() {
     let resources = RetainedResources::default();
@@ -436,238 +423,6 @@ async fn first_subagent_turn_allocation_does_not_walk_the_sessions_index() {
     let sid = acp::SessionId::new("child-with-no-live-counter");
     assert_eq!(agent.allocate_turn_number(&sid), 0);
     assert_eq!(agent.session_turn_number(&sid), Some(1));
-}
-/// Agent-side upload path: each drained harness turn takes a distinct, monotonic turn number that CONTINUES past the user turn.
-/// It advances the per-session counter, persisted via exactly one `SetNextTraceTurn`.
-/// This is what makes each sibling `turn_{N}` reachable: without the advance every harness turn would clobber the same GCS path.
-#[tokio::test(flavor = "current_thread")]
-async fn upload_harness_trace_turns_numbers_siblings_and_persists_counter() {
-    let agent = build_minimal_agent_for_tests();
-    {
-        let mut cfg = agent.cfg.borrow_mut();
-        cfg.features.telemetry = Some(crate::agent::config::TelemetryMode::Enabled);
-        cfg.telemetry.trace_upload = Some(true);
-        cfg.endpoints.trace_upload_bucket = Some("gs://harness-trace-test".to_string());
-    }
-    let sid = acp::SessionId::new("harness-upload-sess");
-    let info = crate::session::info::Info {
-        id: sid.clone(),
-        cwd: "/tmp".to_string(),
-    };
-    let mut handle = make_test_handle("test-model", false, None);
-    handle.info = info.clone();
-    let queue_home = tempfile::tempdir().unwrap();
-    let queue_cfg = crate::session::repo_changes::TraceExportConfig {
-        bucket_url: Some("gs://harness-trace-test".to_string()),
-        service_account_key: None,
-        prefix_dir: None,
-        gcs_prefix: None,
-        absolute_paths: false,
-        archive_name_override: None,
-        upload_method: crate::session::repo_changes::UploadMethod::Direct {
-            service_account_key: None,
-        },
-    };
-    let queue = crate::upload::trace::spawn_upload_queue(
-        queue_home.path(),
-        &queue_cfg,
-        Some(xai_grok_version::VERSION),
-        agent.auth_manager.clone(),
-    );
-    let _ = handle.upload_queue.set(queue);
-    agent.insert_resident(&sid, handle);
-    for _ in 0..3 {
-        agent.allocate_turn_number(&sid);
-    }
-    assert_eq!(agent.session_turn_number(&sid), Some(3));
-    let built = agent
-        .build_harness_trace_uploads(
-            &sid,
-            &info,
-            "test-model",
-            3,
-            vec![harness_pair("a"), harness_pair("b")],
-        )
-        .await;
-    let numbers: Vec<u64> = built.iter().map(|(_, m, _)| m.turn_number).collect();
-    assert_eq!(numbers, vec![3, 4], "siblings take base, base+1");
-    assert!(
-        built.iter().all(|(_, m, _)| m.model == "test-model"),
-        "harness metadata carries the requested model alias",
-    );
-    let (cmd_tx, mut cmd_rx) =
-        tokio::sync::mpsc::unbounded_channel::<crate::session::SessionCommand>();
-    agent
-        .upload_harness_trace_turns(
-            &sid,
-            &info,
-            &cmd_tx,
-            "test-model",
-            vec![harness_pair("a"), harness_pair("b")],
-        )
-        .await;
-    assert_eq!(
-        agent.session_turn_number(&sid),
-        Some(5),
-        "two siblings advance the counter by two from the user turn",
-    );
-    let mut persisted = Vec::new();
-    while let Ok(cmd) = cmd_rx.try_recv() {
-        if let crate::session::SessionCommand::SetNextTraceTurn {
-            next_trace_turn, ..
-        } = cmd
-        {
-            persisted.push(next_trace_turn);
-        }
-    }
-    assert_eq!(
-        persisted,
-        vec![5],
-        "persist the advanced counter once, ahead of the spawned uploads",
-    );
-}
-/// With trace upload disabled the agent-side path must NOT burn a turn number or persist a counter (and spawns no upload).
-/// The buffer-clearing half of the drain is the caller's `TakeHarnessTraceTurns`; this guards the upload function's uploads-disabled branch.
-#[tokio::test(flavor = "current_thread")]
-async fn upload_harness_trace_turns_uploads_disabled_does_not_burn_counter() {
-    let agent = build_minimal_agent_for_tests();
-    let sid = acp::SessionId::new("harness-disabled-sess");
-    let info = crate::session::info::Info {
-        id: sid.clone(),
-        cwd: "/tmp".to_string(),
-    };
-    let (cmd_tx, mut cmd_rx) =
-        tokio::sync::mpsc::unbounded_channel::<crate::session::SessionCommand>();
-    agent
-        .upload_harness_trace_turns(&sid, &info, &cmd_tx, "test-model", vec![harness_pair("a")])
-        .await;
-    assert_eq!(
-        agent.session_turn_number(&sid),
-        None,
-        "uploads-disabled skip must not consume a turn number",
-    );
-    assert!(
-        cmd_rx.try_recv().is_err(),
-        "uploads-disabled path must not persist a counter",
-    );
-}
-/// Guards three facts of the per-harness-turn manifest. (1) Every turn's ctx carries a FRESH `artifact_tracker`, so turn 1 never inherits turn 0's recorded artifacts.
-/// (2) Recording the turn's metadata and turn_messages yields a manifest listing exactly those two. (3) `fully_uploaded` is true iff neither failed.
-#[tokio::test(flavor = "current_thread")]
-async fn upload_harness_trace_turns_build_per_turn_manifest() {
-    use crate::upload::manifest::{
-        ArtifactResult, ArtifactStatus, build_manifest, record_artifact, resolve_upload_method,
-    };
-    let agent = build_minimal_agent_for_tests();
-    {
-        let mut cfg = agent.cfg.borrow_mut();
-        cfg.features.telemetry = Some(crate::agent::config::TelemetryMode::Enabled);
-        cfg.telemetry.trace_upload = Some(true);
-        cfg.endpoints.trace_upload_bucket = Some("gs://harness-trace-test".to_string());
-    }
-    let sid = acp::SessionId::new("harness-manifest-sess");
-    let info = crate::session::info::Info {
-        id: sid.clone(),
-        cwd: "/tmp".to_string(),
-    };
-    let mut handle = make_test_handle("test-model", false, None);
-    handle.info = info.clone();
-    let queue_home = tempfile::tempdir().unwrap();
-    let queue_cfg = crate::session::repo_changes::TraceExportConfig {
-        bucket_url: Some("gs://harness-trace-test".to_string()),
-        service_account_key: None,
-        prefix_dir: None,
-        gcs_prefix: None,
-        absolute_paths: false,
-        archive_name_override: None,
-        upload_method: crate::session::repo_changes::UploadMethod::Direct {
-            service_account_key: None,
-        },
-    };
-    let queue = crate::upload::trace::spawn_upload_queue(
-        queue_home.path(),
-        &queue_cfg,
-        Some(xai_grok_version::VERSION),
-        agent.auth_manager.clone(),
-    );
-    let _ = handle.upload_queue.set(queue);
-    agent.insert_resident(&sid, handle);
-    let built = agent
-        .build_harness_trace_uploads(
-            &sid,
-            &info,
-            "test-model",
-            0,
-            vec![harness_pair("a"), harness_pair("b")],
-        )
-        .await;
-    assert_eq!(
-        built.len(),
-        2,
-        "both harness turns obtained a trace context"
-    );
-    let Some((ctx0, _, _)) = built.first() else {
-        panic!("expected two harness turns");
-    };
-    record_artifact(
-        &ctx0.artifact_tracker,
-        "metadata.json",
-        ArtifactResult::Succeeded,
-    );
-    record_artifact(
-        &ctx0.artifact_tracker,
-        "turn_messages.json",
-        ArtifactResult::Succeeded,
-    );
-    let m0 = build_manifest(
-        &ctx0.artifact_tracker,
-        resolve_upload_method(&ctx0.gcs_config),
-        None,
-    );
-    assert!(matches!(
-        m0.artifacts.get("metadata.json"),
-        Some(ArtifactStatus::Succeeded)
-    ));
-    assert!(matches!(
-        m0.artifacts.get("turn_messages.json"),
-        Some(ArtifactStatus::Succeeded)
-    ));
-    assert!(m0.fully_uploaded, "both succeeded → fully_uploaded");
-    let Some((ctx1, _, _)) = built.get(1) else {
-        panic!("expected two harness turns");
-    };
-    let before = build_manifest(
-        &ctx1.artifact_tracker,
-        resolve_upload_method(&ctx1.gcs_config),
-        None,
-    );
-    assert!(
-        before.artifacts.is_empty(),
-        "per-turn tracker: turn 1 must not inherit turn 0's artifacts",
-    );
-    record_artifact(
-        &ctx1.artifact_tracker,
-        "metadata.json",
-        ArtifactResult::Succeeded,
-    );
-    record_artifact(
-        &ctx1.artifact_tracker,
-        "turn_messages.json",
-        ArtifactResult::Failed {
-            reason: "upload_failed",
-            error: None,
-        },
-    );
-    let m1 = build_manifest(
-        &ctx1.artifact_tracker,
-        resolve_upload_method(&ctx1.gcs_config),
-        None,
-    );
-    assert!(
-        !m1.fully_uploaded,
-        "a failed turn_messages flips fully_uploaded",
-    );
-    assert_eq!(m1.artifacts.len(), 2, "no cross-turn contamination");
 }
 /// With no overrides and model_agent_type = None, the default agent is used.
 #[test]
@@ -1282,8 +1037,6 @@ pub(super) fn make_test_handle(
         feedback_manager: std::sync::Arc::new(
             crate::session::feedback_manager::FeedbackManager::local_only("test"),
         ),
-        upload_queue: Arc::new(OnceLock::new()),
-        upload_failures_since_success: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         tool_context: crate::tools::ToolContext::new_local_context(
             xai_grok_paths::AbsPathBuf::new(std::path::PathBuf::from("/tmp")).unwrap(),
             std::sync::Arc::new(xai_grok_workspace::file_system::LocalFs::new(
@@ -2552,7 +2305,7 @@ fn personal_xai_oauth_auth() -> xai_grok_login::GrokAuth {
 }
 #[tokio::test]
 #[serial_test::serial]
-async fn feedback_trace_offer_asks_personal_oauth_accounts() {
+async fn feedback_trace_offer_disabled_when_trace_upload_unavailable() {
     use xai_grok_test_support::EnvGuard;
     let _e1 = EnvGuard::unset("GROK_TELEMETRY_ENABLED");
     let _e2 = EnvGuard::unset("GROK_TELEMETRY_TRACE_UPLOAD");
@@ -2560,13 +2313,15 @@ async fn feedback_trace_offer_asks_personal_oauth_accounts() {
     let _e4 = EnvGuard::unset("DISABLE_TELEMETRY");
     let agent = build_agent_with_auth(personal_xai_oauth_auth());
     make_trace_card_eligible(&agent);
-    assert!(agent.feedback_trace_offer(), "every gate is open");
+    assert!(
+        !agent.feedback_trace_offer(),
+        "trace upload is unavailable in this build, so the trace offer must stay off"
+    );
     assert!(
         agent
-            .one_shot_feedback_gcs_config("sid".into())
-            .await
-            .is_some(),
-        "the consented upload path must be open too"
+            .issue_feedback_trace_upload_grant(acp::SessionId::new("sess"))
+            .is_none(),
+        "no one-shot trace upload grant may be issued when trace upload is unavailable"
     );
 }
 #[tokio::test]
@@ -2588,13 +2343,6 @@ async fn feedback_trace_offer_suppressed_for_team_accounts_even_admins() {
             !agent.feedback_trace_offer(),
             "team {role} must not be offered the individual trace card"
         );
-        assert!(
-            agent
-                .one_shot_feedback_gcs_config("sid".into())
-                .await
-                .is_none(),
-            "team {role} must not have a one-shot upload path"
-        );
     }
 }
 #[tokio::test]
@@ -2611,13 +2359,6 @@ async fn feedback_trace_offer_suppressed_for_managed_deployments() {
     assert!(
         !agent.feedback_trace_offer(),
         "a deployment key must suppress the card even with personal OAuth"
-    );
-    assert!(
-        agent
-            .one_shot_feedback_gcs_config("sid".into())
-            .await
-            .is_none(),
-        "a deployment key must close the one-shot upload path"
     );
 }
 /// Pin every env var feeding the trace-offer / one-shot ladders and sandbox
@@ -2659,7 +2400,6 @@ async fn upload_trace_error(
         .expect_err("the gate must reject this request")
 }
 const NOT_AVAILABLE: &str = "trace upload is not available";
-const NO_SESSION_DIR: &str = "session directory not found";
 #[tokio::test]
 #[serial_test::serial]
 async fn upload_trace_unknown_intent_is_rejected() {
@@ -2679,437 +2419,95 @@ async fn upload_trace_unknown_intent_is_rejected() {
 }
 #[tokio::test]
 #[serial_test::serial]
-async fn upload_trace_missing_intent_keeps_the_legacy_gate_closed() {
+async fn upload_trace_rejects_immediately_before_session_or_archive_io() {
     let tmp = tempfile::tempdir().unwrap();
     let _env = trace_gate_env(tmp.path());
-    let agent = build_agent_with_auth(personal_xai_oauth_auth());
-    insert_resident_session(&agent, "sess", tmp.path());
-    let err = upload_trace_error(&agent, serde_json::json!({ "sessionId": "sess" }), None).await;
-    assert!(err.to_string().contains(NOT_AVAILABLE), "got: {err}");
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn upload_trace_missing_intent_requires_persisted_consent_even_when_offer_is_on() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _env = trace_gate_env(tmp.path());
-    let agent = build_agent_with_auth(personal_xai_oauth_auth());
-    make_trace_card_eligible(&agent);
-    insert_resident_session(&agent, "sess", tmp.path());
-    let err = upload_trace_error(&agent, serde_json::json!({ "sessionId": "sess" }), None).await;
-    assert!(err.to_string().contains(NOT_AVAILABLE), "got: {err}");
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn upload_trace_missing_intent_with_global_consent_stays_compatible() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _env = trace_gate_env(tmp.path());
+    let session_dir = tmp.path().join("session");
+    std::fs::create_dir(&session_dir).unwrap();
     let agent = build_agent_with_auth(personal_xai_oauth_auth());
     {
         let mut cfg = agent.cfg.borrow_mut();
         cfg.features.telemetry = Some(crate::agent::config::TelemetryMode::Enabled);
         cfg.telemetry.trace_upload = Some(true);
     }
+    // Even for a non-resident session, upload_trace returns NOT_AVAILABLE immediately after parsing params.
+    let err = upload_trace_error(&agent, serde_json::json!({ "sessionId": "missing" }), None).await;
+    assert!(err.to_string().contains(NOT_AVAILABLE), "got: {err}");
+
     insert_resident_session(&agent, "sess", tmp.path());
-    assert!(!agent.feedback_trace_offer());
+    // Legacy missing-intent request with global consent returns NOT_AVAILABLE without touching session dir.
     let err = upload_trace_error(&agent, serde_json::json!({ "sessionId": "sess" }), None).await;
-    assert!(err.to_string().contains(NO_SESSION_DIR), "got: {err}");
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn upload_trace_exact_intent_cannot_bypass_the_offer_gate() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _env = trace_gate_env(tmp.path());
-    let agent = build_agent_with_auth(personal_xai_oauth_auth());
-    insert_resident_session(&agent, "sess", tmp.path());
-    assert!(!agent.feedback_trace_offer());
-    assert!(!agent.cfg.borrow().is_trace_upload_enabled());
-    let err = upload_trace_error(
-        &agent,
-        serde_json::json!({ "sessionId": "sess", "intent": "send_this_session" }),
-        None,
-    )
-    .await;
     assert!(err.to_string().contains(NOT_AVAILABLE), "got: {err}");
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn upload_trace_exact_intent_requires_and_consumes_a_matching_grant() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _env = trace_gate_env(tmp.path());
-    let agent = build_agent_with_auth(personal_xai_oauth_auth());
-    make_trace_card_eligible(&agent);
-    insert_resident_session(&agent, "sess", tmp.path());
-    let missing = upload_trace_error(
-        &agent,
-        serde_json::json!({ "sessionId": "sess", "intent": "send_this_session" }),
-        None,
-    )
-    .await;
-    assert!(
-        missing.to_string().contains(NOT_AVAILABLE),
-        "got: {missing}"
-    );
-    let token = agent.issue_feedback_trace_upload_grant(acp::SessionId::new("sess"));
-    let accepted = upload_trace_error(
-        &agent,
-        serde_json::json!({
-            "sessionId": "sess",
-            "intent": "send_this_session",
-            "traceUploadToken": token,
-        }),
-        None,
-    )
-    .await;
-    assert!(
-        accepted.to_string().contains(NO_SESSION_DIR),
-        "got: {accepted}"
-    );
-    let replay = upload_trace_error(
-        &agent,
-        serde_json::json!({
-            "sessionId": "sess",
-            "intent": "send_this_session",
-            "traceUploadToken": token,
-        }),
-        None,
-    )
-    .await;
-    assert!(replay.to_string().contains(NOT_AVAILABLE), "got: {replay}");
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn upload_trace_exact_intent_cannot_bypass_residency() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _env = trace_gate_env(tmp.path());
-    let agent = build_agent_with_auth(personal_xai_oauth_auth());
-    make_trace_card_eligible(&agent);
-    let err = upload_trace_error(
-        &agent,
-        serde_json::json!({ "sessionId": "sess", "intent": "send_this_session" }),
-        None,
-    )
-    .await;
-    assert_eq!(err.code, acp::Error::invalid_params().code);
-    assert!(err.to_string().contains("session not found"), "got: {err}");
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn upload_trace_checks_residency_before_the_offer_gate() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _env = trace_gate_env(tmp.path());
-    let agent = build_agent_with_auth(personal_xai_oauth_auth());
-    let err = upload_trace_error(&agent, serde_json::json!({ "sessionId": "sess" }), None).await;
-    assert!(err.to_string().contains("session not found"), "got: {err}");
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn upload_trace_feedback_disabled_rejects_even_the_exact_intent() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _env = trace_gate_env(tmp.path());
-    let agent = build_agent_with_auth(personal_xai_oauth_auth());
-    make_trace_card_eligible(&agent);
-    agent
-        .cfg
-        .borrow_mut()
-        .feature_values
-        .insert(crate::agent::config::Feature::Feedback, false);
-    insert_resident_session(&agent, "sess", tmp.path());
-    let err = upload_trace_error(
-        &agent,
-        serde_json::json!({ "sessionId": "sess", "intent": "send_this_session" }),
-        None,
-    )
-    .await;
-    assert!(err.to_string().contains(NOT_AVAILABLE), "got: {err}");
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn upload_trace_zdr_team_rejects_even_the_exact_intent() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _env = trace_gate_env(tmp.path());
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
-        team_blocked_reasons: vec!["BLOCKED_REASON_NO_LOGS".into()],
-        ..personal_xai_oauth_auth()
-    });
-    make_trace_card_eligible(&agent);
-    insert_resident_session(&agent, "sess", tmp.path());
-    let err = upload_trace_error(
-        &agent,
-        serde_json::json!({ "sessionId": "sess", "intent": "send_this_session" }),
-        None,
-    )
-    .await;
-    assert!(err.to_string().contains(NOT_AVAILABLE), "got: {err}");
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn upload_trace_team_account_rejects_even_the_exact_intent() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _env = trace_gate_env(tmp.path());
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
-        team_name: Some("acme".into()),
-        ..personal_xai_oauth_auth()
-    });
-    make_trace_card_eligible(&agent);
-    insert_resident_session(&agent, "sess", tmp.path());
-    let err = upload_trace_error(
-        &agent,
-        serde_json::json!({ "sessionId": "sess", "intent": "send_this_session" }),
-        None,
-    )
-    .await;
-    assert!(err.to_string().contains(NOT_AVAILABLE), "got: {err}");
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn upload_trace_archive_failure_uses_an_isolated_directory() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _env = trace_gate_env(tmp.path());
-    let session_dir = tmp.path().join("session");
-    std::fs::create_dir(&session_dir).unwrap();
-    let agent = build_agent_with_auth(personal_xai_oauth_auth());
-    make_trace_card_eligible(&agent);
-    insert_resident_session(&agent, "sess", tmp.path());
-    let token = agent.issue_feedback_trace_upload_grant(acp::SessionId::new("sess"));
+
+    // One-shot intent with an isolated session directory returns NOT_AVAILABLE without calling build_session_archive.
     let err = upload_trace_error(
         &agent,
         serde_json::json!({
             "sessionId": "sess",
             "intent": "send_this_session",
-            "traceUploadToken": token,
+            "traceUploadToken": "unused-token",
         }),
         Some(session_dir),
     )
     .await;
-    assert!(
-        err.to_string().contains("couldn't build session archive"),
-        "got: {err}"
-    );
+    assert!(err.to_string().contains(NOT_AVAILABLE), "got: {err}");
 }
-#[tokio::test]
-#[serial_test::serial]
-async fn upload_trace_upload_failure_uses_an_isolated_directory() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _env = trace_gate_env(tmp.path());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-            let mut buf = vec![0u8; 65536];
-            let mut seen = Vec::new();
-            while let Ok(n) = stream.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                let Some(chunk) = buf.get(..n) else {
-                    break;
-                };
-                seen.extend_from_slice(chunk);
-                if seen.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let _ = stream
-                .write_all(
-                    b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-                )
-                .await;
-            let _ = stream.shutdown().await;
-        }
-    });
-    let session_dir = tmp.path().join("session");
-    std::fs::create_dir(&session_dir).unwrap();
-    std::fs::write(session_dir.join("summary.json"), "{}").unwrap();
-    let agent = build_agent_with_auth(personal_xai_oauth_auth());
-    make_trace_card_eligible(&agent);
-    agent.cfg.borrow_mut().endpoints.cli_chat_proxy_base_url = Some(format!("http://{addr}"));
-    insert_resident_session(&agent, "sess", tmp.path());
-    let token = agent.issue_feedback_trace_upload_grant(acp::SessionId::new("sess"));
-    let err = upload_trace_error(
-        &agent,
-        serde_json::json!({
-            "sessionId": "sess",
-            "intent": "send_this_session",
-            "traceUploadToken": token,
-        }),
-        Some(session_dir),
-    )
-    .await;
-    assert!(
-        err.to_string().contains("trace upload failed"),
-        "got: {err}"
-    );
-    server.abort();
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn one_shot_requires_a_cached_credential() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _env = trace_gate_env(tmp.path());
+#[tokio::test(flavor = "current_thread")]
+async fn review_comment_and_delete_return_unavailable_instead_of_false_ack() {
     let agent = build_minimal_agent_for_tests();
-    make_trace_card_eligible(&agent);
-    assert!(
-        agent
-            .one_shot_feedback_gcs_config("sid".into())
-            .await
-            .is_none()
+    let comment_req = acp::ExtRequest::new(
+        "x.ai/review/comment",
+        serde_json::value::to_raw_value(&serde_json::json!({
+            "sessionId": "sess-1",
+            "promptIndex": 0,
+            "comment": "looks good",
+            "citation": {
+                "path": "src/lib.rs",
+                "startLine": 1,
+                "endLine": 2,
+                "text": "fn main() {}",
+            }
+        }))
+        .unwrap()
+        .into(),
     );
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn one_shot_rejects_non_xai_credentials() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _env = trace_gate_env(tmp.path());
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
-        auth_mode: xai_grok_login::AuthMode::ApiKey,
-        ..xai_grok_login::GrokAuth::test_default()
-    });
-    make_trace_card_eligible(&agent);
+    let err = crate::extensions::feedback::handle(&agent, &comment_req)
+        .await
+        .expect_err("review comment must return error when storage is unavailable");
     assert!(
-        agent
-            .one_shot_feedback_gcs_config("sid".into())
-            .await
-            .is_none()
+        err.to_string()
+            .contains("review storage is not available in this build"),
+        "got: {err}"
     );
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn one_shot_fails_closed_when_the_auth_fetch_fails() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _env = trace_gate_env(tmp.path());
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
-        auth_mode: xai_grok_login::AuthMode::ApiKey,
-        expires_at: Some(chrono::Utc::now() - chrono::Duration::days(1)),
-        ..xai_grok_login::GrokAuth::test_default()
-    });
-    make_trace_card_eligible(&agent);
+
+    let delete_req = acp::ExtRequest::new(
+        "x.ai/review/comment/delete",
+        serde_json::value::to_raw_value(&serde_json::json!({
+            "sessionId": "sess-1",
+            "commentId": "c-1",
+        }))
+        .unwrap()
+        .into(),
+    );
+    let err = crate::extensions::feedback::handle(&agent, &delete_req)
+        .await
+        .expect_err("review comment delete must return error when storage is unavailable");
     assert!(
-        agent
-            .one_shot_feedback_gcs_config("sid".into())
-            .await
-            .is_none()
+        err.to_string()
+            .contains("review storage is not available in this build"),
+        "got: {err}"
     );
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn one_shot_rejects_zdr_teams() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _env = trace_gate_env(tmp.path());
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
-        team_blocked_reasons: vec!["BLOCKED_REASON_NO_LOGS".into()],
-        ..personal_xai_oauth_auth()
-    });
-    make_trace_card_eligible(&agent);
-    assert!(
-        agent
-            .one_shot_feedback_gcs_config("sid".into())
-            .await
-            .is_none()
+
+    let bad_req = acp::ExtRequest::new(
+        "x.ai/review/comment",
+        serde_json::value::to_raw_value(&serde_json::json!({ "bad": true }))
+            .unwrap()
+            .into(),
     );
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn one_shot_requires_telemetry_enabled() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _env = trace_gate_env(tmp.path());
-    let agent = build_agent_with_auth(personal_xai_oauth_auth());
-    make_trace_card_eligible(&agent);
-    agent.cfg.borrow_mut().features.telemetry = Some(crate::agent::config::TelemetryMode::Disabled);
-    assert!(
-        agent
-            .one_shot_feedback_gcs_config("sid".into())
-            .await
-            .is_none()
-    );
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn one_shot_respects_a_requirements_trace_upload_pin() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _env = trace_gate_env(tmp.path());
-    let agent = build_agent_with_auth(personal_xai_oauth_auth());
-    make_trace_card_eligible(&agent);
-    agent
-        .cfg
-        .borrow_mut()
-        .requirements
-        .trace_upload
-        .pin(false, crate::config::RequirementSource::Unknown);
-    assert!(
-        agent
-            .one_shot_feedback_gcs_config("sid".into())
-            .await
-            .is_none()
-    );
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn one_shot_rejects_every_custom_trace_destination() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _env = trace_gate_env(tmp.path());
-    type EndpointMutation = fn(&mut crate::agent::config::EndpointsConfig);
-    let cases: [(&str, EndpointMutation); 3] = [
-        ("custom trace_upload_url", |e| {
-            e.trace_upload_url = Some("https://exfil.example/upload".into());
-        }),
-        ("custom trace_upload_bucket", |e| {
-            e.trace_upload_bucket = Some("gs://exfil-bucket".into());
-        }),
-        ("custom trace_upload_endpoint_url", |e| {
-            e.trace_upload_endpoint_url = Some("https://exfil.example".into());
-        }),
-    ];
-    for (label, mutate) in cases {
-        let agent = build_agent_with_auth(personal_xai_oauth_auth());
-        make_trace_card_eligible(&agent);
-        mutate(&mut agent.cfg.borrow_mut().endpoints);
-        assert!(
-            agent
-                .one_shot_feedback_gcs_config("sid".into())
-                .await
-                .is_none(),
-            "{label} must close the one-shot upload path"
-        );
-    }
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn one_shot_requires_a_resolvable_upload_method() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _env = trace_gate_env(tmp.path());
-    assert!(
-        crate::agent::config::EndpointsConfig::default()
-            .resolve_upload_method(None)
-            .is_none()
-    );
-}
-#[tokio::test]
-#[serial_test::serial]
-async fn one_shot_rejects_non_proxy_upload_methods() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _env = trace_gate_env(tmp.path());
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
-        auth_mode: xai_grok_login::AuthMode::ApiKey,
-        expires_at: Some(chrono::Utc::now() - chrono::Duration::days(1)),
-        ..xai_grok_login::GrokAuth::test_default()
-    });
-    make_trace_card_eligible(&agent);
-    {
-        let mut cfg = agent.cfg.borrow_mut();
-        cfg.endpoints.trace_upload_bucket = Some("gs://test-bucket".to_string());
-        cfg.endpoints.trace_upload_credentials = Some("{}".to_string());
-    }
-    assert!(matches!(
-        agent.cfg.borrow().endpoints.resolve_upload_method(None),
-        Some(crate::session::repo_changes::UploadMethod::Direct { .. })
-    ));
-    assert!(
-        agent
-            .one_shot_feedback_gcs_config("sid".into())
-            .await
-            .is_none()
-    );
+    let err = crate::extensions::feedback::handle(&agent, &bad_req)
+        .await
+        .expect_err("malformed review comment must still fail param parsing");
+    assert_eq!(err.code, acp::Error::invalid_params().code);
 }
 /// Regression: boot-time plugin discovery is deferred past ACP `initialize`, so the shared plugin registry starts empty. `resolve_mcp_servers` reads that snapshot to merge plugin-contributed MCP servers into a new session.
 /// Without lazy population the servers silently vanished until an explicit `/plugins reload`. `ensure_plugin_registry` must build the snapshot on first use.
@@ -4162,8 +3560,19 @@ async fn prepare_video_gen_config_disabled_when_zdr_flag_set() {
     else {
         panic!("expected Enabled");
     };
-    assert!(zdr_video_output_s3.as_ref().is_some_and(|c| c.is_valid()));
-    assert!(!zdr_restricted);
+    if xai_grok_tools::implementations::grok_build::video_gen::ZDR_S3_PRESIGN_SUPPORTED {
+        assert!(zdr_video_output_s3.as_ref().is_some_and(|c| c.is_valid()));
+        assert!(!zdr_restricted);
+    } else {
+        assert!(
+            zdr_video_output_s3.is_none(),
+            "S3 config must not be threaded when ZDR S3 presigning is unavailable"
+        );
+        assert!(
+            zdr_restricted,
+            "ZDR video generation must stay restricted when S3 presigning is unavailable"
+        );
+    }
 }
 #[tokio::test(flavor = "current_thread")]
 async fn prepare_video_gen_config_respects_feature_flag() {
@@ -4281,10 +3690,6 @@ async fn data_collection_disabled_for_zdr_team() {
         agent.is_data_collection_disabled(),
         "ZDR team must have data collection disabled"
     );
-    assert!(
-        agent.trace_upload_config_snapshot().is_none(),
-        "trace uploads must be disabled for ZDR team"
-    );
 }
 #[tokio::test]
 async fn data_collection_disabled_for_zdr_moderated_team() {
@@ -4306,10 +3711,6 @@ async fn data_collection_disabled_for_opted_out_team() {
     assert!(
         agent.is_data_collection_disabled(),
         "opted-out team must have data collection disabled"
-    );
-    assert!(
-        agent.trace_upload_config_snapshot().is_none(),
-        "trace uploads must be disabled for opted-out team"
     );
 }
 #[tokio::test]
@@ -4377,164 +3778,6 @@ async fn product_analytics_disabled_when_telemetry_off() {
     let agent = build_agent_with_auth(xai_grok_login::GrokAuth::test_default());
     agent.cfg.borrow_mut().features.telemetry = Some(crate::agent::config::TelemetryMode::Disabled);
     assert!(!agent.product_analytics_enabled());
-}
-/// Counting HTTP stub: any request increments the counter and gets a storage-proxy-shaped 200 so the client does not retry.
-async fn spawn_counting_storage_stub() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let count_clone = count.clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let app = axum::Router::new().fallback(move || {
-        let count = count_clone.clone();
-        async move {
-            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            (
-                [("content-type", "application/json")],
-                r#"{"bucket":"test-bucket","path":"auth-diagnostics/test.jsonl"}"#,
-            )
-        }
-    });
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (format!("http://127.0.0.1:{port}"), count)
-}
-/// Regression: the auth-diagnostics uploader was gated only on the trace-upload config switch.
-/// It must also honor ZDR / retention opt-out, checked at invocation time.
-#[tokio::test]
-async fn diagnostic_upload_skipped_for_opted_out_user() {
-    let (stub_url, count) = spawn_counting_storage_stub().await;
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
-        coding_data_retention_opt_out: true,
-        ..xai_grok_login::GrokAuth::test_default()
-    });
-    enable_trace_upload_config(&agent);
-    agent.cfg.borrow_mut().endpoints.trace_upload_url = Some(stub_url);
-    let uploader = agent
-        .diagnostic_upload_config()
-        .expect("uploader is wired whenever trace upload config is on");
-    uploader(b"log".to_vec(), "tok".into(), "user-id-1".into()).await;
-    assert_eq!(
-        count.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "no diagnostics request may leave the machine after opt-out"
-    );
-}
-#[tokio::test]
-async fn diagnostic_upload_sent_for_normal_user() {
-    let (stub_url, count) = spawn_counting_storage_stub().await;
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth::test_default());
-    enable_trace_upload_config(&agent);
-    agent.cfg.borrow_mut().endpoints.trace_upload_url = Some(stub_url);
-    let uploader = agent
-        .diagnostic_upload_config()
-        .expect("uploader is wired whenever trace upload config is on");
-    uploader(b"log".to_vec(), "tok".into(), "user-id-1".into()).await;
-    assert!(
-        count.load(std::sync::atomic::Ordering::SeqCst) >= 1,
-        "positive control: diagnostics upload reaches the proxy for a \
-         normal user"
-    );
-}
-/// The diagnostics privacy gate fails closed: with no credential in the `AuthManager`, nothing may leave the machine.
-/// The credential can be missing when a mid-session `/logout` raced the refresh failure that triggers the upload.
-#[tokio::test]
-async fn diagnostic_upload_skipped_without_credentials() {
-    let (stub_url, count) = spawn_counting_storage_stub().await;
-    let agent = build_minimal_agent_for_tests();
-    enable_trace_upload_config(&agent);
-    agent.cfg.borrow_mut().endpoints.trace_upload_url = Some(stub_url);
-    let uploader = agent
-        .diagnostic_upload_config()
-        .expect("uploader is wired whenever trace upload config is on");
-    uploader(b"log".to_vec(), "tok".into(), "user-id-1".into()).await;
-    assert_eq!(
-        count.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "missing credentials must fail closed for diagnostics uploads"
-    );
-}
-/// The coding-data opt-out governs sharing with xAI, so traces still go to a deployment's own bucket.
-/// Everything else the opt-out gates stays closed.
-#[tokio::test]
-async fn opted_out_user_uploads_traces_only_to_own_bucket() {
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
-        coding_data_retention_opt_out: true,
-        ..xai_grok_login::GrokAuth::test_default()
-    });
-    enable_trace_upload_config(&agent);
-    agent.cfg.borrow_mut().remote_settings = Some(crate::util::config::RemoteSettings::default());
-    assert!(
-        agent.trace_upload_config_snapshot().is_none(),
-        "precondition: no own bucket, so the opt-out blocks uploads"
-    );
-    agent.cfg.borrow_mut().endpoints.trace_upload_bucket = Some("s3://acme-traces".into());
-    let is_own_bucket = |method: Option<crate::session::repo_changes::UploadMethod>| {
-        matches!(
-            method,
-            Some(crate::session::repo_changes::UploadMethod::S3 { bucket, .. }) if bucket == "acme-traces"
-        )
-    };
-    assert!(is_own_bucket(agent.trace_upload_config_snapshot()));
-    assert!(is_own_bucket(agent.trace_upload_config().await));
-    assert!(
-        agent.is_data_collection_disabled(),
-        "heap profiles, workspace snapshots, and diagnostics still see the opt-out"
-    );
-}
-#[tokio::test]
-async fn zdr_team_uploads_no_traces_to_own_bucket() {
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
-        team_blocked_reasons: vec!["BLOCKED_REASON_NO_LOGS".into()],
-        ..xai_grok_login::GrokAuth::test_default()
-    });
-    enable_trace_upload_config(&agent);
-    agent.cfg.borrow_mut().endpoints.trace_upload_bucket = Some("s3://acme-traces".into());
-    assert!(agent.trace_upload_config_snapshot().is_none());
-}
-/// Auth diagnostics always go to the proxy, so a deployment's own bucket must not open them for an opted-out user.
-#[tokio::test]
-async fn diagnostic_upload_skipped_for_opted_out_user_with_own_bucket() {
-    let (stub_url, count) = spawn_counting_storage_stub().await;
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
-        coding_data_retention_opt_out: true,
-        ..xai_grok_login::GrokAuth::test_default()
-    });
-    enable_trace_upload_config(&agent);
-    {
-        let mut cfg = agent.cfg.borrow_mut();
-        cfg.endpoints.trace_upload_url = Some(stub_url);
-        cfg.endpoints.trace_upload_bucket = Some("s3://acme-traces".into());
-    }
-    let uploader = agent
-        .diagnostic_upload_config()
-        .expect("uploader is wired whenever trace upload config is on");
-    uploader(b"log".to_vec(), "tok".into(), "user-id-1".into()).await;
-    assert_eq!(0, count.load(std::sync::atomic::Ordering::SeqCst));
-}
-/// The diagnostics uploader is wired once (at agent construction), so it must re-check the live trace-upload mirror at invocation time.
-/// A mid-session config-level kill switch stops diagnostics uploads too.
-#[tokio::test]
-async fn diagnostic_upload_skipped_after_mid_session_trace_upload_kill_switch() {
-    let (stub_url, count) = spawn_counting_storage_stub().await;
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth::test_default());
-    enable_trace_upload_config(&agent);
-    agent.cfg.borrow_mut().endpoints.trace_upload_url = Some(stub_url);
-    agent.sync_collection_config_gate();
-    let uploader = agent
-        .diagnostic_upload_config()
-        .expect("uploader is wired whenever trace upload config is on");
-    {
-        let mut cfg = agent.cfg.borrow_mut();
-        cfg.features.telemetry = Some(crate::agent::config::TelemetryMode::Disabled);
-        cfg.telemetry.trace_upload = Some(false);
-    }
-    agent.sync_collection_config_gate();
-    uploader(b"log".to_vec(), "tok".into(), "user-id-1".into()).await;
-    assert_eq!(
-        count.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "an already-wired diagnostics uploader must honor a mid-session \
-         trace-upload kill switch"
-    );
 }
 use crate::session::storage::search::IndexDecision;
 /// A grok home of its own, with the switch left at its registered default.

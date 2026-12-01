@@ -496,9 +496,9 @@ fn load_settings_blocking(
                     Some(span.entered()),
                 )
             }
-            InstrumentationMode::Disabled
-            | InstrumentationMode::Log
-            | InstrumentationMode::Server => InstrumentationTimer::new("startup.settings_get"),
+            InstrumentationMode::Disabled | InstrumentationMode::Log => {
+                InstrumentationTimer::new("startup.settings_get")
+            }
         }
     };
 

@@ -8,24 +8,19 @@
 //! They back both a toggle (`/voice`, `Ctrl+Shift+M`) and true push-to-talk (F12 hold), hence the `Ptt*` names.
 //! A press may be followed by a release after a long hold or, for a toggle, a later stop.
 
-#[cfg(feature = "audio")]
-use std::collections::VecDeque;
-
 use std::future::Future;
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::auth::SharedVoiceAuth;
-#[cfg(any(test, feature = "audio"))]
+#[cfg(test)]
 use crate::auth::VoiceAuthError;
 use crate::config::VoiceConfig;
 use crate::error::VoiceError;
-#[cfg(any(test, feature = "audio"))]
+#[cfg(test)]
 use crate::event::VoiceRoute;
 use crate::event::{TaggedVoiceEvent, VoiceEvent, VoiceSessionId};
-#[cfg(feature = "audio")]
-use crate::stt::{StreamingSttEvent, StreamingSttSession};
 use crate::transcriber::SharedClipTranscriber;
 
 /// Commands from the pager event loop (toggle start/stop, or F12 push-to-talk).
@@ -49,14 +44,6 @@ pub(crate) struct SessionEvents {
 }
 
 impl SessionEvents {
-    #[cfg(test)]
-    pub(crate) fn for_test(tx: mpsc::Sender<TaggedVoiceEvent>) -> Self {
-        SessionEvents {
-            session: VoiceSessionId(1),
-            tx,
-        }
-    }
-
     pub(crate) async fn send(
         &self,
         event: VoiceEvent,
@@ -82,14 +69,14 @@ pub struct SttRoutes {
 
 /// Generic so the choice is made from the bearer alone (`RouteChoice<String>`, testable without a socket) before
 /// the streaming leg connects.
-#[cfg(any(test, feature = "audio"))]
+#[cfg(test)]
 #[derive(Debug)]
 enum RouteChoice<S> {
     Streaming(S),
     Clip(SharedClipTranscriber),
 }
 
-#[cfg(any(test, feature = "audio"))]
+#[cfg(test)]
 impl<S> RouteChoice<S> {
     fn kind(&self) -> VoiceRoute {
         match self {
@@ -103,7 +90,7 @@ impl<S> RouteChoice<S> {
 ///
 /// [`VoiceError::Auth`] with the bearer error's own text when the streaming socket has no bearer and no clip
 /// transcriber can stand in; a foreign login without a transcriber keeps its "needs an xAI credential" message.
-#[cfg(any(test, feature = "audio"))]
+#[cfg(test)]
 fn choose_route(
     bearer: Result<String, VoiceAuthError>,
     clip_transcriber: Option<&SharedClipTranscriber>,
@@ -152,9 +139,7 @@ pub async fn run_voice_pipeline(
                 }
             }
             VoiceCommand::PttPress { mut session } => {
-                // Aborting drops the old reader's capture and STT session at once. The pager releases between presses and
-                // waits for a clip's final (`blocks_new_capture`), so `active` here is a stopping streaming session, never
-                // a live duplicate or an upload worth keeping. The old reader is not joined; cpal handles the brief overlap
+                // Aborting drops the old reader's capture and STT session at once.
                 if let Some(prev) = active.take() {
                     prev.reader.abort();
                 }
@@ -241,276 +226,14 @@ async fn open_session(
     }
 }
 
-#[cfg(not(feature = "audio"))]
 async fn start_capture_session(
     _config: &VoiceConfig,
     _routes: &SttRoutes,
     _events: &SessionEvents,
 ) -> Result<ActivePtt, VoiceError> {
     Err(VoiceError::Config(
-        "voice audio capture disabled (build without `audio` feature)".into(),
+        "voice audio capture disabled in this build".into(),
     ))
-}
-
-/// Hard cap on the pre-connect PCM backlog (memory safety).
-/// Sized far above any real connect: the STT connect timeout aborts long before this is reached.
-/// In practice it never drops; it only bounds a pathological hang.
-#[cfg(feature = "audio")]
-const BACKLOG_MAX_CHUNKS: usize = 1024;
-
-/// Until `audio_tx_rx` yields the live STT sender, captured chunks accumulate in a bounded backlog, so the mic never
-/// backpressures during connect. Once the sender arrives the backlog is flushed in order and capture streams live.
-/// Holding the sender also defers the writer's `audio.done` until the backlog is drained on teardown.
-#[cfg(feature = "audio")]
-async fn forward_pcm(
-    mut mic_rx: mpsc::Receiver<Vec<u8>>,
-    mut audio_tx_rx: tokio::sync::oneshot::Receiver<mpsc::Sender<Vec<u8>>>,
-) {
-    let mut backlog: VecDeque<Vec<u8>> = VecDeque::new();
-    let audio_tx = loop {
-        tokio::select! {
-            chunk = mic_rx.recv() => match chunk {
-                // A normal connect stays well under the cap, so the lead-in is kept intact
-                // Only a pathologically slow connect (which the connect timeout aborts anyway) drops its oldest chunks
-                Some(c) => {
-                    if backlog.len() == BACKLOG_MAX_CHUNKS {
-                        backlog.pop_front();
-                    }
-                    backlog.push_back(c);
-                }
-                None => return, // mic stopped before the socket was ready
-            },
-            tx = &mut audio_tx_rx => match tx {
-                Ok(tx) => break tx,
-                Err(_) => return, // connect failed; the sender was dropped
-            },
-        }
-    };
-    for chunk in backlog {
-        if audio_tx.send(chunk).await.is_err() {
-            return;
-        }
-    }
-    while let Some(chunk) = mic_rx.recv().await {
-        if audio_tx.send(chunk).await.is_err() {
-            break;
-        }
-    }
-}
-
-/// How long a session may run without any transcript before it is torn down (instead of streaming a dead mic until the user gives up).
-/// The first transcript disarms it, so long dictation with pauses is unaffected.
-#[cfg(any(test, feature = "audio"))]
-pub(crate) const NO_SPEECH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Message and permission guidance for a session torn down by [`NO_SPEECH_TIMEOUT`].
-/// A denied grant is indistinguishable from not speaking because macOS may return silence instead of an error.
-#[cfg(any(test, feature = "audio"))]
-pub(crate) fn no_speech_error() -> (String, Option<String>) {
-    (
-        "No speech was detected. Voice stopped.".to_owned(),
-        Some(crate::probe::mic_fix_help().to_owned()),
-    )
-}
-
-#[cfg(feature = "audio")]
-async fn start_capture_session(
-    config: &VoiceConfig,
-    routes: &SttRoutes,
-    events: &SessionEvents,
-) -> Result<ActivePtt, VoiceError> {
-    // Open the mic concurrently with the bearer fetch and the connect handshake (TLS, WebSocket, `transcript.created`)
-    // Both legs take hundreds of ms and used to run in series before any capture, clipping the first word of a hold
-    let (mic_tx, mic_rx) = mpsc::channel::<Vec<u8>>(64);
-    let sample_rate = config.sample_rate;
-    // `spawn_pcm_capture` blocks until the device opens; keep it off the runtime.
-    let capture_task =
-        tokio::task::spawn_blocking(move || crate::audio::spawn_pcm_capture(sample_rate, mic_tx));
-
-    // Drain mic before connect resolves so capture never backpressures while the socket comes up
-    let (audio_tx_tx, audio_tx_rx) = tokio::sync::oneshot::channel::<mpsc::Sender<Vec<u8>>>();
-    tokio::spawn(forward_pcm(mic_rx, audio_tx_rx));
-
-    let connect = async {
-        match choose_route(routes.auth.bearer().await, routes.clip_transcriber.as_ref())? {
-            RouteChoice::Streaming(bearer) => StreamingSttSession::connect(config, &bearer)
-                .await
-                .map(RouteChoice::Streaming),
-            RouteChoice::Clip(transcriber) => Ok(RouteChoice::Clip(transcriber)),
-        }
-    };
-    let (connect_res, capture_res) = tokio::join!(connect, capture_task);
-
-    // Resolve the mic first so a device/permission failure wins over a socket error
-    // The `?` on `connect_res` then drops `capture`, releasing the mic
-    let capture = match capture_res {
-        Ok(Ok(handle)) => handle,
-        Ok(Err(e)) => return Err(e),
-        Err(join_err) => {
-            return Err(VoiceError::Config(format!(
-                "voice capture task failed: {join_err}"
-            )));
-        }
-    };
-    let route = connect_res?;
-    let started = VoiceEvent::CaptureStarted {
-        route: route.kind(),
-    };
-    let mut stt = match route {
-        RouteChoice::Streaming(stt) => stt,
-        RouteChoice::Clip(transcriber) => {
-            let _ = events.send(started).await;
-            return Ok(start_clip_session(
-                config,
-                transcriber,
-                capture,
-                audio_tx_tx,
-                events,
-            ));
-        }
-    };
-
-    // Hand the live sender to the forwarder; it flushes the backlog then streams.
-    let audio_tx = stt
-        .audio_sender()
-        .ok_or_else(|| VoiceError::Stt("STT audio sender unavailable".into()))?;
-    let _ = audio_tx_tx.send(audio_tx);
-    let _ = events.send(started).await;
-
-    let (finish_tx, mut finish_rx) = mpsc::channel::<()>(1);
-
-    let mut capture = Some(capture);
-    let out = events.clone();
-    let reader = tokio::spawn(async move {
-        // Stop the mic before signalling end-of-utterance so no stray PCM is queued after `audio.done`
-        // Stopping releases the device and drops the capture thread's clone of the audio sender. `Option::take` makes it idempotent.
-        let stop_capture = |capture: &mut Option<crate::audio::CaptureHandle>| {
-            if let Some(handle) = capture.take() {
-                handle.stop();
-            }
-        };
-        // Tear down when no transcript arrives within the timeout; the first transcript disarms this
-        let no_speech_deadline = tokio::time::Instant::now() + NO_SPEECH_TIMEOUT;
-        let mut awaiting_speech = true;
-        // Stitch those deltas into the live preview so a long pauseless utterance keeps accumulating instead of resetting to the
-        // latest ~3s chunk. The committed prompt text only ever comes from `speech_final`. The server produces that as a clean
-        // one-pass re-transcription of the whole turn, better than stitched deltas. The prefix resets on each `speech_final`
-        let mut locked_prefix = String::new();
-        loop {
-            tokio::select! {
-                msg = finish_rx.recv() => {
-                    if msg.is_some() {
-                        // User ended the turn; stop the no-speech watchdog.
-                        awaiting_speech = false;
-                        stop_capture(&mut capture);
-                        stt.finish_audio();
-                    } else {
-                        return;
-                    }
-                }
-                _ = tokio::time::sleep_until(no_speech_deadline), if awaiting_speech => {
-                    // Tear down rather than streaming a dead mic until the user stops.
-                    stop_capture(&mut capture);
-                    stt.finish_audio();
-                    let (message, hint) = no_speech_error();
-                    let _ = out.send(VoiceEvent::Error { message, hint }).await;
-                    return;
-                }
-                ev = stt.recv() => {
-                    match ev {
-                        Some(StreamingSttEvent::Partial(p)) => {
-                            let text = p.text.trim();
-                            if text.is_empty() {
-                                continue;
-                            }
-                            // Real speech arrived: disarm the no-speech watchdog.
-                            awaiting_speech = false;
-
-                            let event = if p.speech_final {
-                                locked_prefix.clear();
-                                VoiceEvent::UtteranceFinal { text: p.text }
-                            } else if p.is_final {
-                                // Lock this chunk's delta into the running preview.
-                                if !locked_prefix.is_empty() {
-                                    locked_prefix.push(' ');
-                                }
-                                locked_prefix.push_str(text);
-                                VoiceEvent::InterimTranscript {
-                                    text: locked_prefix.clone(),
-                                }
-                            } else if locked_prefix.is_empty() {
-                                VoiceEvent::InterimTranscript {
-                                    text: text.to_owned(),
-                                }
-                            } else {
-                                VoiceEvent::InterimTranscript {
-                                    text: format!("{locked_prefix} {text}"),
-                                }
-                            };
-                            // The receiver is gone (the pager dropped the channel), so tear down
-                            if out.send(event).await.is_err() {
-                                return;
-                            }
-                        }
-                        Some(StreamingSttEvent::Done { text }) => {
-                            locked_prefix.clear();
-                            if !text.trim().is_empty() {
-                                awaiting_speech = false;
-                                let _ = out.send(VoiceEvent::UtteranceFinal { text }).await;
-                            }
-                        }
-                        Some(StreamingSttEvent::Error { message }) => {
-                            let _ = out.send(VoiceEvent::Error { message, hint: None }).await;
-                            return;
-                        }
-                        Some(StreamingSttEvent::Ready) | None => return,
-                    }
-                }
-            }
-        }
-    });
-
-    Ok(ActivePtt { finish_tx, reader })
-}
-
-/// The capture handle stays owned by the reader task, as on the streaming route, so aborting the task releases the mic.
-#[cfg(feature = "audio")]
-fn start_clip_session(
-    config: &VoiceConfig,
-    transcriber: SharedClipTranscriber,
-    capture: crate::audio::CaptureHandle,
-    audio_tx_tx: tokio::sync::oneshot::Sender<mpsc::Sender<Vec<u8>>>,
-    events: &SessionEvents,
-) -> ActivePtt {
-    use crate::clip::{Interims, max_clip_bytes, run_clip_reader};
-
-    let (clip_tx, mut clip_rx) = mpsc::channel::<Vec<u8>>(64);
-    let _ = audio_tx_tx.send(clip_tx);
-    let (finish_tx, mut finish_rx) = mpsc::channel::<()>(1);
-
-    let sample_rate = config.sample_rate;
-    let language = crate::language::language_for_api(&config.language).to_owned();
-    let max_bytes = max_clip_bytes(sample_rate);
-    let out = events.clone();
-    let reader = tokio::spawn(async move {
-        // `stop` joins the capture thread, so it runs off the runtime
-        let stop_capture = || async move {
-            if let Err(error) = tokio::task::spawn_blocking(move || capture.stop()).await {
-                tracing::warn!(%error, "voice: capture stop task failed");
-            }
-        };
-        let interims = Interims::new(transcriber, sample_rate, language, out);
-        run_clip_reader(
-            &mut clip_rx,
-            &mut finish_rx,
-            max_bytes,
-            stop_capture,
-            interims,
-        )
-        .await;
-    });
-
-    ActivePtt { finish_tx, reader }
 }
 
 #[cfg(test)]
@@ -680,63 +403,5 @@ mod route_tests {
             VoiceError::Auth(VoiceAuthError::NotSignedIn.to_string()).to_string(),
             error.to_string()
         );
-    }
-}
-
-#[cfg(all(test, feature = "audio"))]
-mod tests {
-    use super::*;
-
-    /// Chunks captured before the STT sender arrives are flushed ahead of the live stream, with nothing reordered or dropped across the handoff.
-    #[tokio::test]
-    async fn forward_pcm_delivers_buffered_then_live_in_order() {
-        let (mic_tx, mic_rx) = mpsc::channel::<Vec<u8>>(8);
-        let (tx_tx, tx_rx) = tokio::sync::oneshot::channel();
-        let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(8);
-        let task = tokio::spawn(forward_pcm(mic_rx, tx_rx));
-
-        // These chunks buffer before the live sender is handed over, then flush once it arrives
-        // (Keep `mic_tx` open across the handoff: a mic that closes before the socket is ready discards the backlog; see the separate test.)
-        mic_tx.send(vec![1]).await.unwrap();
-        mic_tx.send(vec![2]).await.unwrap();
-        tx_tx.send(audio_tx).unwrap();
-        assert_eq!(audio_rx.recv().await, Some(vec![1]));
-        assert_eq!(audio_rx.recv().await, Some(vec![2]));
-
-        // Later chunks stream live, still in order
-        mic_tx.send(vec![3]).await.unwrap();
-        assert_eq!(audio_rx.recv().await, Some(vec![3]));
-
-        drop(mic_tx);
-        assert_eq!(audio_rx.recv().await, None, "ends when the mic closes");
-        task.await.unwrap();
-    }
-
-    /// When the mic stops before the socket is ready, the forwarder exits cleanly.
-    #[tokio::test]
-    async fn forward_pcm_returns_when_mic_closes_before_connect() {
-        let (mic_tx, mic_rx) = mpsc::channel::<Vec<u8>>(8);
-        let (_tx_tx, tx_rx) = tokio::sync::oneshot::channel::<mpsc::Sender<Vec<u8>>>();
-        let task = tokio::spawn(forward_pcm(mic_rx, tx_rx));
-        drop(mic_tx);
-        task.await.unwrap();
-    }
-
-    /// When connect fails (the oneshot sender is dropped without a value), the forwarder exits and discards the buffered audio.
-    #[tokio::test]
-    async fn forward_pcm_returns_when_connect_fails() {
-        let (mic_tx, mic_rx) = mpsc::channel::<Vec<u8>>(8);
-        let (tx_tx, tx_rx) = tokio::sync::oneshot::channel::<mpsc::Sender<Vec<u8>>>();
-        let task = tokio::spawn(forward_pcm(mic_rx, tx_rx));
-        mic_tx.send(vec![1]).await.unwrap();
-        drop(tx_tx);
-        task.await.unwrap();
-    }
-
-    #[test]
-    fn no_speech_error_carries_permission_hint() {
-        let (message, hint) = no_speech_error();
-        assert_eq!(message, "No speech was detected. Voice stopped.");
-        assert!(hint.is_some_and(|hint| hint.contains(crate::probe::mic_fix_help())));
     }
 }

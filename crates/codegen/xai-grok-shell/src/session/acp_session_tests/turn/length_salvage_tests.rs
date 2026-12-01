@@ -169,8 +169,6 @@ async fn run_prompt(actor: &Arc<SessionActor>, prompt_id: &str) -> PromptTurnRes
             PromptMode::Agent,
             None,
             None,
-            None,
-            None,
             true,
             false,
             None,

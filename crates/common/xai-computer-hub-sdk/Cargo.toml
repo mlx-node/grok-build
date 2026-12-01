@@ -6,7 +6,7 @@ edition.workspace = true
 description = "SDK for the xAI Computer Hub: connection pool, transparent reconnect, tool harness, and tool-server runtime."
 
 [features]
-metrics = ["dep:prometheus", "dep:prometheus-parse"]
+metrics = ["dep:prometheus"]
 
 [dependencies]
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
@@ -26,20 +26,11 @@ url = { workspace = true }
 uuid = { workspace = true }
 http = { workspace = true }
 prometheus = { workspace = true, optional = true }
-prometheus-parse = { version = "0.2.5", optional = true }
 reqwest = { workspace = true }
 chrono = { workspace = true }
 parking_lot = { workspace = true }
 
 fastrace = { workspace = true }
-# Trace donation: spans convert via the stock fastrace -> OTel reporter
-# and ship as standard OTLP payloads.
-fastrace-opentelemetry = { workspace = true }
-opentelemetry = { workspace = true }
-opentelemetry_sdk = { workspace = true }
-opentelemetry-proto = { workspace = true }
-prost = { workspace = true }
-base64 = { workspace = true }
 
 xai-tool-protocol = { workspace = true }
 xai-tool-runtime = { workspace = true }
