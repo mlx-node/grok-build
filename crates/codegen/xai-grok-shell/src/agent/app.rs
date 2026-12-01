@@ -22,7 +22,7 @@ use xai_acp_lib::{
 };
 #[cfg(test)]
 use xai_grok_login::AuthMode;
-use xai_grok_login::{AuthManager, GrokAuth, GrokComConfig, run_auth_flow};
+use xai_grok_login::{AuthManager, GrokAuth, run_auth_flow};
 const MAX_BUFFER_SIZE: usize = 8 * 1024 * 1024;
 use indexmap::IndexMap;
 /// Configuration for periodic auto-update checking in leader mode. A long-running leader periodically calls `check_fn` to check for updates.
@@ -283,7 +283,6 @@ pub async fn run_stdio_agent(
                 auth_manager.current(),
             )
             .await?;
-            apply_otel_config(&auth_manager, &agent_config.grok_com_config);
             let handle_io = spawn_agent_local(
                 agent_config,
                 auth_manager,
@@ -301,7 +300,6 @@ pub async fn run_stdio_agent(
     agent_cancel.cancel();
     crate::terminal::pty_session::close_all().await;
     crate::upload::drain_pending_uploads(PERSISTENT_EXIT_DRAIN).await;
-    xai_grok_telemetry::session_ctx::drain_at_process_exit().await;
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     result
 }
@@ -642,23 +640,6 @@ impl DeferredRelayArm {
         None
     }
 }
-/// Close the external-OTEL gate before telemetry init; see [`crate::agent::otel_gate`].
-pub fn suppress_otel() {
-    crate::agent::otel_gate::suppress();
-}
-/// Startup external-OTEL gate for an in-process (embedded) agent.
-/// Mirrors the leader startup gate so the pager process is fail-closed by construction at the agent boundary.
-pub fn apply_otel_config(auth_manager: &AuthManager, grok_com_config: &GrokComConfig) {
-    suppress_otel();
-    let has_session = auth_manager.current().is_some() || auth_manager.read_disk_auth().is_some();
-    if crate::agent::otel_gate::should_open_at_startup(crate::agent::otel_gate::StartupGate {
-        channel: crate::agent::otel_gate::resolved_policy_channel(),
-        has_session,
-        session_pending: crate::agent::otel_gate::is_session_pending(has_session, grok_com_config),
-    }) {
-        crate::agent::otel_gate::open_at_startup();
-    }
-}
 /// Boot-time switches of [`run_leader`], set by `grok agent leader` flags.
 pub struct LeaderRunOptions {
     /// Keep serving after the last IPC client disconnects (devbox / systemd leaders).
@@ -829,7 +810,6 @@ pub async fn run_leader(
     debug!("IPC socket created");
     let _lock = lock;
     let ctx = &agent_config.grok_com_config;
-    suppress_otel();
     let auth: Option<GrokAuth> =
         xai_grok_login::try_noninteractive_auth_no_mint(ctx, agent_config.endpoints.proxy_url())
             .await;
@@ -839,22 +819,7 @@ pub async fn run_leader(
             .read_disk_auth()
             .is_some();
     let session_pending =
-        crate::agent::otel_gate::is_session_pending(has_session, &agent_config.grok_com_config);
-    let policy_channel =
-        crate::agent::otel_gate::policy_channel_for(&agent_config.endpoints.proxy_url());
-    if crate::agent::otel_gate::should_open_at_startup(crate::agent::otel_gate::StartupGate {
-        channel: policy_channel,
-        has_session,
-        session_pending,
-    }) {
-        info!(
-            channel = ?policy_channel,
-            has_session,
-            session_pending,
-            "Opening external-OTEL gate at startup: no fleet policy is pending for this leader"
-        );
-        crate::agent::otel_gate::open_at_startup();
-    }
+        !has_session && agent_config.grok_com_config.auth_provider_command.is_some();
     let _ = ready_tx.send(true);
     info!(
         "Leader ready: local-only boot (model/settings refresh runs in background), ACP forwarding enabled"
@@ -1451,68 +1416,6 @@ mod tests {
         };
         crate::agent::relay::RelayConfig::for_session(&auth, &cfg, None, None)
             .expect("x.ai OIDC session must be relay-eligible")
-    }
-    /// The embedded startup gate (every pager `--no-leader` / fallback path) must be fail-closed by construction.
-    /// A session user stays closed until the agent resolves settings, even when an env API key is also present.
-    /// The key must not bypass the session's remote policy.
-    #[test]
-    #[serial_test::serial]
-    fn embedded_otel_gate_keeps_a_session_user_fail_closed() {
-        use crate::agent::auth_method::{LEGACY_XAI_API_KEY_ENV_VAR, XAI_API_KEY_ENV_VAR};
-        use xai_grok_telemetry::external::{
-            is_settings_gate_open, mark_external_otel_settings_resolved,
-        };
-        unsafe fn set_or_clear(key: &str, value: Option<std::ffi::OsString>) {
-            match value {
-                Some(v) => unsafe { std::env::set_var(key, v) },
-                None => unsafe { std::env::remove_var(key) },
-            }
-        }
-        /// Restores the api-key env and reopens the gate on drop so no state leaks.
-        struct Restore {
-            key: Option<std::ffi::OsString>,
-            legacy: Option<std::ffi::OsString>,
-            proxy: Option<std::ffi::OsString>,
-        }
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                unsafe {
-                    set_or_clear(XAI_API_KEY_ENV_VAR, self.key.take());
-                    set_or_clear(LEGACY_XAI_API_KEY_ENV_VAR, self.legacy.take());
-                    set_or_clear(PROXY_ENV_VAR, self.proxy.take());
-                }
-                mark_external_otel_settings_resolved();
-            }
-        }
-        const PROXY_ENV_VAR: &str = "GROK_CLI_CHAT_PROXY_BASE_URL";
-        let _restore = Restore {
-            key: std::env::var_os(XAI_API_KEY_ENV_VAR),
-            legacy: std::env::var_os(LEGACY_XAI_API_KEY_ENV_VAR),
-            proxy: std::env::var_os(PROXY_ENV_VAR),
-        };
-        let cfg = GrokComConfig::default();
-        unsafe {
-            std::env::set_var(XAI_API_KEY_ENV_VAR, "test-key");
-            std::env::remove_var(LEGACY_XAI_API_KEY_ENV_VAR);
-            std::env::remove_var(PROXY_ENV_VAR);
-        }
-        let session = GrokAuth {
-            expires_at: chrono::DateTime::from_timestamp(9_999_999_999, 0),
-            auth_mode: AuthMode::Oidc,
-            oidc_issuer: Some(xai_grok_login::XAI_OAUTH2_ISSUER.to_string()),
-            ..GrokAuth::test_default()
-        };
-        let with_session = {
-            let dir = tempfile::tempdir().unwrap();
-            let am = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
-            am.hot_swap(session);
-            am
-        };
-        apply_otel_config(&with_session, &cfg);
-        assert!(
-            !is_settings_gate_open(),
-            "a session user must boot fail-closed even with an env key set"
-        );
     }
     /// Wait until at least one relay connection is accepted, or panic.
     #[tracing::instrument(level = "debug", skip_all)]

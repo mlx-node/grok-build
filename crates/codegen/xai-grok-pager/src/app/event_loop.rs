@@ -1512,7 +1512,6 @@ pub(crate) async fn run(
     crate::appearance::set_tab_width(initial_config.scrollback.display.tab_width);
     app.set_appearance(initial_config);
     app.current_ui = load_initial_ui_config();
-    crate::app::status_line::metrics::global().report_config(&app.current_ui.status_line);
     let show_timeline = crate::appearance::cache::load_show_timeline();
     app.current_ui.show_timeline = Some(show_timeline);
     if app.appearance.show_timeline != show_timeline {
@@ -1828,9 +1827,6 @@ pub(crate) async fn run(
         SystemAppearanceWatcher::start_if_auto(theme_cache::is_auto_mode());
     let quit_notify = std::sync::Arc::new(tokio::sync::Notify::new());
     crate::app::signal_handler::set_quit_notify(quit_notify.clone());
-    let mut stall_rollup =
-        super::event_loop_stall::StallRollup::new(super::event_loop_stall::STALL_REPORT_WINDOW);
-    let loop_entry = std::time::Instant::now();
     loop {
         if !session_load_barrier.is_empty() && acp_peek.is_none() {
             acp_peek = acp_rx.try_recv().ok();
@@ -1884,7 +1880,6 @@ pub(crate) async fn run(
             &mut suspend_wait_reports,
         ) {
             app.finish_startup(xai_grok_telemetry::startup::StartupOutcome::Error);
-            flush_pending_stall(&mut stall_rollup);
             return Err(e);
         }
         if run_pending_mode_switch(
@@ -2015,13 +2010,6 @@ pub(crate) async fn run(
                 None => std::future::pending().await,
             }
         };
-        let stall_flush_at = stall_rollup.deadline().map(tokio::time::Instant::from_std);
-        let stall_flush = async {
-            match stall_flush_at {
-                Some(at) => sleep_until(at).await,
-                None => std::future::pending().await,
-            }
-        };
         let writer_progress_sync = terminal.backend_mut().writer_mut().writer_sync().clone();
         if let WriterProgress::Recovered { blocked_for } = presenter.observe_writer_progress(
             writer_progress_sync.queued(),
@@ -2061,7 +2049,6 @@ pub(crate) async fn run(
             writer_event = writer_event_rx.recv() => {
                 let Some(writer_event) = writer_event else {
                     app.finish_startup(xai_grok_telemetry::startup::StartupOutcome::Error);
-                    flush_pending_stall(&mut stall_rollup);
                     return Err(anyhow::anyhow!("terminal writer stopped"));
                 };
                 let sequence = match writer_event_sequence(writer_event)
@@ -2070,7 +2057,6 @@ pub(crate) async fn run(
                     Ok(sequence) => sequence,
                     Err(e) => {
                         app.finish_startup(xai_grok_telemetry::startup::StartupOutcome::Error);
-                        flush_pending_stall(&mut stall_rollup);
                         return Err(e);
                     }
                 };
@@ -2095,11 +2081,6 @@ pub(crate) async fn run(
                         "payloads_queued": writer_progress_sync.queued(),
                         "payloads_written": writer_progress_sync.written(),
                     })),
-                );
-                xai_grok_telemetry::session_ctx::log_event(
-                    xai_grok_telemetry::events::TermWriterBlocked {
-                        blocked_ms: blocked_for.as_millis() as u64,
-                    },
                 );
             }
 
@@ -2212,7 +2193,7 @@ pub(crate) async fn run(
                     if !app.pending_effects.is_empty() {
                         let effs = std::mem::take(&mut app.pending_effects);
                         if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
-                            return Ok(finish_run_with_stall_flush(&mut app, &mut stall_rollup));
+                            return Ok(finish_run(&mut app));
                         }
                     }
                 }
@@ -2299,20 +2280,11 @@ pub(crate) async fn run(
             maybe_ev = input_rx.recv() => {
                 // `None` means the dedicated terminal reader thread has ended.
                 let Some(ev) = maybe_ev else { break };
-                let handled_at = std::time::Instant::now();
-                let waited =
-                    super::event_loop_stall::input_wait(ev.arrived_at, handled_at, loop_entry);
-                let stall_activity = super::event_loop_stall::StallActivity::read();
                 let result = drain_and_process(
                     ev, &mut input_rx, &mut app, &mut tasks, &progress_tx,
                     &mut csi_filter, &mut x10_filter, &mut xt_filter,
                     live_input_started_at,
                 ).await;
-                if let Some(window) =
-                    stall_rollup.observe(waited, stall_activity, result.handled, handled_at)
-                {
-                    emit_event_loop_stall(window);
-                }
                 if result.should_quit {
                     break;
                 }
@@ -2355,8 +2327,6 @@ pub(crate) async fn run(
                 // Sync appearance watcher when auto-mode toggles.
                 sync_appearance_watcher(&mut appearance_watcher);
             }
-
-            _ = stall_flush => {}
 
             // Only opens the gate; the next loop-top attempt owns the blocking handoff so no select arm performs it inline
             _ = suspend_retry => {
@@ -2785,15 +2755,12 @@ pub(crate) async fn run(
                 if active_restored {
                     let drain_effects = dispatch::dispatch(Action::DrainQueue, &mut app);
                     if process_effects(drain_effects, &mut tasks, &mut app, &progress_tx) {
-                        return Ok(finish_run_with_stall_flush(&mut app, &mut stall_rollup));
+                        return Ok(finish_run(&mut app));
                     }
                 }
 
                 presenter.request(false);
             }
-        }
-        if let Some(window) = stall_rollup.take_if_elapsed(std::time::Instant::now()) {
-            emit_event_loop_stall(window);
         }
         if !app.pending_effects.is_empty() {
             let effs = std::mem::take(&mut app.pending_effects);
@@ -2804,7 +2771,6 @@ pub(crate) async fn run(
         presenter.present_if_dirty(&mut app, terminal);
         schedule_tick(&mut animation_tick_at, &app, tick_interval);
     }
-    flush_pending_stall(&mut stall_rollup);
     app.notification_service.shutdown();
     Ok(finish_run(&mut app))
 }
@@ -2938,23 +2904,6 @@ fn sync_appearance_watcher(watcher: &mut Option<SystemAppearanceWatcher>) {
     if should_auto != watcher.is_some() {
         *watcher = SystemAppearanceWatcher::start_if_auto(should_auto);
     }
-}
-fn emit_event_loop_stall(window: super::event_loop_stall::StallWindow) {
-    xai_grok_telemetry::session_ctx::log_event(super::event_loop_stall::event_loop_stall_event(
-        window,
-    ));
-}
-fn flush_pending_stall(stall_rollup: &mut super::event_loop_stall::StallRollup) {
-    if let Some(window) = stall_rollup.take() {
-        emit_event_loop_stall(window);
-    }
-}
-fn finish_run_with_stall_flush(
-    app: &mut AppView,
-    stall_rollup: &mut super::event_loop_stall::StallRollup,
-) -> RunResult {
-    flush_pending_stall(stall_rollup);
-    finish_run(app)
 }
 /// Exit funnel: releases the startup obligation and builds [`ExitInfo`].
 /// Summaries are fullscreen-only and always read the root agent.

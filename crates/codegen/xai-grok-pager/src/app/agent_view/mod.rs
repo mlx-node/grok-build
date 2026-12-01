@@ -109,7 +109,6 @@ pub(crate) struct InlineVideoState {
 use super::actions::Action;
 use super::agent::AgentSession;
 use super::app_view::InputOutcome;
-use super::cancel_latency::CancelLatency;
 use crate::scrollback::EntryId;
 use crate::scrollback::ScrollbackSearchState;
 use crate::scrollback::state::ScrollbackState;
@@ -1465,7 +1464,6 @@ pub struct AgentView {
     /// armed, `dispatch::reconcile_overdue_prompt_acks` runs on the tick arm
     /// and aborts the turn if the shell never acknowledges.
     pub(crate) prompt_ack: Option<crate::app::prompt_ack::PromptAckWatch>,
-    pub(crate) cancel_latency: Option<CancelLatency>,
     /// Send-now cancel expectation: the client-minted id of an explicit cancel-and-send this client dispatched into a running turn (send-now chord / `SendPromptNow`, or queue-row "Send now"). The running turn's imminent cancel is the silent half of cancel-and-send, so the turn-end rails suppress the "Turn cancelled by user …" marker.
     /// Compat fallback only: a wire `_meta.cancelTrigger` on the turn end is trusted over this flag (`"send_now"` suppresses, anything else renders). Consumed at every driver turn end. Kept across the matching send-now prompt's turn start (so the outgoing turn's cancel
     /// PromptResponse can still suppress the marker when it races behind the adopt), but cleared on a non-matching turn start / interactive cancel / replay-window entry, so a stale expectation can never eat a later real
@@ -1607,45 +1605,22 @@ fn translate_local_submit(
                 persist_mode,
             })
         }
-        LocalQuestionKind::CreditLimitUpsell { choices } => {
+        LocalQuestionKind::CreditLimitUpsell => {
             let option = qv.questions.first().and_then(|q| q.options.get(*idx));
             let id = option.and_then(|o| o.id.as_deref());
             if id == Some(super::dispatch::CREDIT_LIMIT_RETRY_OPTION_ID) {
-                xai_grok_telemetry::session_ctx::log_event(
-                    xai_grok_telemetry::events::CreditLimitUpsellClicked {
-                        surface:
-                            xai_grok_telemetry::events::CreditLimitUpsellSurface::QuestionModal,
-                        choice: xai_grok_telemetry::events::CreditLimitChoice::RetryLastPrompt,
-                    },
-                );
                 return InputOutcome::Action(Action::RetryCreditLimitPrompt);
             }
             let url = id.unwrap_or(super::dispatch::UPSELL_URL_PAYG);
-            let choice = choices
-                .get(*idx)
-                .copied()
-                .unwrap_or(xai_grok_telemetry::events::CreditLimitChoice::PayAsYouGo);
-            xai_grok_telemetry::session_ctx::log_event(
-                xai_grok_telemetry::events::CreditLimitUpsellClicked {
-                    surface: xai_grok_telemetry::events::CreditLimitUpsellSurface::QuestionModal,
-                    choice,
-                },
-            );
             InputOutcome::Action(Action::OpenUrl(url.to_string()))
         }
-        LocalQuestionKind::FreeUsageUpsell { source } => {
+        LocalQuestionKind::FreeUsageUpsell => {
             let url = qv
                 .questions
                 .first()
                 .and_then(|q| q.options.get(*idx))
                 .and_then(|o| o.id.as_deref())
                 .unwrap_or(super::dispatch::UPSELL_URL_UPGRADE);
-            xai_grok_telemetry::session_ctx::log_event(
-                xai_grok_telemetry::events::SuperGrokUpsellClicked {
-                    source,
-                    auth_method: None,
-                },
-            );
             InputOutcome::Action(Action::OpenUrl(url.to_string()))
         }
         LocalQuestionKind::AgentTypeMismatch { model_id, effort } => {

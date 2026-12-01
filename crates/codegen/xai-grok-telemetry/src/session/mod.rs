@@ -1,8 +1,5 @@
-//! Session-scoped telemetry: emission context, end timers, session metrics,
-//! subagent spawn timing, and activity gauges.
+//! Session-scoped local observability: session tracing context, end spans, and subagent spawn spans.
 
-pub mod activity;
 pub mod session_ctx;
 pub mod session_end;
-pub mod session_metrics;
 pub mod subagent_spawn;

@@ -10,7 +10,6 @@ use crate::app::actions::{
 use crate::app::agent::{AgentCommand, AgentId, AgentSession, AgentState, DeferredModelSwitch};
 use crate::app::agent_view::{ActivePane, AgentView};
 use crate::app::app_view::{ActiveView, AppView, TrustState};
-use crate::app::cancel_latency::TurnEnd;
 use crate::app::consent::ConsentState;
 use crate::app::dispatch::ctx::{
     SwitchCause, get_active_agent, reseed_tip_for_new_session, show_welcome, switch_to_agent,
@@ -1528,7 +1527,7 @@ pub(in crate::app::dispatch) fn handle_worktree_session_created(
     crate::app::workspace_sync::allow_loaded_session(app, session_id.0.as_ref());
     if let Some(agent) = app.agents.get_mut(&agent_id) {
         agent.session.finish_command();
-        agent.mark_turn_finished(TurnEnd::Aborted);
+        agent.mark_turn_finished();
         let session_id_clone = session_id.clone();
         agent.bind_session_id(session_id);
         agent.session.cwd = session_cwd.clone();
@@ -1713,27 +1712,8 @@ fn report_session_create_failed(
     timed_out: bool,
 ) -> Option<&'static str> {
     use strum::EnumMessage as _;
-    let (phase, elapsed_ms) = app
-        .agents
-        .get(&agent_id)
-        .map(|a| {
-            (
-                a.session_new_phase,
-                a.session_starting_since
-                    .map(|t| t.elapsed().as_millis() as u64)
-                    .unwrap_or_default(),
-            )
-        })
-        .unwrap_or_default();
-    xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::SessionCreateFailed {
-        outcome: if timed_out {
-            xai_grok_telemetry::startup::StartupOutcome::Timeout
-        } else {
-            xai_grok_telemetry::startup::StartupOutcome::Error
-        },
-        stuck_phase: phase.map(|p| <&'static str>::from(&p).to_owned()),
-        elapsed_ms,
-    });
+    let phase = app.agents.get(&agent_id).and_then(|a| a.session_new_phase);
+    let _ = timed_out;
     phase.and_then(|p| p.get_message())
 }
 /// Failed plain `CreateSession`: drop orphan placeholders, clear the starting-session spinner, and report the error.
@@ -1789,7 +1769,7 @@ pub(in crate::app::dispatch) fn handle_session_failed(
         agent.pending_session_id = None;
         agent.session.finish_command();
         let elapsed = agent.turn_elapsed();
-        agent.mark_turn_finished(TurnEnd::Aborted);
+        agent.mark_turn_finished();
         agent.pending_first_prompt = None;
         agent.pending_fork_banner = None;
         agent.show_toast(&msg);
@@ -1864,7 +1844,7 @@ pub(in crate::app::dispatch) fn handle_worktree_session_failed(
         agent.pending_session_id = None;
         agent.session.finish_command();
         let elapsed = agent.turn_elapsed();
-        agent.mark_turn_finished(TurnEnd::Aborted);
+        agent.mark_turn_finished();
         agent.pending_first_prompt = None;
         agent.pending_fork_banner = None;
         agent.show_toast(&msg);

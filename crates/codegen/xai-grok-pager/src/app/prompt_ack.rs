@@ -82,6 +82,32 @@ pub(crate) enum AckSignal {
     TurnEnded,
 }
 
+#[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PromptAckSurface {
+    Tui,
+    Headless,
+}
+
+/// What the client did with the unacknowledged prompt's text.
+#[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PromptAckDisposition {
+    RestoredToComposer,
+    MergedIntoDraft,
+    /// Nothing went back to a composer: skill / wire-block / bash prompts, a composer busy editing a
+    /// queued row, a draft that already carries images, or the headless runner.
+    NotRestorable,
+}
+
+#[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PromptAckPromptKind {
+    Prompt,
+    Bash,
+    Skill,
+}
+
 impl PromptAckWatch {
     pub(crate) fn new(prompt_id: impl Into<String>, now: Instant) -> Self {
         PromptAckWatch {

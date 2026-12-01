@@ -1651,7 +1651,6 @@ fn apply_compaction_or_retry_update(
     is_api_key_auth: bool,
 ) -> bool {
     use crate::app::agent::AgentCommand;
-    use crate::app::cancel_latency::TurnEnd;
     use std::time::Instant;
     use xai_grok_shell::extensions::notification::MODEL_FAMILY_SWITCH_COMPACT_BANNER;
     let changed = apply_session_event(
@@ -1681,7 +1680,7 @@ fn apply_compaction_or_retry_update(
         | XaiSessionUpdate::AutoCompactCancelled { .. } => {
             if agent.session.state.is_switch_model_compact() {
                 agent.session.finish_command();
-                agent.mark_turn_finished(TurnEnd::Completed);
+                agent.mark_turn_finished();
                 agent.activity_started_at = None;
                 agent.last_activity = None;
             }
@@ -1898,25 +1897,12 @@ pub(super) fn apply_retry_state(
             }));
         }
         RetryState::Exhausted {
-            attempts,
+            attempts: _,
             reason,
             is_rate_limited: rate_limited,
         } => {
             session.set_retry_activity(None);
             session.rate_limited = *rate_limited;
-            if *rate_limited {
-                xai_grok_telemetry::session_ctx::log_event(
-                    xai_grok_telemetry::events::RateLimitHit {
-                        model_id: session
-                            .models
-                            .current
-                            .as_ref()
-                            .map(|m| m.0.to_string())
-                            .unwrap_or_default(),
-                        attempts: *attempts,
-                    },
-                );
-            }
             is_credit_limit = super::super::dispatch::is_credit_limit_error(None, reason);
             let is_free_usage = *rate_limited
                 && xai_grok_shell::sampling::error::is_free_usage_exhausted_error(reason);
@@ -1981,16 +1967,7 @@ pub(super) fn apply_retry_state(
             }
         }
     }
-    if is_credit_limit {
-        xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::CreditLimitHit {
-            model_id: session
-                .models
-                .current
-                .as_ref()
-                .map(|m| m.0.to_string())
-                .unwrap_or_default(),
-        });
-    } else if !is_reauth {
+    if !is_credit_limit && !is_reauth {
         session.in_flight_prompt = None;
     }
 }

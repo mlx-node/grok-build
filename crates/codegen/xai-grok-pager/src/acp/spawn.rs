@@ -287,8 +287,6 @@ pub async fn spawn_grok_shell(
     // guard cancels the prewarm and the refresh loop instead.
     let cancel_auth_tasks_unless_spawned = agent_cancel.clone().drop_guard();
 
-    xai_grok_shell::agent::app::apply_otel_config(&auth_manager, &agent_config.grok_com_config);
-
     // Policy repair must finish before any authenticated settings load.
     xai_grok_cloud_config::managed_config::ensure_managed_policy_present(&auth_manager).await;
     // This worker is a current-thread runtime. Resolve settings here so the
@@ -387,10 +385,7 @@ async fn spawn_agent_thread_direct(
 
             cancel.cancelled().await;
             agent_rc.flush_all_sessions(SESSION_FLUSH_GRACE).await;
-            tokio::join!(
-                xai_grok_shell::upload::drain_pending_uploads(UPLOAD_DRAIN_AT_CANCEL),
-                xai_grok_telemetry::session_ctx::drain_at_process_exit(),
-            );
+            xai_grok_shell::upload::drain_pending_uploads(UPLOAD_DRAIN_AT_CANCEL).await;
             anyhow::Result::Ok(())
         });
         // LocalSet before runtime, as an implicit scope-end drop would do; the agent last.

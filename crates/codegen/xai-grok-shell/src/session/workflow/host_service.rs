@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
@@ -60,16 +60,6 @@ const SCRATCH_ARTIFACT_ROOT: &str = "scratch";
 
 pub(crate) type TelemetryHook = Arc<dyn Fn(&str, &serde_json::Value, bool) + Send + Sync>;
 
-/// Per-episode agent counters, reported on `WorkflowRunEnded`.
-#[derive(Debug, Default)]
-pub(crate) struct WorkflowAgentStats {
-    pub peak_concurrent: AtomicU32,
-    pub agents_failed: AtomicU32,
-    pub slot_waits: AtomicU32,
-    pub slot_wait_ms_total: AtomicU64,
-    pub slot_wait_ms_max: AtomicU64,
-}
-
 pub(crate) struct WorkflowHostParams {
     pub run_id: String,
     /// Agents this run keeps live at once; wider fan-outs queue in order.
@@ -87,7 +77,6 @@ pub(crate) struct WorkflowHostParams {
     pub effort: Option<xai_grok_sampling_types::ReasoningEffort>,
     pub templates: std::collections::HashMap<String, String>,
     pub telemetry: TelemetryHook,
-    pub stats: Arc<WorkflowAgentStats>,
     pub cancel: CancellationToken,
     pub task_model_selection: LatchedTaskModelSelection,
 }
@@ -178,14 +167,6 @@ impl FinishOnce<'_> {
         debug_assert!(!self.finished, "agent roster row finished twice");
         if std::mem::replace(&mut self.finished, true) {
             return;
-        }
-        if state == "failed" {
-            // The roster is capped and survives resume, so failed rows cannot be counted from it; count here
-            self.host
-                .params
-                .stats
-                .agents_failed
-                .fetch_add(1, Ordering::Relaxed);
         }
         self.host.params.tracker.lock().agent_finished(
             &self.host.params.run_id,
@@ -387,24 +368,9 @@ impl HostService {
                 Err(HostError::Cancelled)
             }
             Err(tokio::sync::TryAcquireError::NoPermits) => {
-                // During cancellation many spawns hit NoPermits at once; do not log that as queue pressure
                 if self.params.cancel.is_cancelled() {
                     return Err(HostError::Cancelled);
                 }
-                xai_grok_telemetry::session_ctx::log_event(
-                    xai_grok_telemetry::events::SubagentLimitHit::workflow_run_concurrent(
-                        self.params.parent_session_id.clone(),
-                        self.params.run_id.clone(),
-                        self.params.max_concurrent_agents as u64,
-                        // Slots in use; the active_agents counter lags spawn setup and is racy here
-                        (self
-                            .params
-                            .max_concurrent_agents
-                            .saturating_sub(self.agent_slots.available_permits()))
-                            as u32,
-                    ),
-                );
-                let wait_started_at = std::time::Instant::now();
                 let permit = tokio::select! {
                     biased;
                     _ = self.params.cancel.cancelled() => return Err(HostError::Cancelled),
@@ -418,16 +384,6 @@ impl HostService {
                         }
                     }
                 };
-                let waited_ms =
-                    u64::try_from(wait_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-                let stats = &self.params.stats;
-                stats.slot_waits.fetch_add(1, Ordering::Relaxed);
-                stats
-                    .slot_wait_ms_total
-                    .fetch_add(waited_ms, Ordering::Relaxed);
-                stats
-                    .slot_wait_ms_max
-                    .fetch_max(waited_ms, Ordering::Relaxed);
                 Ok(permit)
             }
         }
@@ -599,11 +555,7 @@ impl HostService {
                 owner,
             );
 
-            let now_running = self.active_agents.fetch_add(1, Ordering::Relaxed) + 1;
-            self.params
-                .stats
-                .peak_concurrent
-                .fetch_max(now_running, Ordering::Relaxed);
+            self.active_agents.fetch_add(1, Ordering::Relaxed);
             self.tick();
 
             let backend = ChannelBackend::new(self.params.subagent_event_tx.clone());
@@ -1013,7 +965,6 @@ mod tests {
                 effort: None,
                 templates: Default::default(),
                 telemetry: Arc::new(|_, _, _| {}),
-                stats: Arc::new(WorkflowAgentStats::default()),
                 cancel: CancellationToken::new(),
                 task_model_selection: LatchedTaskModelSelection::default(),
             },

@@ -1,5 +1,5 @@
-//! Named startup phases on a per-process timer, reported once to `unified.jsonl`, product events, and OTLP metrics.
-//! A closed schema with pinned metric keys: time anything else with a `tracing` span, or give it its own schema.
+//! Named startup phases on a per-process timer, reported once to `unified.jsonl`.
+//! A closed schema with pinned keys: time anything else with a `tracing` span, or give it its own schema.
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,9 +16,51 @@ pub(crate) use self::frame_gap::{
 pub(crate) use self::slow_phase::{spawn_slow_phase_warnings, warn_over_budget};
 #[cfg(test)]
 pub(crate) use self::subphase::SubphaseTimings;
-pub use self::subphase::{Subphase, record_prefetch_wait, record_sub_timing};
+pub use self::subphase::{Subphase, record_prefetch_wait};
 pub(crate) use self::subphase::{record_subphase, subphases};
 pub use self::tokens::{PendingStartup, PhaseScope, ReadinessBudget, phase_scope};
+
+#[derive(serde::Serialize)]
+pub struct StartupCompleted {
+    pub total_ms: u64,
+    pub outcome: StartupOutcome,
+    pub phases: String,
+    pub auth_mode: AuthMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefetch_wait_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_load_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_replay_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_git_scan_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_spawn_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub init_process_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolve_config_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_settings_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models_manager_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_policy_auth_wait_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_policy_config_sync_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_to_first_frame_ms: Option<u64>,
+}
+
+#[derive(serde::Serialize)]
+pub struct StartupInteractive {
+    pub interactive_ms: u64,
+    pub auth_mode: AuthMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_total_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spawn_to_first_frame_ms: Option<u64>,
+}
 /// `unified.jsonl` message keys, exported so consumers (the probe, tests) grep for the same strings this module writes.
 pub const STARTUP_PHASE_MSG: &str = "startup phase";
 pub const CONNECT_FINISHED_MSG: &str = "connect finished";
@@ -259,10 +301,6 @@ impl Inner {
 pub struct StartupTimer {
     started: Instant,
     inner: Mutex<Inner>,
-    /// This attempt's `startup.*` sub-timers, owned so they cannot bleed into another attempt.
-    sub_timers: Mutex<Vec<(String, u64)>>,
-    /// Drains this attempt's sub-timers at most once, whichever site reaches it first.
-    sub_timers_drained: AtomicBool,
 }
 impl StartupTimer {
     pub(crate) fn new(owner: Owner) -> Self {
@@ -279,33 +317,7 @@ impl StartupTimer {
                 auth_mode: AuthMode::Unknown,
                 owner,
             }),
-            sub_timers: Mutex::new(Vec::new()),
-            sub_timers_drained: AtomicBool::new(false),
         }
-    }
-    fn push_sub_timing(&self, key: &str, elapsed: Duration) {
-        self.sub_timers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((key.to_owned(), duration_ms(elapsed)));
-    }
-    /// Drains this attempt's sub-timers exactly once and emits them with `outcome` and this attempt's auth mode.
-    fn drain_sub_timers(&self, outcome: StartupOutcome) {
-        if self.sub_timers_drained.swap(true, Ordering::Relaxed) {
-            return;
-        }
-        let timings: Vec<(String, u64)> = {
-            let mut buf = self.sub_timers.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *buf)
-        };
-        if timings.is_empty() {
-            return;
-        }
-        crate::session_ctx::log_event(crate::events::StartupSubTimers {
-            timings,
-            outcome,
-            auth_mode: self.auth_mode(),
-        });
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
@@ -436,8 +448,8 @@ impl StartupTimer {
         &self,
         connect_target: AgentKind,
         outcome: StartupOutcome,
-        timeout_secs: Option<u64>,
-        embedded_fallback: bool,
+        _timeout_secs: Option<u64>,
+        _embedded_fallback: bool,
     ) {
         if outcome == StartupOutcome::Ok {
             self.close_open_phase();
@@ -455,20 +467,6 @@ impl StartupTimer {
             "auth_mode": self.auth_mode(),
         });
         crate::unified_log::info(CONNECT_FINISHED_MSG, None, Some(ctx));
-        crate::session_ctx::log_event(crate::events::AgentConnect {
-            connect_target,
-            outcome,
-            stuck_in,
-            phases,
-            phase_durations_ms: self.phase_durations_ms(),
-            elapsed_ms,
-            timeout_secs,
-            embedded_fallback,
-            auth_mode: self.auth_mode(),
-        });
-        if outcome != StartupOutcome::Ok {
-            self.drain_sub_timers(outcome);
-        }
     }
 }
 static CURRENT: Mutex<Option<Arc<StartupTimer>>> = Mutex::new(None);
@@ -506,7 +504,7 @@ pub fn record_interactive_frame() -> bool {
         timer.close_root_span(RootClose::Reported(StartupOutcome::Ok));
     }
     record_first_frame_gap();
-    let event = crate::events::StartupInteractive {
+    let event = StartupInteractive {
         interactive_ms: duration_ms(process_elapsed()),
         startup_total_ms: subphases().startup_total_ms,
         spawn_to_first_frame_ms: spawn_to_first_frame_ms(),
@@ -515,7 +513,6 @@ pub fn record_interactive_frame() -> bool {
     if let Ok(record) = serde_json::to_value(&event) {
         crate::unified_log::info(STARTUP_INTERACTIVE_MSG, None, Some(record));
     }
-    crate::session_ctx::log_event(event);
     true
 }
 /// Whether a benchmark asked to quit after the first confirmed frame.
@@ -556,7 +553,6 @@ pub fn begin(owner: Owner) -> Arc<StartupTimer> {
     drop(current);
     if let Some(prev) = superseded {
         prev.close_root_span(RootClose::Superseded);
-        prev.drain_sub_timers(StartupOutcome::Cancelled);
     }
     timer
 }
@@ -595,7 +591,6 @@ pub fn mark_agent_serving() {
     if let Some(timer) = agent_owned() {
         timer.close_root_span(RootClose::Served);
         record_first_frame_gap();
-        timer.drain_sub_timers(StartupOutcome::Ok);
         clear();
     }
 }
@@ -650,9 +645,6 @@ pub(crate) fn report_total(outcome: StartupOutcome) {
         .as_ref()
         .map(|t| t.auth_mode())
         .unwrap_or(AuthMode::Unknown);
-    if let Some(timer) = &timer {
-        timer.drain_sub_timers(outcome);
-    }
     let total_ms = duration_ms(process_elapsed());
     subphases().startup_total_ms = Some(total_ms);
     let phases = match &timer {
@@ -672,7 +664,6 @@ pub(crate) fn report_total(outcome: StartupOutcome) {
     if let Ok(record) = serde_json::to_value(&event) {
         crate::unified_log::info(STARTUP_COMPLETE_MSG, None, Some(record));
     }
-    crate::session_ctx::log_event(event);
 }
 /// Whole milliseconds, saturating instead of wrapping on the (never-reached) overflow, matching `subagent_spawn`.
 fn duration_ms(d: Duration) -> u64 {

@@ -168,7 +168,7 @@ pub(crate) struct SessionMemory {
     /// queue only keeps the sanitized error text, so a failure inherited from
     /// an earlier process has no class here.
     pub last_capture_failure:
-        RefCell<Option<xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass>>,
+        RefCell<Option<crate::session::memory::v2_capture::MemoryV2FailureClass>>,
     /// The compaction count at which the last flush ran (once-per-cycle guard).
     pub last_flush_compaction: AtomicU64,
     pub flush_count: AtomicU64,
@@ -323,14 +323,14 @@ impl SessionMemory {
 
     pub(crate) fn record_capture_failure(
         &self,
-        failure_class: Option<xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass>,
+        failure_class: Option<crate::session::memory::v2_capture::MemoryV2FailureClass>,
     ) {
         self.last_capture_failure.replace(failure_class);
     }
 
     pub(crate) fn last_capture_failure(
         &self,
-    ) -> Option<xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass> {
+    ) -> Option<crate::session::memory::v2_capture::MemoryV2FailureClass> {
         *self.last_capture_failure.borrow()
     }
 
@@ -367,30 +367,6 @@ impl SessionMemory {
     pub(crate) fn record_dream_neutral(&self) {
         self.dream_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    pub(crate) fn record_capture_usage(
-        &self,
-        usage: &xai_grok_telemetry::memory_telemetry::MemoryV2ModelUsage,
-    ) {
-        add_model_usage(
-            usage,
-            &self.token_totals.capture_prompt_tokens,
-            &self.token_totals.capture_completion_tokens,
-            &self.token_totals.capture_cost_usd_ticks,
-        );
-    }
-
-    pub(crate) fn record_dream_usage(
-        &self,
-        usage: &xai_grok_telemetry::memory_telemetry::MemoryV2ModelUsage,
-    ) {
-        add_model_usage(
-            usage,
-            &self.token_totals.dream_prompt_tokens,
-            &self.token_totals.dream_completion_tokens,
-            &self.token_totals.dream_cost_usd_ticks,
-        );
     }
 
     pub(crate) fn record_injected_bytes(&self, bytes: u64) {
@@ -510,27 +486,6 @@ impl SessionMemory {
     }
 }
 
-fn add_model_usage(
-    usage: &xai_grok_telemetry::memory_telemetry::MemoryV2ModelUsage,
-    prompt_tokens: &AtomicU64,
-    completion_tokens: &AtomicU64,
-    cost_usd_ticks: &AtomicU64,
-) {
-    use std::sync::atomic::Ordering::Relaxed;
-    if let Some(tokens) = usage.prompt_tokens {
-        prompt_tokens.fetch_add(u64::from(tokens), Relaxed);
-    }
-    if let Some(tokens) = usage.completion_tokens {
-        completion_tokens.fetch_add(u64::from(tokens), Relaxed);
-    }
-    if let Some(ticks) = usage
-        .cost_usd_ticks
-        .and_then(|ticks| u64::try_from(ticks).ok())
-    {
-        cost_usd_ticks.fetch_add(ticks, Relaxed);
-    }
-}
-
 #[must_use]
 #[cfg(test)]
 pub(crate) struct FlushLockGuard {
@@ -561,6 +516,7 @@ impl Drop for FlushLockGuard {
 }
 
 /// Snapshot of memory telemetry counters for session-end logging.
+#[allow(dead_code)]
 pub(crate) struct MemoryTelemetry {
     pub flush_count: u64,
     pub flush_success_count: u64,

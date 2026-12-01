@@ -90,7 +90,7 @@ impl SubphaseTimings {
         }
     }
 
-    /// Builds the wire event through the per-subphase accessor; `get`'s exhaustive
+    /// Builds the startup summary record through the per-subphase accessor; `get`'s exhaustive
     /// match fails to compile until a new [`Subphase`] is routed to its field.
     pub(crate) fn startup_completed(
         &self,
@@ -98,8 +98,8 @@ impl SubphaseTimings {
         outcome: StartupOutcome,
         phases: String,
         auth_mode: AuthMode,
-    ) -> crate::events::StartupCompleted {
-        crate::events::StartupCompleted {
+    ) -> StartupCompleted {
+        StartupCompleted {
             total_ms,
             outcome,
             phases,
@@ -130,17 +130,6 @@ static SUBPHASES: Mutex<SubphaseTimings> = Mutex::new(SubphaseTimings::new());
 
 pub(crate) fn subphases() -> std::sync::MutexGuard<'static, SubphaseTimings> {
     SUBPHASES.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Routes a `startup.*` sub-timing to the current attempt's own buffer; a no-op with no current attempt.
-/// Not gated on DONE: the gate was what dropped sub-timers on warm runs.
-pub fn record_sub_timing(name: &str, elapsed: Duration) {
-    let Some(key) = name.strip_prefix("startup.") else {
-        return;
-    };
-    if let Some(timer) = current() {
-        timer.push_sub_timing(key, elapsed);
-    }
 }
 
 pub fn record_prefetch_wait(elapsed: Duration) {

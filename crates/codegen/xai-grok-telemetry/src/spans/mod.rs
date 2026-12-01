@@ -1,8 +1,7 @@
-//! Span-oriented telemetry: startup phases, tracing regions, span profiling,
-//! instrumentation mode, and turn/prompt timing.
+//! Span-oriented local observability: startup phases, tracing regions, span profiling,
+//! instrumentation mode, and turn phase timing.
 
 pub mod instrumentation;
-pub mod prompt_timing;
 pub mod region;
 pub mod span_profile;
 pub mod startup;

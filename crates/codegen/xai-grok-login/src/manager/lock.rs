@@ -16,9 +16,6 @@ use std::time::Duration as StdDuration;
 
 use fs2::FileExt;
 
-use xai_grok_telemetry::events::{AuthLockTimeout, AuthLockWait};
-use xai_grok_telemetry::session_ctx::log_event;
-
 use crate::storage::AuthFileLock;
 use crate::unified_log;
 
@@ -444,7 +441,6 @@ pub async fn try_lock_auth_file_async(
     }
 
     let deadline = tokio::time::Instant::now() + timeout;
-    let contended_at = std::time::Instant::now();
     let late_ticket = loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining == StdDuration::ZERO {
@@ -454,10 +450,6 @@ pub async fn try_lock_auth_file_async(
         let ticket = flock_wait::join(&lock_path);
         match tokio::time::timeout(remaining, ticket.claim()).await {
             Ok(Some(Ok(file))) => {
-                log_event(AuthLockWait {
-                    wait_ms: contended_at.elapsed().as_millis() as u64,
-                    budget_ms: timeout.as_millis() as u64,
-                });
                 return LockAcquire::Acquired(lock_guard(file, heartbeat));
             }
             Ok(Some(Err(e))) => {
@@ -482,10 +474,6 @@ pub async fn try_lock_auth_file_async(
         Err(error) => return LockAcquire::Failed { error },
     };
     if let Some(file) = late_acquire {
-        log_event(AuthLockWait {
-            wait_ms: contended_at.elapsed().as_millis() as u64,
-            budget_ms: timeout.as_millis() as u64,
-        });
         unified_log::info(
             &format!(
                 "auth lock: acquired after deadline race ({}ms budget already exhausted)",
@@ -518,10 +506,6 @@ pub async fn try_lock_auth_file_async(
             "holder_age_secs": holder.and_then(|h| h.age_secs),
         })),
     );
-    log_event(AuthLockTimeout {
-        budget_ms: timeout.as_millis() as u64,
-        holder_state: holder.map(|h| h.state.label()),
-    });
     LockAcquire::TimedOut { holder }
 }
 
@@ -555,14 +539,6 @@ fn salvage_at_deadline(
         Some(e) => Err(e),
         None => Ok(None),
     }
-}
-
-pub fn read_holder_at(auth_json_path: &Path) -> Option<LockHolder> {
-    OpenOptions::new()
-        .read(true)
-        .open(auth_json_path.with_file_name(LOCK_FILE_NAME))
-        .ok()
-        .map(|mut file| read_holder(&mut file))
 }
 
 #[cfg(all(test, unix))]

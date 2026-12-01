@@ -11,7 +11,6 @@ use crate::app::agent::AgentId;
 use crate::views::status_line::{RowSize, SanitizedText, StatusLineDisplay, StatusSegment};
 
 mod command;
-pub(crate) mod metrics;
 
 /// Shortest gap between event-driven recomputes; it keeps a busy turn from re-running a script every frame.
 /// A constant rather than a config knob: the one cadence a user can set is the `refresh_interval` timer.
@@ -117,7 +116,6 @@ impl RunState {
             | RunState::Abandoned(_) => return None,
         };
         tracing::warn!(run_id = run.id.0, "status_line: run abandoned, no result");
-        metrics::global().record_abandoned();
         *self = next;
         abandoned_trigger
     }
@@ -442,9 +440,6 @@ impl StatusLineState {
     /// An answer about the session, which is what `had_content` reports.
     /// Counted here rather than where a script prints: a superseded run never lands.
     fn settle_with_session_content(&mut self, next: Option<StatusLineDisplay>) {
-        if next.is_some() {
-            metrics::global().note_content();
-        }
         self.settled = true;
         self.write_content(next);
     }

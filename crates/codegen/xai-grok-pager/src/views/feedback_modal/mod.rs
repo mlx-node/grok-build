@@ -274,7 +274,6 @@ pub struct FeedbackModalState {
     paste_probes_in_flight: usize,
     image_rehydrations_in_flight: usize,
     deferred_submit: bool,
-    trace_outcome_reported: bool,
     error: Option<String>,
     drafts: DraftsState,
     /// Bare `/feedback` with an empty Write form starts on Drafts when a list comes back nonempty.
@@ -306,7 +305,6 @@ pub struct FeedbackModalState {
 
 impl Drop for FeedbackModalState {
     fn drop(&mut self) {
-        self.report_dismissed_trace_card();
         self.composer.reconcile_feedback_images_on_teardown();
         self.composer.preserve_pending_feedback_image_sources();
         self.composer.cleanup_images_on_teardown();
@@ -382,7 +380,6 @@ impl FeedbackModalState {
             paste_probes_in_flight: 0,
             image_rehydrations_in_flight,
             deferred_submit: false,
-            trace_outcome_reported: false,
             error: (rejected_images > 0)
                 .then(|| format!("Dropped {rejected_images} invalid image(s).")),
             drafts: DraftsState::Unloaded,
@@ -537,46 +534,7 @@ impl FeedbackModalState {
         // Backing out of the trace step must land in the composer, not a stale label focus or picker.
         self.metadata_focus = None;
         self.enum_picker = None;
-        self.trace_outcome_reported = false;
         self.error = None;
-    }
-
-    fn report_trace_outcome(
-        &mut self,
-        choice: xai_grok_telemetry::events::FeedbackTraceConsentChoice,
-    ) {
-        if !self.trace_outcome_reported {
-            xai_grok_telemetry::session_ctx::log_event(
-                xai_grok_telemetry::events::FeedbackTraceConsentSelected {
-                    choice,
-                    reenables_sharing: false,
-                },
-            );
-            self.trace_outcome_reported = true;
-        }
-    }
-
-    pub(crate) fn report_confirmed_trace_choice(&mut self, choice: FeedbackTraceChoice) {
-        let choice = match choice {
-            FeedbackTraceChoice::SendThisSession => {
-                xai_grok_telemetry::events::FeedbackTraceConsentChoice::SendThisSession
-            }
-            FeedbackTraceChoice::FeedbackOnly => {
-                xai_grok_telemetry::events::FeedbackTraceConsentChoice::NoUpload
-            }
-            FeedbackTraceChoice::NeverAsk => {
-                xai_grok_telemetry::events::FeedbackTraceConsentChoice::NeverAsk
-            }
-        };
-        self.report_trace_outcome(choice);
-    }
-
-    fn report_dismissed_trace_card(&mut self) {
-        if self.in_trace_step() {
-            self.report_trace_outcome(
-                xai_grok_telemetry::events::FeedbackTraceConsentChoice::Dismissed,
-            );
-        }
     }
 
     pub fn blocks_composer_input(&self) -> bool {
@@ -901,7 +859,6 @@ impl FeedbackModalState {
         let next = match key.code {
             // Esc backs out to Write without sending; the draft stays and a second Esc cancels from there.
             KeyCode::Esc => {
-                self.report_dismissed_trace_card();
                 self.step = FeedbackModalStep::Write;
                 return FeedbackModalOutcome::Changed;
             }

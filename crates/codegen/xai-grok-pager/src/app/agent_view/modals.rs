@@ -10,7 +10,6 @@ use crate::views::feedback_modal::{FeedbackModalDisplacement, FeedbackModalOutco
 use crate::views::file_search::line_viewer::LineViewerState;
 use crate::views::managed_connectors_wait::{ManagedConnectorsWaitOutcome, WAIT_BACK_SHORTCUT_ID};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
-use xai_grok_telemetry::events::ExtensionsInputMethod;
 
 const MAX_CONCURRENT_FEEDBACK_TRACE_UPLOADS: usize = 8;
 
@@ -434,49 +433,6 @@ impl AgentView {
 
     // -- Hooks/plugins modal input handling --
 
-    fn log_extensions_modal_action(
-        &self,
-        action: &str,
-        input_method: xai_grok_telemetry::events::ExtensionsInputMethod,
-    ) {
-        self.log_extensions_modal_action_with(action, input_method, None, None);
-    }
-
-    fn log_extensions_modal_action_with(
-        &self,
-        action: &str,
-        input_method: xai_grok_telemetry::events::ExtensionsInputMethod,
-        target: Option<String>,
-        enabled: Option<bool>,
-    ) {
-        if let Some(ref state) = self.extensions_modal {
-            xai_grok_telemetry::session_ctx::log_event(
-                xai_grok_telemetry::events::ExtensionsModalAction {
-                    tab: state.active_tab.telemetry_tab(),
-                    action: action.into(),
-                    input_method,
-                    target,
-                    enabled,
-                },
-            );
-        }
-    }
-
-    fn log_extensions_modal_resolved_action(
-        &self,
-        ch: char,
-        action: &crate::views::extensions_modal::ButtonAction,
-        input_method: xai_grok_telemetry::events::ExtensionsInputMethod,
-    ) {
-        if let Some(ref state) = self.extensions_modal
-            && let Some(label) =
-                crate::views::extensions_modal::action_telemetry_label(state.active_tab, ch)
-        {
-            let (target, enabled) = Self::extensions_action_target(state, action);
-            self.log_extensions_modal_action_with(&label, input_method, target, enabled);
-        }
-    }
-
     fn extensions_action_target(
         state: &crate::views::extensions_modal::ExtensionsModalState,
         action: &crate::views::extensions_modal::ButtonAction,
@@ -600,22 +556,15 @@ impl AgentView {
         }
     }
 
-    /// Overlay actions log the same `refresh` / `open_connectors` events as the list and footer.
     fn apply_managed_connectors_wait_outcome(
         &mut self,
         outcome: ManagedConnectorsWaitOutcome,
-        input_method: ExtensionsInputMethod,
     ) -> InputOutcome {
         use crate::views::extensions_modal::ButtonAction;
         match outcome {
             ManagedConnectorsWaitOutcome::Ignored => InputOutcome::Unchanged,
             ManagedConnectorsWaitOutcome::Changed => InputOutcome::Changed,
             ManagedConnectorsWaitOutcome::Refresh => {
-                self.log_extensions_modal_resolved_action(
-                    crate::views::mcps_modal::MCP_SERVERS_REFRESH_KEY,
-                    &ButtonAction::RefreshMcpList,
-                    input_method,
-                );
                 self.execute_modal_button_action(ButtonAction::RefreshMcpList)
             }
             ManagedConnectorsWaitOutcome::Dismiss => {
@@ -625,7 +574,6 @@ impl AgentView {
                 InputOutcome::Changed
             }
             ManagedConnectorsWaitOutcome::OpenConnectors => {
-                self.log_extensions_modal_action("open_connectors", input_method);
                 InputOutcome::Action(Action::OpenManagedConnectors)
             }
         }
@@ -641,8 +589,7 @@ impl AgentView {
             .and_then(|s| s.active_managed_connectors_wait())
             .map(|wait| wait.handle_key(key))
         {
-            return self
-                .apply_managed_connectors_wait_outcome(outcome, ExtensionsInputMethod::Keyboard);
+            return self.apply_managed_connectors_wait_outcome(outcome);
         }
 
         // Handle modal messages (errors and confirmations) first, before the pending_action guard
@@ -723,10 +670,6 @@ impl AgentView {
                     && !s.picker_state.search_active
             })
         {
-            self.log_extensions_modal_action(
-                "open_connectors",
-                xai_grok_telemetry::events::ExtensionsInputMethod::Keyboard,
-            );
             return self.execute_modal_button_action(
                 crate::views::extensions_modal::ButtonAction::OpenManagedConnectors,
             );
@@ -817,12 +760,8 @@ impl AgentView {
                         .get(sel)
                         .and_then(|k| k.as_ref())
                         .cloned()
-                        && self.extensions_modal_set_collapsed(sel, &gk, true)
                     {
-                        self.log_extensions_modal_action(
-                            "collapse",
-                            xai_grok_telemetry::events::ExtensionsInputMethod::Keyboard,
-                        );
+                        self.extensions_modal_set_collapsed(sel, &gk, true);
                     }
                     return InputOutcome::Changed;
                 }
@@ -835,26 +774,11 @@ impl AgentView {
                         .cloned()
                     {
                         if state.mcp_auth_intercept_on_expand() {
-                            let (target, enabled) = Self::extensions_action_target(
-                                state,
-                                &crate::views::extensions_modal::ButtonAction::McpAuthTrigger,
-                            );
-                            self.log_extensions_modal_action_with(
-                                "auth",
-                                xai_grok_telemetry::events::ExtensionsInputMethod::Keyboard,
-                                target,
-                                enabled,
-                            );
                             return self.execute_modal_button_action(
                                 crate::views::extensions_modal::ButtonAction::McpAuthTrigger,
                             );
                         }
-                        if self.extensions_modal_set_collapsed(sel, &gk, false) {
-                            self.log_extensions_modal_action(
-                                "expand",
-                                xai_grok_telemetry::events::ExtensionsInputMethod::Keyboard,
-                            );
-                        }
+                        self.extensions_modal_set_collapsed(sel, &gk, false);
                     }
                     return InputOutcome::Changed;
                 }
@@ -862,20 +786,12 @@ impl AgentView {
                     let sel = state.picker_state.selected;
                     state.picker_state.expanded.remove(&sel);
                     state.picker_state.scroll_offset = None;
-                    self.log_extensions_modal_action(
-                        "collapse",
-                        xai_grok_telemetry::events::ExtensionsInputMethod::Keyboard,
-                    );
                     return InputOutcome::Changed;
                 }
                 crate::views::modal_window::ModalWindowOutcome::ExpandDetails => {
                     let sel = state.picker_state.selected;
                     state.picker_state.expanded.insert(sel);
                     state.picker_state.scroll_offset = None;
-                    self.log_extensions_modal_action(
-                        "expand",
-                        xai_grok_telemetry::events::ExtensionsInputMethod::Keyboard,
-                    );
                     return InputOutcome::Changed;
                 }
                 crate::views::modal_window::ModalWindowOutcome::JumpToParent(idx) => {
@@ -979,33 +895,23 @@ impl AgentView {
                 InputOutcome::Changed
             }
             crate::views::picker::PickerOutcome::FilterCycled => {
-                let mut cycled = false;
                 if let Some(ref mut state) = self.extensions_modal {
-                    cycled = match state.active_tab {
+                    match state.active_tab {
                         crate::views::extensions_modal::ExtensionsTab::Hooks => {
                             state.hooks_filter = state.hooks_filter.next();
-                            true
                         }
                         crate::views::extensions_modal::ExtensionsTab::Plugins => {
                             state.plugins_filter = state.plugins_filter.next();
-                            true
                         }
                         crate::views::extensions_modal::ExtensionsTab::McpServers => {
                             state.mcps_filter = state.mcps_filter.next();
-                            true
                         }
-                        _ => false,
-                    };
+                        _ => {}
+                    }
                     // Reset selection after filter change.
                     state.picker_state.selected = 0;
                     state.picker_state.scroll_offset = None;
                     state.picker_state.tabs_focused = false;
-                }
-                if cycled {
-                    self.log_extensions_modal_action(
-                        "filter",
-                        xai_grok_telemetry::events::ExtensionsInputMethod::Keyboard,
-                    );
                 }
                 InputOutcome::Changed
             }
@@ -1015,32 +921,21 @@ impl AgentView {
                     .as_ref()
                     .and_then(|s| crate::views::extensions_modal::resolve_key(s.active_tab, ch))
                 {
-                    self.log_extensions_modal_resolved_action(
-                        ch,
-                        &action,
-                        xai_grok_telemetry::events::ExtensionsInputMethod::Keyboard,
-                    );
                     self.execute_modal_button_action(action)
                 } else {
                     InputOutcome::Changed
                 }
             }
             crate::views::picker::PickerOutcome::Selected(_)
-            | crate::views::picker::PickerOutcome::Expand(_) => self
-                .extensions_modal_expand_or_auth(
-                    xai_grok_telemetry::events::ExtensionsInputMethod::Keyboard,
-                ),
+            | crate::views::picker::PickerOutcome::Expand(_) => {
+                self.extensions_modal_expand_or_auth()
+            }
             crate::views::picker::PickerOutcome::Collapse(_) => {
-                self.extensions_modal_toggle_fold(
-                    xai_grok_telemetry::events::ExtensionsInputMethod::Keyboard,
-                );
+                self.extensions_modal_toggle_fold();
                 InputOutcome::Changed
             }
             crate::views::picker::PickerOutcome::NonSelectableClick(idx) => {
-                self.extensions_modal_toggle_mcp_section_at(
-                    idx,
-                    xai_grok_telemetry::events::ExtensionsInputMethod::Keyboard,
-                );
+                self.extensions_modal_toggle_mcp_section_at(idx);
                 InputOutcome::Changed
             }
             crate::views::picker::PickerOutcome::Copy(_) => InputOutcome::Changed,
@@ -1239,11 +1134,6 @@ impl AgentView {
                 .as_ref()
                 .and_then(|s| crate::views::extensions_modal::resolve_key(s.active_tab, ch))
             {
-                self.log_extensions_modal_resolved_action(
-                    ch,
-                    &action,
-                    xai_grok_telemetry::events::ExtensionsInputMethod::Mouse,
-                );
                 return self.execute_modal_button_action(action);
             }
             return InputOutcome::Changed;
@@ -1255,8 +1145,7 @@ impl AgentView {
 
         if let Some(wait) = state.active_managed_connectors_wait_mut() {
             let outcome = wait.handle_mouse(mouse, copy);
-            return self
-                .apply_managed_connectors_wait_outcome(outcome, ExtensionsInputMethod::Mouse);
+            return self.apply_managed_connectors_wait_outcome(outcome);
         }
 
         // Modal overlay covers picker rows but not their hit-rects: dismiss on any mouse-down
@@ -1355,10 +1244,6 @@ impl AgentView {
         if let Some(idx) = clicked_entry
             && self.extensions_modal_click_opens_connectors(idx, mouse.row)
         {
-            self.log_extensions_modal_action(
-                "open_connectors",
-                xai_grok_telemetry::events::ExtensionsInputMethod::Mouse,
-            );
             return self.execute_modal_button_action(
                 crate::views::extensions_modal::ButtonAction::OpenManagedConnectors,
             );
@@ -1381,44 +1266,30 @@ impl AgentView {
                 InputOutcome::Changed
             }
             crate::views::picker::PickerOutcome::FilterCycled => {
-                let mut cycled = false;
                 if let Some(ref mut state) = self.extensions_modal {
-                    cycled = match state.active_tab {
+                    match state.active_tab {
                         crate::views::extensions_modal::ExtensionsTab::Hooks => {
                             state.hooks_filter = state.hooks_filter.next();
-                            true
                         }
                         crate::views::extensions_modal::ExtensionsTab::Plugins => {
                             state.plugins_filter = state.plugins_filter.next();
-                            true
                         }
                         crate::views::extensions_modal::ExtensionsTab::McpServers => {
                             state.mcps_filter = state.mcps_filter.next();
-                            true
                         }
-                        _ => false,
-                    };
+                        _ => {}
+                    }
                     state.picker_state.selected = 0;
                     state.picker_state.scroll_offset = None;
-                }
-                if cycled {
-                    self.log_extensions_modal_action(
-                        "filter",
-                        xai_grok_telemetry::events::ExtensionsInputMethod::Mouse,
-                    );
                 }
                 InputOutcome::Changed
             }
             crate::views::picker::PickerOutcome::Selected(_)
-            | crate::views::picker::PickerOutcome::Expand(_) => self
-                .extensions_modal_expand_or_auth(
-                    xai_grok_telemetry::events::ExtensionsInputMethod::Mouse,
-                ),
+            | crate::views::picker::PickerOutcome::Expand(_) => {
+                self.extensions_modal_expand_or_auth()
+            }
             crate::views::picker::PickerOutcome::NonSelectableClick(idx) => {
-                self.extensions_modal_toggle_mcp_section_at(
-                    idx,
-                    xai_grok_telemetry::events::ExtensionsInputMethod::Mouse,
-                );
+                self.extensions_modal_toggle_mcp_section_at(idx);
                 InputOutcome::Changed
             }
             crate::views::picker::PickerOutcome::Changed
@@ -1429,11 +1300,7 @@ impl AgentView {
     }
 
     /// Toggle fold on an MCP section header row (clicked, not keyboard-selected).
-    fn extensions_modal_toggle_mcp_section_at(
-        &mut self,
-        entry_idx: usize,
-        input_method: xai_grok_telemetry::events::ExtensionsInputMethod,
-    ) {
+    fn extensions_modal_toggle_mcp_section_at(&mut self, entry_idx: usize) {
         let Some(ref mut state) = self.extensions_modal else {
             return;
         };
@@ -1451,18 +1318,10 @@ impl AgentView {
         if !gk.starts_with("mcp-section:") {
             return;
         }
-        let expanded = if state.mcps_collapsed_sections.remove(gk) {
-            // Was collapsed, so it is now expanded
-            true
-        } else {
+        if !state.mcps_collapsed_sections.remove(gk) {
             state.mcps_collapsed_sections.insert(gk.to_string());
-            false
-        };
+        }
         state.picker_state.scroll_offset = None;
-        self.log_extensions_modal_action(
-            if expanded { "expand" } else { "collapse" },
-            input_method,
-        );
     }
 
     /// Whether a click at `mouse_row` on entry `entry_idx` hit the connectors URL link band recorded at last paint.
@@ -1517,41 +1376,24 @@ impl AgentView {
     }
 
     /// Expand/collapse the selected row, or trigger MCP OAuth when the server needs auth.
-    fn extensions_modal_expand_or_auth(
-        &mut self,
-        input_method: xai_grok_telemetry::events::ExtensionsInputMethod,
-    ) -> InputOutcome {
+    fn extensions_modal_expand_or_auth(&mut self) -> InputOutcome {
         if self
             .extensions_modal
             .as_ref()
             .is_some_and(|s| s.mcp_auth_intercept_on_expand())
         {
-            let (target, enabled) = self
-                .extensions_modal
-                .as_ref()
-                .map(|s| {
-                    Self::extensions_action_target(
-                        s,
-                        &crate::views::extensions_modal::ButtonAction::McpAuthTrigger,
-                    )
-                })
-                .unwrap_or((None, None));
-            self.log_extensions_modal_action_with("auth", input_method, target, enabled);
             return self.execute_modal_button_action(
                 crate::views::extensions_modal::ButtonAction::McpAuthTrigger,
             );
         }
-        self.extensions_modal_toggle_fold(input_method);
+        self.extensions_modal_toggle_fold();
         InputOutcome::Changed
     }
 
     /// Toggle the fold state of the selected entry in the extensions modal.
     /// Used by Enter/click/space to toggle expand/collapse.
     /// Group headers toggle their collapsed state; leaf items toggle detail-field expansion.
-    fn extensions_modal_toggle_fold(
-        &mut self,
-        input_method: xai_grok_telemetry::events::ExtensionsInputMethod,
-    ) {
+    fn extensions_modal_toggle_fold(&mut self) {
         let Some(ref mut state) = self.extensions_modal else {
             return;
         };
@@ -1567,26 +1409,13 @@ impl AgentView {
             // `set_collapsed`'s third arg is the NEW collapsed state.
             // Currently expanded means the new state is collapsed (true); currently collapsed means expanded (false)
             // `!is_expanded` would make `e`/Enter/Space/click a no-op for every collapsible header (MCP servers, marketplace sources, hooks groups)
-            if self.extensions_modal_set_collapsed(sel, &gk, is_expanded) {
-                self.log_extensions_modal_action(
-                    if is_expanded { "collapse" } else { "expand" },
-                    input_method,
-                );
-            }
+            self.extensions_modal_set_collapsed(sel, &gk, is_expanded);
         } else {
             // Leaf item: toggle detail fields.
             state.picker_state.scroll_offset = None;
-            let expanded = if state.picker_state.expanded.contains(&sel) {
-                state.picker_state.expanded.remove(&sel);
-                false
-            } else {
+            if !state.picker_state.expanded.remove(&sel) {
                 state.picker_state.expanded.insert(sel);
-                true
-            };
-            self.log_extensions_modal_action(
-                if expanded { "expand" } else { "collapse" },
-                input_method,
-            );
+            }
         }
     }
 

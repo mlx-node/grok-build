@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use xai_grok_telemetry::events::{
+use super::types::{
     CanonicalToolId, CapApplicability, CapDisposition, InvocationSource, ReadFileRole,
     ReadLimitKind, ReadProfile, ReadSelection, ReadSkillMatch, ReadSkillSource, ToolOutputLimit,
     ToolSourceReason, ToolSourceStatus,

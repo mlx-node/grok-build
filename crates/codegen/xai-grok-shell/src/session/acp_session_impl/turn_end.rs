@@ -490,23 +490,6 @@ impl SessionActor {
         .to_string()
     }
 
-    pub(super) fn turn_error_fields(err: &acp::Error) -> (String, String, Option<String>) {
-        let category = Self::classify_turn_error(err);
-        let code = crate::sampling::error::error_kind_str_from_error(err)
-            .or_else(|| crate::sampling::error::error_code_from_data(err))
-            .map(str::to_owned)
-            .unwrap_or_else(|| category.clone());
-        // Only HTTP 400 is the backend's bad-request reason; 403 content-safety and 404 model/auth enrichment also fold into invalid_request but must not ship their bodies.
-        let detail =
-            (crate::sampling::error::http_status_from_error(err) == Some(400)).then(|| {
-                let named = crate::sampling::error::rewrite_service_names(
-                    &crate::sampling::error::acp_error_message(err),
-                );
-                xai_grok_telemetry::redact_error_detail(&named)
-            });
-        (category, code, detail)
-    }
-
     /// The `StopFailure` hook input's classified `error`.
     /// Structured markers win over the JSON-RPC code because they are more specific; anything the runtime cannot distinguish stays `Unknown`.
     pub(super) fn stop_failure_error_type(
@@ -618,56 +601,6 @@ impl SessionActor {
             format!("Turn failed: {detail}")
         } else {
             format!("Turn failed: {}", Self::classify_turn_error(err))
-        }
-    }
-}
-
-#[cfg(test)]
-mod turn_error_fields_tests {
-    use super::*;
-
-    fn err_with_status(message: &str, status: u16) -> acp::Error {
-        acp::Error::internal_error().data(crate::sampling::error::error_data_with_status(
-            message.to_string(),
-            Some(status),
-        ))
-    }
-
-    #[test]
-    fn http_400_detail_is_redacted_and_a_closed_code_is_emitted() {
-        let err = err_with_status(
-            "invalid request https://api.example.com/v1/chat?token=CANARYSECRET",
-            400,
-        );
-        let (_category, code, detail) = SessionActor::turn_error_fields(&err);
-        assert!(!code.is_empty(), "a closed error_code is always emitted");
-        let detail = detail.expect("an HTTP 400 turn error ships a redacted detail");
-        assert!(
-            !detail.contains("CANARYSECRET"),
-            "url token survived: {detail}"
-        );
-        assert!(!detail.contains("/v1/chat"), "url path survived: {detail}");
-    }
-
-    #[test]
-    fn detail_is_capped() {
-        let err = err_with_status(&"a".repeat(1000), 400);
-        let (_c, _code, detail) = SessionActor::turn_error_fields(&err);
-        assert_eq!(
-            detail.expect("400 ships a detail").chars().count(),
-            256,
-            "detail must be capped"
-        );
-    }
-
-    #[test]
-    fn non_400_errors_omit_detail() {
-        // 401 auth, 403 content-safety, 429 rate-limit, 500 server all fold into
-        // invalid_request/other but must never ship their (PII-bearing) bodies.
-        for status in [401u16, 403, 429, 500] {
-            let err = err_with_status("secret path /Users/someone/keys", status);
-            let (_c, _code, detail) = SessionActor::turn_error_fields(&err);
-            assert!(detail.is_none(), "status {status} must not ship a detail");
         }
     }
 }

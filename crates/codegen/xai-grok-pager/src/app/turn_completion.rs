@@ -12,7 +12,6 @@ use crate::scrollback::blocks::SessionEvent;
 use super::agent::AgentId;
 use super::agent_view::AgentView;
 use super::app_view::AppView;
-use super::cancel_latency::TurnEnd;
 
 /// `_meta.cancellationCategory` of a hook-denied turn end: renders the "blocked by a hook" marker instead of "cancelled by user" on every rail.
 pub(crate) const HOOK_DENIED_CATEGORY: &str =
@@ -569,7 +568,7 @@ pub(super) fn finalize_turn_from_terminal(
     });
     push_turn_terminal_marker(agent, event);
 
-    agent.mark_turn_finished(TurnEnd::Completed);
+    agent.mark_turn_finished();
 
     TerminalApply::ViewerFinalized
 }
@@ -681,7 +680,7 @@ pub(super) fn finalize_child_view_turn(
     // `mark_turn_finished` clears the stamp; the bound has to outlive that.
     let closed_start = child.turn_start_ms;
     let closed_prompt = child.turn_start_ms_prompt.clone();
-    child.mark_turn_finished(TurnEnd::Completed);
+    child.mark_turn_finished();
     if let Some(pid) = ending_prompt_id {
         // Only this prompt's own bound. A follow-up end must not drop an earlier nameless close.
         let clears_bound =

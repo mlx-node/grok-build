@@ -2,9 +2,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
-use crate::events::PromptLatency;
-use crate::session_ctx::log_event;
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TurnPhases {
     pub before_first_model_ms: u64,
@@ -30,26 +27,11 @@ enum Phase {
 #[derive(Debug, Default)]
 pub struct TurnPhaseProfile {
     state: parking_lot::Mutex<PhaseState>,
-    pending_latency: parking_lot::Mutex<Option<PromptLatency>>,
 }
 
 impl TurnPhaseProfile {
     pub fn start(&self) {
         self.state.lock().start(Instant::now());
-        *self.pending_latency.lock() = None;
-    }
-
-    pub fn arm_latency(&self, event: PromptLatency) {
-        *self.pending_latency.lock() = Some(event);
-    }
-
-    pub fn emit_pending_latency(&self) -> bool {
-        let Some(mut event) = self.pending_latency.lock().take() else {
-            return false;
-        };
-        apply_phases(&mut event, &self.complete());
-        log_event(event);
-        true
     }
 
     pub fn record_sampling_request(&self) {
@@ -119,20 +101,6 @@ impl TurnPhaseProfile {
     pub fn complete(&self) -> TurnPhases {
         self.state.lock().complete(Instant::now())
     }
-}
-
-fn apply_phases(event: &mut PromptLatency, phases: &TurnPhases) {
-    event.before_first_model_ms = phases.before_first_model_ms;
-    event.sampling_ms = phases.sampling_ms;
-    event.tool_blocking_ms = phases.tool_blocking_ms;
-    event.compaction_ms = phases.compaction_ms;
-    event.between_sampling_overhead_ms = phases.between_sampling_overhead_ms;
-    event.after_last_sampling_ms = phases.after_last_sampling_ms;
-    event.turn_total_ms = phases.turn_total_ms;
-    event.sampling_request_count = phases.sampling_request_count;
-    event.sampling_retry_count = phases.sampling_retry_count;
-    event.ttft_ms = phases.ttft_ms;
-    event.ttfm_ms = phases.ttfm_ms;
 }
 
 #[must_use]

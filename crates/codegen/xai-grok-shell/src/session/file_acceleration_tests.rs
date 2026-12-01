@@ -1,7 +1,5 @@
-use std::collections::BTreeMap;
-
 use pretty_assertions::assert_eq;
-use xai_grok_tools::computer::{file_acceleration::LatencyBuckets, local::MockFs};
+use xai_grok_tools::computer::local::MockFs;
 
 use super::*;
 use crate::util::config::RemoteSettings;
@@ -116,62 +114,4 @@ fn settings_read_the_feature_and_the_routes_from_config_over_remote() {
 
     config.file_acceleration.routes = None;
     assert_eq!(Some(Arc::from("from-remote")), settings(&config).routes);
-}
-
-#[test]
-fn notices_become_content_free_session_events() {
-    let mut served_latency = LatencyBuckets::default();
-    served_latency[0] = 2;
-
-    assert_eq!(
-        AccelerationEvent::Started(FileAccelerationSessionStarted {
-            session_id: "s".to_owned(),
-            arm: FileAccelerationArm::Control,
-        }),
-        event_for(
-            "s",
-            AccelerationNotice::SessionStarted {
-                arm: AccelerationArm::Control,
-            }
-        )
-    );
-    assert_eq!(
-        AccelerationEvent::Ended(FileAccelerationSessionEnded {
-            session_id: "s".to_owned(),
-            arm: FileAccelerationArm::Treatment,
-            duration_ms: 900,
-            served: 2,
-            declined: BTreeMap::from([("uncovered", 4)]),
-            failed: BTreeMap::from([("incomplete", 1)]),
-            served_latency_buckets: served_latency.to_vec(),
-            served_latency_bucket_edges_ms: vec![10, 50, 100, 500, 1_000, 5_000],
-            saturated: 3,
-        }),
-        event_for(
-            "s",
-            AccelerationNotice::SessionEnded {
-                arm: AccelerationArm::Treatment,
-                duration_ms: 900,
-                served: 2,
-                declined: BTreeMap::from([("uncovered", 4)]),
-                failed: BTreeMap::from([("incomplete", 1)]),
-                served_latency,
-                saturated: 3,
-            }
-        )
-    );
-    assert_eq!(
-        AccelerationEvent::UnavailableHit(FileAccelerationUnavailableHit {
-            session_id: "s".to_owned(),
-            label: "connect",
-            retry_in_ms: 5_000,
-        }),
-        event_for(
-            "s",
-            AccelerationNotice::UnavailableHit {
-                label: "connect",
-                retry_in_ms: 5_000,
-            }
-        )
-    );
 }

@@ -5,11 +5,8 @@ use std::time::Duration;
 
 use agent_client_protocol as acp;
 use xai_acp_lib::{AcpAgentTx, AcpClientMessageBox, acp_send};
-use xai_grok_telemetry::events::{
-    PromptAckDisposition, PromptAckPromptKind, PromptAckSurface, PromptAckTimeoutFired,
-};
 
-use crate::app::prompt_ack::{AckSignal, PromptAckDeadlines, queue_changed_acks};
+use crate::app::prompt_ack::{AckSignal, PromptAckDeadlines, PromptAckSurface, queue_changed_acks};
 use crate::app::{CancelMeta, cancel_notification_meta};
 
 /// Bounds the rewind cancel and the final `x.ai/log` flush after an unacknowledged prompt: a wedged in-process
@@ -83,13 +80,6 @@ pub(super) async fn abort_unacknowledged_prompt(
             "surface": PromptAckSurface::Headless,
         })),
     );
-    xai_grok_telemetry::session_ctx::log_event(PromptAckTimeoutFired {
-        limit_ms: deadlines.hard.as_millis() as u64,
-        waited_ms: waited.as_millis() as u64,
-        surface: PromptAckSurface::Headless,
-        disposition: PromptAckDisposition::NotRestorable,
-        prompt_kind: PromptAckPromptKind::Prompt,
-    });
     // A prompt that lands late is trimmed shell-side instead of running unobserved
     let cancel = acp::CancelNotification::new(session_id.clone()).meta(Some(
         cancel_notification_meta(&CancelMeta {

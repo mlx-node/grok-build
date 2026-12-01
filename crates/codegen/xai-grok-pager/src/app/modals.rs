@@ -831,10 +831,7 @@ impl AgentView {
                             }
                             PaletteCommand::OpenExtensionsTab(tab) => {
                                 self.active_modal = None;
-                                InputOutcome::Action(Action::OpenExtensionsModal {
-                                    tab,
-                                    trigger: xai_grok_telemetry::events::ExtensionsModalTrigger::CommandPalette,
-                                })
+                                InputOutcome::Action(Action::OpenExtensionsModal { tab })
                             }
                             PaletteCommand::OpenSettings => {
                                 self.active_modal = None;

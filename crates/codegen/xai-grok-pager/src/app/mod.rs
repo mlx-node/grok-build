@@ -14,7 +14,6 @@ pub mod agent;
 pub mod agent_view;
 pub mod app_view;
 pub mod bundle;
-pub(crate) mod cancel_latency;
 pub mod cli;
 pub(crate) mod command_catalog;
 pub mod consent;
@@ -56,7 +55,6 @@ pub(crate) mod error_display;
 mod x10_filter;
 pub(crate) use effects::{CancelMeta, cancel_notification_meta, sanitize_user_error};
 mod event_loop;
-mod event_loop_stall;
 mod exit_timeout;
 pub(crate) mod external_editor;
 mod foreign_sessions;
@@ -908,15 +906,6 @@ pub async fn run(mut args: PagerArgs) -> anyhow::Result<bool> {
     } else {
         crate::acp::AgentKind::Embedded
     };
-    xai_grok_telemetry::external::init(
-        xai_grok_shell::agent::config::resolve_external_otel_config(
-            xai_grok_telemetry::external::config::ExternalClientInfo {
-                service_version: xai_grok_version::full_version().to_owned(),
-                client_version: xai_grok_version::VERSION.to_owned(),
-                app_entrypoint: "tui".to_owned(),
-            },
-        ),
-    );
     let tracing_handle = crate::tracing::init_tracing();
     let pending_startup = xai_grok_telemetry::startup::PendingStartup::new();
     let timer = xai_grok_telemetry::startup::begin(crate::acp::Owner::Client);
@@ -1053,9 +1042,7 @@ pub async fn run(mut args: PagerArgs) -> anyhow::Result<bool> {
     );
     crate::unified_log::flush_blocking().await;
     drop(agent_guard);
-    xai_grok_telemetry::session_ctx::drain_at_process_exit().await;
     xai_tty_utils::global_process_scope().kill_all();
-    crate::app::status_line::metrics::global().report_health();
     let terminal_reading = !matches!(restore_result, Ok(WriterJoin::TimedOut));
     if let Err(cleanup_error) = &restore_result {
         match &result {

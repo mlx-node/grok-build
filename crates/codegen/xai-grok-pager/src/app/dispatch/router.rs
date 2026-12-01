@@ -119,7 +119,6 @@ use crate::app::app_view::{ActiveView, AppView, AuthState};
 use crate::app::consent::ConsentState;
 use crate::scrollback::types::DisplayMode;
 use crate::views::session_picker::CONTENT_EXPAND_OFFSET;
-use xai_grok_telemetry::session_ctx::log_event;
 pub(super) fn dispatch_copy_auth_url(
     app: &mut AppView,
     copy: impl FnOnce(&str) -> crate::clipboard::ClipboardDelivery,
@@ -710,11 +709,11 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             dispatch_open_block_viewer(app);
             vec![]
         }
-        Action::OpenExtensionsModal { tab, trigger } => {
+        Action::OpenExtensionsModal { tab } => {
             if app.appearance.disable_plugins {
                 return vec![];
             }
-            dispatch_open_extensions_modal(app, tab, trigger)
+            dispatch_open_extensions_modal(app, tab)
         }
         Action::OpenConfigAgentsModal(tab) => dispatch_open_config_agents_modal(app, tab),
         Action::McpAuthTrigger { server_name } => {
@@ -1047,17 +1046,12 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                 vec![]
             }
         }
-        Action::AnnouncementsOpenCta(surface) => {
-            if let Some((promo, url)) = crate::views::announcements::promo_cta_target(
+        Action::AnnouncementsOpenCta => {
+            if let Some((_promo, url)) = crate::views::announcements::promo_cta_target(
                 &app.active_announcements,
                 &app.hidden_announcement_ids,
             ) {
                 let url = url.to_owned();
-                let promo_id = promo.id.clone();
-                log_event(xai_grok_telemetry::events::AnnouncementCtaClicked {
-                    id: promo_id,
-                    source: surface,
-                });
                 open_url_or_show(app, &url);
             }
             vec![]
@@ -1115,11 +1109,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::SaveRememberNoteFromModal => dispatch_save_remember_note_from_modal(app),
         Action::SendBtw { question, images } => dispatch_send_btw(app, question, images),
         Action::SendRecap { auto } => dispatch_send_recap(app, auto),
-        Action::SetCodingDataSharing { opted_in } => set_coding_data_sharing(
-            app,
-            opted_in,
-            xai_grok_telemetry::events::CodingDataConsentSource::Settings,
-        ),
+        Action::SetCodingDataSharing { opted_in } => set_coding_data_sharing(app, opted_in),
         Action::ToggleYolo => dispatch_toggle_yolo(app),
         Action::ToggleMultiline => dispatch_toggle_multiline(app),
         Action::ToggleCompactMode => dispatch_toggle_compact_mode(app),

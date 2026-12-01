@@ -218,7 +218,6 @@ fn flush_telemetry_and_exit(exit_code: i32) -> ! {
         let _exit_span = tracing::info_span!("teardown.process_exit").entered();
         xai_tty_utils::global_process_scope().kill_all();
         xai_tty_utils::restore_native_stderr();
-        crate::app::status_line::metrics::global().report_health();
     }
     // Flush the --debug firehose on TUI signal exit (this path bypasses main's flush).
     xai_grok_telemetry::debug_log::flush();

@@ -3000,9 +3000,7 @@ impl DashboardState {
         // through to the dispatch input. Matched on the chord directly; `ToggleYolo` is
         // `When::AgentScreen`-scoped and never resolves here.
         if self.pinned_upgrade_cta_live && key!('o', CONTROL).matches(key) {
-            return InputOutcome::Action(Action::AnnouncementsOpenCta(
-                xai_grok_telemetry::events::AnnouncementCtaSurface::Keyboard,
-            ));
+            return InputOutcome::Action(Action::AnnouncementsOpenCta);
         }
 
         if crate::input::key::is_paste_key(key) {
@@ -3649,9 +3647,7 @@ impl DashboardState {
 
             // A click on the header upgrade CTA `[label]` opens the promo url (resolved through the slot gate at dispatch time)
             if self.upgrade_cta_hit.contains(mouse.column, mouse.row) {
-                return InputOutcome::Action(Action::AnnouncementsOpenCta(
-                    xai_grok_telemetry::events::AnnouncementCtaSurface::Dashboard,
-                ));
+                return InputOutcome::Action(Action::AnnouncementsOpenCta);
             }
 
             // A click on the header location label opens the location picker

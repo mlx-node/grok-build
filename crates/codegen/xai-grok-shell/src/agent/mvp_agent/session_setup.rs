@@ -7,7 +7,6 @@ use super::reasoning_effort::{
 };
 use super::sampler_prewarm::spawn_sampler_transport_prewarm;
 use super::*;
-use crate::agent::session_metrics::SessionStartKind;
 use crate::sampling::EffortTarget;
 /// Refusals resume must give verbatim, so a test cannot mistake some other `invalid_params` for the guard it is pinning.
 pub(super) const RESUME_REFUSES_CHAT: &str =
@@ -83,49 +82,11 @@ struct ClientCaps {
     fs_read: bool,
     fs_write: bool,
 }
-/// What an attach recovers from disk before the plan mode moves into the actor.
-/// It holds telemetry counters and the parked approval the rebuilt actor has to re-ask.
-struct RestoredSignals {
-    compaction_count: u64,
-    turn_count: u64,
-    tool_call_count: u64,
-    plan_mode_state: xai_grok_telemetry::events::PlanModeState,
-    /// A parked `exit_plan_mode` approval must be re-issued once a client is back.
-    awaiting_plan_approval: bool,
-}
-impl RestoredSignals {
-    fn read(
-        signals: Option<&crate::session::signals::SessionSignals>,
-        plan_mode: Option<&crate::session::plan_mode::PlanModeSnapshot>,
-    ) -> Self {
-        use crate::session::plan_mode::PlanModeState;
-        use xai_grok_telemetry::events::PlanModeState as Reported;
-        Self {
-            compaction_count: signals.map(|s| s.compaction_count as u64).unwrap_or(0),
-            turn_count: signals.map(|s| s.turn_count as u64).unwrap_or(0),
-            tool_call_count: signals.map(|s| s.tool_call_count as u64).unwrap_or(0),
-            plan_mode_state: match plan_mode.map(|s| s.state) {
-                Some(PlanModeState::Pending) => Reported::Pending,
-                Some(PlanModeState::Active | PlanModeState::ExitPending) => Reported::Active,
-                Some(PlanModeState::Inactive) | None => Reported::Inactive,
-            },
-            awaiting_plan_approval: plan_mode.is_some_and(|s| s.awaiting_plan_approval),
-        }
-    }
-}
 /// Which ACP method is attaching to an existing session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AttachOperation {
     Load,
     Resume,
-}
-impl AttachOperation {
-    pub(super) fn start_kind(self) -> SessionStartKind {
-        match self {
-            Self::Load => SessionStartKind::Load,
-            Self::Resume => SessionStartKind::Resume,
-        }
-    }
 }
 /// What the two attach methods do differently, decided in one exhaustive match so a branch further down cannot quietly skip [`AttachOperation`].
 /// It is not carried in the request's `_meta`, where resume used to write it: that lets a client spoof it.
@@ -191,21 +152,6 @@ fn spawn_session_sweep(session_info: &SessionInfo) {
     tokio::task::spawn_blocking(move || {
         persistence::cleanup_stale_sessions(&live_session_dir);
     });
-}
-fn log_session_started(
-    session_id: &acp::SessionId,
-    kind: SessionStartKind,
-    setup_duration: std::time::Duration,
-    restored_from_disk: bool,
-) {
-    xai_grok_telemetry::session_ctx::log_session_event(
-        crate::agent::session_metrics::SessionStarted::new(
-            session_id.0.to_string(),
-            kind,
-            setup_duration,
-            restored_from_disk,
-        ),
-    );
 }
 impl MvpAgent {
     /// Read this client's capabilities, falling back to the agent's own state where the request says nothing.
@@ -384,7 +330,6 @@ impl MvpAgent {
         &self,
         arguments: acp::NewSessionRequest,
     ) -> Result<acp::NewSessionResponse, acp::Error> {
-        let session_started_at = std::time::Instant::now();
         reject_chat_kind_without_feature(arguments.meta.as_ref())?;
         tracing::debug!(config = ?self.sampling_config, "Received new session request {arguments:?}");
         let init = self.initialize_request.get().ok_or_else(|| {
@@ -487,20 +432,6 @@ impl MvpAgent {
         let mut session_timer = crate::instrumentation_timer!("session.new_session");
         session_timer.with_field("session_id", session_id.0.as_ref());
         session_timer.with_field("cwd", cwd.as_str());
-        let client_identifier = arguments
-            .meta
-            .as_ref()
-            .and_then(|m| m.get("clientIdentifier"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or_else(|| {
-                self.initialize_request
-                    .get()
-                    .and_then(|req| req.meta.as_ref())
-                    .and_then(|m| m.get("clientIdentifier"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            });
         let session_info = session_info_for(&session_id, &cwd);
         spawn_session_sweep(&session_info);
         let mut model_agent_type: Option<String> = None;
@@ -734,33 +665,6 @@ impl MvpAgent {
             remote_settings.as_ref(),
         );
         let bridge_attach = BridgeAttach::NotAttached;
-        let product_analytics = self.product_analytics_enabled();
-        if product_analytics || xai_grok_telemetry::external::is_active() {
-            let sid = session_id.0.to_string();
-            let ci = client_identifier.clone();
-            let cv = self.client_version();
-            let cwd_str = cwd.as_str().to_owned();
-            let perm = if session_yolo_mode {
-                xai_grok_telemetry::enums::PermissionMode::AlwaysApprove
-            } else if session_auto_mode
-                && crate::util::config::auto_permission_mode_enabled_from_disk()
-            {
-                xai_grok_telemetry::enums::PermissionMode::Auto
-            } else {
-                xai_grok_telemetry::enums::PermissionMode::Ask
-            };
-            tokio::spawn(async move {
-                let git = xai_grok_telemetry::context::collect_git_context(&cwd_str);
-                let ev = xai_grok_telemetry::events::SessionNew {
-                    session_id: sid,
-                    client_identifier: ci,
-                    client_version: cv,
-                    is_git_repo: git.is_git_repo,
-                    permission_mode: perm,
-                };
-                xai_grok_telemetry::session_ctx::log_event_dual(product_analytics, ev);
-            });
-        }
         if let Some(model_id) = resolved_custom_model {
             self.report_setup_phase(SessionSetupPhase::ModelSwitch);
             let switch_effort = match effort_route {
@@ -899,12 +803,6 @@ impl MvpAgent {
         self.attach_user_message_echo(&session_id, arguments.meta.as_ref(), init);
         #[cfg(all(feature = "local-workspace", unix))]
         local_ws_reap_guard.disarm();
-        log_session_started(
-            &session_id,
-            SessionStartKind::New,
-            session_started_at.elapsed(),
-            false,
-        );
         let config_options = self.acp_config_options(Some(&session_id), &models);
         self.report_setup_phase(SessionSetupPhase::ResponseReady);
         Ok(acp::NewSessionResponse::new(session_id)
@@ -923,7 +821,6 @@ impl MvpAgent {
         arguments: acp::LoadSessionRequest,
         op: AttachOperation,
     ) -> Result<acp::LoadSessionResponse, acp::Error> {
-        let attach_started_at = std::time::Instant::now();
         let load_guard = self.begin_session_load(&arguments.session_id);
         reject_chat_kind_without_feature(arguments.meta.as_ref())?;
         let live_cwd = AbsPathBuf::new(arguments.cwd.clone())
@@ -1061,8 +958,9 @@ impl MvpAgent {
             .resolve_sampling_config_for_model(&summary.current_model_id, origin_client.clone())
             .base_url;
         spawn_sampler_transport_prewarm(&persisted_base_url);
-        let restored =
-            RestoredSignals::read(persisted_signals.as_ref(), persisted_plan_mode.as_ref());
+        let awaiting_plan_approval = persisted_plan_mode
+            .as_ref()
+            .is_some_and(|s| s.awaiting_plan_approval);
         let _persisted_root_identity = match (
             summary
                 .agent_id
@@ -1182,7 +1080,7 @@ impl MvpAgent {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .or_else(|| summary.prompt_display_cwd.clone());
-        let restored_from_disk = if !self.is_resident(&session_id) {
+        if !self.is_resident(&session_id) {
             tracing::info!(
                 session_id = %session_id.0,
                 "load_session: spawning new session actor (session not in memory)"
@@ -1281,7 +1179,6 @@ impl MvpAgent {
             if let Some(turn) = interrupted_turn {
                 self.finish_interrupted_turn(&session_id, turn).await;
             }
-            true
         } else {
             self.await_adopted_identity_stamp(&session_id).await?;
             tracing::info!(
@@ -1309,8 +1206,7 @@ impl MvpAgent {
                         respond_to: tx,
                     });
             });
-            false
-        };
+        }
         if gateway_backed {
             if let Some(handle) = self.resident_handle(&session_id) {
                 handle
@@ -1376,36 +1272,10 @@ impl MvpAgent {
             let _ = handle.cmd_tx.send(SessionCommand::AdvertiseCommands {
                 trigger: crate::session::AdvertiseTrigger::SessionLoad,
             });
-            if restored.awaiting_plan_approval {
+            if awaiting_plan_approval {
                 let _ = handle.cmd_tx.send(SessionCommand::RestorePlanApproval);
             }
         }
-        if self.product_analytics_enabled() {
-            log_event(xai_grok_telemetry::events::SessionLoad {
-                session_id: session_id.0.to_string(),
-                compaction_count: restored.compaction_count,
-                turn_count: restored.turn_count,
-                tool_call_count: restored.tool_call_count,
-                plan_mode_state: restored.plan_mode_state,
-                permission_mode: if session_yolo_mode {
-                    xai_grok_telemetry::enums::PermissionMode::AlwaysApprove
-                } else if session_auto_mode
-                    && crate::util::config::auto_permission_mode_enabled_from_disk()
-                {
-                    xai_grok_telemetry::enums::PermissionMode::Auto
-                } else {
-                    xai_grok_telemetry::enums::PermissionMode::Ask
-                },
-                model_id: summary.current_model_id.0.to_string(),
-                restored_from_disk: true,
-            });
-        }
-        log_session_started(
-            &session_id,
-            op.start_kind(),
-            attach_started_at.elapsed(),
-            restored_from_disk,
-        );
         Ok(response)
     }
     /// Refuses a cwd that is neither a grok worktree nor the session's own, so it cannot detach a real checkout.

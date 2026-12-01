@@ -7,37 +7,13 @@
 //! 2. **RefreshFromAuthority**: run the appropriate refresh chain (OIDC token refresh, external binary, etc.) based on `TokenType`.
 //!    Skipped when the live token was minted moments ago (fresh-mint guard).
 //! 3. **Done**: all recovery strategies exhausted.
-use crate::error::{AuthError, RefreshTokenError, RefreshTokenFailedReason};
+use crate::error::{AuthError, RefreshTokenError};
 use crate::manager::AuthManager;
 use crate::model::GrokAuth;
 use crate::token_type::TokenType;
 use std::sync::Arc;
-use xai_grok_telemetry::events::{AuthTokenKind, ManualAuth, ManualAuthReason, ManualAuthSurface};
-/// `manual_auth` KPI reason for a terminal `AuthError`, or `None` when it doesn't force a manual re-login.
-/// Lives here (not on `AuthError`) so the error model stays telemetry-free.
-pub fn manual_auth_reason(err: &AuthError) -> Option<ManualAuthReason> {
-    use ManualAuthReason as R;
-    Some(match err {
-        AuthError::Refresh(RefreshTokenError::Permanent(e)) => match e.reason {
-            RefreshTokenFailedReason::RefreshTokenRejected => R::RefreshTokenRejected,
-            RefreshTokenFailedReason::ProviderInteractiveRequired => R::ProviderInteractiveRequired,
-            RefreshTokenFailedReason::ClientRejected | RefreshTokenFailedReason::Other => {
-                return None;
-            }
-        },
-        AuthError::ServerRejectedNoRecovery => R::NoRefreshAuthority,
-        AuthError::RecoveryExhausted => R::RecoveryExhausted,
-        AuthError::TokenExpiredNoRefresh => R::TokenExpiredNoRefresh,
-        AuthError::PinnedTeamMismatch { .. } => R::WrongTeam,
-        AuthError::ApiKeyAuthDisabled
-        | AuthError::Refresh(RefreshTokenError::Transient(_))
-        | AuthError::NotLoggedIn => {
-            return None;
-        }
-    })
-}
 /// Whether the relay should stop reconnecting on this recovery error.
-/// Exhaustive and independent of `manual_auth_reason`, which buckets errors for the `manual_auth` KPI: a telemetry reclassification must not change how long a relay lives. The two differ in both directions: `ApiKeyAuthDisabled` cancels but is outside the KPI, and a non-sticky permanent verdict (`ProviderInteractiveRequired`) counts toward the KPI but does not cancel. Non-sticky verdicts age out via `PERMANENT_FAILURE_TTL`, and the relay runs on a child cancellation token, so cancelling on one would leave a headless leader alive but unreachable for its whole lifetime.
+/// Non-sticky verdicts (`ProviderInteractiveRequired`, `ClientRejected`, `Other`) age out via `PERMANENT_FAILURE_TTL`, and the relay runs on a child cancellation token, so cancelling on one would leave a headless leader alive but unreachable for its whole lifetime.
 pub fn relay_should_cancel(err: &AuthError) -> bool {
     match err {
         AuthError::NotLoggedIn | AuthError::Refresh(RefreshTokenError::Transient(_)) => false,
@@ -53,116 +29,15 @@ pub fn relay_should_cancel(err: &AuthError) -> bool {
 /// 120s outlasts in-flight requests sent with a previous key plus validation lag (observed stale 401s land ~20s after mint). `current()`'s 300s early-invalidation buffer keeps any guard-returned token wire-valid.
 /// A genuinely-dead fresh token waits at most this long to re-mint; the symmetric bound caps that delay when the clock stepped back.
 const FRESH_MINT_GUARD_SECS: i64 = 120;
-/// Where a 401 recovery was initiated; drives the `manual_auth` KPI.
-/// Required at every call site so suppressing the KPI is explicit, not default.
+/// Where a 401 recovery was initiated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoverySource {
     /// A chat/inference turn; surfaces the `ReAuthRequired` banner.
     Turn,
     /// The relay / leader connection handshake.
     Relay,
-    /// Uploads, telemetry, tool calls. Never emits the KPI.
+    /// Uploads, tool calls, and other background callers.
     Background,
-}
-impl RecoverySource {
-    fn trigger(self) -> Option<ManualAuthSurface> {
-        match self {
-            RecoverySource::Turn => Some(ManualAuthSurface::Turn),
-            RecoverySource::Relay => Some(ManualAuthSurface::Relay),
-            RecoverySource::Background => None,
-        }
-    }
-}
-/// Identity of the rejected credential for `manual_auth`.
-/// Captured from the rejected bearer (not live `inner`) so attribution is correct even after a `WrongTeam`/cleared-credential failure.
-pub struct RejectedAuth {
-    /// `user_id`, when known (empty ids collapse to `None`).
-    principal: Option<String>,
-    token_kind: AuthTokenKind,
-    /// Full rejected bearer; the debounce key.
-    /// Uses the whole token (not a suffix) so it matches the credential identity the permanent-failure verdict is scoped to; never logged.
-    rejected_token_id: String,
-}
-impl RejectedAuth {
-    pub fn capture(auth: Option<&GrokAuth>) -> Self {
-        Self {
-            principal: auth.map(|a| a.user_id.clone()).filter(|id| !id.is_empty()),
-            token_kind: TokenType::from_auth(auth).telemetry_kind(),
-            rejected_token_id: auth.map(|a| a.key.clone()).unwrap_or_default(),
-        }
-    }
-    #[cfg(test)]
-    pub fn principal_for_test(&self) -> Option<&str> {
-        self.principal.as_deref()
-    }
-    #[cfg(test)]
-    pub fn token_kind_for_test(&self) -> AuthTokenKind {
-        self.token_kind
-    }
-}
-/// Trigger and attribution for a user-facing recovery; set at construction iff the source emits the KPI.
-struct ManualAuthEmit {
-    trigger: ManualAuthSurface,
-    snapshot: RejectedAuth,
-}
-/// Per-process debounce and emit for the `manual_auth` KPI.
-/// Held by `AuthManager` so all recoveries on one process share the dedup state.
-/// All fields are `Default` under both cfgs, so one derive serves both.
-#[derive(Default)]
-pub struct ManualAuthTracker {
-    /// Id of the rejected credential we last emitted for (single slot: only the most recent).
-    /// Repeats on the same bearer debounce; a new credential has a new id and emits again.
-    last_token: parking_lot::Mutex<Option<String>>,
-    /// Test-only: the last emitted event, so a test can assert what was emitted, not just that something fired.
-    #[cfg(test)]
-    last_emit: parking_lot::Mutex<Option<ManualAuth>>,
-    /// Test-only: count of events that actually fired (post-debounce), so a concurrency test can assert the dedup mutex collapses N races to one.
-    #[cfg(test)]
-    emit_count: std::sync::atomic::AtomicU32,
-}
-impl ManualAuthTracker {
-    /// Emit a terminal manual-auth event, debounced against the most-recent credential (single slot).
-    /// No-op for transient failures (`manual_auth_reason` is `None`) and for API keys (a 401 there means rotate the key, not `/login`).
-    pub fn record(&self, snapshot: &RejectedAuth, err: &AuthError, trigger: ManualAuthSurface) {
-        if snapshot.token_kind == AuthTokenKind::ApiKey {
-            return;
-        }
-        let Some(reason) = manual_auth_reason(err) else {
-            return;
-        };
-        {
-            let mut last = self.last_token.lock();
-            if last.as_deref() == Some(snapshot.rejected_token_id.as_str()) {
-                return;
-            }
-            *last = Some(snapshot.rejected_token_id.clone());
-        }
-        let event = ManualAuth {
-            reason,
-            trigger,
-            token_kind: snapshot.token_kind,
-            principal: snapshot.principal.clone(),
-        };
-        #[cfg(test)]
-        {
-            *self.last_emit.lock() = Some(event.clone());
-            self.emit_count
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        xai_grok_telemetry::session_ctx::log_event(event);
-    }
-    #[cfg(test)]
-    pub fn emit_count_for_test(&self) -> u32 {
-        self.emit_count.load(std::sync::atomic::Ordering::SeqCst)
-    }
-    #[cfg(test)]
-    pub fn last_token_for_test(&self) -> Option<String> {
-        self.last_token.lock().clone()
-    }
-    #[cfg(test)]
-    pub fn last_emit_for_test(&self) -> Option<ManualAuth> {
-        self.last_emit.lock().clone()
-    }
 }
 /// Which recovery step to attempt next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,28 +61,21 @@ pub struct UnauthorizedRecovery {
     /// Whether the last authority failure was transient.
     /// Kept after `authority_error` is taken so exhaustion preserves the transient/permanent axis (see the `Done` arm).
     authority_was_transient: bool,
-    /// `Some` iff this recovery is user-facing, so a terminal failure emits.
-    emit: Option<ManualAuthEmit>,
 }
 impl UnauthorizedRecovery {
-    /// `rejected` is the credential the server rejected: its key drives recovery and (for user-facing sources) its identity is the KPI attribution.
+    /// `rejected` is the credential the server rejected: its key drives recovery.
     pub fn new(
         auth_manager: Arc<AuthManager>,
         rejected: Option<GrokAuth>,
-        source: RecoverySource,
+        _source: RecoverySource,
     ) -> Self {
         let rejected_token = rejected.as_ref().map(|a| a.key.clone()).unwrap_or_default();
-        let emit = source.trigger().map(|trigger| ManualAuthEmit {
-            trigger,
-            snapshot: RejectedAuth::capture(rejected.as_ref()),
-        });
         Self {
             auth_manager,
             rejected_token,
             step: RecoveryStep::ReloadFromDisk,
             authority_error: None,
             authority_was_transient: false,
-            emit,
         }
     }
     /// Attempt the next recovery step. Walks disk reload, then the token authority, then any last-resort host recovery.
@@ -224,12 +92,7 @@ impl UnauthorizedRecovery {
                 tracing::field::debug(self.auth_manager.token_type()),
             );
         }
-        let result = self.resolve_next().await;
-        if let (Err(e), Some(emit)) = (&result, &self.emit) {
-            self.auth_manager
-                .record_manual_auth(&emit.snapshot, e, emit.trigger);
-        }
-        result
+        self.resolve_next().await
     }
     /// Walk the recovery steps and apply the team-pin policy gate.
     async fn resolve_next(&mut self) -> Result<GrokAuth, AuthError> {
@@ -771,18 +634,9 @@ mod tests {
             matches!(err, AuthError::Refresh(RefreshTokenError::Transient(_))),
             "exhaustion after a transient failure must stay transient, got {err:?}",
         );
-        assert_eq!(
-            manual_auth_reason(&err),
-            None,
-            "a transient exhaustion must not map to a manual_auth reason",
-        );
         assert!(
             !relay_should_cancel(&err),
             "the relay must reconnect (not cancel) on a transient exhaustion",
-        );
-        assert!(
-            m.manual_auth_last_token().is_none(),
-            "no manual_auth event may be recorded for a transient outage",
         );
     }
     /// A failed authority refresh must surface that error, not `RecoveryExhausted`.
@@ -890,38 +744,6 @@ mod tests {
             "must skip the expired disk token and use the refresher"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-    /// The dedup mutex's whole purpose: N concurrent recoveries on the *same* rejected credential collapse to a single emitted `manual_auth` event.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn manual_auth_record_dedups_concurrent_same_credential() {
-        let tracker = Arc::new(ManualAuthTracker::default());
-        let auth = GrokAuth {
-            key: "rejected".into(),
-            auth_mode: AuthMode::Oidc,
-            refresh_token: Some("rt".into()),
-            user_id: "user-1".into(),
-            ..GrokAuth::test_default()
-        };
-        let snapshot = Arc::new(RejectedAuth::capture(Some(&auth)));
-        let err = Arc::new(AuthError::permanent(
-            RefreshTokenFailedReason::RefreshTokenRejected,
-        ));
-        let handles: Vec<_> = (0..16)
-            .map(|_| {
-                let (t, s, e) = (tracker.clone(), snapshot.clone(), err.clone());
-                tokio::spawn(async move {
-                    t.record(s.as_ref(), e.as_ref(), ManualAuthSurface::Turn);
-                })
-            })
-            .collect();
-        for h in handles {
-            h.await.unwrap();
-        }
-        assert_eq!(
-            tracker.emit_count_for_test(),
-            1,
-            "concurrent records on one rejected credential must emit exactly once",
-        );
     }
     fn ensure_crypto_provider() {
         let _ = jsonwebtoken::crypto::rust_crypto::DEFAULT_PROVIDER.install_default();

@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use xai_grok_sampling_types::ReasoningEffort;
-use xai_grok_telemetry::events::{WorkflowRunStarted, WorkflowSourceKind};
 use xai_grok_tools::implementations::grok_build::workflow::WorkflowControl;
 use xai_workflow::{Journal, WorkflowOutcome, WorkflowRunParams};
 
@@ -14,18 +13,13 @@ use super::host_service::{
     HostDrainOutcome, TelemetryHook, WorkflowHostParams, spawn_workflow_host_service,
 };
 use super::notify::WorkflowNotifySender;
-use super::registry::{ResolvedWorkflow, WorkflowSource, bundled_file_is_managed};
+use super::registry::{ResolvedWorkflow, WorkflowSource};
 use super::store::WorkflowRunStore;
 use super::tracker::{WorkflowRunState, WorkflowRunStatus, WorkflowTracker};
 use crate::agent::remote_config::task_model_policy::LatchedTaskModelSelection;
 
 pub(crate) const WORKFLOW_MAX_ACTIVE_RUNS_PER_SESSION: usize = 4;
 pub(crate) const WORKFLOW_DEFAULT_AGENT_BUDGET: u64 = xai_workflow::DEFAULT_AGENT_BUDGET;
-
-static WORKFLOW_RUNS_ACTIVE: xai_grok_telemetry::activity::ActivityGauge =
-    xai_grok_telemetry::activity::ActivityGauge::work(
-        xai_grok_telemetry::activity::WORKFLOW_RUNS_ACTIVE_KEY,
-    );
 
 struct ActiveRun {
     cancel: CancellationToken,
@@ -161,8 +155,6 @@ impl WorkflowManager {
 
         let allow_fork_context = resolved.source == WorkflowSource::Builtin;
         let mut execution_script = resolved.script;
-        // The tracker suffixes repeat runs in a session (`learn-traces-2`); telemetry reports the registry name
-        let definition_name = resolved.meta.name.clone();
         let (run_id, journal, state) = match &spec.resume_run_id {
             Some(run_id) => {
                 let existing = self
@@ -276,36 +268,7 @@ impl WorkflowManager {
         self.notify
             .emit(&state, self.tracker.lock().elapsed_ms(&run_id), 0);
 
-        let active = WORKFLOW_RUNS_ACTIVE.enter();
         let work = crate::session::handle::WorkGuard::new(self.active_work.clone());
-        debug_assert!(
-            WORKFLOW_RUNS_ACTIVE.get() >= 1,
-            "WorkflowRunStarted must stamp a self-inclusive count"
-        );
-        let source_kind = match &resolved.source {
-            WorkflowSource::Builtin => WorkflowSourceKind::Builtin,
-            WorkflowSource::Inline => WorkflowSourceKind::Inline,
-            WorkflowSource::File(path) if bundled_file_is_managed(path) => {
-                WorkflowSourceKind::Bundled
-            }
-            WorkflowSource::File(_) => WorkflowSourceKind::File,
-        };
-        // Platform-provided names leave the machine (compiled-in or hash-verified bundle content);
-        // user script names and paths stay local
-        let workflow_name = matches!(
-            source_kind,
-            WorkflowSourceKind::Builtin | WorkflowSourceKind::Bundled
-        )
-        .then(|| definition_name);
-        log_run_started(
-            &run_id,
-            &self.session_id,
-            source_kind,
-            workflow_name.as_deref(),
-            &state,
-            self.max_concurrent_agents,
-            spec.resume_run_id.is_some(),
-        );
 
         let (host_tx, host_rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
@@ -317,7 +280,6 @@ impl WorkflowManager {
             .join(&run_id)
             .join("scratch");
 
-        let agent_stats = Arc::new(super::host_service::WorkflowAgentStats::default());
         let (host_service, host_drained) = spawn_workflow_host_service(
             WorkflowHostParams {
                 run_id: run_id.clone(),
@@ -333,7 +295,6 @@ impl WorkflowManager {
                 effort: spec.effort,
                 templates: self.templates.clone(),
                 telemetry: self.telemetry.clone(),
-                stats: agent_stats.clone(),
                 cancel: cancel.clone(),
                 task_model_selection: self.task_model_selection.clone(),
             },
@@ -372,12 +333,8 @@ impl WorkflowManager {
         let session_cmd_tx = self.session_cmd_tx.clone();
         let watcher_run_id = run_id.clone();
         let watcher_cancel = cancel.clone();
-        let watcher_session_id = self.session_id.clone();
-        let watcher_agent_stats = agent_stats;
-        let watcher_workflow_name = workflow_name;
         let execution_epoch = self.tracker.lock().execution_epoch(&run_id).unwrap_or(0);
         tokio::spawn(async move {
-            let _active = active;
             let _work = work;
             let mut outcome = exec.await.unwrap_or_else(|e| WorkflowOutcome::Failed {
                 error: format!("workflow executor panicked: {e}"),
@@ -426,48 +383,10 @@ impl WorkflowManager {
                 }
             };
             if !epoch_matches {
-                // A quick resume took over; close this episode as superseded (cumulative fields may reflect the successor)
-                let (elapsed, agents_used, agent_budget) = {
-                    let tracker = tracker.lock();
-                    let run = tracker.get(&watcher_run_id);
-                    (
-                        tracker.elapsed_ms(&watcher_run_id),
-                        run.as_ref().map(|run| run.agents_used).unwrap_or_default(),
-                        run.as_ref().and_then(|run| run.agent_budget),
-                    )
-                };
-                log_run_ended(
-                    RunEndMetadata {
-                        run_id: &watcher_run_id,
-                        parent_session_id: &watcher_session_id,
-                        source: source_kind,
-                        workflow_name: watcher_workflow_name.as_deref(),
-                        status: xai_grok_telemetry::events::WorkflowRunEndStatus::Superseded,
-                        duration_ms: elapsed,
-                        agents_used,
-                        agent_budget,
-                    },
-                    &watcher_agent_stats,
-                );
+                // A quick resume took over; let the successor own lifecycle updates.
                 let _ = done_tx.send(());
                 let _ = outcome_tx.send(outcome);
                 return;
-            }
-            if state.is_none() {
-                // The run left the tracker; close the episode so its `workflow_run_started` is not orphaned
-                log_run_ended(
-                    RunEndMetadata {
-                        run_id: &watcher_run_id,
-                        parent_session_id: &watcher_session_id,
-                        source: source_kind,
-                        workflow_name: watcher_workflow_name.as_deref(),
-                        status: xai_grok_telemetry::events::WorkflowRunEndStatus::Interrupted,
-                        duration_ms: 0,
-                        agents_used: 0,
-                        agent_budget: None,
-                    },
-                    &watcher_agent_stats,
-                );
             }
             if let Some(mut state) = state {
                 let mut persisted = true;
@@ -492,26 +411,12 @@ impl WorkflowManager {
                         tracing::error!(run_id = %watcher_run_id, %interrupt_error, "failed to persist workflow interruption marker");
                     }
                 }
-                // Emit before the persist-failure return: every start event gets an end event
-                let elapsed = tracker.lock().elapsed_ms(&watcher_run_id);
-                log_run_ended(
-                    RunEndMetadata {
-                        run_id: &watcher_run_id,
-                        parent_session_id: &watcher_session_id,
-                        source: source_kind,
-                        workflow_name: watcher_workflow_name.as_deref(),
-                        status: run_ended_status(state.status),
-                        duration_ms: elapsed,
-                        agents_used: state.agents_used,
-                        agent_budget: state.agent_budget,
-                    },
-                    &watcher_agent_stats,
-                );
                 if !persisted {
                     let _ = done_tx.send(());
                     let _ = outcome_tx.send(outcome);
                     return;
                 }
+                let elapsed = tracker.lock().elapsed_ms(&watcher_run_id);
                 notify.broadcast(&state, elapsed, 0, true);
                 if state.status.is_completion_reportable() {
                     let _ = session_cmd_tx.send(
@@ -838,77 +743,6 @@ impl WorkflowManager {
         self.store
             .args_for(run_id)
             .unwrap_or(serde_json::Value::Null)
-    }
-}
-
-/// `workflow_name` is already privacy-filtered by `launch`; both lifecycle events must carry the same value.
-fn log_run_started(
-    run_id: &str,
-    parent_session_id: &str,
-    source: WorkflowSourceKind,
-    workflow_name: Option<&str>,
-    state: &crate::session::workflow::tracker::WorkflowRunState,
-    max_concurrent_agents: usize,
-    resumed: bool,
-) {
-    xai_grok_telemetry::session_ctx::log_event(WorkflowRunStarted {
-        run_id: run_id.to_owned(),
-        parent_session_id: parent_session_id.to_owned(),
-        source,
-        workflow_name: workflow_name.map(str::to_owned),
-        agent_budget: state.agent_budget,
-        max_concurrent_agents: u32::try_from(max_concurrent_agents).unwrap_or(u32::MAX),
-        resumed,
-    });
-}
-
-struct RunEndMetadata<'a> {
-    run_id: &'a str,
-    parent_session_id: &'a str,
-    source: WorkflowSourceKind,
-    workflow_name: Option<&'a str>,
-    status: xai_grok_telemetry::events::WorkflowRunEndStatus,
-    duration_ms: u64,
-    agents_used: u64,
-    agent_budget: Option<u64>,
-}
-
-fn log_run_ended(episode: RunEndMetadata<'_>, stats: &super::host_service::WorkflowAgentStats) {
-    xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::WorkflowRunEnded {
-        run_id: episode.run_id.to_owned(),
-        parent_session_id: episode.parent_session_id.to_owned(),
-        source: episode.source,
-        workflow_name: episode.workflow_name.map(str::to_owned),
-        status: episode.status,
-        duration_ms: episode.duration_ms,
-        agents_used: episode.agents_used,
-        agent_budget: episode.agent_budget,
-        agents_failed: stats.agents_failed.load(Ordering::Relaxed),
-        peak_concurrent_agents: stats.peak_concurrent.load(Ordering::Relaxed),
-        slot_waits: stats.slot_waits.load(Ordering::Relaxed),
-        slot_wait_ms_total: stats.slot_wait_ms_total.load(Ordering::Relaxed),
-        slot_wait_ms_max: stats.slot_wait_ms_max.load(Ordering::Relaxed),
-    });
-}
-
-/// Exhaustive so a new tracker status forces a decision here.
-fn run_ended_status(
-    status: crate::session::workflow::tracker::WorkflowRunStatus,
-) -> xai_grok_telemetry::events::WorkflowRunEndStatus {
-    use crate::session::workflow::tracker::WorkflowRunStatus as S;
-    use xai_grok_telemetry::events::WorkflowRunEndStatus as E;
-    match status {
-        S::Active => E::Active,
-        S::UserPaused => E::UserPaused,
-        S::BackOffPaused => E::BackOffPaused,
-        S::NoProgressPaused => E::NoProgressPaused,
-        S::InfraPaused => E::InfraPaused,
-        S::Blocked => E::Blocked,
-        S::BudgetLimited => E::BudgetLimited,
-        S::Interrupted => E::Interrupted,
-        S::Complete => E::Complete,
-        S::Failed => E::Failed,
-        S::Cancelled => E::Cancelled,
     }
 }
 

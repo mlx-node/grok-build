@@ -18,13 +18,11 @@ use crate::app::actions::{Action, DoctorFixTarget, Effect};
 use crate::app::agent::{AgentCommand, AgentId, AgentState};
 use crate::app::agent_view::AgentView;
 use crate::app::app_view::{ActiveView, AppView};
-use crate::app::cancel_latency::TurnEnd;
 use crate::notifications::{NotificationEvent, NotificationEventKind};
 use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::{MemoryCommandKind, SessionEvent};
 use crate::slash::command::DoctorRequest;
 use agent_client_protocol as acp;
-use xai_grok_telemetry::session_ctx::log_event;
 
 /// Shared by every submit guard that refuses while the session reconnects.
 pub(super) const RECONNECTING_NOTICE: &str = "Reconnecting, please wait...";
@@ -431,16 +429,10 @@ pub(super) fn dispatch_show_undo_tip(app: &mut AppView) -> Vec<Effect> {
         return vec![];
     };
     // Shows and increments the per-session count in place (no disk write).
-    // Emit the impression only when the tip actually took the slot (mirrors the `tip.shown` gate), so gated no-ops and TTL refreshes don't count
-    if agent.show_ephemeral_tip(
+    agent.show_ephemeral_tip(
         crate::tips::clear_detector::undo_tip(),
         &mut app.tip_seen_counts,
-    ) {
-        log_event(xai_grok_telemetry::events::ContextualTip {
-            tip: xai_grok_telemetry::events::ContextualTipKind::Undo,
-            action: xai_grok_telemetry::events::ContextualTipAction::Shown,
-        });
-    }
+    );
     vec![]
 }
 
@@ -457,16 +449,10 @@ pub(in crate::app) fn show_small_screen_tip(app: &mut AppView) {
     let Some(agent) = app.agents.get_mut(&id) else {
         return;
     };
-    // Impression only when the tip actually takes the slot (mirrors undo/plan).
-    if agent.show_ephemeral_tip(
+    agent.show_ephemeral_tip(
         crate::tips::small_screen::small_screen_tip(),
         &mut app.tip_seen_counts,
-    ) {
-        log_event(xai_grok_telemetry::events::ContextualTip {
-            tip: xai_grok_telemetry::events::ContextualTipKind::SmallScreen,
-            action: xai_grok_telemetry::events::ContextualTipAction::Shown,
-        });
-    }
+    );
 }
 
 /// Show the existing one-shot SSH discovery tip, redirected to `/doctor`.
@@ -480,15 +466,10 @@ pub(in crate::app) fn show_ssh_wrap_tip(app: &mut AppView) {
     let Some(agent) = app.agents.get_mut(&id) else {
         return;
     };
-    if agent.show_ephemeral_tip(
+    agent.show_ephemeral_tip(
         crate::tips::ssh_wrap::ssh_wrap_tip(),
         &mut app.tip_seen_counts,
-    ) {
-        log_event(xai_grok_telemetry::events::ContextualTip {
-            tip: xai_grok_telemetry::events::ContextualTipKind::SshWrap,
-            action: xai_grok_telemetry::events::ContextualTipAction::Shown,
-        });
-    }
+    );
 }
 
 pub(super) fn dispatch_show_plan_nudge(app: &mut AppView) -> Vec<Effect> {
@@ -502,16 +483,10 @@ pub(super) fn dispatch_show_plan_nudge(app: &mut AppView) -> Vec<Effect> {
         return vec![];
     };
     // Shows and increments the per-session count in place (no disk write).
-    // Impression counts only on a real show (see `dispatch_show_undo_tip`).
-    if agent.show_ephemeral_tip(
+    agent.show_ephemeral_tip(
         crate::tips::plan_nudge::plan_nudge_tip(),
         &mut app.tip_seen_counts,
-    ) {
-        log_event(xai_grok_telemetry::events::ContextualTip {
-            tip: xai_grok_telemetry::events::ContextualTipKind::PlanMode,
-            action: xai_grok_telemetry::events::ContextualTipAction::Shown,
-        });
-    }
+    );
     vec![]
 }
 
@@ -528,15 +503,10 @@ pub(super) fn dispatch_show_word_select_tip(app: &mut AppView) -> Vec<Effect> {
     let Some(agent) = visible_agent_mut(&mut app.agents, app.active_view) else {
         return vec![];
     };
-    if agent.show_ephemeral_tip(
+    agent.show_ephemeral_tip(
         crate::tips::word_select::word_select_tip(),
         &mut app.tip_seen_counts,
-    ) {
-        log_event(xai_grok_telemetry::events::ContextualTip {
-            tip: xai_grok_telemetry::events::ContextualTipKind::WordSelect,
-            action: xai_grok_telemetry::events::ContextualTipAction::Shown,
-        });
-    }
+    );
     // Snapshot the prompt as of this double-click (also on a same-key TTL refresh: a new double-click is a new moment)
     // Any later divergence (typed, pasted, dropped) refuses the chord and retires the tip
     // A no-show gated by the seen cap leaves the slot to another tip and skips this
@@ -546,7 +516,7 @@ pub(super) fn dispatch_show_word_select_tip(app: &mut AppView) -> Vec<Effect> {
     vec![]
 }
 
-/// Gate + telemetry + show for one view. Tick path is the only caller.
+/// Gate + show for one view. Tick path is the only caller.
 pub(in crate::app) fn present_export_copy_tip(
     agent: &mut AgentView,
     seen_counts: &mut std::collections::HashMap<&'static str, u32>,
@@ -559,14 +529,7 @@ pub(in crate::app) fn present_export_copy_tip(
     if agent.ephemeral_tip.current_key() == Some(crate::tips::export_copy::EXPORT_COPY_TIP_KEY) {
         return false;
     }
-    let shown = agent.show_ephemeral_tip(crate::tips::export_copy::export_copy_tip(), seen_counts);
-    if shown {
-        log_event(xai_grok_telemetry::events::ContextualTip {
-            tip: xai_grok_telemetry::events::ContextualTipKind::ExportCopy,
-            action: xai_grok_telemetry::events::ContextualTipAction::Shown,
-        });
-    }
-    shown
+    agent.show_ephemeral_tip(crate::tips::export_copy::export_copy_tip(), seen_counts)
 }
 
 /// Accept the word-select tip via its advertised chord.
@@ -583,10 +546,6 @@ pub(super) fn dispatch_accept_word_select_tip(app: &mut AppView) -> Vec<Effect> 
         .ephemeral_tip
         .clear(crate::tips::word_select::WORD_SELECT_TIP_KEY);
     agent.word_select_tip_prompt_snapshot = None;
-    log_event(xai_grok_telemetry::events::ContextualTip {
-        tip: xai_grok_telemetry::events::ContextualTipKind::WordSelect,
-        action: xai_grok_telemetry::events::ContextualTipAction::Accepted,
-    });
     super::settings::setters::set_keep_text_selection(
         app,
         crate::appearance::TextSelection::WordSelect,
@@ -612,15 +571,10 @@ fn maybe_show_send_now_tip(app: &mut AppView) {
     if agent.dock_on {
         return;
     }
-    if agent.show_ephemeral_tip(
+    agent.show_ephemeral_tip(
         crate::tips::send_now::send_now_tip(),
         &mut app.tip_seen_counts,
-    ) {
-        log_event(xai_grok_telemetry::events::ContextualTip {
-            tip: xai_grok_telemetry::events::ContextualTipKind::SendNow,
-            action: xai_grok_telemetry::events::ContextualTipAction::Shown,
-        });
-    }
+    );
 }
 
 /// Body of [`dispatch_send_prompt`], parameterized over whether to consume the prompt textarea after the command is processed.
@@ -860,26 +814,11 @@ pub(super) fn dispatch_send_prompt_submission(
             };
 
             if let Some(invocation) = parse_invocation(trimmed) {
-                let (is_builtin, command) = {
+                let command = {
                     let reg = agent.prompt.slash_controller.registry();
-                    let is_builtin = reg.is_builtin(invocation.token);
                     // Bypasses only the menu-only hide (hard gates still return `None`); see `CommandRegistry::get_for_dispatch`
-                    let command = reg.get_for_dispatch(invocation.token).cloned();
-                    (is_builtin, command)
+                    reg.get_for_dispatch(invocation.token).cloned()
                 };
-                {
-                    use xai_grok_telemetry::events::{PagerCommandSource, PagerSlashCommand};
-                    use xai_grok_telemetry::session_ctx::log_event;
-                    let source = if is_builtin {
-                        PagerCommandSource::Builtin
-                    } else {
-                        PagerCommandSource::NonBuiltin
-                    };
-                    log_event(PagerSlashCommand {
-                        command_name: invocation.token.to_string(),
-                        source,
-                    });
-                }
                 if let Some(command) = command {
                     // Central screen-mode gate
                     // A fully-typed invocation thus earns a hint that names the way out instead of leaking to the model
@@ -1723,7 +1662,7 @@ pub(super) fn handle_prompt_response(
         };
 
         let was_bash_turn = agent.bash_turn;
-        finish_turn_view(agent, TurnEnd::Completed);
+        finish_turn_view(agent);
         // Worker threads go idle holding this turn's freed pages, and jemalloc on macOS has no decay thread to return them.
         // Here, not in `finish_turn_view`: that also runs on the animation tick, where purges must wait for the frame to draw.
         crate::memory_release::release_retained_memory("turn-end");
@@ -1963,7 +1902,7 @@ pub(super) fn handle_memory_command_complete(
         },
     ));
 
-    agent.mark_turn_finished(TurnEnd::Completed);
+    agent.mark_turn_finished();
     agent.activity_started_at = None;
     agent.last_activity = None;
 
@@ -2029,7 +1968,7 @@ pub(super) fn handle_compact_complete(
             }
         }
 
-        agent.mark_turn_finished(TurnEnd::Completed);
+        agent.mark_turn_finished();
         agent.activity_started_at = None;
         agent.last_activity = None;
 

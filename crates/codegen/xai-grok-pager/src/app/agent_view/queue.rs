@@ -89,10 +89,6 @@ impl AgentView {
         if matches!(outcome, InputOutcome::Action(_))
             && self.ephemeral_tip.current_key() == Some(crate::tips::send_now::SEND_NOW_TIP_KEY)
         {
-            xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::ContextualTip {
-                tip: xai_grok_telemetry::events::ContextualTipKind::SendNow,
-                action: xai_grok_telemetry::events::ContextualTipAction::Accepted,
-            });
             self.ephemeral_tip
                 .clear(crate::tips::send_now::SEND_NOW_TIP_KEY);
         }
@@ -631,8 +627,6 @@ impl AgentView {
                     }) {
                         return InputOutcome::Unchanged;
                     }
-                    // Same InterjectPrompt chord as the prompt; logged from the queue pane (not When::PromptFocused)
-                    crate::actions::log_shortcut_used(key, ActionId::InterjectPrompt, "queue");
                     return self.force_interject_queue_row(id);
                 }
             }

@@ -1,6 +1,6 @@
 //! OS resource ceilings read at startup, so EMFILE/EAGAIN/OOM crash reports carry the limits that were in effect.
 
-/// Read once, rendered for the diagnostic log and for telemetry.
+/// Read once, rendered for the diagnostic log.
 pub(crate) struct ProcessLimits {
     nofile: Option<(Option<u64>, Option<u64>)>,
     nproc: Option<(Option<u64>, Option<u64>)>,
@@ -38,24 +38,6 @@ impl ProcessLimits {
             "available_parallelism": self.available_parallelism,
             "cgroup": self.cgroup,
         })
-    }
-
-    fn cgroup_field(&self, name: &str) -> Option<String> {
-        Some(self.cgroup.as_ref()?.get(name)?.as_str()?.to_owned())
-    }
-
-    pub(crate) fn into_event(self) -> xai_grok_telemetry::events::ProcessResourceLimits {
-        let (nofile_soft, nofile_hard) = self.nofile.unwrap_or_default();
-        let (nproc_soft, nproc_hard) = self.nproc.unwrap_or_default();
-        xai_grok_telemetry::events::ProcessResourceLimits {
-            nofile_soft,
-            nofile_hard,
-            nproc_soft,
-            nproc_hard,
-            available_parallelism: self.available_parallelism,
-            cgroup_pids_max: self.cgroup_field("pids_max"),
-            cgroup_memory_max: self.cgroup_field("memory_max"),
-        }
     }
 }
 

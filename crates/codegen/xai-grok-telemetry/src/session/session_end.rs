@@ -1,12 +1,4 @@
-//! Session-close timing: a closed table of `session_end.*` spans plus a per-session [`SessionEndTimer`] that feeds the `SessionEndTimings` event.
-//!
-//! Leaf phases carry a duration field.
-//! Wrapper phases (`Memory`, `Hooks`, `Workflows`, `Feedback`, `SessionFlush`) are span-only aggregates of their leaves.
-//! Summing every `*_ms` therefore double-counts.
-//! Adding a leaf [`Phase`] wires it to a field in [`phase_event_slot`] (exhaustive) or it stays span-only.
-//!
-//! The timer also records `total_ms`, the wall-clock from its creation (session end starts) to emit.
-//! So `total_ms - sum(leaves)` is time spent between the measured steps.
+//! Session-close timing: a closed table of `session_end.*` spans plus a per-session [`SessionEndTimer`].
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,7 +16,7 @@ pub enum Phase {
     HooksStop,
     Memory,
     MemorySave,
-    /// Intentionally unpopulated; retained because downstream metrics consumers still read this field.
+    /// Intentionally unpopulated; retained as a named phase slot.
     MemoryConsolidate,
     Feedback,
     FeedbackDrain,
@@ -111,38 +103,6 @@ impl SessionEndTimer {
             phases.push((phase, ms));
         }
     }
-
-    pub fn write_event_phases(&self, event: &mut crate::events::SessionEndTimings) {
-        for (phase, ms) in self
-            .phases
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-        {
-            if let Some(slot) = phase_event_slot(event, *phase) {
-                *slot = Some(*ms);
-            }
-        }
-    }
-}
-
-fn phase_event_slot(
-    event: &mut crate::events::SessionEndTimings,
-    phase: Phase,
-) -> Option<&mut Option<u64>> {
-    match phase {
-        Phase::MemorySave => Some(&mut event.memory_save_ms),
-        Phase::MemoryConsolidate => Some(&mut event.memory_consolidate_ms),
-        Phase::HooksDispatch => Some(&mut event.hooks_dispatch_ms),
-        Phase::HooksStop => Some(&mut event.hooks_stop_ms),
-        Phase::WorkflowsDrain => Some(&mut event.workflows_drain_ms),
-        Phase::WorkflowsPersist => Some(&mut event.workflows_persist_ms),
-        Phase::FeedbackDrain => Some(&mut event.feedback_drain_ms),
-        Phase::BackgroundTasksSave => Some(&mut event.background_tasks_save_ms),
-        Phase::SessionFlush | Phase::Workflows | Phase::Hooks | Phase::Memory | Phase::Feedback => {
-            None
-        }
-    }
 }
 
 #[must_use = "bind the guard for the phase's scope; dropping it immediately records ~0ms"]
@@ -188,37 +148,5 @@ pub fn timed_child(
         phase,
         start: Instant::now(),
         done: false,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn write_event_phases_maps_every_leaf_and_skips_wrappers() {
-        let timer = SessionEndTimer::default();
-        // Distinct value per leaf so a mis-wired slot (HooksStop writing hooks_dispatch_ms) fails
-        timer.record(Phase::MemorySave, Duration::from_millis(1));
-        timer.record(Phase::MemoryConsolidate, Duration::from_millis(2));
-        timer.record(Phase::HooksDispatch, Duration::from_millis(3));
-        timer.record(Phase::HooksStop, Duration::from_millis(4));
-        timer.record(Phase::WorkflowsDrain, Duration::from_millis(5));
-        timer.record(Phase::WorkflowsPersist, Duration::from_millis(6));
-        timer.record(Phase::FeedbackDrain, Duration::from_millis(7));
-        timer.record(Phase::BackgroundTasksSave, Duration::from_millis(8));
-        // Wrappers are span-only: recording one must not populate any field.
-        timer.record(Phase::Memory, Duration::from_millis(99));
-        timer.record(Phase::SessionFlush, Duration::from_millis(99));
-        let mut event = crate::events::SessionEndTimings::default();
-        timer.write_event_phases(&mut event);
-        assert_eq!(event.memory_save_ms, Some(1));
-        assert_eq!(event.memory_consolidate_ms, Some(2));
-        assert_eq!(event.hooks_dispatch_ms, Some(3));
-        assert_eq!(event.hooks_stop_ms, Some(4));
-        assert_eq!(event.workflows_drain_ms, Some(5));
-        assert_eq!(event.workflows_persist_ms, Some(6));
-        assert_eq!(event.feedback_drain_ms, Some(7));
-        assert_eq!(event.background_tasks_save_ms, Some(8));
     }
 }

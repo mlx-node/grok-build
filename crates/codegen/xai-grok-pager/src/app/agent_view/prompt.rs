@@ -359,21 +359,6 @@ impl AgentView {
         {
             if key!(Tab).matches(key) || key!(Right).matches(key) {
                 if self.prompt.accept_prompt_suggestion() {
-                    // Post-accept, the prompt text is the full suggestion (the ghost only shows when the text is a prefix of it)
-                    let (chars, words) =
-                        crate::views::prompt_suggestion::suggestion_size(self.prompt.text());
-                    let session_id = self.session.session_id.as_ref().map(|s| s.0.to_string());
-                    xai_grok_telemetry::session_ctx::log_event(
-                        xai_grok_telemetry::events::PromptSuggestion {
-                            action: xai_grok_telemetry::events::PromptSuggestionAction::Accepted,
-                            chars,
-                            words,
-                            model: None,
-                            latency_ms: None,
-                            request_id: None,
-                            session_id,
-                        },
-                    );
                     self.prompt.refresh_slash(&self.session.models);
                     return InputOutcome::Changed;
                 }
@@ -381,23 +366,7 @@ impl AgentView {
                 && key.modifiers.is_empty()
                 && self.prompt.text().is_empty()
             {
-                // On an empty prompt the visible ghost is the full suggestion
-                let (chars, words) = crate::views::prompt_suggestion::suggestion_size(
-                    self.prompt.prompt_suggestion_ghost().unwrap_or_default(),
-                );
-                let session_id = self.session.session_id.as_ref().map(|s| s.0.to_string());
                 self.prompt.prompt_suggestion.dismiss();
-                xai_grok_telemetry::session_ctx::log_event(
-                    xai_grok_telemetry::events::PromptSuggestion {
-                        action: xai_grok_telemetry::events::PromptSuggestionAction::Dismissed,
-                        chars,
-                        words,
-                        model: None,
-                        latency_ms: None,
-                        request_id: None,
-                        session_id,
-                    },
-                );
                 return InputOutcome::Changed;
             }
         }
@@ -559,11 +528,6 @@ impl AgentView {
                     return InputOutcome::Changed;
                 }
                 ActionId::InterjectPrompt => {
-                    crate::actions::log_shortcut_used(
-                        key,
-                        ActionId::InterjectPrompt,
-                        When::PromptFocused.telemetry_name(),
-                    );
                     // Editing-queued intercept lives in `queue_edit.rs`.
                     if let Some(outcome) = self.interject_editing_queued_intercept() {
                         return outcome;
@@ -608,11 +572,6 @@ impl AgentView {
                     let outcome = self.handle_stash_prompt_key();
                     // A declined chord falls through like an unclaimed key.
                     if !matches!(outcome, InputOutcome::Unchanged) {
-                        crate::actions::log_shortcut_used(
-                            key,
-                            ActionId::StashPrompt,
-                            When::PromptFocused.telemetry_name(),
-                        );
                         return outcome;
                     }
                 }
@@ -670,14 +629,7 @@ impl AgentView {
             match self.prompt.handle_key(key) {
                 PromptEvent::Edited => {
                     if undo_tip_accepted {
-                        xai_grok_telemetry::session_ctx::log_event(
-                            xai_grok_telemetry::events::ContextualTip {
-                                tip: xai_grok_telemetry::events::ContextualTipKind::Undo,
-                                action: xai_grok_telemetry::events::ContextualTipAction::Accepted,
-                            },
-                        );
                         // Retire the hint on the restore that consumed it (its "Input cleared" copy is now stale)
-                        // That mirrors the clipboard tip's clear-on-paste so one restore counts exactly one acceptance
                         self.ephemeral_tip
                             .clear(crate::tips::clear_detector::UNDO_TIP_KEY);
                     }
@@ -1885,7 +1837,6 @@ mod apple_terminal_ctrl_o_upgrade_cta_tests {
     use crate::app::agent::AgentState;
     use crate::app::app_view::InputOutcome;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use xai_grok_telemetry::events::AnnouncementCtaSurface;
 
     fn ctrl_o() -> KeyEvent {
         KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)
@@ -1901,9 +1852,7 @@ mod apple_terminal_ctrl_o_upgrade_cta_tests {
         assert!(
             matches!(
                 outcome,
-                InputOutcome::Action(Action::AnnouncementsOpenCta(
-                    AnnouncementCtaSurface::Keyboard
-                ))
+                InputOutcome::Action(Action::AnnouncementsOpenCta)
             ),
             "idle Apple-Terminal Ctrl+O must open pinned CTA, got {outcome:?}"
         );

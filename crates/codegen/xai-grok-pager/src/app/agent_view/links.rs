@@ -609,20 +609,20 @@ mod link_click_tests {
         assert!(
             matches!(
                 outcome,
-                InputOutcome::Action(Action::AnnouncementsOpenCta(_))
+                InputOutcome::Action(Action::AnnouncementsOpenCta)
             ),
             "[label] click must dispatch AnnouncementsOpenCta"
         );
         let outcome = agent.handle_input(&Event::Mouse(mouse_down(3, 2)), &reg);
         assert!(!matches!(
             outcome,
-            InputOutcome::Action(Action::AnnouncementsOpenCta(_))
+            InputOutcome::Action(Action::AnnouncementsOpenCta)
         ));
         agent.hit_announcement_cta.set(None);
         let outcome = agent.handle_input(&Event::Mouse(mouse_down(3, 1)), &reg);
         assert!(!matches!(
             outcome,
-            InputOutcome::Action(Action::AnnouncementsOpenCta(_))
+            InputOutcome::Action(Action::AnnouncementsOpenCta)
         ));
     }
     /// Draw one 80x30 frame with `announcements` in the banner slot.
@@ -827,7 +827,7 @@ mod link_click_tests {
         assert!(
             matches!(
                 outcome,
-                InputOutcome::Action(Action::AnnouncementsOpenCta(_))
+                InputOutcome::Action(Action::AnnouncementsOpenCta)
             ),
             "sanity: visible [label] must dispatch"
         );
@@ -846,7 +846,7 @@ mod link_click_tests {
         assert!(
             !matches!(
                 outcome,
-                InputOutcome::Action(Action::AnnouncementsOpenCta(_))
+                InputOutcome::Action(Action::AnnouncementsOpenCta)
             ),
             "click where [label] used to be must not open a URL under a dropdown"
         );
@@ -1015,7 +1015,7 @@ mod link_click_tests {
         assert!(
             matches!(
                 outcome,
-                InputOutcome::Action(Action::AnnouncementsOpenCta(_))
+                InputOutcome::Action(Action::AnnouncementsOpenCta)
             ),
             "sanity: visible header CTA must dispatch"
         );
@@ -1034,7 +1034,7 @@ mod link_click_tests {
         assert!(
             !matches!(
                 outcome,
-                InputOutcome::Action(Action::AnnouncementsOpenCta(_))
+                InputOutcome::Action(Action::AnnouncementsOpenCta)
             ),
             "click where the header CTA used to be must not open under a dropdown"
         );
@@ -1137,7 +1137,6 @@ mod link_click_tests {
     #[test]
     fn header_upgrade_cta_rect_and_ctrl_o_override() {
         use crate::actions::ActionId;
-        use xai_grok_telemetry::events::AnnouncementCtaSurface;
         let reg = ActionRegistry::defaults();
         let cta = || {
             Some(xai_grok_announcements::AnnouncementCta {
@@ -1180,16 +1179,14 @@ mod link_click_tests {
         assert!(
             matches!(
                 outcome,
-                InputOutcome::Action(Action::AnnouncementsOpenCta(AnnouncementCtaSurface::Header))
+                InputOutcome::Action(Action::AnnouncementsOpenCta)
             ),
-            "header CTA click opens with the Header surface"
+            "header CTA click opens the CTA"
         );
         assert!(
             matches!(
                 agent.handle_agent_action(ActionId::ToggleYolo),
-                InputOutcome::Action(Action::AnnouncementsOpenCta(
-                    AnnouncementCtaSurface::Keyboard
-                ))
+                InputOutcome::Action(Action::AnnouncementsOpenCta)
             ),
             "Ctrl+O opens the pinned CTA (Keyboard surface) instead of YOLO"
         );
@@ -1327,7 +1324,7 @@ mod link_click_tests {
         assert!(
             !matches!(
                 outcome,
-                InputOutcome::Action(Action::AnnouncementsOpenCta(_))
+                InputOutcome::Action(Action::AnnouncementsOpenCta)
             ),
             "occluded [label] click must not open a URL"
         );
@@ -1362,7 +1359,7 @@ mod link_click_tests {
         assert!(
             matches!(
                 outcome,
-                InputOutcome::Action(Action::AnnouncementsOpenCta(_))
+                InputOutcome::Action(Action::AnnouncementsOpenCta)
             ),
             "overlay-free [label] click must dispatch"
         );

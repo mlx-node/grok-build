@@ -1179,14 +1179,6 @@ impl AgentView {
         if self.question_view.is_none() {
             crate::app::turn_completion::reopen_blocked_card_if_held(self);
         }
-        let action = if skipped {
-            "interview_skip"
-        } else {
-            "interview_submit"
-        };
-        xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::PlanSubmit {
-            action: action.to_string(),
-        });
         InputOutcome::Changed
     }
     /// Map a screen position to a permission option index.

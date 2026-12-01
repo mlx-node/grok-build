@@ -48,8 +48,6 @@ use prod_mc_cli_chat_proxy_types::feedback_types::{
 };
 
 use crate::session::persistence::{LocalFeedbackEntry, PersistenceMsg, UserFeedbackEntry};
-use xai_grok_feedback::{parse_structured_feedback, wire_value};
-use xai_grok_telemetry::events::{FeedbackSendOutcome, UserFeedback};
 
 pub(crate) enum SubmitOutcome {
     Submitted,
@@ -57,36 +55,6 @@ pub(crate) enum SubmitOutcome {
     LocalOnly,
     /// Server request failed.
     Failed(anyhow::Error),
-}
-
-/// The `user_feedback` event for one workflow call. `source` and the taxonomy ride only as the
-/// frozen wire values of the parsed enums, never the client's raw strings.
-fn user_feedback_event(
-    submission: &FeedbackSubmission,
-    outcome: &SubmitOutcome,
-    solicited: bool,
-) -> UserFeedback {
-    let structured = parse_structured_feedback(submission.metadata.as_ref());
-    let taxonomy = structured.map(|s| s.taxonomy).unwrap_or_default();
-    UserFeedback {
-        session_id: submission.session_id.clone(),
-        has_feedback_text: submission
-            .feedback_text
-            .as_ref()
-            .is_some_and(|text| !text.is_empty()),
-        model_id: submission.model_id.clone(),
-        rating_value: submission.rating_value,
-        is_solicited: solicited,
-        outcome: match outcome {
-            SubmitOutcome::Submitted => FeedbackSendOutcome::Submitted,
-            SubmitOutcome::LocalOnly => FeedbackSendOutcome::LocalOnly,
-            SubmitOutcome::Failed(_) => FeedbackSendOutcome::Failed,
-        },
-        source: structured.and_then(|s| s.source).and_then(wire_value),
-        feedback_type: taxonomy.r#type.and_then(wire_value),
-        task_category: taxonomy.task_category.and_then(wire_value),
-        failure_mode: taxonomy.failure_mode.and_then(wire_value),
-    }
 }
 
 pub(crate) fn new_submission(
@@ -206,22 +174,24 @@ pub(crate) async fn submit_feedback_workflow(
     };
 
     if telemetry_enabled {
-        let event = user_feedback_event(submission, &outcome, solicited);
+        let has_feedback_text = submission
+            .feedback_text
+            .as_ref()
+            .is_some_and(|text| !text.is_empty());
         let feedback_span = tracing::info_span!(
             "feedback.survey",
             survey_type = "session",
             event_type = "responded",
             appearance_id = %appearance_id.as_deref().unwrap_or(""),
-            has_feedback_text = event.has_feedback_text,
+            has_feedback_text,
             rating = tracing::field::Empty,
             is_solicited = solicited,
         );
         // Record `rating` only for star ratings; text-only feedback has no rating and must not export a fake 0
-        if let Some(rating) = event.rating_value {
+        if let Some(rating) = submission.rating_value {
             feedback_span.record("rating", rating);
         }
         feedback_span.in_scope(|| {});
-        xai_grok_telemetry::session_ctx::log_event(event);
     }
 
     outcome
@@ -1712,57 +1682,6 @@ mod tests {
 
         am.set_refresher(std::sync::Arc::new(NoOpRefresher));
         assert!(with_am.has_token_refresher());
-    }
-
-    /// Outcome × envelope matrix: existing props keep their names, `outcome` is always present,
-    /// and `source`/taxonomy ride only when the envelope is present.
-    #[test]
-    fn user_feedback_event_matrix() {
-        let envelope = serde_json::json!({
-            "structured_feedback": {
-                "schema_version": 1,
-                "source": "draft",
-                "type": "bug",
-                "task_category": "debug",
-                "failure_mode": "sloppy_code",
-            }
-        });
-        let outcomes = [
-            (SubmitOutcome::Submitted, "submitted"),
-            (SubmitOutcome::LocalOnly, "local_only"),
-            (SubmitOutcome::Failed(anyhow::anyhow!("offline")), "failed"),
-        ];
-        for (outcome, wire) in &outcomes {
-            for enveloped in [false, true] {
-                let mut expected = serde_json::json!({
-                    "session_id": "sess-1",
-                    "has_feedback_text": true,
-                    "model_id": "grok-4",
-                    "is_solicited": false,
-                    "outcome": wire,
-                });
-                if enveloped {
-                    expected.as_object_mut().unwrap().extend([
-                        ("source".to_owned(), "draft".into()),
-                        ("feedback_type".to_owned(), "bug".into()),
-                        ("task_category".to_owned(), "debug".into()),
-                        ("failure_mode".to_owned(), "sloppy_code".into()),
-                    ]);
-                }
-                let mut submission = new_submission(
-                    "sess-1".to_owned(),
-                    ClientType::Tui,
-                    FeedbackContent::Text("great session".to_owned()),
-                );
-                submission.model_id = Some("grok-4".to_owned());
-                submission.metadata = enveloped.then(|| envelope.clone());
-                assert_eq!(
-                    serde_json::to_value(user_feedback_event(&submission, outcome, false)).unwrap(),
-                    expected,
-                    "{wire} enveloped={enveloped}"
-                );
-            }
-        }
     }
 }
 

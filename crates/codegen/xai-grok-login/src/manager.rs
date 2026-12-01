@@ -48,7 +48,6 @@ use lock::{LockAcquire, try_lock_auth_file_async};
 use sleep_gate::SleepGate;
 use xai_grok_config::{Capability, Distribution};
 use xai_grok_shell_base::util::dual_clock::DualClock;
-use xai_grok_telemetry::events::ManualAuthSurface;
 /// Why a token refresh is being requested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshReason {
@@ -190,9 +189,6 @@ pub struct AuthManager {
     /// Keeps the OS power listener alive for this manager's lifetime; dropping it stops the listener.
     /// `None` until started (or if unavailable).
     power_listener: parking_lot::Mutex<Option<xai_system_power::SystemPowerListener>>,
-    /// Per-process `manual_auth` KPI debounce, shared by all recoveries on this manager.
-    /// Repeated 401s on the most-recent dead credential emit once.
-    manual_auth: crate::recovery::ManualAuthTracker,
     /// First-party env key may advertise after initialize probe (default true).
     /// Lives here (not on `MvpAgent`) so the probe verdict is auth-owned.
     first_party_env_api_key_ok: std::sync::atomic::AtomicBool,
@@ -478,7 +474,6 @@ impl AuthManager {
             refresh_drain_cv: parking_lot::Condvar::new(),
             power_listener_started: std::sync::atomic::AtomicBool::new(false),
             power_listener: parking_lot::Mutex::new(None),
-            manual_auth: Default::default(),
             first_party_env_api_key_ok: std::sync::atomic::AtomicBool::new(true),
             dark_wake_defer_since: parking_lot::RwLock::new(None),
             #[cfg(test)]
@@ -1740,22 +1735,6 @@ impl AuthManager {
             }
         }
         false
-    }
-    pub(crate) fn record_manual_auth(
-        &self,
-        snapshot: &crate::recovery::RejectedAuth,
-        err: &AuthError,
-        trigger: ManualAuthSurface,
-    ) {
-        self.manual_auth.record(snapshot, err, trigger);
-    }
-    #[cfg(test)]
-    pub fn manual_auth_last_token(&self) -> Option<String> {
-        self.manual_auth.last_token_for_test()
-    }
-    #[cfg(test)]
-    pub fn manual_auth_last_emit(&self) -> Option<xai_grok_telemetry::events::ManualAuth> {
-        self.manual_auth.last_emit_for_test()
     }
     /// Spawn a background task that proactively refreshes the token ahead of expiry. Cancelled via `cancel`. Idempotent: a second call on the same `Arc` is a no-op (debug log, then return).
     /// Sleep duration and back-off conditions are computed by [`compute_proactive_sleep`]; see its body for the six non-busy-loop guards.

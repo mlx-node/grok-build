@@ -8,7 +8,7 @@ use xai_grok_status_line::StatusLineContext;
 
 use crate::views::status_line::{MAX_STATUS_LINE_LINES, RowSize};
 
-use super::{RunId, RunOutcome, StatusLineRun, metrics};
+use super::{RunId, RunOutcome, StatusLineRun};
 
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -38,21 +38,11 @@ async fn run_status_command(
     let elapsed_ms = started.elapsed().as_millis() as u64;
     span.span().record("elapsed_ms", elapsed_ms as i64);
     match result {
-        Ok(line) => {
-            metrics::global().record_ok(elapsed_ms);
-            RunOutcome::Output(line)
-        }
-        Err(error) => {
-            if matches!(error, RunError::TimedOut) {
-                metrics::global().record_timed_out(elapsed_ms);
-            } else {
-                metrics::global().record_failed(elapsed_ms);
-            }
-            RunOutcome::Failed {
-                text: format!("[status line: {error}]"),
-                error: error.to_string(),
-            }
-        }
+        Ok(line) => RunOutcome::Output(line),
+        Err(error) => RunOutcome::Failed {
+            text: format!("[status line: {error}]"),
+            error: error.to_string(),
+        },
     }
 }
 

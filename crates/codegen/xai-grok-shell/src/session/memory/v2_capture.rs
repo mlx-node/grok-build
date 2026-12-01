@@ -38,11 +38,26 @@ impl CaptureActivity {
     }
 }
 
+#[derive(Debug, Default, serde::Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MemoryV2FailureClass {
+    #[default]
+    Disabled,
+    Storage,
+    Lease,
+    Model,
+    MalformedOutput,
+    EmptyOutput,
+    Timeout,
+    Convergence,
+    AccessPolicy,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FlushResult {
     Success,
-    RetryableFailure(xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass),
-    TerminalFailure(xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass),
+    RetryableFailure(MemoryV2FailureClass),
+    TerminalFailure(MemoryV2FailureClass),
     Timeout,
 }
 

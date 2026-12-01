@@ -1,8 +1,5 @@
 use super::tests::{admit, await_with_timeout, message_with_text, set_running, start_turn};
 use super::*;
-use crate::session::telemetry::{
-    ActiveAgentMessageSafePointTrigger, ActiveAgentMessageSettlementStatus, project_settlement,
-};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -28,18 +25,6 @@ async fn admit_interject(
         ActiveAgentMessageOperation::Interject,
     )
     .await
-}
-
-fn settled_trigger(
-    receipt: crate::agent::subagent::PromptTurnReceipt,
-) -> Option<ActiveAgentMessageSafePointTrigger> {
-    let (_, settled) = project_settlement(
-        Some(receipt.telemetry),
-        ActiveAgentMessageSettlementStatus::Completed,
-        std::time::Instant::now(),
-    )
-    .expect("admitted settlement projects");
-    settled.safe_point_trigger
 }
 
 async fn complete_running_turn(actor: &SessionActor, cause: TerminalCause) -> Vec<String> {
@@ -227,26 +212,20 @@ async fn begin_delivery_and_transition_clear_the_signal() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn drain_after_a_wait_abort_records_the_wait_abort_trigger_once() {
+async fn drain_after_a_wait_abort_consumes_the_wait_abort_mark_once() {
     let local = tokio::task::LocalSet::new();
     await_with_timeout(local.run_until(async {
         let (actor, _) = await_with_timeout(super::super::support::build_actor()).await;
         let signal = interject_signal(&actor).await;
         let turn = start_turn(&actor, "running").await;
 
-        let aborted = admit_interject(&actor, "i1").await;
+        admit_interject(&actor, "i1").await;
         signal.note_wait_aborted(turn);
         assert!(actor.drain_parent_messages_at_safe_point().await);
-        let natural = admit_interject(&actor, "i2").await;
+        assert!(!signal.take_wait_aborted(turn));
+        admit_interject(&actor, "i2").await;
         assert!(actor.drain_parent_messages_at_safe_point().await);
-
-        assert_eq!(
-            [
-                Some(ActiveAgentMessageSafePointTrigger::WaitAbort),
-                Some(ActiveAgentMessageSafePointTrigger::Natural),
-            ],
-            [settled_trigger(aborted), settled_trigger(natural)]
-        );
+        assert!(!signal.take_wait_aborted(turn));
     }))
     .await;
 }
@@ -263,14 +242,12 @@ async fn cancel_after_a_wait_abort_does_not_leak_the_trigger_into_the_next_turn(
         signal.note_wait_aborted(cancelled);
         complete_running_turn(&actor, TerminalCause::SoftCancel).await;
         let mark_survived = signal.take_wait_aborted(cancelled);
-        start_turn(&actor, "turn-2").await;
-        let receipt = admit_interject(&actor, "i2").await;
+        let next = start_turn(&actor, "turn-2").await;
+        admit_interject(&actor, "i2").await;
         assert!(actor.drain_parent_messages_at_safe_point().await);
 
-        assert_eq!(
-            (false, Some(ActiveAgentMessageSafePointTrigger::Natural)),
-            (mark_survived, settled_trigger(receipt))
-        );
+        assert!(!mark_survived);
+        assert!(!signal.take_wait_aborted(next));
     }))
     .await;
 }
@@ -283,7 +260,7 @@ async fn stale_completion_for_an_earlier_binding_keeps_the_current_turns_wait_ab
         let signal = interject_signal(&actor).await;
         let earlier = start_turn(&actor, "turn-1").await;
         let current = start_turn(&actor, "turn-2").await;
-        let receipt = admit_interject(&actor, "i1").await;
+        admit_interject(&actor, "i1").await;
         signal.note_wait_aborted(current);
 
         {
@@ -295,12 +272,10 @@ async fn stale_completion_for_an_earlier_binding_keeps_the_current_turns_wait_ab
                 TerminalCause::Completion,
             );
         }
+        assert!(signal.take_wait_aborted(current));
+        signal.note_wait_aborted(current);
         assert!(actor.drain_parent_messages_at_safe_point().await);
-
-        assert_eq!(
-            Some(ActiveAgentMessageSafePointTrigger::WaitAbort),
-            settled_trigger(receipt)
-        );
+        assert!(!signal.take_wait_aborted(current));
     }))
     .await;
 }

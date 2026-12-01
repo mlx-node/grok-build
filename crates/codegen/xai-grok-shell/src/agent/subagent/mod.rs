@@ -1844,17 +1844,6 @@ fn cancellation_error_message(
         _ => "Subagent turn was cancelled".to_string(),
     }
 }
-fn telemetry_owner_kind(
-    request: &SubagentRequest,
-) -> xai_grok_telemetry::events::SubagentOwnerKind {
-    if request.owner.is_workflow() {
-        xai_grok_telemetry::events::SubagentOwnerKind::Workflow
-    } else if request.from_scheduler_loop() {
-        xai_grok_telemetry::events::SubagentOwnerKind::SchedulerLoop
-    } else {
-        xai_grok_telemetry::events::SubagentOwnerKind::Task
-    }
-}
 fn failure_result(request: &SubagentRequest, error: &str) -> SubagentResult {
     SubagentResult::failed(request.id.clone(), request.id.clone(), error)
 }

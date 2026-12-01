@@ -5,14 +5,13 @@ use crate::session::memory::capture_transcript::{
     CondensationStats, CondensedTranscript, TranscriptBudget, condense_turn_transcript,
 };
 use crate::session::memory::v2_capture::{
-    CaptureActivity, FLUSH_TIMEOUT, FlushResult, extraction_schema, missing_range,
-    parse_model_outcome,
+    CaptureActivity, FLUSH_TIMEOUT, FlushResult, MemoryV2FailureClass, extraction_schema,
+    missing_range, parse_model_outcome,
 };
 use xai_grok_memory::{
     CaptureLease, CaptureOutcomeDraft, ClaimRequest, SharedV2Clock, V2CaptureStore, V2MemoryScope,
 };
 use xai_grok_sampling_types::ReasoningEffort;
-use xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass;
 
 const CAPTURE_LEASE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 const EXTRACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2 * 60);
@@ -149,31 +148,23 @@ enum CaptureFlushPoll {
 
 #[derive(Debug)]
 struct CaptureExtractionFailure {
-    class: xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass,
+    class: MemoryV2FailureClass,
     detail: String,
     retry: CaptureRetry,
-    usage: xai_grok_telemetry::memory_telemetry::MemoryV2ModelUsage,
 }
 
 impl CaptureExtractionFailure {
-    fn retryable(
-        class: xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass,
-        detail: impl Into<String>,
-    ) -> Self {
+    fn retryable(class: MemoryV2FailureClass, detail: impl Into<String>) -> Self {
         Self {
             class,
             detail: detail.into(),
             retry: CaptureRetry::Allowed,
-            usage: xai_grok_telemetry::memory_telemetry::MemoryV2ModelUsage::default(),
         }
     }
 }
 
-fn classify_capture_error(
-    error: &xai_grok_memory::V2CaptureError,
-) -> xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass {
+fn classify_capture_error(error: &xai_grok_memory::V2CaptureError) -> MemoryV2FailureClass {
     use xai_grok_memory::V2CaptureError;
-    use xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass;
     match error {
         V2CaptureError::Invalid(_) => MemoryV2FailureClass::MalformedOutput,
         V2CaptureError::StaleLease => MemoryV2FailureClass::Lease,
@@ -196,7 +187,6 @@ fn classify_extraction_output(
     model: &str,
     created_at: i64,
 ) -> Result<xai_grok_memory::CaptureOutcomeDraft, CaptureExtractionFailure> {
-    use xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass;
     if stop_reason == CONTENT_FILTER_STOP_REASON {
         // Deterministic on the input; resampling is a retry storm, and any
         // partial body the filter let through is not a complete outcome.
@@ -207,7 +197,6 @@ fn classify_extraction_output(
                 text.len()
             ),
             retry: CaptureRetry::Never,
-            usage: xai_grok_telemetry::memory_telemetry::MemoryV2ModelUsage::default(),
         });
     }
     if text.trim().is_empty() {
@@ -476,7 +465,6 @@ async fn load_durable_capture_transcript(
                 class: MemoryV2FailureClass::Storage,
                 detail,
                 retry: CaptureRetry::Never,
-                usage: xai_grok_telemetry::memory_telemetry::MemoryV2ModelUsage::default(),
             }
         })
     })
@@ -525,8 +513,6 @@ impl SessionActor {
                     0,
                     0,
                     0,
-                    0,
-                    0,
                     Some((MemoryV2FailureClass::Convergence, error.to_string())),
                 )
                 .await;
@@ -560,8 +546,6 @@ impl SessionActor {
                     0,
                     0,
                     0,
-                    0,
-                    0,
                     Some((failure_class, error.to_string())),
                 )
                 .await;
@@ -570,8 +554,6 @@ impl SessionActor {
             Err(error) => {
                 self.emit_v2_capture_activity(
                     CaptureActivity::Failed,
-                    0,
-                    0,
                     0,
                     0,
                     0,
@@ -588,8 +570,6 @@ impl SessionActor {
             CaptureActivity::Queued,
             range.from_turn(),
             range.through_turn(),
-            0,
-            0,
             0,
             None,
         )
@@ -740,14 +720,10 @@ impl SessionActor {
                 range.from_turn(),
                 range.through_turn(),
                 lease.job.attempt,
-                0,
-                0,
                 None,
-                xai_grok_telemetry::memory_telemetry::MemoryV2ModelUsage::default(),
             )
             .await;
 
-            let started_at = std::time::Instant::now();
             let outcome = Self::extract_v2_observations(
                 &session,
                 &session_id,
@@ -759,17 +735,12 @@ impl SessionActor {
                 &cancel,
             )
             .await;
-            let latency_ms = started_at.elapsed().as_millis() as u64;
             match outcome {
-                Ok((outcome, usage)) => {
+                Ok(outcome) => {
                     let activity = if matches!(outcome, CaptureOutcomeDraft::Noop) {
                         CaptureActivity::Noop
                     } else {
                         CaptureActivity::Completed
-                    };
-                    let observation_count = match &outcome {
-                        CaptureOutcomeDraft::Noop => 0,
-                        CaptureOutcomeDraft::Observations(observations) => observations.len(),
                     };
                     let has_observations = matches!(&outcome, CaptureOutcomeDraft::Observations(_));
                     let persist_store = store.clone();
@@ -830,10 +801,7 @@ impl SessionActor {
                                         range.from_turn(),
                                         range.through_turn(),
                                         lease.job.attempt,
-                                        observation_count,
-                                        latency_ms,
                                         None,
-                                        usage.clone(),
                                         memories,
                                     )
                                     .await;
@@ -849,10 +817,7 @@ impl SessionActor {
                                 range.from_turn(),
                                 range.through_turn(),
                                 lease.job.attempt,
-                                0,
-                                latency_ms,
                                 Some((failure_class, detail)),
-                                usage.clone(),
                             )
                             .await;
                             if !has_pending_capture_work(&store, &session_id).await {
@@ -866,10 +831,7 @@ impl SessionActor {
                                 range.from_turn(),
                                 range.through_turn(),
                                 lease.job.attempt,
-                                0,
-                                latency_ms,
                                 Some((failure_class, detail)),
-                                usage.clone(),
                             )
                             .await;
                             if !has_pending_capture_work(&store, &session_id).await {
@@ -928,10 +890,7 @@ impl SessionActor {
                         range.from_turn(),
                         range.through_turn(),
                         lease.job.attempt,
-                        0,
-                        latency_ms,
                         Some((error.class, error.detail)),
-                        error.usage,
                     )
                     .await;
                     if !released || !has_pending_capture_work(&store, &session_id).await {
@@ -952,13 +911,7 @@ impl SessionActor {
         attempt: u32,
         clock: SharedV2Clock,
         cancel: &tokio_util::sync::CancellationToken,
-    ) -> Result<
-        (
-            CaptureOutcomeDraft,
-            xai_grok_telemetry::memory_telemetry::MemoryV2ModelUsage,
-        ),
-        CaptureExtractionFailure,
-    > {
+    ) -> Result<CaptureOutcomeDraft, CaptureExtractionFailure> {
         let Some(session_snapshot) = session.upgrade() else {
             return Err(CaptureExtractionFailure::retryable(
                 MemoryV2FailureClass::Convergence,
@@ -1047,36 +1000,23 @@ impl SessionActor {
         let stop_reason: &'static str = response
             .stop_reason
             .map_or("unreported", |reason| reason.into());
-        let usage = crate::session::memory_observation::memory_v2_model_usage(&model, &response);
         tracing::debug!(
             target: xai_grok_telemetry::memory_log::TARGET,
             from_turn = range.from_turn(),
             through_turn = range.through_turn(),
             stop_reason = %stop_reason,
-            prompt_tokens = usage.prompt_tokens,
-            completion_tokens = usage.completion_tokens,
-            reasoning_tokens = usage.reasoning_tokens,
+            prompt_tokens = response.usage.as_ref().map(|u| u.prompt_tokens),
+            completion_tokens = response.usage.as_ref().map(|u| u.completion_tokens),
+            reasoning_tokens = response.usage.as_ref().map(|u| u.reasoning_tokens),
             output_bytes = text.len(),
             reasoning_items = response.reasoning_items().count(),
             "memory-v2 capture extraction response"
         );
         classify_extraction_output(&text, stop_reason, &model, clock.now_unix_seconds())
-            .map(|outcome| (outcome, usage.clone()))
-            .map_err(|mut error| {
-                error.usage = usage;
-                error
-            })
     }
 
     pub(super) async fn flush_v2_capture(self: &Arc<Self>) -> (FlushResult, Option<u32>) {
         if !self.memory.can_capture_v2() {
-            use xai_grok_telemetry::memory_telemetry::{
-                MemoryV2Component, MemoryV2FailClosed, MemoryV2FailureClass,
-            };
-            xai_grok_telemetry::session_ctx::log_event(MemoryV2FailClosed {
-                component: MemoryV2Component::Flush,
-                reason: MemoryV2FailureClass::Disabled,
-            });
             return (
                 FlushResult::TerminalFailure(MemoryV2FailureClass::Disabled),
                 None,
@@ -1084,9 +1024,7 @@ impl SessionActor {
         }
         let Some(storage) = self.memory.storage() else {
             return (
-                FlushResult::TerminalFailure(
-                    xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass::Disabled,
-                ),
+                FlushResult::TerminalFailure(MemoryV2FailureClass::Disabled),
                 None,
             );
         };
@@ -1118,7 +1056,6 @@ impl SessionActor {
         };
         self.send_xai_notification(XaiSessionUpdate::MemoryFlushStarted)
             .await;
-        let started_at = std::time::Instant::now();
         self.start_v2_capture_worker().await;
         let last_retry_error = std::rc::Rc::new(std::cell::RefCell::new(None));
         let wait_retry_error = std::rc::Rc::clone(&last_retry_error);
@@ -1204,30 +1141,6 @@ impl SessionActor {
                 .take()
                 .map_or(FlushResult::Timeout, FlushResult::RetryableFailure),
         };
-        {
-            use xai_grok_telemetry::memory_telemetry::{
-                MemoryV2FailureClass, MemoryV2FlushOutcome, MemoryV2FlushResult,
-            };
-            let (outcome, failure_class) = match &result {
-                FlushResult::Success => (MemoryV2FlushOutcome::Success, None),
-                FlushResult::RetryableFailure(class) => {
-                    (MemoryV2FlushOutcome::RetryableFailure, Some(*class))
-                }
-                FlushResult::TerminalFailure(class) => {
-                    (MemoryV2FlushOutcome::TerminalFailure, Some(*class))
-                }
-                FlushResult::Timeout => (
-                    MemoryV2FlushOutcome::Timeout,
-                    Some(MemoryV2FailureClass::Timeout),
-                ),
-            };
-            xai_grok_telemetry::session_ctx::log_event(MemoryV2FlushResult {
-                outcome,
-                target_cursor: target,
-                latency_ms: started_at.elapsed().as_millis() as u64,
-                failure_class,
-            });
-        }
         self.send_xai_notification(XaiSessionUpdate::MemoryFlushCompleted {
             result: result.message(target),
             path: None,
@@ -1242,54 +1155,28 @@ impl SessionActor {
         from_turn: u32,
         through_turn: u32,
         attempt: u32,
-        observation_count: usize,
-        latency_ms: u64,
-        failure: Option<(
-            xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass,
-            String,
-        )>,
+        failure: Option<(MemoryV2FailureClass, String)>,
     ) {
         self.emit_v2_capture_activity_with_memories(
             activity,
             from_turn,
             through_turn,
             attempt,
-            observation_count,
-            latency_ms,
             failure,
-            xai_grok_telemetry::memory_telemetry::MemoryV2ModelUsage::default(),
             Vec::new(),
         )
         .await;
     }
 
-    #[expect(clippy::too_many_arguments)]
     async fn emit_v2_capture_activity_with_memories(
         &self,
         activity: CaptureActivity,
         from_turn: u32,
         through_turn: u32,
         attempt: u32,
-        observation_count: usize,
-        latency_ms: u64,
-        failure: Option<(
-            xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass,
-            String,
-        )>,
-        usage: xai_grok_telemetry::memory_telemetry::MemoryV2ModelUsage,
+        failure: Option<(MemoryV2FailureClass, String)>,
         memories: Vec<crate::extensions::notification::MemoryCaptureDebugEntry>,
     ) {
-        use xai_grok_telemetry::memory_telemetry::{
-            MemoryV2CaptureLifecycle, MemoryV2CaptureStage,
-        };
-        let stage = match activity {
-            CaptureActivity::Queued => MemoryV2CaptureStage::Queued,
-            CaptureActivity::Running => MemoryV2CaptureStage::Claimed,
-            CaptureActivity::Completed => MemoryV2CaptureStage::Completed,
-            CaptureActivity::Noop => MemoryV2CaptureStage::Noop,
-            CaptureActivity::Retry => MemoryV2CaptureStage::Retry,
-            CaptureActivity::Failed => MemoryV2CaptureStage::Failed,
-        };
         let failure_class = failure.as_ref().map(|(class, _)| *class);
         match activity {
             CaptureActivity::Retry | CaptureActivity::Failed => {
@@ -1302,17 +1189,6 @@ impl SessionActor {
             }
             CaptureActivity::Queued | CaptureActivity::Running => {}
         }
-        self.memory.record_capture_usage(&usage);
-        xai_grok_telemetry::session_ctx::log_event(MemoryV2CaptureLifecycle {
-            stage,
-            from_turn,
-            through_turn,
-            attempt,
-            observation_count,
-            latency_ms,
-            failure_class,
-            usage,
-        });
         tracing::info!(
             target: xai_grok_telemetry::memory_log::TARGET,
             activity = activity.as_str(),
@@ -1336,20 +1212,13 @@ impl SessionActor {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
     async fn emit_v2_capture_activity_to(
         session: &std::sync::Weak<Self>,
         activity: CaptureActivity,
         from_turn: u32,
         through_turn: u32,
         attempt: u32,
-        observation_count: usize,
-        latency_ms: u64,
-        failure: Option<(
-            xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass,
-            String,
-        )>,
-        usage: xai_grok_telemetry::memory_telemetry::MemoryV2ModelUsage,
+        failure: Option<(MemoryV2FailureClass, String)>,
     ) {
         if let Some(session) = session.upgrade() {
             session
@@ -1358,10 +1227,7 @@ impl SessionActor {
                     from_turn,
                     through_turn,
                     attempt,
-                    observation_count,
-                    latency_ms,
                     failure,
-                    usage,
                     Vec::new(),
                 )
                 .await;
@@ -1410,8 +1276,6 @@ mod tests {
 
     #[test]
     fn empty_extraction_output_is_classified_separately_from_malformed_json() {
-        use xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass;
-
         for empty in ["", "   ", "\n\t"] {
             let failure = classify_extraction_output(empty, "stop", "test", 1).unwrap_err();
             assert_eq!(failure.class, MemoryV2FailureClass::EmptyOutput);
@@ -1437,7 +1301,6 @@ mod tests {
 
     #[test]
     fn content_filtered_extraction_is_never_retried() {
-        use xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass;
         for body in ["", r#"{"outcome":"noop","observations":[]}"#] {
             let failure =
                 classify_extraction_output(body, "content_filter", "test", 1).unwrap_err();
@@ -1588,7 +1451,7 @@ mod tests {
                     while persistence_rx.try_recv().is_ok() {}
 
                     actor
-                        .emit_v2_capture_activity(CaptureActivity::Failed, 1, 1, 1, 0, 0, None)
+                        .emit_v2_capture_activity(CaptureActivity::Failed, 1, 1, 1, None)
                         .await;
                     actor
                         .emit_v2_capture_activity_with_memories(
@@ -1596,10 +1459,7 @@ mod tests {
                             1,
                             1,
                             1,
-                            1,
-                            0,
                             None,
-                            xai_grok_telemetry::memory_telemetry::MemoryV2ModelUsage::default(),
                             vec![crate::extensions::notification::MemoryCaptureDebugEntry {
                                 statement: "Private generated memory".into(),
                                 body: None,
@@ -2159,8 +2019,6 @@ mod tests {
                         1,
                         1,
                         1,
-                        0,
-                        0,
                         Some((MemoryV2FailureClass::Storage, "disk full".to_owned())),
                     )
                     .await;

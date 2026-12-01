@@ -192,8 +192,6 @@ pub(crate) fn test_app() -> AppView {
         ),
         zdr_access_enabled: false,
         usage_billing_redirect_url: None,
-        access_gate_shown_logged: false,
-        announcement_cta_impressions_logged: Default::default(),
         gate: None,
         subscription_tier: None,
         paywall_check_started: None,

@@ -1,4 +1,4 @@
-//! These types live here so the data-collector engine can construct a [`TelemetryClient`](crate::client::TelemetryClient) without depending on shell.
+//! Telemetry configuration types shared across config loading and shell.
 //!
 //! Shell still re-exports these types from their original paths so existing call sites (and `Config` derive impls) compile unchanged.
 use serde::{Deserialize, Serialize};
@@ -229,26 +229,6 @@ impl Default for TelemetryConfig {
     }
 }
 impl TelemetryConfig {
-    /// Clears every sink still carrying its baked `internal-telemetry-defaults` value; the events
-    /// key follows the URL, so an explicit URL keeps a baked key. Returns whether anything was cleared.
-    pub(crate) fn disarm_baked_sinks(&mut self) -> bool {
-        let (baked_url, _, baked_token, _) = internal_defaults();
-        let events_cleared = self
-            .events_url
-            .take_if(|url| baked_url.as_deref() == Some(url.as_str()))
-            .is_some();
-        if events_cleared {
-            self.events_api_key = None;
-        }
-        let token_cleared = self
-            .mixpanel_token
-            .take_if(|token| baked_token.as_deref() == Some(token.as_str()))
-            .is_some();
-        if token_cleared {
-            self.mixpanel_enabled = false;
-        }
-        events_cleared || token_cleared
-    }
     pub fn apply_env_overrides(&mut self) {
         self.normalize();
         if let Some(value) = Self::env_override("GROK_TELEMETRY_EVENTS_URL") {
@@ -302,35 +282,6 @@ mod tests {
         assert_eq!(build_env_default(Some("")), None);
         assert_eq!(build_env_default(Some(" \t ")), None);
         assert_eq!(build_env_default(Some(" key ")), Some("key".to_owned()));
-    }
-    /// The key follows the URL: a baked key next to an explicit URL stays, or the explicit sink would post nothing.
-    #[test]
-    fn disarm_baked_sinks_keeps_explicit_sinks() {
-        let mut cfg = TelemetryConfig {
-            events_url: Some("http://127.0.0.1:9/events".into()),
-            mixpanel_token: Some("explicit-token".into()),
-            mixpanel_enabled: true,
-            ..TelemetryConfig::default()
-        };
-        let key_before = cfg.events_api_key.clone();
-        assert!(
-            !cfg.disarm_baked_sinks(),
-            "explicit sinks must not count as cleared"
-        );
-        assert_eq!(
-            (
-                cfg.events_url.as_deref(),
-                cfg.events_api_key == key_before,
-                cfg.mixpanel_token.as_deref(),
-                cfg.mixpanel_enabled
-            ),
-            (
-                Some("http://127.0.0.1:9/events"),
-                true,
-                Some("explicit-token"),
-                true
-            )
-        );
     }
     #[test]
     fn default_is_build_env_layer_when_feature_off() {

@@ -12325,7 +12325,6 @@ dependencies = [
  "anstyle",
  "anyhow",
  "base64 0.22.1",
- "blake3",
  "chrono",
  "crossterm",
  "dark-light",
@@ -12367,7 +12366,6 @@ dependencies = [
  "xai-grok-markdown",
  "xai-grok-paths",
  "xai-grok-shared",
- "xai-grok-telemetry",
  "xai-grok-tools",
  "xai-grok-workspace",
  "xai-ratatui-inline",
@@ -12506,15 +12504,6 @@ dependencies = [
  "tracing",
  "xai-dirs",
  "xai-grok-config",
-]
-
-[[package]]
-name = "xai-grok-secrets"
-version = "0.1.0"
-dependencies = [
- "regex",
- "serde_json",
- "url",
 ]
 
 [[package]]
@@ -12821,17 +12810,9 @@ dependencies = [
  "tracing-appender",
  "tracing-chrome",
  "tracing-subscriber",
- "url",
  "uuid",
- "xai-grok-auth",
  "xai-grok-config",
  "xai-grok-env",
- "xai-grok-sampler",
- "xai-grok-secrets",
- "xai-grok-session-events",
- "xai-grok-version",
- "xai-token-estimation",
- "xai-tty-utils",
 ]
 
 [[package]]

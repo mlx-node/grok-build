@@ -248,13 +248,6 @@ pub(super) async fn filter_with_fragment_wait(
     }
     if let Some(payload) = xt_filter.take_completed() {
         crate::terminal::xtversion::record_reply(&payload);
-        // The startup terminal_context emission may have missed the async reply; re-emit so the populated xtversion field reaches telemetry
-        if crate::terminal::xtversion::detected().is_some() {
-            tokio::task::spawn_blocking(|| {
-                let t = crate::terminal::terminal_context().telemetry_snapshot();
-                xai_grok_telemetry::session_ctx::log_event(t);
-            });
-        }
     }
     raw_events
 }

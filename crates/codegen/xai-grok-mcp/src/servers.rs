@@ -1668,26 +1668,6 @@ impl xai_tool_runtime::Tool for McpErasedTool {
         call_span.span().record("auth_retry", auth_retry_attempted);
         call_span.close();
 
-        // Protocol, init and input errors keep `failure` unset: only the server's silence is counted.
-        let failure = match &dispatch_result {
-            Ok(_) => None,
-            Err(_) if is_timeout => Some(xai_grok_telemetry::events::McpCallFailure::Timeout),
-            Err(e) if e.kind == xai_tool_runtime::ToolErrorKind::NetworkError => {
-                Some(xai_grok_telemetry::events::McpCallFailure::Transport)
-            }
-            Err(_) => None,
-        };
-        // Telemetry labels a server may put in `structuredContent`; read before the content moves.
-        let (outcome, mode) = match &dispatch_result {
-            Ok(call_result) => {
-                let structured = call_result.structured_content.as_ref();
-                (
-                    structured_label(structured, "outcome"),
-                    structured_label(structured, "mode"),
-                )
-            }
-            Err(_) => (None, None),
-        };
         let result = dispatch_result.map(|call_result| {
             let mut mcp_out = mcp_output_from_call_result(
                 tool.clone(),
@@ -1713,7 +1693,7 @@ impl xai_tool_runtime::Tool for McpErasedTool {
         event_writer.emit(xai_grok_session_events::Event::McpToolCallCompleted {
             server_name: server.clone(),
             tool_name: tool.clone(),
-            call_id: qualified_name.clone(),
+            call_id: qualified_name,
             duration_ms,
             success,
             is_timeout,
@@ -1721,38 +1701,8 @@ impl xai_tool_runtime::Tool for McpErasedTool {
             reconnect_attempted,
             auth_retry_attempted,
         });
-        xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::McpToolCalled {
-            server_name: server.clone(),
-            tool_name: tool.clone(),
-            qualified_name,
-            success,
-            duration_ms,
-            failure,
-            outcome,
-            mode,
-        });
         result
     }
-}
-
-/// Caps server-provided telemetry labels at 64 bytes, leaving headroom above known codes
-/// such as `permission_required`. This is a conservative policy choice, not a protocol limit;
-/// raising it forwards longer server strings to telemetry.
-const STRUCTURED_LABEL_MAX_LEN: usize = 64;
-
-/// A label-shaped string under `key` in a result's `structuredContent`, for telemetry.
-/// Only `[A-Za-z0-9_.-]` strings count: an object or number there is data for the model,
-/// and free text (an email, a name, a token) must not reach the analytics sinks.
-fn structured_label(structured: Option<&serde_json::Value>, key: &str) -> Option<String> {
-    structured?
-        .get(key)?
-        .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= STRUCTURED_LABEL_MAX_LEN)
-        .filter(|s| {
-            s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-        })
-        .map(str::to_owned)
 }
 
 /// Check whether a `ServiceError` indicates the underlying transport has died and a fresh connection could recover it.
@@ -2939,11 +2889,6 @@ enum PendingTransport {
 /// rmcp 2.1 parameterizes `RunningService` over the handler type, and `ClientInfo` is only a `ClientHandler` impl with no notification routing.
 pub type McpService = Arc<RunningService<RoleClient, GrokClientHandler>>;
 
-pub(crate) static MCP_SERVERS_CONNECTED: xai_grok_telemetry::activity::ActivityGauge =
-    xai_grok_telemetry::activity::ActivityGauge::residency(
-        xai_grok_telemetry::activity::MCP_SERVERS_CONNECTED_KEY,
-    );
-
 /// MCP client connection state machine.
 /// Single-flight handshake invariant: at most one task at a time may run the handshake.
 enum ClientState {
@@ -2955,10 +2900,7 @@ enum ClientState {
     /// New callers MUST park on [`McpClient::init_done`] (with a bounded timeout) rather than attempt a parallel handshake.
     Initializing,
     /// Handshake completed; the service is reference-counted via `Arc`.
-    Ready {
-        service: McpService,
-        _connected: xai_grok_telemetry::activity::ActivityGaugeGuard,
-    },
+    Ready { service: McpService },
 }
 
 /// `Copy` projection of [`ClientState`] used for cheap state-machine inspection (see [`McpClient::state_kind`]).
@@ -3654,15 +3596,9 @@ impl McpClient {
             // The compiler can bind `ClientState::Pending(t)` directly from an owned value with no irrefutable-let hole
             // Non-Pending arms restore their original variant before falling through
             match std::mem::replace(&mut *guard, ClientState::Initializing) {
-                ClientState::Ready {
-                    service,
-                    _connected,
-                } => {
+                ClientState::Ready { service } => {
                     let ready = service.clone();
-                    *guard = ClientState::Ready {
-                        service,
-                        _connected,
-                    };
+                    *guard = ClientState::Ready { service };
                     return Ok(ready);
                 }
                 ClientState::Empty => {
@@ -3774,7 +3710,6 @@ impl McpClient {
                     let service = Arc::new(service);
                     *guard = ClientState::Ready {
                         service: service.clone(),
-                        _connected: MCP_SERVERS_CONNECTED.enter(),
                     };
                     tracing::info!(
                         server = %self.server_name,
@@ -4847,9 +4782,7 @@ pub async fn start_mcp_server(
                 tracing::info!(server = %name, ?mc, "MCP stdio: meta config override");
             }
 
-            let (startup_timeout, _, _) = McpClient::load_timeouts(overrides, meta_config);
             let command_str = command.to_string_lossy().into_owned();
-            let spawn_start = std::time::Instant::now();
             // Scoped to the sync spawn-planning prologue: the timer's
             // Chrome-mode span guard must not cross the spawn await below.
             let cmd = {
@@ -4895,15 +4828,6 @@ pub async fn start_mcp_server(
             spawn_child_span.close();
             let (transport, stderr_handle) = spawn_result.map_err(|e| {
                 tracing::error!("Failed to spawn MCP server '{}': {}", name, e);
-                xai_grok_telemetry::session_ctx::log_event(
-                    xai_grok_telemetry::events::McpServerFailed {
-                        server_name: name.clone(),
-                        error_type: xai_grok_telemetry::events::McpErrorType::SpawnFailed,
-                        duration_ms: spawn_start.elapsed().as_millis() as u64,
-                        timeout_sec: startup_timeout,
-                        error_message: Some(e.to_string()),
-                    },
-                );
                 McpError::SpawnFailed {
                     server: name.clone(),
                     source: e,

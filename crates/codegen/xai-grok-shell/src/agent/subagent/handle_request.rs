@@ -12,11 +12,8 @@ use super::start_artifact_publication::{
     PreparedStartArtifacts, PublicationBoundary, StartArtifactPublication,
 };
 use super::*;
-use crate::agent::remote_config::task_model_policy::{
-    TaskModelSelection, selection_telemetry_kind,
-};
+use crate::agent::remote_config::task_model_policy::TaskModelSelection;
 use xai_grok_sampling_types::ReasoningEffort;
-use xai_grok_telemetry::events::{SubagentModelOverrideRejected, SubagentModelRejectionReason};
 use xai_grok_telemetry::region;
 use xai_grok_telemetry::region::Parent;
 use xai_grok_telemetry::subagent_spawn::{SubagentSpawnPhase, phase_region};
@@ -25,10 +22,6 @@ use xai_grok_tools::implementations::grok_build::task::types::ActiveAgentMessage
 use xai_grok_tools::implementations::grok_build::task::types::SubagentCapabilityModeExt;
 use xai_grok_tools::implementations::{grok_build, opencode};
 use xai_grok_tools::types::tool::ToolKind;
-static SUBAGENTS_ACTIVE: xai_grok_telemetry::activity::ActivityGauge =
-    xai_grok_telemetry::activity::ActivityGauge::work(
-        xai_grok_telemetry::activity::SUBAGENTS_ACTIVE_KEY,
-    );
 /// Bounds each parent-side await in the child completion path. The parent's biased select polls its event channels ahead of `cmd_rx`, so a busy turn can starve `cmd_rx` and park a completed child (leaking its session thread, fs watchers, and fds) forever.
 pub(super) const PARENT_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// `PARENT_ACK_TIMEOUT`-bounded acks in the completion path: usage fold,
@@ -310,8 +303,8 @@ pub(crate) async fn run_shell_child(
         generation: target_generation,
         mut agent_message_sender,
         wake_origin,
-        queued_for,
-        session_running,
+        queued_for: _,
+        session_running: _,
         agent_address,
         spawner_session_id: _,
     } = run;
@@ -335,10 +328,6 @@ pub(crate) async fn run_shell_child(
     };
     request.id = agent_id.to_string();
     let start = std::time::Instant::now();
-    let spawn_timer = xai_grok_telemetry::subagent_spawn::SubagentSpawnTimer::new_shared();
-    if let Some(queued) = queued_for {
-        spawn_timer.record(SubagentSpawnPhase::QueueWait, queued);
-    }
     let spawn_prepare_span = phase_region(SubagentSpawnPhase::SpawnPrepare);
     crate::waterfall::mark(&request.id, crate::waterfall::stage::CHILD_ENTER);
     let attempt_id = Some(attempt_identity.to_string());
@@ -518,11 +507,6 @@ pub(crate) async fn run_shell_child(
     {
         let message = match error {
             TaskModelAdmissionError::HiddenSelection => {
-                xai_grok_telemetry::session_ctx::log_event(SubagentModelOverrideRejected {
-                    parent_session_id: request.parent_session_id.clone(),
-                    owner: telemetry_owner_kind(&request),
-                    reason: SubagentModelRejectionReason::HiddenSelection,
-                });
                 model_policy::hidden_selection_message(model_policy::MODEL_PARAM)
             }
             TaskModelAdmissionError::Unavailable(message) => message,
@@ -1319,34 +1303,6 @@ pub(crate) async fn run_shell_child(
             "Subagent inherited skills from parent"
         );
     }
-    let mcp_owned_count = agent_mcp_servers.len() as u32;
-    let _active = SUBAGENTS_ACTIVE.enter();
-    debug_assert!(
-        SUBAGENTS_ACTIVE.get() >= 1,
-        "SubagentLaunched must stamp a self-inclusive count"
-    );
-    xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::SubagentLaunched {
-        subagent_id: request.id.clone(),
-        parent_session_id: request.parent_session_id.clone(),
-        subagent_type: request.subagent_type.clone(),
-        owner: telemetry_owner_kind(&request),
-        model_selection: match request.runtime_overrides.model_override_provenance {
-            ModelOverrideProvenance::Tool { selection } => {
-                Some(selection_telemetry_kind(selection))
-            }
-            ModelOverrideProvenance::Harness => None,
-        },
-        workflow_run_id: request.owner.workflow_run_id().map(str::to_string),
-        queued_ms: queued_for.map(|queued| u64::try_from(queued.as_millis()).unwrap_or(u64::MAX)),
-        session_running: u32::try_from(session_running).unwrap_or(u32::MAX),
-        persona: request.runtime_overrides.persona.clone(),
-        fork_context: matches!(context_source, InitialContextSource::Forked),
-        resume_from: request.resume_from.clone(),
-        isolated_worktree: worktree_path.is_some(),
-        mcp_inherited_count,
-        mcp_owned_count,
-        skills_inherited_count,
-    });
     let wake_model_id = effective_model_id.clone();
     let wake_agent_name = definition.name.clone();
     let wake_reasoning_effort = effective_sampling_config.reasoning_effort;
@@ -1363,11 +1319,9 @@ pub(crate) async fn run_shell_child(
             });
     }
     crate::waterfall::mark(&request.id, crate::waterfall::stage::SESSION_SPAWN);
-    spawn_timer.record(SubagentSpawnPhase::SpawnPrepare, start.elapsed());
     spawn_prepare_span.close();
     let session_bootstrap_span = phase_region(SubagentSpawnPhase::SessionBootstrap);
     let spawn_phase_parent = session_bootstrap_span.span().clone();
-    let bootstrap_started_at = std::time::Instant::now();
     let pins = ctx.compaction_pins_for_child(&definition.user_message_template);
     let spawn_result = session::spawn_session_on_thread(
         child_session_info,
@@ -1540,7 +1494,6 @@ pub(crate) async fn run_shell_child(
         ctx.feature(crate::agent::config::Feature::SubagentModelInheritance),
         false,
         Some(xai_grok_telemetry::subagent_spawn::SpawnPhaseContext {
-            timer: spawn_timer.clone(),
             parent: spawn_phase_parent,
         }),
         Some(ctx.subagent_sampling_semaphore.clone()),
@@ -1548,12 +1501,7 @@ pub(crate) async fn run_shell_child(
     )
     .await;
     crate::waterfall::mark(&request.id, crate::waterfall::stage::SESSION_UP);
-    spawn_timer.record(
-        SubagentSpawnPhase::SessionBootstrap,
-        bootstrap_started_at.elapsed(),
-    );
     session_bootstrap_span.close();
-    let session_ready_at = std::time::Instant::now();
     let (child_init, child_thread) = match spawn_result {
         Ok(r) => r,
         Err(e) => {
@@ -1828,10 +1776,6 @@ pub(crate) async fn run_shell_child(
         goal_tick_cmd_tx(ctx.goal_enabled, ctx.parent_cmd_tx.as_ref()),
         counts_at_start,
     );
-    spawn_timer.record(
-        SubagentSpawnPhase::ReadyToFirstTurn,
-        session_ready_at.elapsed(),
-    );
     ready_to_first_turn_span.close();
     drop(spawn_root.take());
     let attempt_outcome = match completed_before_ack {
@@ -1853,17 +1797,12 @@ pub(crate) async fn run_shell_child(
     let receipt_settlement = receipt_drain.settle(admission).await;
     let receipt_disposition = receipt_settlement.disposition;
     let mut final_receipt = None;
-    let mut final_receipt_telemetry = None;
     if let Some(FinalPromptTurnReceipt {
         prompt_id: _,
-        outcome,
-        telemetry,
+        outcome: PromptTurnReceiptOutcome::Settled(receipt),
     }) = receipt_settlement.final_receipt
     {
-        final_receipt_telemetry = Some(telemetry);
-        if let PromptTurnReceiptOutcome::Settled(receipt) = outcome {
-            final_receipt = Some(*receipt);
-        }
+        final_receipt = Some(*receipt);
     }
     let final_text = if final_receipt.is_some() {
         child_actor_query(
@@ -1887,11 +1826,6 @@ pub(crate) async fn run_shell_child(
     });
     result = folded_settlement.result;
     cancellation_may_hide_usage |= folded_settlement.cancellation_may_hide_usage;
-    crate::session::telemetry::record_settlement(
-        final_receipt_telemetry,
-        folded_settlement.settlement_status,
-    )
-    .await;
     let trace_token_totals = child_actor_query(
         "session_usage",
         child_handle.chat_state_handle.try_get_session_usage(),
@@ -1963,35 +1897,6 @@ pub(crate) async fn run_shell_child(
         )
         .await;
     }
-    let outcome = if result.success {
-        xai_grok_telemetry::events::Outcome::Completed
-    } else if result.cancelled {
-        xai_grok_telemetry::events::Outcome::Cancelled
-    } else {
-        xai_grok_telemetry::events::Outcome::Error
-    };
-    let mut completed = xai_grok_telemetry::events::SubagentCompleted {
-        subagent_id: request.id.clone(),
-        parent_session_id: request.parent_session_id.clone(),
-        owner: telemetry_owner_kind(&request),
-        workflow_run_id: request.owner.workflow_run_id().map(str::to_string),
-        outcome,
-        duration_ms: result.duration_ms,
-        tool_calls: result.tool_calls,
-        tokens_used: if telemetry_tokens > 0 {
-            Some(telemetry_tokens)
-        } else {
-            None
-        },
-        queue_wait_ms: None,
-        spawn_prepare_ms: None,
-        session_bootstrap_ms: None,
-        agent_build_ms: None,
-        tool_setup_ms: None,
-        ready_to_first_turn_ms: None,
-    };
-    spawn_timer.write_event_phases(&mut completed);
-    xai_grok_telemetry::session_ctx::log_event(completed);
     match (
         &ctx.parent_terminal_backend,
         &ctx.parent_notification_handle,

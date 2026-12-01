@@ -15,8 +15,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use xai_grok_telemetry::events::{BlockViewerOpened, BlockViewerQuoted};
-use xai_grok_telemetry::session_ctx::log_event;
 
 pub(crate) enum IdleEnterQuote {
     NotHandled,
@@ -1018,9 +1016,6 @@ impl AgentView {
     }
 
     pub(crate) fn show_block_viewer(&mut self, pane: BlockViewerPane) {
-        log_event(BlockViewerOpened {
-            kind: pane.kind.telemetry_kind(),
-        });
         self.block_viewer = Some(pane);
     }
 
@@ -1039,9 +1034,6 @@ impl AgentView {
         if quoted.is_empty() {
             return IdleEnterQuote::ConsumedEmpty;
         }
-        log_event(BlockViewerQuoted {
-            kind: viewer.kind.telemetry_kind(),
-        });
         self.dismiss_block_viewer();
         IdleEnterQuote::Quoted(quoted)
     }

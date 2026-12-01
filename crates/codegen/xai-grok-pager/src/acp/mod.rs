@@ -29,9 +29,6 @@ use xai_acp_lib::{AcpAgentTx, AcpClientRx, acp_send};
 use xai_grok_shell::agent::auth_method::AuthMethodKind;
 use xai_grok_shell::agent::config::Config as AgentConfig;
 use xai_grok_shell::sampling::types::ReasoningEffort;
-use xai_grok_telemetry::process_info::{
-    Entrypoint, Interactivity, LeaderMode, ProcessIdentity, set_identity,
-};
 use xai_grok_telemetry::startup;
 pub use xai_grok_telemetry::startup::{
     AgentKind, Owner, StartupOutcome, StartupPhase, StartupTimer,
@@ -213,11 +210,6 @@ pub async fn connect(cancel: &CancellationToken, flags: ConnectFlags) -> Result<
         agent_config.cli_agent_overrides.permission_rules = flags.permission_rules.clone();
     }
     apply_config_writes(&flags);
-    set_identity(ProcessIdentity {
-        entrypoint: Entrypoint::Embedded,
-        leader: LeaderMode::Standalone,
-        interactivity: Interactivity::Interactive,
-    });
     let memory_config = agent_config.memory_config.clone();
     let spawned = spawn::spawn_grok_shell(agent_config, cancel, memory_config).await?;
     let auth_manager = spawned.auth_manager.clone();
@@ -344,12 +336,6 @@ pub async fn connect_via_leader(
         agent_config.grok_com_config.clone(),
         agent_config.endpoints.proxy_url(),
     ));
-    set_identity(ProcessIdentity {
-        entrypoint: Entrypoint::Pager,
-        leader: LeaderMode::Attached,
-        interactivity: Interactivity::Interactive,
-    });
-    xai_grok_shell::agent::init::update_telemetry_config(&agent_config, &auth_manager);
     let endpoint = AgentEndpoint {
         tx: bridge.channel.tx,
         rx: bridge.channel.rx,

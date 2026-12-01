@@ -26,47 +26,7 @@ use xai_grok_shell::leader::{
     ClientCapabilities, ClientMode, ControlCommand, LeaderCapabilities, LeaderDescriptor,
     LeaderRegistration, LeaderTarget,
 };
-use xai_grok_telemetry::process_info::{
-    Entrypoint, Interactivity, ProcessIdentity, ReleaseChannel, set_identity, set_release_channel,
-};
 mod agent_command;
-fn process_identity(command: Option<&Command>, is_interactive: bool) -> Option<ProcessIdentity> {
-    use xai_grok_telemetry::process_info::LeaderMode::Standalone;
-    let (entrypoint, interactivity) = match command {
-        Some(Command::Agent(_)) => return None,
-        Some(Command::Dashboard) => return None,
-        Some(Command::Login { .. }) => (Entrypoint::Cli, Interactivity::Interactive),
-        Some(
-            Command::Inspect { .. }
-            | Command::Doctor(_)
-            | Command::Leader(_)
-            | Command::Logout
-            | Command::Mcp(_)
-            | Command::Plugin(_)
-            | Command::Memory(_)
-            | Command::Models
-            | Command::Sessions(_)
-            | Command::Usage(_)
-            | Command::Setup { .. }
-            | Command::Share(_)
-            | Command::Wrap(_)
-            | Command::Export(_)
-            | Command::Trace(_)
-            | Command::Update { .. }
-            | Command::Version { .. }
-            | Command::Completions { .. }
-            | Command::Worktree(_)
-            | Command::DiskUsage(_),
-        ) => (Entrypoint::Cli, Interactivity::Unattended),
-        None if is_interactive => return None,
-        None => (Entrypoint::Headless, Interactivity::Unattended),
-    };
-    Some(ProcessIdentity {
-        entrypoint,
-        leader: Standalone,
-        interactivity,
-    })
-}
 /// True when this command later boots an agent (`spawn_grok_shell` / agent subcommand) that heals managed policy after `apply_sandbox`.
 fn command_needs_pre_sandbox_policy_heal(command: Option<&Command>) -> bool {
     match command {
@@ -219,15 +179,6 @@ fn init_tracing_simple(app_entrypoint: &'static str) {
         .with(xai_grok_telemetry::instrumentation::layer())
         .with(xai_grok_telemetry::hooks_log::layer());
     xai_grok_telemetry::debug_log::install_firehose(registry, app_entrypoint);
-    xai_grok_telemetry::external::init(
-        xai_grok_shell::agent::config::resolve_external_otel_config(
-            xai_grok_telemetry::external::config::ExternalClientInfo {
-                service_version: env!("VERSION_WITH_COMMIT").to_owned(),
-                client_version: xai_grok_version::VERSION.to_owned(),
-                app_entrypoint: app_entrypoint.to_owned(),
-            },
-        ),
-    );
 }
 /// `json` prints the managed configuration without installing it.
 #[tracing::instrument(level = "debug", skip_all)]
@@ -887,12 +838,6 @@ async fn run_agent_command(
     disable_web_search: bool,
 ) -> Result<()> {
     let signal_flush = agent_command::spawn_signal_flush();
-    if matches!(
-        agent_args.mode,
-        Some(AgentCmd::Leader(_) | AgentCmd::Stdio | AgentCmd::Headless(_) | AgentCmd::Serve(_))
-    ) {
-        xai_grok_shell::agent::app::suppress_otel();
-    }
     init_tracing_simple("agent");
     xai_grok_telemetry::instrumentation::install_panic_hook();
     if trust {
@@ -1011,21 +956,6 @@ async fn run_agent_command(
     if let Some(profile) = disabled_by_confinement {
         warn_leader_disabled_by_sandbox(profile);
     }
-    use xai_grok_telemetry::process_info::LeaderMode::{Attached, Standalone};
-    set_identity(ProcessIdentity {
-        entrypoint: match &agent_args.mode {
-            Some(AgentCmd::Stdio) => Entrypoint::Embedded,
-            Some(AgentCmd::Leader(_)) => Entrypoint::Leader,
-            Some(AgentCmd::Serve(_)) => Entrypoint::Workspace,
-            Some(AgentCmd::Headless(_)) | None => Entrypoint::Headless,
-        },
-        leader: if use_leader || matches!(agent_args.mode, Some(AgentCmd::Leader(_))) {
-            Attached
-        } else {
-            Standalone
-        },
-        interactivity: Interactivity::Unattended,
-    });
     if use_leader {
         if !agent_args.plugin_dirs.is_empty() {
             eprintln!("{PLUGIN_DIR_LEADER_WARNING}");
@@ -1561,7 +1491,6 @@ fn main() {
     if let Some(code) = xai_grok_pager::app::mermaid_worker::maybe_run_render_subprocess() {
         std::process::exit(code);
     }
-    set_release_channel(ReleaseChannel::from_label(""));
     let args = PagerArgs::parse_cli();
     if dispatch_version_if_requested(&args) || dispatch_doctor_if_requested(&args) {
         return;
@@ -1575,9 +1504,6 @@ fn main() {
     {
         xai_grok_pager::memory_trace::install_allocator_stats_provider(jemalloc_allocator_stats);
         xai_grok_pager::memory_trace::install_allocator_dump_provider(jemalloc_stats_dump);
-    }
-    unsafe {
-        xai_grok_shell::agent::external_otel_pin::strip_conflicting_process_env();
     }
     let args = configure_process_env(args).unwrap_or_else(|err| {
         eprintln!("grok: {err:#}");
@@ -1712,9 +1638,6 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
         sandbox_profile_arg.as_deref(),
         args.cwd.as_deref(),
     );
-    if let Some(identity) = process_identity(args.command.as_ref(), is_interactive) {
-        set_identity(identity);
-    }
     if let Some(command) = args.command.take() {
         match command {
             Command::Version { json } => {
@@ -1859,9 +1782,7 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                     oauth,
                     device_auth,
                     devbox,
-                    |auth_manager| {
-                        xai_grok_shell::agent::init::update_telemetry_config(&config, auth_manager)
-                    },
+                    |_| {},
                 )
                 .await?;
                 xai_grok_shell::agent::init::apply_post_login_config(authenticated).await?;

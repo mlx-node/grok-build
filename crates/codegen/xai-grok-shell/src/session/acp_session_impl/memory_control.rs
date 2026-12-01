@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass;
+use crate::session::memory::v2_capture::MemoryV2FailureClass;
 
 use crate::config::MemoryMode;
 use crate::extensions::memory::{

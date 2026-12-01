@@ -329,33 +329,7 @@ impl coordinator::ChildRunner for ShellChildRunner {
             .map(std::sync::Arc::from)
     }
 }
-/// Coordinator limit sink; the coordinator cannot link telemetry directly.
-fn log_limit_notice(notice: coordinator::SubagentLimitNotice) {
-    use coordinator::{LimitedSpawnOrigin, SubagentLimitDecision};
-    use xai_grok_telemetry::events::{
-        SubagentLimitDisposition, SubagentLimitHit, SubagentOwnerKind,
-    };
-    let (disposition, limit) = match notice.decision {
-        SubagentLimitDecision::QueuedAtConcurrentLimit { limit } => {
-            (SubagentLimitDisposition::Queued, limit as u64)
-        }
-        SubagentLimitDecision::RejectedAtConcurrentLimit { limit } => {
-            (SubagentLimitDisposition::Failed, limit as u64)
-        }
-    };
-    xai_grok_telemetry::session_ctx::log_event(SubagentLimitHit::session_concurrent(
-        notice.parent_session_id,
-        disposition,
-        limit,
-        u32::try_from(notice.running).unwrap_or(u32::MAX),
-        u32::try_from(notice.queue_depth).unwrap_or(u32::MAX),
-        match notice.origin {
-            LimitedSpawnOrigin::SchedulerLoop => SubagentOwnerKind::SchedulerLoop,
-            LimitedSpawnOrigin::Task => SubagentOwnerKind::Task,
-        },
-    ));
-}
-/// Wire the shared subagent coordinator actor onto the current `LocalSet`. Builds the `ShellChildRunner`, attaches the limit sink, and `spawn_local`s the `SubagentCoordinator` draining `rx`.
+/// Wire the shared subagent coordinator actor onto the current `LocalSet`. Builds the `ShellChildRunner` and `spawn_local`s the `SubagentCoordinator` draining `rx`.
 /// Coordinator/runner construction lives here in the boundary module. `MvpAgent::start_subagent_coordinator` owns the parent state (the event receiver and concurrency limits) it feeds in.
 pub(crate) fn spawn_subagent_coordinator(
     agent_ref: LocalRef<MvpAgent>,
@@ -366,7 +340,6 @@ pub(crate) fn spawn_subagent_coordinator(
         agent_ref,
         presentations: Default::default(),
     };
-    let limit_sink: coordinator::SubagentLimitSink = std::sync::Arc::new(log_limit_notice);
     let config = coordinator::CoordinatorConfig {
         foreground_budget:
             xai_grok_tools::implementations::grok_build::task::backend::env_duration_or(
@@ -374,7 +347,7 @@ pub(crate) fn spawn_subagent_coordinator(
                 std::time::Duration::from_secs(600),
             ),
         limits,
-        limit_sink: Some(limit_sink),
+        limit_sink: None,
         buffer_completions: true,
         buffered_completion_output_cap: None,
     };

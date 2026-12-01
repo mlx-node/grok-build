@@ -120,11 +120,9 @@ impl SessionActor {
     }
 
     fn abort_turn_task(&self, task: &AgentTask, epoch: super::turn_report_slot::TurnEpoch) {
-        self.turn_phases.emit_pending_latency();
         task.abort();
         self.turn_report.release_aborted(epoch);
-        // The aborted task never reaches its turn-end emission; a cancelled turn still counts.
-        self.emit_long_reasoning_turn_event();
+        let _ = self.long_reasoning_turn_state.lock().finish_turn();
     }
 
     /// The Ctrl+C teardown, except the running command moves to the background instead of being killed.

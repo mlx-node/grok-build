@@ -1,5 +1,5 @@
+use super::super::types::{CanonicalToolId, ReadLimitKind, ReadSkillMatch};
 use super::{direct_origin, read_projection};
-use xai_grok_telemetry::events::{ReadLimitKind, ReadSkillMatch};
 use xai_grok_tools::implementations::grok_build::ReadFileTool;
 use xai_grok_tools::types::source_summary::{
     CapApplicability, CapDisposition, ReadDetail, ReadLimitSlot, ReadRole, ToolSourceDetail,
@@ -62,7 +62,7 @@ fn two_caps_project_to_multiple() {
         output_limit: detail.output_limit(),
         detail: ToolSourceDetail::Read(detail),
     };
-    let tool_id = xai_grok_telemetry::events::CanonicalToolId::from_qualified(&format!(
+    let tool_id = CanonicalToolId::from_qualified(&format!(
         "{}:{}",
         ToolNamespace::GrokBuild,
         ReadFileTool.id()

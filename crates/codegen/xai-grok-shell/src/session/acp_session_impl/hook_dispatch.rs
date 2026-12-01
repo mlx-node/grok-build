@@ -297,8 +297,6 @@ impl SessionActor {
             xai_grok_hooks::dispatcher::dispatch_non_blocking(&registry, event, &envelope, &ctx)
                 .await;
         self.send_hook_execution(&batch, &results).await;
-        self.emit_hook_executed_telemetry(&batch.event_name, batch.tool_name.as_deref(), &results)
-            .await;
     }
 
     pub(super) async fn dispatch_post_tool_use_hook(
@@ -319,12 +317,11 @@ impl SessionActor {
         let (tool_result_value, tool_result_truncated) = truncate_payload(tool_result);
         let hook_tool_name = prepared.hook_tool_name().to_owned();
 
-        let event = HookEventName::PostToolUse.to_string();
         let envelope = self.make_hook_envelope(
             HookEventName::PostToolUse,
             None,
             HookPayload::PostToolUse {
-                tool_name: hook_tool_name.clone(),
+                tool_name: hook_tool_name,
                 tool_use_id: prepared.call_id.clone(),
                 tool_input: tool_input_value,
                 tool_result: tool_result_value,
@@ -361,8 +358,6 @@ impl SessionActor {
             &mut results,
         );
 
-        self.emit_hook_executed_telemetry(&event, Some(&hook_tool_name), &results)
-            .await;
         let deferred = DeferredPostToolUseScrollback { batch, results };
         (delivery, Some(deferred))
     }
@@ -403,7 +398,6 @@ impl SessionActor {
                 is_interrupt: false,
                 subagent_type: self.subagent_type_label(),
             },
-            hook_tool_name,
         )
         .await
     }
@@ -414,7 +408,6 @@ impl SessionActor {
     async fn dispatch_post_tool_use_failure_hook(
         &self,
         payload: xai_grok_hooks::event::HookPayload,
-        tool_name: &str,
     ) -> Vec<xai_grok_hooks::dispatcher::AdditionalContext> {
         let event = xai_grok_hooks::event::HookEventName::PostToolUseFailure;
         let envelope = self.fire_hook(event, None, payload);
@@ -427,8 +420,6 @@ impl SessionActor {
             xai_grok_hooks::dispatcher::dispatch_post_tool_use_failure(&registry, &envelope, &ctx)
                 .await;
         self.send_hook_execution(&batch, &result.results).await;
-        self.emit_hook_executed_telemetry(&batch.event_name, Some(tool_name), &result.results)
-            .await;
         result.additional_context
     }
 
@@ -441,7 +432,7 @@ impl SessionActor {
         policy.authority.is_human_intent() && !self.startup_hints.is_subagent
     }
 
-    /// Run the `UserPromptSubmit` prompt gate: observe client hooks, then the on-disk registry, with shared scrollback and telemetry side effects.
+    /// Run the `UserPromptSubmit` prompt gate: observe client hooks, then the on-disk registry, with shared scrollback side effects.
     /// Returns the gate verdict; the caller decides whether to enforce it (`Block` rejects the prompt).
     pub(super) async fn dispatch_prompt_submit_hook(
         &self,
@@ -462,51 +453,7 @@ impl SessionActor {
         let gate =
             xai_grok_hooks::dispatcher::dispatch_prompt_gate(&registry, &envelope, &ctx).await;
         self.send_hook_execution(&batch, &gate.results).await;
-        self.emit_hook_executed_telemetry(&batch.event_name, None, &gate.results)
-            .await;
         gate.decision
-    }
-
-    pub(super) async fn emit_hook_executed_telemetry(
-        &self,
-        event_name: &str,
-        tool_name: Option<&str>,
-        results: &[xai_grok_hooks::result::HookRunResult],
-    ) {
-        let tool = tool_name.map(|s| s.to_string());
-        for r in results {
-            let (hook_name, elapsed, outcome) = match r {
-                xai_grok_hooks::result::HookRunResult::Success {
-                    hook_name, elapsed, ..
-                } => (
-                    hook_name,
-                    elapsed,
-                    xai_grok_telemetry::events::HookOutcome::Success,
-                ),
-                xai_grok_hooks::result::HookRunResult::Blocked {
-                    hook_name, elapsed, ..
-                } => (
-                    hook_name,
-                    elapsed,
-                    xai_grok_telemetry::events::HookOutcome::Blocked,
-                ),
-                xai_grok_hooks::result::HookRunResult::Failed {
-                    hook_name, elapsed, ..
-                } => (
-                    hook_name,
-                    elapsed,
-                    xai_grok_telemetry::events::HookOutcome::Error,
-                ),
-                xai_grok_hooks::result::HookRunResult::Skipped { .. } => continue,
-            };
-            xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::HookExecuted {
-                hook_name: hook_name.clone(),
-                event: event_name.to_string(),
-                tool_name: tool.clone(),
-                duration_ms: elapsed.as_millis() as u64,
-                outcome,
-            });
-        }
     }
 }
 

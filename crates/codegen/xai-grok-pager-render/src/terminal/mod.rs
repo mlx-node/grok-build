@@ -43,6 +43,37 @@ pub use kitty_keyboard::{
 pub use pop_fence::{PopFence, PopFenceOutcome};
 pub use term_version::{TermVersion, TermVersionSource};
 
+/// Flat snapshot of the terminal environment. Constructed by `TerminalContext::telemetry_snapshot()`.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct TerminalTelemetry {
+    pub brand: String,
+    pub multiplexer: String,
+    pub is_ssh: bool,
+    pub is_byobu: bool,
+    pub term_var: String,
+    pub tmux_version: String,
+    pub xtversion: String,
+    /// Raw, as its source reported it; shapes vary (`"3.5.6"`, `"20240203-110809-5046fc22"`, `"7402"`).
+    /// Empty when unknown.
+    pub term_version: String,
+    pub term_version_source: String,
+    /// The Kitty protocol was negotiated *without* `REPORT_EVENT_TYPES`.
+    /// `term_version` identified a build that mis-encodes key releases (Alacritty 0.14.x and earlier).
+    /// A field rather than its own event so the affected population always has a denominator.
+    pub kitty_event_types_withheld: bool,
+    pub host_os: String,
+    pub display_server: String,
+    pub modifier_cmd_fate: String,
+    pub modifier_opt_fate: String,
+    pub enter_modifier_fate: String,
+    pub hyperlink_osc8: String,
+    pub hyperlink_skip_reason: String,
+    pub clipboard_route: String,
+    pub clipboard_native_tool: String,
+    /// Wayland data-control protocol availability: "yes" | "no" | "n/a" (n/a off Wayland).
+    pub clipboard_data_control: String,
+}
+
 #[cfg(test)]
 mod test;
 
@@ -539,13 +570,13 @@ impl TerminalContext {
     }
 
     /// Extract a flat snapshot of terminal details for telemetry.
-    pub fn telemetry_snapshot(&self) -> xai_grok_telemetry::events::TerminalTelemetry {
+    pub fn telemetry_snapshot(&self) -> TerminalTelemetry {
         let os = crate::host::HostOs::current();
         let server = crate::host::DisplayServer::current();
         let kb = self.keyboard_capabilities();
         let route = crate::clipboard::clipboard_route();
         let (term_version, term_version_source) = self.term_version();
-        xai_grok_telemetry::events::TerminalTelemetry {
+        TerminalTelemetry {
             brand: self.brand.to_string(),
             multiplexer: self.multiplexer.to_string(),
             is_ssh: self.is_ssh,

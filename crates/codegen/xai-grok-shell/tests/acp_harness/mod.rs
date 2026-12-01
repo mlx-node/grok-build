@@ -323,7 +323,7 @@ pub async fn prompt_turn(
     );
 }
 
-/// Clears process-global prefetch / profile / OTEL state on enter and drop.
+/// Clears process-global prefetch / profile state on enter and drop.
 struct RestoreProcessGlobals;
 
 impl RestoreProcessGlobals {
@@ -339,7 +339,6 @@ impl RestoreProcessGlobals {
         {
             xai_grok_shell::managed_config::clear_startup_profile_for_tests();
         }
-        xai_grok_telemetry::external::mark_external_otel_settings_resolved();
     }
 }
 

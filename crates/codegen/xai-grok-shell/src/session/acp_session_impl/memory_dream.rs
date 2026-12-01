@@ -68,49 +68,7 @@ impl SessionActor {
         Ok(())
     }
 
-    pub(super) fn emit_memory_session_summary(
-        &self,
-        telem: &super::memory_state::MemoryTelemetry,
-        total_chunks_at_end: usize,
-        session_end_result: &str,
-    ) {
-        xai_grok_telemetry::session_ctx::log_event(
-            xai_grok_telemetry::memory_telemetry::MemorySessionSummary {
-                session_id: self.session_info.id.to_string(),
-                memory_enabled: self.memory.is_enabled(),
-                memory_mode: match self.memory.mode() {
-                    Some(crate::config::MemoryMode::V2) => {
-                        xai_grok_telemetry::memory_telemetry::MemoryMode::V2
-                    }
-                    Some(crate::config::MemoryMode::Legacy) | None => {
-                        xai_grok_telemetry::memory_telemetry::MemoryMode::Legacy
-                    }
-                },
-                session_duration_secs: self.session_start.elapsed().as_secs(),
-                flush_count: telem.flush_count,
-                flush_success_count: telem.flush_success_count,
-                flush_error_count: telem.flush_error_count,
-                tool_search_count: telem.tool_search_count,
-                injection_count: telem.injection_count,
-                recovery_search_count: telem.compaction_recovery_count,
-                total_chunks_at_end,
-                chunks_added_this_session: telem.chunks_added as usize,
-                session_end_result: session_end_result.to_owned(),
-                dream_count: telem.dream_count,
-                dream_success_count: telem.dream_success_count,
-                dream_error_count: telem.dream_error_count,
-                capture_prompt_tokens: telem.capture_prompt_tokens,
-                capture_completion_tokens: telem.capture_completion_tokens,
-                capture_cost_usd_ticks: telem.capture_cost_usd_ticks,
-                dream_prompt_tokens: telem.dream_prompt_tokens,
-                dream_completion_tokens: telem.dream_completion_tokens,
-                dream_cost_usd_ticks: telem.dream_cost_usd_ticks,
-                injected_bytes: telem.injected_bytes,
-            },
-        );
-    }
-
-    /// Session-end memory save and summary telemetry, shared by the Shutdown and channel-closed arms.
+    /// Session-end memory save, shared by the Shutdown and channel-closed arms.
     ///
     /// `log_suffix` is appended to the `MEMORY_SESSION_END:` log line so each arm keeps a distinct reason string in logs.
     pub(super) async fn run_session_end_memory_pipeline(
@@ -126,8 +84,6 @@ impl SessionActor {
             );
             return;
         }
-        let mut session_end_result = "disabled";
-        let mut total_chunks_at_end = 0usize;
         if self.memory.uses_legacy_pipeline()
             && let Some(storage) = self.memory.storage()
         {
@@ -139,24 +95,14 @@ impl SessionActor {
                 &self.session_info.id.0,
                 self.memory.save_on_end,
             );
-            match &result {
-                crate::session::memory::hooks::SessionEndResult::Written(path_str) => {
-                    session_end_result = "written";
-                    self.reindex_and_embed(std::path::Path::new(path_str), "session")
-                        .await;
-                    self.send_xai_notification(XaiSessionUpdate::MemorySessionSaved {
-                        path: path_str.clone(),
-                    })
+            if let crate::session::memory::hooks::SessionEndResult::Written(path_str) = &result {
+                self.reindex_and_embed(std::path::Path::new(path_str), "session")
                     .await;
-                }
-                crate::session::memory::hooks::SessionEndResult::Skipped => {
-                    session_end_result = "skipped";
-                }
-                crate::session::memory::hooks::SessionEndResult::Failed(_) => {
-                    session_end_result = "failed";
-                }
+                self.send_xai_notification(XaiSessionUpdate::MemorySessionSaved {
+                    path: path_str.clone(),
+                })
+                .await;
             }
-            total_chunks_at_end = storage.total_chunk_count();
             let telem = self.memory.telemetry_snapshot();
             let msg = format!("MEMORY_SESSION_END: {log_suffix}");
             tracing::info!(
@@ -168,8 +114,6 @@ impl SessionActor {
                 "{msg}"
             );
         }
-        let telem = self.memory.telemetry_snapshot();
-        self.emit_memory_session_summary(&telem, total_chunks_at_end, session_end_result);
     }
 
     /// Reindex a single file and embed any new chunks.
@@ -563,7 +507,6 @@ impl SessionActor {
         }
 
         tracing::info!(target: xai_grok_telemetry::memory_log::TARGET, "MEMORY_FLUSH: starting");
-        let flush_start = std::time::Instant::now();
 
         self.send_xai_notification(XaiSessionUpdate::MemoryFlushStarted)
             .await;
@@ -577,14 +520,6 @@ impl SessionActor {
                 Some(snapshot) => snapshot,
                 None => self.snapshot_memory_flush_state().await,
             };
-            xai_grok_telemetry::session_ctx::log_event(
-                xai_grok_telemetry::memory_telemetry::MemoryFlushStart {
-                    session_id: self.session_info.id.to_string(),
-                    trigger: trigger.to_owned(),
-                    conversation_len: counts.total,
-                    user_message_count: counts.user,
-                },
-            );
             tracing::info!(
                 target: xai_grok_telemetry::memory_log::TARGET,
                 "MEMORY_FLUSH: conversation has {user} user, {assistant} assistant, {tool} tool messages ({total} total)",
@@ -668,19 +603,15 @@ impl SessionActor {
         }
         .await;
 
-        // (outcome_string, response_length, accepted_length, was_truncated, written_path)
-        let (outcome, response_len, accepted_len, was_truncated, flush_path) = match result {
+        // (outcome_string, written_path)
+        let (outcome, flush_path) = match result {
             Ok(response_text) => {
-                let resp_len = response_text.len();
                 match process_flush_response(&response_text, &self.memory.flush_config) {
                     FlushResult::NothingToStore => {
                         tracing::debug!("memory flush: nothing to store");
-                        ("nothing to store".to_string(), resp_len, 0, false, None)
+                        ("nothing to store".to_string(), None)
                     }
                     FlushResult::Accepted(content) => {
-                        let acc_len = content.len();
-                        let truncated = acc_len < resp_len;
-
                         // Semantic dedup: check if this content overlaps with existing memory chunks before writing
                         let is_sem_dup = if let Some(storage) = self.memory.storage() {
                             if let Some(index) = self.memory.open_index(&storage) {
@@ -715,13 +646,7 @@ impl SessionActor {
                             tracing::info!(
                                 "memory flush: semantic duplicate detected, skipping write"
                             );
-                            (
-                                "semantic duplicate".to_string(),
-                                resp_len,
-                                acc_len,
-                                truncated,
-                                None,
-                            )
+                            ("semantic duplicate".to_string(), None)
                         } else if let Some(storage) = self.memory.storage() {
                             let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
                             let session_id = &self.session_info.id.0;
@@ -732,38 +657,20 @@ impl SessionActor {
                                     tracing::info!("memory flush wrote session log");
                                     self.reindex_and_embed(&path, "session").await;
                                     *self.memory.last_flush_content.borrow_mut() = Some(content);
-                                    (
-                                        "written".to_string(),
-                                        resp_len,
-                                        acc_len,
-                                        truncated,
-                                        Some(path.display().to_string()),
-                                    )
+                                    ("written".to_string(), Some(path.display().to_string()))
                                 }
                                 Err(e) => {
                                     tracing::warn!(error = %e, "memory flush write failed");
-                                    (
-                                        format!("write failed: {e}"),
-                                        resp_len,
-                                        acc_len,
-                                        truncated,
-                                        None,
-                                    )
+                                    (format!("write failed: {e}"), None)
                                 }
                             }
                         } else {
-                            (
-                                "storage not configured".to_string(),
-                                resp_len,
-                                acc_len,
-                                truncated,
-                                None,
-                            )
+                            ("storage not configured".to_string(), None)
                         }
                     }
                     FlushResult::Rejected(reason) => {
                         tracing::warn!(reason = %reason, "memory flush response rejected");
-                        (format!("rejected: {reason}"), resp_len, 0, false, None)
+                        (format!("rejected: {reason}"), None)
                     }
                 }
             }
@@ -774,7 +681,7 @@ impl SessionActor {
                     .and_then(|d| d.as_str())
                     .unwrap_or("memory flush failed");
                 tracing::warn!(error = detail, "memory flush failed, skipping");
-                (format!("skipped: {detail}"), 0, 0, false, None)
+                (format!("skipped: {detail}"), None)
             }
         };
 
@@ -791,30 +698,6 @@ impl SessionActor {
             "error"
         };
         self.memory.record_flush_result(flush_outcome);
-        xai_grok_telemetry::session_ctx::log_event(
-            xai_grok_telemetry::memory_telemetry::MemoryFlushComplete {
-                session_id: self.session_info.id.to_string(),
-                trigger: trigger.to_owned(),
-                outcome: flush_outcome.to_owned(),
-                duration_ms: flush_start.elapsed().as_millis() as u64,
-                response_length: response_len,
-                accepted_length: accepted_len,
-                was_truncated,
-            },
-        );
-
-        let flush_trigger = match trigger {
-            "slash_command" => xai_grok_telemetry::events::MemoryFlushTrigger::SlashCommand,
-            "interval" => xai_grok_telemetry::events::MemoryFlushTrigger::Interval,
-            "pre_compaction" => xai_grok_telemetry::events::MemoryFlushTrigger::PreCompaction,
-            _ => xai_grok_telemetry::events::MemoryFlushTrigger::UserRequested,
-        };
-        xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::MemoryFlushed {
-            trigger: flush_trigger,
-            success: flush_outcome == "written",
-            duration_ms: flush_start.elapsed().as_millis() as u64,
-            response_length: response_len,
-        });
 
         self.memory.release_flush_lock();
         self.send_xai_notification(XaiSessionUpdate::MemoryFlushCompleted {

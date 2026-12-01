@@ -3,7 +3,7 @@ license = "Apache-2.0"
 name = "xai-grok-telemetry"
 version = "0.1.0"
 edition.workspace = true
-description = "Local debugging, profiling, and structured event types for Grok Build sessions"
+description = "Local debugging, profiling, and structured logging for Grok Build sessions"
 authors = ["xAI"]
 
 [features]
@@ -26,27 +26,16 @@ tracing-subscriber = { workspace = true, features = [
     "time",
 ] }
 chrono = { workspace = true }
-url = { workspace = true }
-xai-grok-secrets = { workspace = true }
 xai-grok-config = { workspace = true }
-xai-grok-sampler = { workspace = true }
-xai-token-estimation = { workspace = true }
 xai-grok-env = { workspace = true }
-# Single cross-edge: `events::ToolCallCompleted.outcome` reuses
-# `xai_grok_session_events::types::ToolOutcome` so the local event log and
-# the product telemetry event share the same enum surface.
-xai-grok-session-events = { workspace = true }
-xai-tty-utils = { workspace = true }
-xai-grok-version = { workspace = true }
-uuid = { workspace = true, features = ["v5", "v7"] }
+uuid = { workspace = true, features = ["v5"] }
 tokio = { workspace = true, features = ["macros", "sync", "rt", "time"] }
 parking_lot = { workspace = true }
-xai-grok-auth = { workspace = true }
 
 [dev-dependencies]
 # Pre-main unified-log redirect for this crate's own test binary.
 ctor = { workspace = true }
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 # Sets a symlink's own mtime (std's `set_modified` follows links) for prune tests.
 filetime = { workspace = true }
 tempfile = { workspace = true }

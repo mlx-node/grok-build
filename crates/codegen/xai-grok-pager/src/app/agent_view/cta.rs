@@ -29,24 +29,10 @@ impl AgentView {
     /// A suggestion that arrives behind a divergent draft (or a closed gate) renders only once the input is cleared (or the gate re-opens).
     /// `shown` therefore always precedes any `accepted`/`dismissed` for the same suggestion, and the funnel can't exceed 100%.
     pub(crate) fn log_prompt_suggestion_shown_if_visible(&mut self) {
-        let Some(ghost) = self.prompt.prompt_suggestion_ghost() else {
-            return;
-        };
-        // Ghost is the remainder after the typed prefix; size the full suggestion (content-free) so shown/accepted measure the same text
-        let full = format!("{}{ghost}", self.prompt.text());
-        if !self.prompt.prompt_suggestion.mark_shown_logged() {
+        if self.prompt.prompt_suggestion_ghost().is_none() {
             return;
         }
-        let (chars, words) = crate::views::prompt_suggestion::suggestion_size(&full);
-        xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::PromptSuggestion {
-            action: xai_grok_telemetry::events::PromptSuggestionAction::Shown,
-            chars,
-            words,
-            model: None,
-            latency_ms: None,
-            request_id: None,
-            session_id: self.session.session_id.as_ref().map(|s| s.0.to_string()),
-        });
+        self.prompt.prompt_suggestion.mark_shown_logged();
     }
 
     /// Notify the suggestion controller that the prompt text changed.
@@ -494,11 +480,6 @@ impl AgentView {
         };
         let plugin_id = name.clone();
         self.plugin_cta.dismissed.insert(plugin_id.clone());
-        xai_grok_telemetry::session_ctx::log_event(
-            xai_grok_telemetry::events::PluginCtaDismissed {
-                plugin_name: plugin_id.clone(),
-            },
-        );
         self.plugin_cta.phase = CtaPhase::Hidden;
         self.plugin_cta.hit_connect.clear();
         self.plugin_cta.hit_dismiss.clear();
@@ -510,24 +491,18 @@ impl AgentView {
     /// Transitions the CTA into `Installing` and queues the install effect.
     /// Usable from `Matched` (Connect) and `Error` (Retry); a no-op otherwise or without a session.
     pub(in crate::app) fn connect_matched_plugin(&mut self) {
-        let (plugin_relative_path, name, is_retry) = match &self.plugin_cta.phase {
+        let (plugin_relative_path, name) = match &self.plugin_cta.phase {
             CtaPhase::Matched {
                 plugin_relative_path,
                 name,
-            } => (plugin_relative_path.clone(), name.clone(), false),
-            CtaPhase::Error {
+            }
+            | CtaPhase::Error {
                 plugin_relative_path,
                 name,
                 ..
-            } => (plugin_relative_path.clone(), name.clone(), true),
+            } => (plugin_relative_path.clone(), name.clone()),
             _ => return,
         };
-        xai_grok_telemetry::session_ctx::log_event(
-            xai_grok_telemetry::events::PluginCtaConnectClicked {
-                plugin_name: name.clone(),
-                is_retry,
-            },
-        );
         let Some(session_id) = self.session.session_id.clone() else {
             return;
         };

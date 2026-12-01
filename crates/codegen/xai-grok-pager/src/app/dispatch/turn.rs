@@ -8,10 +8,8 @@ use crate::app::actions::Effect;
 use crate::app::agent::{AgentId, AgentSession};
 use crate::app::agent_view::{ActivePane, AgentView};
 use crate::app::app_view::{ActiveView, AppView};
-use crate::app::cancel_latency::{CancelOrigin, TurnEnd};
 use crate::scrollback::state::ScrollbackState;
 use std::time::Instant;
-use xai_grok_telemetry::events::CancellationScope;
 
 /// Map `[ui].cancel_subagents_on_turn_cancel` / in-memory agent preference to `cancel_subagents` for the cancel wire payload.
 /// `None` means prompt.
@@ -87,7 +85,6 @@ pub(super) fn dispatch_cancel_turn(app: &mut AppView) -> Vec<Effect> {
             agent,
             /* cancel_rewind_enabled */ false,
             /* cancel_subagents */ true,
-            CancelOrigin::UserGesture,
         );
     }
     // Focused running subagent with no child view (no overlay to cancel through): kill is the same action as the row's kill button
@@ -198,11 +195,7 @@ pub(super) fn dispatch_cancel_turn(app: &mut AppView) -> Vec<Effect> {
         }
     };
 
-    do_cancel_turn(
-        app,
-        preferred_cancel_subagents.unwrap_or(true),
-        CancelOrigin::UserGesture,
-    )
+    do_cancel_turn(app, preferred_cancel_subagents.unwrap_or(true))
 }
 
 pub(super) fn dispatch_cancel_turn_choice(
@@ -247,19 +240,11 @@ pub(super) fn dispatch_cancel_turn_choice(
         CancelTurnChoice::StopRunning | CancelTurnChoice::ContinueToRun => {}
     }
 
-    effects.extend(do_cancel_turn(
-        app,
-        cancel_subagents,
-        CancelOrigin::UserGesture,
-    ));
+    effects.extend(do_cancel_turn(app, cancel_subagents));
     effects
 }
 
-pub(super) fn do_cancel_turn(
-    app: &mut AppView,
-    cancel_subagents: bool,
-    origin: CancelOrigin,
-) -> Vec<Effect> {
+pub(super) fn do_cancel_turn(app: &mut AppView, cancel_subagents: bool) -> Vec<Effect> {
     let ActiveView::Agent(id) = app.active_view else {
         return vec![];
     };
@@ -267,17 +252,16 @@ pub(super) fn do_cancel_turn(
     let Some(agent) = app.agents.get_mut(&id) else {
         return vec![];
     };
-    cancel_agent_turn(agent, cancel_rewind_enabled, cancel_subagents, origin)
+    cancel_agent_turn(agent, cancel_rewind_enabled, cancel_subagents)
 }
 
 fn cancel_agent_turn(
     agent: &mut AgentView,
     cancel_rewind_enabled: bool,
     cancel_subagents: bool,
-    origin: CancelOrigin,
 ) -> Vec<Effect> {
     if agent.session.state.is_compact_running() {
-        agent.cancel_and_arm(CancellationScope::Compaction, origin);
+        agent.session.cancel_compact_command();
         agent.cancel_turn_view = None;
         agent.cancel_turn_buttons.clear();
         drain_permission_queue(agent);
@@ -338,7 +322,7 @@ fn cancel_agent_turn(
     {
         rewind_in_flight_prompt(agent, stashed, pid, RewindTarget::ReplaceComposer);
     } else {
-        agent.cancel_and_arm(CancellationScope::Turn, origin);
+        agent.session.cancel_turn(&mut agent.scrollback);
     }
     agent.cancel_turn_view = None;
     agent.cancel_turn_buttons.clear();
@@ -365,8 +349,8 @@ fn cancel_agent_turn(
 
 /// Turn-end view teardown shared by every path that ends a turn: timing marker, stale permission
 /// prompts (each gets Cancelled), the cancel panel, and the bash-mode focus reset.
-pub(super) fn finish_turn_view(agent: &mut AgentView, end: TurnEnd) {
-    agent.mark_turn_finished(end);
+pub(super) fn finish_turn_view(agent: &mut AgentView) {
+    agent.mark_turn_finished();
     agent.activity_started_at = None;
     agent.last_activity = None;
     drain_permission_queue(agent);
@@ -664,7 +648,7 @@ pub(crate) fn reconcile_overdue_turn_ends(app: &mut AppView) -> Option<Vec<Effec
             },
         );
         crate::app::turn_completion::push_turn_terminal_marker(agent, event);
-        finish_turn_view(agent, TurnEnd::Completed);
+        finish_turn_view(agent);
         // Lost PromptResponse: do not leave execute_plan_prompt_id blocking review.
         agent.take_execute_plan_prompt(Some(pending.prompt_id.as_str()));
 

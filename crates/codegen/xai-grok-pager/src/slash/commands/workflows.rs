@@ -3,7 +3,6 @@
 use crate::app::actions::Action;
 use crate::slash::command::{CommandExecCtx, CommandResult, SlashCommand, slash_meta};
 use crate::views::extensions_modal::ExtensionsTab;
-use xai_grok_telemetry::events::ExtensionsModalTrigger;
 
 /// Open the extensions modal on the Workflows catalog tab.
 pub struct WorkflowsCommand;
@@ -18,7 +17,6 @@ impl SlashCommand for WorkflowsCommand {
     fn run(&self, _ctx: &mut CommandExecCtx, _args: &str) -> CommandResult {
         CommandResult::Action(Action::OpenExtensionsModal {
             tab: ExtensionsTab::Workflows,
-            trigger: ExtensionsModalTrigger::SlashCommand,
         })
     }
 }
@@ -78,7 +76,6 @@ mod tests {
             WorkflowsCommand.run(&mut ctx, ""),
             CommandResult::Action(Action::OpenExtensionsModal {
                 tab: ExtensionsTab::Workflows,
-                trigger: ExtensionsModalTrigger::SlashCommand,
             })
         ));
         // Parity with /skills: the modal renders in minimal mode too.

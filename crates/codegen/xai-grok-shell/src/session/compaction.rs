@@ -408,6 +408,12 @@ impl SessionActor {
         Some(out)
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompactionTrigger {
+    Manual,
+    Auto,
+}
+
 pub(crate) struct AutoCompactTriggerInfo {
     pub tokens_used: u64,
     pub context_window: u64,
@@ -620,11 +626,7 @@ impl SessionActor {
         self.maybe_pre_compaction_flush(total_tokens, context_window, "pre_compaction")
             .await;
         if let Err(e) = self
-            .run_compact_inner(
-                None,
-                xai_grok_telemetry::events::CompactionTrigger::Manual,
-                false,
-            )
+            .run_compact_inner(None, CompactionTrigger::Manual, false)
             .await
         {
             let span = tracing::Span::current();
@@ -722,13 +724,6 @@ impl SessionActor {
                 estimated_tokens,
                 context_window,
                 "auto-compaction suppressed after deterministic compaction failure"
-            );
-            xai_grok_telemetry::session_ctx::log_event(
-                xai_grok_telemetry::events::AutoCompactSuppressed {
-                    reason: reason.into(),
-                    estimated_tokens,
-                    context_window,
-                },
             );
             self.send_xai_notification(
                 crate::extensions::notification::SessionUpdate::AutoCompactFailed {
@@ -962,7 +957,7 @@ impl SessionActor {
     async fn run_compact_inner(
         &self,
         auto_continue: Option<crate::extensions::notification::AutoContinueInfo>,
-        trigger: xai_grok_telemetry::events::CompactionTrigger,
+        trigger: CompactionTrigger,
         lossy_input: bool,
     ) -> Result<(), acp::Error> {
         let (cancel, _cancel_scope) = self.compaction.cancel.enter();
@@ -970,8 +965,8 @@ impl SessionActor {
         tracing::Span::current().record("compaction_tokens_before", tokens_before as i64);
         self.signals_handle().record_compaction(tokens_before);
         let trigger_str = match trigger {
-            xai_grok_telemetry::events::CompactionTrigger::Manual => "manual",
-            xai_grok_telemetry::events::CompactionTrigger::Auto => "auto",
+            CompactionTrigger::Manual => "manual",
+            CompactionTrigger::Auto => "auto",
         };
         let sampling_config = self.chat_state_handle.get_sampling_config().await;
         let context_window = sampling_config
@@ -993,28 +988,6 @@ impl SessionActor {
             span.record("compaction_trigger", trigger_str);
         }
         let api_backend = sampling_config.as_ref().map(|c| c.api_backend.clone());
-        let model_id = sampling_config.map(|c| c.model).unwrap_or_default();
-        let compaction = xai_grok_telemetry::events::CompactionScope::begin(
-            xai_grok_telemetry::events::CompactionBeginParams {
-                trigger,
-                tokens_used: tokens_before,
-                context_window,
-                model_id: model_id.clone(),
-                compaction_mode: match self.compaction.compaction_mode {
-                    xai_chat_state::CompactionMode::Summary => {
-                        xai_grok_telemetry::events::CompactionModeLabel::Summary
-                    }
-                    xai_chat_state::CompactionMode::Transcript => {
-                        xai_grok_telemetry::events::CompactionModeLabel::Transcript
-                    }
-                    xai_chat_state::CompactionMode::Segments(_) => {
-                        xai_grok_telemetry::events::CompactionModeLabel::Segments
-                    }
-                },
-                two_pass_enabled: self.two_pass_active(),
-                is_subagent: self.startup_hints.is_subagent,
-            },
-        );
         let user_context = self.goal_compaction_user_context();
         let compact_source = trigger_str;
         self.dispatch_hook(
@@ -1034,7 +1007,6 @@ impl SessionActor {
         );
         let summary_strips_reasoning =
             summary_must_strip_reasoning(api_backend.as_ref(), &full_conversation);
-        let assembly_start = std::time::Instant::now();
         let segment_messages = if self.compaction.compaction_mode.writes_segments() {
             xai_chat_state::compaction_utils::prepare_conversation_for_segment(
                 full_conversation.clone(),
@@ -1058,7 +1030,6 @@ impl SessionActor {
                 apply_turn_image_budget_and_prune(&self.chat_state_handle, simplified_messages)
                     .await;
         }
-        let pre_compaction_ms = assembly_start.elapsed().as_millis() as u64;
         if conv_len == 0 {
             tracing::error!(
                 session_id = %self.session_info.id.0,
@@ -1153,7 +1124,7 @@ impl SessionActor {
         let started_at = chrono::Utc::now().to_rfc3339();
         let estimated_input_tokens =
             xai_chat_state::estimate_conversation_tokens(&simplified_messages);
-        let auto_trigger = matches!(trigger, xai_grok_telemetry::events::CompactionTrigger::Auto);
+        let auto_trigger = matches!(trigger, CompactionTrigger::Auto);
         let wall_clock_budget_secs = self
             .agent
             .borrow()
@@ -1176,9 +1147,6 @@ impl SessionActor {
         );
         let observer =
             crate::session::helpers::full_replace_compaction::ShellFullReplaceObserver::new(
-                trigger,
-                context_window,
-                compaction.compaction_id.clone(),
                 self.session_info.id.0.to_string(),
                 estimated_input_tokens,
                 retry_delay_secs,
@@ -1193,7 +1161,6 @@ impl SessionActor {
         let two_pass_output = self
             .try_two_pass_pass2_apply(user_context.as_deref(), summary_strips_reasoning)
             .await;
-        let two_pass_used = two_pass_output.is_some();
         let mut compact_summary: Option<String> =
             two_pass_output.as_ref().map(|o| o.content.clone());
         while compact_summary.is_none() {
@@ -1250,18 +1217,6 @@ impl SessionActor {
                         };
                         if let Some(stage) = next_stage {
                             input_overflow_rejections += 1;
-                            xai_grok_telemetry::session_ctx::log_event(
-                                xai_grok_telemetry::events::CompactionRetryDegraded {
-                                    trigger,
-                                    reason: "input_overflow",
-                                    from_stage: Some(input_stage.into()),
-                                    to_stage: Some(stage.into()),
-                                    summary_chars: None,
-                                    attempt: observer.attempt_count(),
-                                    context_window,
-                                    compaction_id: compaction.compaction_id.clone(),
-                                },
-                            );
                             tracing::warn!(
                                 session_id = %self.session_info.id.0,
                                 ?stage,
@@ -1745,23 +1700,6 @@ impl SessionActor {
                     Ok(Ok(context)) => {
                         let injected_bytes = context.content.len() as u64;
                         self.memory.record_injected_bytes(injected_bytes);
-                        crate::session::memory_observation::log_memory_injection(
-                            self.session_info.id.to_string(),
-                            xai_grok_telemetry::memory_telemetry::MemoryInjectionOutcome::Results,
-                            crate::session::memory_observation::MemoryInjectionMetrics {
-                                result_count: context
-                                    .global_entry_count
-                                    .saturating_add(context.workspace_entry_count),
-                                injected_bytes,
-                                estimated_tokens: xai_token_estimation::estimate_tokens(
-                                    &context.content,
-                                ),
-                                global_entry_count: context.global_entry_count,
-                                workspace_entry_count: context.workspace_entry_count,
-                                compact_index,
-                                ..Default::default()
-                            },
-                        );
                         Some(context.content)
                     }
                     Ok(Err(error)) => {
@@ -1770,14 +1708,6 @@ impl SessionActor {
                             %error,
                             "MEMORY_COMPACTION_RECOVERY: failed to refresh v2 manifests"
                         );
-                        crate::session::memory_observation::log_memory_injection(
-                            self.session_info.id.to_string(),
-                            xai_grok_telemetry::memory_telemetry::MemoryInjectionOutcome::Error,
-                            crate::session::memory_observation::MemoryInjectionMetrics {
-                                compact_index,
-                                ..Default::default()
-                            },
-                        );
                         None
                     }
                     Err(error) => {
@@ -1785,14 +1715,6 @@ impl SessionActor {
                             target: xai_grok_telemetry::memory_log::TARGET,
                             %error,
                             "MEMORY_COMPACTION_RECOVERY: v2 manifest task failed"
-                        );
-                        crate::session::memory_observation::log_memory_injection(
-                            self.session_info.id.to_string(),
-                            xai_grok_telemetry::memory_telemetry::MemoryInjectionOutcome::Error,
-                            crate::session::memory_observation::MemoryInjectionMetrics {
-                                compact_index,
-                                ..Default::default()
-                            },
                         );
                         None
                     }
@@ -1900,7 +1822,6 @@ impl SessionActor {
             .compaction
             .count
             .load(std::sync::atomic::Ordering::Relaxed);
-        let apply_start = std::time::Instant::now();
         let raw_compacted = build_compacted_history(CompactedHistoryInput {
             system_message: system_message.clone(),
             user_message_prefix: user_message_prefix.clone(),
@@ -1947,7 +1868,6 @@ impl SessionActor {
                 summary_count,
             })
         };
-        let post_compaction_ms = apply_start.elapsed().as_millis() as u64;
         let prompt_index_at_compaction = self.chat_state_handle.get_prompt_index().await;
         let original_user_info = self
             .chat_state_handle
@@ -1993,7 +1913,6 @@ impl SessionActor {
         }
         let segment_file =
             self.build_compaction_segment(&segment_messages, &generate_session_compact);
-        let segments_queued = u32::from(segment_file.is_some());
         let (checkpoint_file_data, checkpoint_info) = Self::build_compaction_checkpoint(
             checkpoint_history,
             prompt_index_at_compaction,
@@ -2203,20 +2122,6 @@ impl SessionActor {
                 span.record("compaction_itl_max_ms", ms as i64);
             }
         }
-        compaction.complete(
-            xai_grok_telemetry::events::CompactionCompleteStats {
-                tokens_after,
-                two_pass_used,
-                segments_queued,
-                degenerate_retries: telemetry.degenerate_rejections,
-                input_overflow_retries: input_overflow_rejections,
-            },
-            xai_grok_telemetry::events::CompactionTiming {
-                model_wait_ms: compact_output.model_wait_ms(),
-                pre_compaction_ms: Some(pre_compaction_ms),
-                post_compaction_ms: Some(post_compaction_ms),
-            },
-        );
         Ok(())
     }
     pub(crate) fn should_auto_compact(
@@ -2443,10 +2348,6 @@ impl SessionActor {
         self.record_compaction_variant();
         let tokens_before = self.chat_state_handle.get_total_tokens().await;
         tracing::Span::current().record("pre_tokens", tokens_before as i64);
-        xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::AutoCompactFired {
-            tokens_before: trigger_info.tokens_used,
-            percentage: trigger_info.percentage,
-        });
         self.signals_handle()
             .record_compaction(trigger_info.tokens_used);
         let reason = if trigger_info.reason_override == Some(MODEL_FAMILY_SWITCH_COMPACT_BANNER) {
@@ -2469,11 +2370,7 @@ impl SessionActor {
         .await;
         let compact_start = std::time::Instant::now();
         let result = self
-            .run_compact_inner(
-                None,
-                xai_grok_telemetry::events::CompactionTrigger::Auto,
-                lossy_input,
-            )
+            .run_compact_inner(None, CompactionTrigger::Auto, lossy_input)
             .await;
         let elapsed_ms = compact_start.elapsed().as_millis() as i64;
         match result {
@@ -2532,7 +2429,7 @@ impl SessionActor {
         tools: Vec<xai_grok_sampling_types::ToolSpec>,
         use_short_prompt: bool,
         model: &str,
-        trigger: xai_grok_telemetry::events::CompactionTrigger,
+        trigger: CompactionTrigger,
         summary: Option<&str>,
         error: Option<&acp::Error>,
         attempts: u32,
@@ -2542,8 +2439,8 @@ impl SessionActor {
         use crate::extensions::notification::CompactionRequestFile;
         let request_id = uuid::Uuid::new_v4().to_string();
         let trigger_str = match trigger {
-            xai_grok_telemetry::events::CompactionTrigger::Manual => "manual",
-            xai_grok_telemetry::events::CompactionTrigger::Auto => "auto",
+            CompactionTrigger::Manual => "manual",
+            CompactionTrigger::Auto => "auto",
         };
         let prompt_variant = if use_short_prompt {
             "short"

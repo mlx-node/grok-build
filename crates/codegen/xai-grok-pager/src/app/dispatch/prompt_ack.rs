@@ -9,13 +9,11 @@ use crate::app::actions::Effect;
 use crate::app::agent::AgentState;
 use crate::app::agent_view::{AgentView, PromptMode};
 use crate::app::app_view::AppView;
-use crate::app::cancel_latency::TurnEnd;
-use crate::app::prompt_ack::{PromptAckDeadlines, PromptAckOutcome};
+use crate::app::prompt_ack::{
+    PromptAckDeadlines, PromptAckDisposition, PromptAckOutcome, PromptAckPromptKind,
+};
 use crate::scrollback::block::RenderBlock;
 use std::time::{Duration, Instant};
-use xai_grok_telemetry::events::{
-    PromptAckDisposition, PromptAckPromptKind, PromptAckSurface, PromptAckTimeoutFired,
-};
 
 const PROMPT_ACK_TIMEOUT_TOAST_RESTORED: &str = "Prompt not accepted, text restored";
 const PROMPT_ACK_TIMEOUT_TOAST_STOPPED: &str = "Prompt not accepted, turn stopped";
@@ -162,7 +160,7 @@ fn fire_fail_safe(
             PromptAckDisposition::NotRestorable
         }
     };
-    finish_turn_view(agent, TurnEnd::Aborted);
+    finish_turn_view(agent);
     // The turn is gone locally; a resend record for it would only re-cancel a prompt the shell never ran
     agent.pending_cancel_resend = None;
 
@@ -193,13 +191,6 @@ fn fire_fail_safe(
             "shared_queue_len": agent.shared_queue.len(),
         })),
     );
-    xai_grok_telemetry::session_ctx::log_event(PromptAckTimeoutFired {
-        limit_ms: deadlines.hard.as_millis() as u64,
-        waited_ms: waited.as_millis() as u64,
-        surface: PromptAckSurface::Tui,
-        disposition,
-        prompt_kind,
-    });
 
     // Not a user cancel: no gesture, so no resend record; the shell trims the prompt if it lands late
     Some(emit_cancel_turn(

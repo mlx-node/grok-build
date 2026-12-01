@@ -526,7 +526,6 @@ impl acp::Agent for MvpAgent {
             });
         }
         self.spawn_announcements_refresh();
-        self.spawn_resource_telemetry_monitor();
         let init_model_state = {
             let _t = xai_grok_telemetry::instrumentation::timer(
                 "startup.acp_initialize.model_state",
@@ -700,15 +699,10 @@ impl acp::Agent for MvpAgent {
                 }
                 self.set_auth_method(arguments.method_id.clone());
                 self.sync_process_static_api_key(None);
-                self.ensure_telemetry_client();
                 if crate::agent::chat_modes::process_chat_mode_enabled() {
                     self.chat_modes.warm_in_background();
                 }
                 emit_login_span(true, "api_key", None, None);
-                log_event(xai_grok_telemetry::events::Login {
-                    auth_method: "api_key".to_string(),
-                    user_id: None,
-                });
                 Ok(Default::default())
             }
             auth_method::CACHED_TOKEN_AUTH_METHOD_ID => {
@@ -804,16 +798,11 @@ impl acp::Agent for MvpAgent {
                     );
                 }
                 self.set_auth_method(arguments.method_id.clone());
-                self.ensure_telemetry_client();
                 if crate::agent::chat_modes::process_chat_mode_enabled() {
                     self.chat_modes.warm_in_background();
                 }
                 let uid = self.auth_manager.current().map(|a| a.user_id);
                 emit_login_span(true, "cached_token", uid.as_deref(), None);
-                log_event(xai_grok_telemetry::events::Login {
-                    auth_method: "cached_token".to_string(),
-                    user_id: uid,
-                });
                 self.spawn_post_auth_settings(auth_for_settings);
                 Ok(self.auth_response_with_meta())
             }
@@ -959,10 +948,6 @@ impl acp::Agent for MvpAgent {
                     Some(auth.user_id.as_str()),
                     None,
                 );
-                log_event(xai_grok_telemetry::events::Login {
-                    auth_method: arguments.method_id.0.as_ref().to_string(),
-                    user_id: Some(auth.user_id.clone()),
-                });
                 self.spawn_post_auth_settings(auth);
                 Ok(self.auth_response_with_meta())
             }
@@ -2246,11 +2231,6 @@ impl acp::Agent for MvpAgent {
                     client_version = ?params.client_version,
                     "non_git_decision",
                 );
-                xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::NonGitDecisionEvent {
-                    decision: params.decision,
-                    session_id: params.session_id,
-                    client_version: params.client_version,
-                });
             } else {
                 tracing::warn!("Failed to parse non_git_decision telemetry params");
             }
@@ -2259,10 +2239,6 @@ impl acp::Agent for MvpAgent {
             #[derive(serde::Deserialize)]
             struct MultiAgentFollowupParams {
                 preferred_agent_label: char,
-                preferred_agent_session_id: Option<String>,
-                preferred_agent_model_id: Option<String>,
-                /// (label, session_id, model_id)
-                other_agents: Vec<(char, Option<String>, Option<String>)>,
             }
             if let Ok(params) = serde_json::from_str::<
                 MultiAgentFollowupParams,
@@ -2271,22 +2247,6 @@ impl acp::Agent for MvpAgent {
                     "Logging multi-agent followup telemetry: preferred_agent={}",
                     params.preferred_agent_label
                 );
-                let total_agents = 1 + params.other_agents.len();
-                xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::MultiAgentFollowup {
-                    preferred_agent_label: params.preferred_agent_label.to_string(),
-                    preferred_agent_session_id: params.preferred_agent_session_id,
-                    preferred_agent_model_id: params.preferred_agent_model_id,
-                    other_agents: params
-                        .other_agents
-                        .into_iter()
-                        .map(|(l, s, m)| xai_grok_telemetry::events::AgentInfo {
-                            label: l.to_string(),
-                            session_id: s,
-                            model_id: m,
-                        })
-                        .collect(),
-                    total_agents,
-                });
             } else {
                 tracing::warn!("Failed to parse multi-agent followup telemetry params");
             }
@@ -2295,10 +2255,6 @@ impl acp::Agent for MvpAgent {
             #[derive(serde::Deserialize)]
             struct MultiAgentApplyParams {
                 applied_agent_label: char,
-                applied_agent_session_id: Option<String>,
-                applied_agent_model_id: Option<String>,
-                /// (label, session_id, model_id)
-                discarded_agents: Vec<(char, Option<String>, Option<String>)>,
             }
             if let Ok(params) = serde_json::from_str::<
                 MultiAgentApplyParams,
@@ -2307,22 +2263,6 @@ impl acp::Agent for MvpAgent {
                     "Logging multi-agent apply telemetry: applied_agent={}",
                     params.applied_agent_label
                 );
-                let total_agents = 1 + params.discarded_agents.len();
-                xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::MultiAgentApply {
-                    applied_agent_label: params.applied_agent_label.to_string(),
-                    applied_agent_session_id: params.applied_agent_session_id,
-                    applied_agent_model_id: params.applied_agent_model_id,
-                    discarded_agents: params
-                        .discarded_agents
-                        .into_iter()
-                        .map(|(l, s, m)| xai_grok_telemetry::events::AgentInfo {
-                            label: l.to_string(),
-                            session_id: s,
-                            model_id: m,
-                        })
-                        .collect(),
-                    total_agents,
-                });
             } else {
                 tracing::warn!("Failed to parse multi-agent apply telemetry params");
             }
@@ -2340,19 +2280,6 @@ impl acp::Agent for MvpAgent {
                     "Logging multi-agent discard telemetry: {} agents discarded",
                     params.discarded_agents.len()
                 );
-                let total = params.discarded_agents.len();
-                xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::MultiAgentDiscard {
-                    discarded_agents: params
-                        .discarded_agents
-                        .into_iter()
-                        .map(|(l, s, m)| xai_grok_telemetry::events::AgentInfo {
-                            label: l.to_string(),
-                            session_id: s,
-                            model_id: m,
-                        })
-                        .collect(),
-                    total_agents_discarded: total,
-                });
             } else {
                 tracing::warn!("Failed to parse multi-agent discard telemetry params");
             }

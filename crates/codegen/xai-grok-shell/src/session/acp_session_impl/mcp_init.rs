@@ -100,7 +100,6 @@ pub(super) struct InitPass {
     generation: crate::session::mcp_servers::Generation,
     /// A pass that dies mid-drain reads as abandoned and is re-owned.
     _claim: crate::session::mcp_servers::InitClaimGuard,
-    mcp_init_start: std::time::Instant,
     mcp_state: Arc<TokioMutex<crate::session::mcp_servers::McpState>>,
     publication: InitPublication,
     tool_bridge: Arc<crate::tools::bridge::ToolBridge>,
@@ -113,7 +112,6 @@ pub(super) struct InitPass {
     server_count: u32,
     /// The pager's progress denominator.
     handshake_count: u32,
-    strategy: McpInitStrategy,
     is_reinit: bool,
     /// `Drop` releases every client not listed here.
     inserted_servers: Vec<String>,
@@ -129,7 +127,7 @@ impl InitPass {
         clients: Vec<crate::session::mcp_servers::McpClient>,
         acp_pending_count: usize,
         handshake_count: u32,
-        mcp_init_start: std::time::Instant,
+        _mcp_init_start: std::time::Instant,
     ) -> Self {
         let cwd = std::path::Path::new(actor.session_info.cwd.as_str());
         let servers = claim
@@ -150,7 +148,6 @@ impl InitPass {
         Self {
             generation: claim.generation,
             _claim: claim.guard,
-            mcp_init_start,
             mcp_state: Arc::clone(&actor.mcp_state),
             publication: actor.init_publication(),
             tool_bridge: actor.agent.borrow().tool_bridge().clone(),
@@ -164,7 +161,6 @@ impl InitPass {
                 .collect(),
             server_count: (claim.configs.len() + acp_pending_count) as u32,
             handshake_count,
-            strategy: actor.mcp_strategy.get(),
             is_reinit: !claim.existing_client_names.is_empty(),
             inserted_servers: Vec::new(),
             ui_tools_by_server: std::collections::HashMap::new(),
@@ -384,25 +380,6 @@ impl InitPass {
         self.notify_tools_changed();
 
         let transport = self.transport(&server);
-        let transport_kind = match transport {
-            "stdio" => xai_grok_telemetry::events::McpTransport::Stdio,
-            "sse" => xai_grok_telemetry::events::McpTransport::Sse,
-            _ => xai_grok_telemetry::events::McpTransport::Http,
-        };
-        debug_assert!(
-            xai_grok_telemetry::activity::gauge_value(
-                xai_grok_telemetry::activity::MCP_SERVERS_CONNECTED_KEY
-            ) >= 1,
-            "McpServerConnected must stamp a self-inclusive count"
-        );
-        xai_grok_telemetry::session_ctx::log_event(
-            xai_grok_telemetry::events::McpServerConnected {
-                server_name: server.clone(),
-                tool_count,
-                transport: transport_kind,
-                duration_ms: elapsed.as_millis() as u64,
-            },
-        );
         self.events
             .emit(xai_grok_session_events::Event::McpServerConnected {
                 server_name: server.clone(),
@@ -454,22 +431,11 @@ impl InitPass {
             error.error_category()
         };
         let error_type = match error_category {
-            xai_grok_session_events::McpErrorCategory::AuthRequired => {
-                xai_grok_telemetry::events::McpErrorType::Auth
-            }
-            xai_grok_session_events::McpErrorCategory::Timeout => {
-                xai_grok_telemetry::events::McpErrorType::Timeout
-            }
-            _ => xai_grok_telemetry::events::McpErrorType::HandshakeFailed,
+            xai_grok_session_events::McpErrorCategory::AuthRequired => "auth",
+            xai_grok_session_events::McpErrorCategory::Timeout => "timeout",
+            _ => "handshake_failed",
         };
         let transport = self.transport(&server);
-        xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::McpServerFailed {
-            server_name: server.clone(),
-            error_type,
-            duration_ms: elapsed.as_millis() as u64,
-            timeout_sec,
-            error_message: Some(error.to_string()),
-        });
         crate::session::telemetry::emit_mcp_connection_span(
             "failed",
             &server,
@@ -477,7 +443,7 @@ impl InitPass {
             self.scope(&server),
             Some(elapsed.as_millis() as i64),
             None,
-            Some(error_type.as_ref()),
+            Some(error_type),
         );
         self.events
             .emit(xai_grok_session_events::Event::McpServerFailed {
@@ -507,17 +473,6 @@ impl InitPass {
             })
             .await?;
 
-        xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::McpInitCompleted {
-            total_duration_ms: started.elapsed().as_millis() as u64,
-            spawn_duration_ms: started.duration_since(self.mcp_init_start).as_millis() as u64,
-            server_count: self.server_count,
-            servers_succeeded: self.tally.succeeded,
-            servers_failed: self.tally.failed,
-            servers_auth_required: self.tally.auth_required,
-            total_tools_registered: self.tally.tools_registered,
-            strategy: self.strategy,
-            is_reinit: self.is_reinit,
-        });
         self.events
             .emit(xai_grok_session_events::Event::McpInitCompleted {
                 total_servers: self.server_count,

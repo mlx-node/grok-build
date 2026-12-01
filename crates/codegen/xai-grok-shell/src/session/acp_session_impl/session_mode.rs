@@ -63,24 +63,6 @@ impl SessionActor {
             if entered && turn_in_flight {
                 self.activate_plan_mode_mid_turn().await;
             }
-            xai_grok_telemetry::session_ctx::log_event(
-                xai_grok_telemetry::events::PlanModeToggled {
-                    enabled: true,
-                    trigger: xai_grok_telemetry::events::PlanModeTrigger::User,
-                    turn_in_flight,
-                    was_previously_active: !entered,
-                    from_mode: Some(if entered {
-                        if self.permissions.is_yolo_mode() {
-                            "bypass_permissions"
-                        } else {
-                            "default"
-                        }
-                        .to_owned()
-                    } else {
-                        "plan".to_owned()
-                    }),
-                },
-            );
             if entered {
                 xai_grok_telemetry::event_span!(
                     "session.permission_mode_changed",
@@ -107,15 +89,6 @@ impl SessionActor {
                 new_mode = %session_mode_id.0,
                 turn_in_flight,
                 "Plan mode toggled OFF"
-            );
-            xai_grok_telemetry::session_ctx::log_event(
-                xai_grok_telemetry::events::PlanModeToggled {
-                    enabled: false,
-                    trigger: xai_grok_telemetry::events::PlanModeTrigger::User,
-                    turn_in_flight,
-                    was_previously_active: true,
-                    from_mode: Some("plan".into()),
-                },
             );
             xai_grok_telemetry::event_span!(
                 "session.permission_mode_changed",

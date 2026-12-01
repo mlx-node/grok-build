@@ -222,13 +222,8 @@ pub(super) fn dispatch_submit_feedback_modal(
     }
     // First validated Write submit with an offer available: ask inside the modal instead of sending.
     if trace_choice.is_none() && offer_trace {
+        let _ = trace_reenables_sharing;
         modal.begin_trace_step();
-        // Funnel denominator for the in-modal trace step; logged once when Write actually advances.
-        xai_grok_telemetry::session_ctx::log_event(
-            xai_grok_telemetry::events::FeedbackTraceCardShown {
-                reenables_sharing: trace_reenables_sharing,
-            },
-        );
         return vec![];
     }
     let draft = draft_id
@@ -246,8 +241,7 @@ pub(super) fn dispatch_submit_feedback_modal(
                 images: encoded_images.clone(),
             },
         );
-    if let Some(choice) = trace_choice {
-        modal.report_confirmed_trace_choice(choice);
+    if trace_choice.is_some() {
         let _ = modal.take_decided_trace_choice();
     }
     let metadata = Some(modal.structured_feedback_metadata());
@@ -325,18 +319,6 @@ pub(super) fn dispatch_enter_remember_mode(app: &mut AppView) -> Vec<Effect> {
     vec![]
 }
 
-/// Log the trace-consent outcome carried on an immediate send exactly once.
-pub(crate) fn log_trace_consent_selected(reenables_sharing: bool, choice: FeedbackTraceChoice) {
-    use xai_grok_telemetry::events::{FeedbackTraceConsentChoice, FeedbackTraceConsentSelected};
-    xai_grok_telemetry::session_ctx::log_event(FeedbackTraceConsentSelected {
-        choice: match choice {
-            FeedbackTraceChoice::AlwaysUpload => FeedbackTraceConsentChoice::TurnOn,
-            FeedbackTraceChoice::NeverAsk => FeedbackTraceConsentChoice::NeverAsk,
-            FeedbackTraceChoice::NoUpload => FeedbackTraceConsentChoice::NoUpload,
-        },
-        reenables_sharing,
-    });
-}
 /// The `feedback.send` unified log plus the POST effect for a committed report.
 /// This is the single writer for both, shared with the modal submit path.
 pub(crate) fn feedback_send_effect(
@@ -396,11 +378,7 @@ pub(crate) fn commit_feedback(
         agent.scrollback.push_block(RenderBlock::system(notice));
     }
 
-    // A collected consent closes its funnel exactly once, sent or not.
-    if let Some(choice) = trace {
-        log_trace_consent_selected(coding_data_retention_opt_out, choice);
-    }
-
+    let _ = coding_data_retention_opt_out;
     let trimmed = text.trim().to_string();
     if trimmed.is_empty() && encoded_images.is_empty() {
         agent.scrollback.push_block(RenderBlock::system(
@@ -540,11 +518,7 @@ pub(super) fn dispatch_send_feedback(
         Some(FeedbackTraceChoice::AlwaysUpload) => {
             app.feedback_trace_choice_latched = true;
             if app.coding_data_retention_opt_out {
-                effects.extend(super::status::set_coding_data_sharing(
-                    app,
-                    true,
-                    xai_grok_telemetry::events::CodingDataConsentSource::FeedbackTraceCard,
-                ));
+                effects.extend(super::status::set_coding_data_sharing(app, true));
             }
             effects.push(Effect::UploadFeedbackTrace {
                 agent_id: id,

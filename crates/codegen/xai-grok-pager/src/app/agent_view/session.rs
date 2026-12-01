@@ -8,7 +8,6 @@ use super::{
 };
 use crate::app::agent::{AgentSession, GoalDisplayStatus};
 use crate::app::app_view::InputOutcome;
-use crate::app::cancel_latency::{CancelLatency, CancelOrigin, TurnEnd};
 use crate::app::prompt_ack::{AckSignal, PromptAckWatch};
 use crate::scrollback::state::ScrollbackState;
 use crate::scrollback::text_selection::ResolvedSelectionModel;
@@ -20,7 +19,6 @@ use crate::views::todo_pane::TodoPane;
 use ratatui::layout::Rect;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
-use xai_grok_telemetry::events::{CancellationCompleted, CancellationScope};
 /// Approve/build after EndTurn is only for backends that implement ExecutePlan.
 /// Default off; `AppView` / `test_agent_view` turn it on for those backends and tests.
 fn post_turn_plan_review_default() -> bool {
@@ -432,7 +430,6 @@ impl AgentView {
             pending_turn_end_reconcile: None,
             pending_cancel_resend: None,
             prompt_ack: None,
-            cancel_latency: None,
             expect_send_now_cancel: None,
             front_message_committed: true,
             optimistic_queue_ids: std::collections::HashSet::new(),
@@ -486,7 +483,7 @@ impl AgentView {
         self.subagent_views.get_mut(child_sid).map(|v| &mut **v)
     }
     /// Called at every turn-termination site; clears the wall anchor so a turn that reuses a prompt id cannot report the prior attempt's wall span.
-    pub(crate) fn mark_turn_finished(&mut self, end: TurnEnd) {
+    pub(crate) fn mark_turn_finished(&mut self) {
         let now = Instant::now();
         self.turn_started_at = None;
         self.turn_paused_duration = std::time::Duration::ZERO;
@@ -495,9 +492,6 @@ impl AgentView {
         self.turn_start_ms_prompt = None;
         self.last_active_at = Some(now);
         self.note_prompt_ack(AckSignal::TurnEnded, now);
-        if let Some(event) = self.settle_cancel(end, now) {
-            xai_grok_telemetry::session_ctx::log_event(event);
-        }
     }
     /// Start the acknowledgment watch for a prompt this client just drained and sent.
     /// Chat sessions never arm: the gateway bridge has no queue broadcast, so their first signal is the first delta.
@@ -537,34 +531,6 @@ impl AgentView {
                 "waited_ms": watch.waited(now).as_millis() as u64,
             })),
         );
-    }
-    /// Cancel the running work and set its latency anchor in one place, so the action and the `CancellationScope` it measures cannot drift apart.
-    pub(crate) fn cancel_and_arm(&mut self, scope: CancellationScope, origin: CancelOrigin) {
-        let now = Instant::now();
-        match scope {
-            CancellationScope::Turn => self.session.cancel_turn(&mut self.scrollback),
-            CancellationScope::Compaction => self.session.cancel_compact_command(),
-        }
-        if origin == CancelOrigin::UserGesture && self.surface() == ViewSurface::Root {
-            self.cancel_latency
-                .get_or_insert_with(|| CancelLatency::new(now, scope));
-        }
-    }
-    /// Settle a pending user-cancel anchor into a `CancellationCompleted`.
-    /// The anchor is consumed on both ends, so the event is emitted at most once.
-    pub(crate) fn settle_cancel(
-        &mut self,
-        end: TurnEnd,
-        now: Instant,
-    ) -> Option<CancellationCompleted> {
-        let pending = self.cancel_latency.take();
-        match end {
-            TurnEnd::Completed => pending.map(|p| CancellationCompleted {
-                latency_ms: now.saturating_duration_since(p.requested_at).as_millis() as u64,
-                scope: p.scope,
-            }),
-            TurnEnd::Aborted => None,
-        }
     }
     /// Absorb a closing/replaced question view's open span into the turn's pause totals, on both clocks.
     /// A close site that updated only the `Instant` pause would resurface suspend time as worked time in [`honest_turn_elapsed`].
@@ -611,7 +577,6 @@ impl AgentView {
         self.unidentified_child_turn_closed_ms = None;
         self.unidentified_child_turn_closed_prompt = None;
         self.pending_cancel_resend = None;
-        self.cancel_latency = None;
         self.clear_send_now_expectation();
         self.front_message_committed = true;
         self.optimistic_queue_ids.clear();
@@ -743,7 +708,6 @@ impl AgentView {
         self.front_message_committed = false;
         self.pending_cancel_resend = None;
         self.prompt_ack = None;
-        self.cancel_latency = None;
         self.session.start_turn(&mut self.scrollback);
     }
     /// Locally originated prompt or ExecutePlan turn. `note_self` is idempotent.
@@ -1029,7 +993,7 @@ impl AgentView {
         if let Some(id) = self.pending_recap_entry.take() {
             self.scrollback.remove_entry(id);
         }
-        self.mark_turn_finished(TurnEnd::Aborted);
+        self.mark_turn_finished();
         self.activity_started_at = None;
         self.last_activity = None;
         self.reset_follow_ups_for_reload();

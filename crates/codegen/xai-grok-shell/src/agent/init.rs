@@ -2,7 +2,6 @@
 //!
 //! [`bootstrap`] runs the full init sequence (config resolution, process
 //! singletons, model catalog) and returns a resolved config + `ModelsManager`.
-//! [`update_telemetry_config`] re-initializes telemetry after auth changes.
 use crate::agent::config::{self, Config as AgentConfig, ModelEntry};
 use crate::agent::remote_config::settings_get::SettingsWait;
 use crate::agent::remote_config::{ModelsManager, ResolvedModels, settings_get};
@@ -157,7 +156,7 @@ pub fn bootstrap_with_cancel(
     {
         let mut timer = crate::instrumentation_timer!("startup.bootstrap.init_process");
         timer.with_subphase(xai_grok_telemetry::startup::Subphase::InitProcess);
-        init_process(&cfg, auth_manager);
+        init_process(&cfg);
     }
     ensure_bootstrap_not_cancelled(cancel)?;
     xai_grok_telemetry::startup::enter(xai_grok_telemetry::startup::StartupPhase::ModelCatalog);
@@ -451,10 +450,9 @@ fn resolve_config(
     }
     cfg
 }
-/// Initialize process-level singletons (deployment sync, built-in metadata,
-/// telemetry). `Once`-guarded: only the first call takes effect.
-/// Telemetry user ID is updated separately via [`update_telemetry_config`].
-fn init_process(cfg: &AgentConfig, auth_manager: &AuthManager) {
+/// Initialize process-level singletons (deployment sync, built-in metadata).
+/// `Once`-guarded: only the first call takes effect.
+fn init_process(cfg: &AgentConfig) {
     use std::sync::Once;
     static INIT: Once = Once::new();
     INIT.call_once(|| {
@@ -493,39 +491,7 @@ fn init_process(cfg: &AgentConfig, auth_manager: &AuthManager) {
                  session artifacts will be uploaded, analytics events will not"
             );
         }
-        update_telemetry_config(cfg, auth_manager);
-        xai_grok_telemetry::session_ctx::log_event(limits.into_event());
     });
-}
-/// Apply current telemetry config + auth identity. Tears down the client
-/// when telemetry is disabled, so it's safe to call repeatedly.
-pub fn update_telemetry_config(config: &AgentConfig, auth_manager: &AuthManager) {
-    let user_agent = crate::http::process_user_agent_string();
-    if reqwest::header::HeaderValue::from_str(&user_agent).is_err() {
-        tracing::warn!("telemetry init skipped: GROK_CLIENT_NAME yields an invalid user agent");
-        return;
-    }
-    let grok_auth = auth_manager.current().filter(|a| a.is_xai_auth());
-    let user_id = grok_auth.as_ref().map(|a| a.user_id.clone());
-    let team_id = grok_auth.as_ref().and_then(|a| a.team_id.clone());
-    let subscription_tier = super::mvp_agent::resolve_subscription_tier_for_telemetry(
-        config
-            .remote_settings
-            .as_ref()
-            .and_then(|rs| rs.subscription_tier_display.clone()),
-        auth_manager.current_or_expired().as_ref(),
-    );
-    xai_grok_telemetry::client::init(
-        config.telemetry.clone(),
-        config.resolve_telemetry_mode().value,
-        user_id,
-        team_id,
-        config.endpoints.deployment_key.clone(),
-        crate::http::origin_client_info_from_env(),
-        xai_grok_version::VERSION.to_owned(),
-        subscription_tier,
-        crate::http::shared_client(),
-    );
 }
 /// Sync this principal's config now rather than waiting for the background tick.
 /// Stay quiet about absence or failure during login; confirm only when config was actually applied.

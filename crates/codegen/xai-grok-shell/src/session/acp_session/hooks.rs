@@ -9,7 +9,6 @@ use serde_json::value::RawValue;
 use xai_grok_hooks::event::{
     HookEventEnvelope, HookEventName, HookPayload, MAX_HOOK_FEEDBACK_CHARS, clip_text,
 };
-use xai_grok_telemetry::events::{ClientHookGateOutcome, HookBlockCause};
 
 use super::{SessionActor, ToolLoop};
 use crate::extensions::hooks::{
@@ -48,6 +47,16 @@ impl std::fmt::Display for RewriteProblem {
             Self::RetargetsCall => write!(f, "the updatedInput may not change which tool runs"),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientHookGateOutcome {
+    Denied,
+    Proceeded,
+    TimedOut,
+    TransportError,
+    Malformed,
+    UnknownDecision,
 }
 
 enum ReverseOutcome {
@@ -195,15 +204,8 @@ impl SessionActor {
         reason: String,
     ) -> Result<ToolLoop, acp::Error> {
         tracing::info!(%tool_name, %hook_name, %reason, "tool call denied by pre_tool_use hook");
-        self.block_tool_call(
-            model_call_id,
-            tool_call_id,
-            tool_name,
-            hook_name,
-            HookBlockCause::Denied,
-            &reason,
-        )
-        .await
+        self.block_tool_call(model_call_id, tool_call_id, tool_name, hook_name, &reason)
+            .await
     }
 
     pub(super) async fn block_unusable_rewrite(
@@ -225,7 +227,6 @@ impl SessionActor {
             tool_call_id,
             tool_name,
             hook_name,
-            HookBlockCause::UnusableRewrite,
             &problem.to_string(),
         )
         .await
@@ -237,13 +238,8 @@ impl SessionActor {
         tool_call_id: &acp::ToolCallId,
         tool_name: &str,
         hook_name: String,
-        cause: HookBlockCause,
         detail: &str,
     ) -> Result<ToolLoop, acp::Error> {
-        xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::HookBlocked {
-            hook_name: hook_name.clone(),
-            cause,
-        });
         self.handle_tool_not_executed(
             model_call_id,
             tool_call_id,
@@ -293,14 +289,6 @@ impl SessionActor {
                     let (response, gate_outcome) =
                         classify(self.send_hook_run(&dispatch, timeout).await);
                     let elapsed = started.elapsed();
-                    xai_grok_telemetry::session_ctx::log_event(
-                        xai_grok_telemetry::events::ClientHookGate {
-                            callback_id: callback_id.to_string(),
-                            tool_name: tool_name.map(str::to_string),
-                            outcome: gate_outcome,
-                            duration_ms: elapsed.as_millis() as u64,
-                        },
-                    );
                     (callback_id, response, elapsed, gate_outcome)
                 }
             })

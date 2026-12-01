@@ -398,16 +398,3 @@ mod tests {
         }
     }
 }
-
-/// Coarse gate for features that need a full workspace checkout; external installs leave `XAI_ROOT` and `XAI_USER` unset.
-pub fn has_workspace_env_markers() -> bool {
-    std::env::var("XAI_ROOT").is_ok() && std::env::var("XAI_USER").is_ok()
-}
-
-/// Opt-in special-user gate for telemetry (`GROK_TELEMETRY_SPECIAL_USER`).
-pub fn is_special_user() -> bool {
-    matches!(
-        std::env::var("GROK_TELEMETRY_SPECIAL_USER").as_deref(),
-        Ok("1") | Ok("true") | Ok("TRUE")
-    )
-}

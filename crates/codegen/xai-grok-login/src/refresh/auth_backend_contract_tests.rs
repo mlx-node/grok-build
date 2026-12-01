@@ -1,5 +1,5 @@
 //! Auth-backend contract tests against a mock IdP whose `/token` response is forced per case.
-//! They assert the refresh outcome, the storm cap, and the `manual_auth` event emitted on the live recovery path.
+//! They assert the refresh outcome, the storm cap, and the recovery behavior on dead vs refreshable tokens.
 
 use super::*;
 use crate::error::RefreshTokenFailedReason;
@@ -8,7 +8,6 @@ use crate::{GrokAuth, GrokComConfig};
 use chrono::{Duration, Utc};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use xai_grok_telemetry::events::{AuthTokenKind, ManualAuthReason};
 
 /// Mock IdP: OIDC discovery, a `/token` endpoint returning a fixed `(status, body)` and counting every hit, and a `/user` endpoint.
 /// `AuthManager::update` calls `/user` after a successful refresh.
@@ -208,18 +207,10 @@ async fn auth_backend_contract_concurrent_401s_hit_idp_once() {
     server.abort();
 }
 
-/// A dead refresh token on each user-facing source (`Turn`, `Relay`) emits one `manual_auth` event.
-/// The event carries the typed reason, the matching surface, and the rejected principal.
-/// A refreshable token auto-refreshes and emits nothing.
+/// A dead refresh token fails recovery with `RefreshTokenRejected`; a refreshable token auto-refreshes.
 #[tokio::test]
-async fn auth_backend_contract_dead_token_emits_typed_manual_auth_event() {
-    use xai_grok_telemetry::events::ManualAuthSurface;
-
-    // A dead refresh token on each user-facing source emits the typed event with the surface that produced it
-    for (source, want_surface) in [
-        (RecoverySource::Turn, ManualAuthSurface::Turn),
-        (RecoverySource::Relay, ManualAuthSurface::Relay),
-    ] {
+async fn auth_backend_contract_recovery_dead_vs_refreshable_token() {
+    for source in [RecoverySource::Turn, RecoverySource::Relay] {
         let hits = Arc::new(AtomicU32::new(0));
         let (url, server) =
             start_idp(400, r#"{"error":"invalid_grant"}"#.to_string(), hits, 0).await;
@@ -236,36 +227,17 @@ async fn auth_backend_contract_dead_token_emits_typed_manual_auth_event() {
             .await
             .expect_err("a dead refresh token must fail recovery");
         assert!(
-            crate::recovery::manual_auth_reason(&err).is_some(),
-            "a dead refresh token must be a forced-relogin error, got {err:?}",
-        );
-
-        let event = auth_manager
-            .manual_auth_last_emit()
-            .expect("a user-facing dead-token recovery must emit a manual_auth event");
-        assert_eq!(
-            event.reason,
-            ManualAuthReason::RefreshTokenRejected,
-            "the emitted event must say *why*: the refresh token was rejected",
-        );
-        assert_eq!(
-            event.trigger, want_surface,
-            "emitted surface must match the source"
-        );
-        assert_eq!(
-            event.principal.as_deref(),
-            Some("user-42"),
-            "the event must attribute the rejected principal",
-        );
-        assert_eq!(
-            event.token_kind,
-            AuthTokenKind::OidcSession,
-            "an OIDC session must be reported as OidcSession",
+            matches!(
+                err,
+                crate::AuthError::Refresh(crate::RefreshTokenError::Permanent(ref e))
+                    if e.reason == RefreshTokenFailedReason::RefreshTokenRejected
+            ),
+            "a dead refresh token must surface RefreshTokenRejected, got {err:?}",
         );
         server.abort();
     }
 
-    // Refreshable token: recovery auto-refreshes and emits nothing.
+    // Refreshable token: recovery auto-refreshes.
     let ok_hits = Arc::new(AtomicU32::new(0));
     let (ok_url, ok_server) = start_idp(
         200,
@@ -289,10 +261,6 @@ async fn auth_backend_contract_dead_token_emits_typed_manual_auth_event() {
     assert_eq!(
         refreshed.key, "fresh",
         "recovery must return the fresh token"
-    );
-    assert!(
-        ok_manager.manual_auth_last_emit().is_none(),
-        "a successful auto-refresh must NOT emit a manual_auth event",
     );
     ok_server.abort();
 }

@@ -246,36 +246,9 @@ async fn shutdown_workflows(session: &SessionActor, timer: &SharedSessionEndTime
         Err(_) => tracing::warn!("workflow shutdown persistence flush timed out"),
     }
 }
-async fn log_session_ended(session: &SessionActor) {
-    let model_id = session.current_model_id().await;
-    if let Some(signals) = session.signals_handle().snapshot().await {
-        xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::SessionEnded {
-            duration_secs: session.session_start.elapsed().as_secs(),
-            turn_count: signals.turn_count as u64,
-            tool_call_count: signals.tool_call_count as u64,
-            compaction_count: signals.compaction_count as u64,
-            model_id,
-        });
-    }
-}
-const SESSION_END_EMIT_BUDGET: Duration = Duration::from_secs(1);
-async fn emit_session_end_timings(timer: &SharedSessionEndTimer, is_subagent: bool) {
-    if is_subagent {
-        return;
-    }
-    let mut event = xai_grok_telemetry::events::SessionEndTimings::default();
-    timer.write_event_phases(&mut event);
-    event.total_ms = Some(timer.elapsed_ms());
-    let _ = tokio::time::timeout(
-        SESSION_END_EMIT_BUDGET,
-        xai_grok_telemetry::session_ctx::log_event_now(event),
-    )
-    .await;
-}
 /// The deferred startup jobs, owned by the run loop so a session ending mid-startup aborts them instead of leaving them detached.
 struct StartupTasks {
     _mcp_init_prompt_promote: crate::util::AbortOnDrop,
-    _context_snapshot: Option<crate::util::AbortOnDrop>,
     mcp_startup: StartupTaskSet,
 }
 /// Startup tasks handed over by `&self` actor methods, each holding a strong `Arc` to the actor. Owned by the run
@@ -349,21 +322,8 @@ impl StartupTasks {
                 SessionActor::maybe_start_running_task(session_for_mcp.clone(), completion_tx)
                     .await;
             }));
-        let context_snapshot = if session.startup_hints.is_subagent {
-            tracing::info!("session_context_snapshot: skipped (subagent)");
-            None
-        } else {
-            let s = session.clone();
-            Some(crate::util::AbortOnDrop(tokio::task::spawn_local(
-                instrument_task!("session.context_snapshot", Parent::Inherit, async move {
-                    s.wait_for_mcp_initialized().await;
-                    s.emit_session_context_snapshot().await;
-                }),
-            )))
-        };
         Self {
             _mcp_init_prompt_promote: mcp_init_prompt_promote,
-            _context_snapshot: context_snapshot,
             mcp_startup,
         }
     }
@@ -688,12 +648,9 @@ pub(super) async fn run_session(
                         if let Some(notification) = replay_buffer.flush() {
                             session.emit_buffered(notification).await;
                         }
-                        log_session_ended(&session).await;
                         shutdown_workflows(&session, &end_timer).await;
                         turn_end_queue.drain().await;
                         finish_session_exit_feedback(&session, &end_timer).await;
-                        emit_session_end_timings(&end_timer, session.startup_hints.is_subagent)
-                            .await;
                         return;
                     };
 
@@ -2298,11 +2255,8 @@ pub(super) async fn run_session(
                                     &end_timer,
                                 )
                                 .await;
-                            log_session_ended(&session).await;
                             turn_end_queue.drain().await;
                             finish_session_exit_feedback(&session, &end_timer).await;
-                            emit_session_end_timings(&end_timer, session.startup_hints.is_subagent)
-                                .await;
                             return;
                         }
                     }
@@ -2336,8 +2290,6 @@ pub(super) async fn run_session(
                         shutdown_workflows(&session, &end_timer).await;
                         turn_end_queue.drain().await;
                         finish_session_exit_feedback(&session, &end_timer).await;
-                        emit_session_end_timings(&end_timer, session.startup_hints.is_subagent)
-                            .await;
                         return;
                     };
                     // Drain any queued replay events and buffered turn deltas before `handle_completion` emits the durable `TurnCompleted`

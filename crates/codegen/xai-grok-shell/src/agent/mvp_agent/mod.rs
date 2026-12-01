@@ -55,7 +55,6 @@ use xai_grok_login::backend::AuthBackend as _;
 use crate::config::StorageMode;
 use crate::extensions::notification::{SessionNotification, SessionUpdate};
 use xai_grok_telemetry::id::{agent_id, agent_instance_id};
-use xai_grok_telemetry::session_ctx::log_event;
 use xai_grok_workspace::file_system::{AcpSessionFs, LocalFs};
 use xai_grok_workspace::permission::{ClientType, PermissionEvent};
 use crate::sampling::Client as OaiCompatClient;
@@ -689,7 +688,7 @@ pub struct MvpAgent {
     /// When `false`, the pager shows a gate CTA instead of the prompt.
     tier_allowed: std::cell::Cell<bool>,
     /// The `user_id` the current `tier_allowed` verdict was resolved for.
-    /// `cfg.remote_settings` isn't reset on account switch, so a mismatch means "unknown" (provisional open), like `OtelGate::rearm_on_switch`.
+    /// `cfg.remote_settings` isn't reset on account switch, so a mismatch means "unknown" (provisional open).
     allow_access_resolved_for: std::cell::RefCell<Option<String>>,
     /// In-flight official-marketplace auto-register; the agent owns the handle. Replacing the slot
     /// aborts a still-queued task; a running one finishes its short register-or-no-op.
@@ -700,8 +699,6 @@ pub struct MvpAgent {
     /// `Cell` so [`Self::reapply_storage_mode`] can upgrade it when remote settings land; persistence reads the live value.
     /// Authoritative post-construction; `Config.storage_mode` is only the boot seed.
     storage_mode: std::cell::Cell<StorageMode>,
-    /// External-OTEL emission gate; see [`crate::agent::otel_gate`].
-    otel_gate: crate::agent::otel_gate::OtelGate,
     /// Default YOLO mode: when true, sessions start with auto-approve enabled.
     /// Per-session YOLO tracking lives in SessionHandle.yolo_mode.
     default_yolo_mode: bool,
@@ -829,8 +826,6 @@ pub struct MvpAgent {
     /// Idempotency guard: the periodic announcements refresh task is spawned at most once (on the first `initialize`).
     /// See `spawn_announcements_refresh`.
     announcements_refresh_started: std::cell::Cell<bool>,
-    /// Idempotency guard for the periodic resource telemetry loop.
-    resource_telemetry_started: std::cell::Cell<bool>,
     /// Test-only spy recording every session id whose cloud replica was finalized via `finalize_session_replica`.
     /// Lets the no-evict tests assert that `finalize()` does NOT fire on a mere client disconnect (only on a terminal/explicit close).
     #[cfg(test)]
@@ -1209,7 +1204,6 @@ impl Drop for SessionLoadGuard<'_> {
 mod agent_directory;
 mod agent_runtime;
 mod folder_trust_prompt;
-mod resource_telemetry;
 mod session_registry;
 mod session_lifecycle;
 mod agent_ops;

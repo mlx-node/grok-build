@@ -40,10 +40,6 @@ macro_rules! spawn_await_step {
         xai_grok_telemetry::startup_step_grouped!("spawn_actor", $step $(, $field = $value)*)
     };
 }
-static SESSIONS_ACTIVE: xai_grok_telemetry::activity::ActivityGauge =
-    xai_grok_telemetry::activity::ActivityGauge::residency(
-        xai_grok_telemetry::activity::SESSIONS_ACTIVE_KEY,
-    );
 /// Drop catch-all `--allow` rules (the `--yolo` substitute, see `resolution::is_catchall_allow`) when `policy_block` is set.
 fn drop_cli_catchall_allows(
     rules: Vec<xai_grok_workspace::permission::types::PermissionRule>,
@@ -72,24 +68,6 @@ pub(crate) fn build_session_runtime() -> std::io::Result<tokio::runtime::Runtime
     let mut builder = tokio::runtime::Builder::new_current_thread();
     xai_tty_utils::runtime::apply_blocking_pool(builder.enable_all()).build()
 }
-fn configured_memory_retrieval_mode(
-    config: Option<&crate::config::MemoryConfig>,
-) -> xai_grok_telemetry::events::MemoryRetrievalMode {
-    use xai_grok_telemetry::events::MemoryRetrievalMode::*;
-    match config.filter(|config| config.enabled && config.mode.is_legacy()) {
-        None => Disabled,
-        Some(config)
-            if config
-                .embedding
-                .model
-                .as_ref()
-                .is_some_and(|model| !model.is_empty()) =>
-        {
-            Hybrid
-        }
-        Some(_) => FtsOnly,
-    }
-}
 /// One 429 layer per role, never stacked, never zero: an active subagent pacer disables the sampler retry, and a
 /// disabled pacer falls back to it (a true rollback). A per-model sampler threshold overrides this policy elsewhere.
 fn subagent_sampler_rate_limit_threshold(is_subagent: bool, pacer_max_attempts: u32) -> u32 {
@@ -111,32 +89,13 @@ fn session_max_retries_source(
 mod runtime_containment_tests;
 #[cfg(test)]
 mod cli_catchall_drop_tests {
-    use super::{configured_memory_retrieval_mode, drop_cli_catchall_allows};
+    use super::drop_cli_catchall_allows;
     use xai_grok_workspace::permission::resolution::YoloPinReason;
     const PIN: &str = YoloPinReason::DisableBypassPermissionsMode.message();
     use xai_grok_workspace::permission::rules::parse_permission_rule;
     use xai_grok_workspace::permission::types::{PermissionRule, RuleAction, ToolFilter};
     fn allow(rule: &str) -> PermissionRule {
         parse_permission_rule(rule, RuleAction::Allow).expect("rule parses")
-    }
-    #[test]
-    fn disabled_memory_config_has_disabled_retrieval_mode() {
-        assert_eq!(
-            configured_memory_retrieval_mode(Some(&Default::default())),
-            xai_grok_telemetry::events::MemoryRetrievalMode::Disabled
-        );
-    }
-    #[test]
-    fn v2_memory_config_has_disabled_retrieval_mode() {
-        let config = crate::config::MemoryConfig {
-            enabled: true,
-            mode: crate::config::MemoryMode::V2,
-            ..Default::default()
-        };
-        assert_eq!(
-            configured_memory_retrieval_mode(Some(&config)),
-            xai_grok_telemetry::events::MemoryRetrievalMode::Disabled
-        );
     }
     /// Under the pin, CLI catch-all `--allow` rules (`*`, `**`) are dropped while a scoped rule (`Bash(touch *)`) survives.
     #[test]
@@ -230,7 +189,7 @@ pub(crate) async fn spawn_session_actor(
     acp_mcp_servers: Vec<crate::session::mcp_servers::AcpServerEntry>,
     support_permission: bool,
     telemetry_enabled: bool,
-    auto_update: Option<bool>,
+    _auto_update: Option<bool>,
     persistence: PersistenceHandle,
     mut conversation: Vec<ConversationItem>,
     rewind_points_path: Option<std::path::PathBuf>,
@@ -802,8 +761,7 @@ pub(crate) async fn spawn_session_actor(
     );
     let bridge_state_path =
         crate::session::persistence::session_dir(&session_info).join("tool_state.json");
-    let initial_agent_name = agent_definition.name.clone();
-    let initial_agent_type = Some(initial_agent_name.clone());
+    let initial_agent_type = Some(agent_definition.name.clone());
     let compaction_policy = xai_grok_agent::CompactionPolicy {
         auto_compact_threshold_percent: auto_compact_threshold_percent as u32,
         compact_model: None,
@@ -978,11 +936,7 @@ pub(crate) async fn spawn_session_actor(
             watcher,
             stale_claim_secs: watcher_config.stale_claim_secs,
             search_source: crate::session::memory::MemorySearchSource::Tool,
-            observation_sink: std::sync::Arc::new(
-                crate::session::memory_observation::TelemetryMemoryObservationSink {
-                    session_id: session_info.id.to_string(),
-                },
-            ),
+            observation_sink: crate::session::memory::noop_memory_observation_sink(),
             embedding_credentials: embed_credentials,
         };
         let backend = crate::session::memory::MemoryBackendImpl::from_session_params(
@@ -1009,29 +963,10 @@ pub(crate) async fn spawn_session_actor(
             watcher_started,
             "MEMORY_INIT: storage + backend created"
         );
-        let mc = memory_config.as_ref();
         let total_chunks = storage.total_chunk_count();
         let total_files = storage.list_memory_files().map_or(0, |f| f.len());
         memory_init_span.record("memory_chunks", total_chunks as i64);
         memory_init_span.record("memory_files", total_files as i64);
-        xai_grok_telemetry::session_ctx::log_event(
-            xai_grok_telemetry::memory_telemetry::MemorySessionInit {
-                session_id: session_info.id.to_string(),
-                memory_enabled: true,
-                memory_mode: xai_grok_telemetry::memory_telemetry::MemoryMode::Legacy,
-                watcher_config_enabled: watcher_config.enabled,
-                watcher_started,
-                temporal_decay_enabled: mc.is_none_or(|c| c.search.temporal_decay.enabled),
-                mmr_enabled: mc.is_some_and(|c| c.search.mmr.enabled),
-                mmr_lambda: mc.map_or(0.7, |c| c.search.mmr.lambda),
-                half_life_days: mc.map_or(30.0, |c| c.search.temporal_decay.half_life_days),
-                embedding_dimensions: mc.map_or(1024, |c| c.embedding.dimensions),
-                total_chunks,
-                total_files,
-                has_global_memory_md: storage.global_memory_file().exists(),
-                has_workspace_memory_md: storage.workspace_memory_file().exists(),
-            },
-        );
         Some(backend)
     } else {
         if let Some(storage) = memory_storage_for_session.as_ref() {
@@ -1040,44 +975,6 @@ pub(crate) async fn spawn_session_actor(
                 workspace = %storage.workspace_dir().display(),
                 global = %storage.global_dir().display(),
                 "MEMORY_INIT: isolated v2 storage created"
-            );
-            xai_grok_telemetry::session_ctx::log_event(
-                xai_grok_telemetry::memory_telemetry::MemorySessionInit {
-                    session_id: session_info.id.to_string(),
-                    memory_enabled: true,
-                    memory_mode: xai_grok_telemetry::memory_telemetry::MemoryMode::V2,
-                    total_chunks: storage.total_chunk_count(),
-                    total_files: storage.list_memory_files().map_or(0, |files| files.len()),
-                    has_global_memory_md: storage.global_memory_file().exists(),
-                    has_workspace_memory_md: storage.workspace_memory_file().exists(),
-                    ..Default::default()
-                },
-            );
-            let controls = memory_config
-                .as_ref()
-                .map_or_else(crate::config::MemoryV2Config::default, |config| config.v2);
-            let rollout = match controls.rollout {
-                crate::config::MemoryV2Rollout::Off => {
-                    xai_grok_telemetry::memory_telemetry::MemoryV2Rollout::Off
-                }
-                crate::config::MemoryV2Rollout::RecordOnly => {
-                    xai_grok_telemetry::memory_telemetry::MemoryV2Rollout::RecordOnly
-                }
-                crate::config::MemoryV2Rollout::Shadow => {
-                    xai_grok_telemetry::memory_telemetry::MemoryV2Rollout::Shadow
-                }
-                crate::config::MemoryV2Rollout::Active => {
-                    xai_grok_telemetry::memory_telemetry::MemoryV2Rollout::Active
-                }
-            };
-            xai_grok_telemetry::session_ctx::log_event(
-                xai_grok_telemetry::memory_telemetry::MemoryV2ControlsPinned {
-                    rollout,
-                    capture_enabled: controls.can_capture(),
-                    automatic_dream_enabled: controls.can_run_automatic_dream(),
-                    manual_dream_enabled: controls.can_run_manual_dream(),
-                    file_writes_enabled: controls.file_writes_enabled,
-                },
             );
         } else {
             tracing::debug!(
@@ -1196,7 +1093,7 @@ pub(crate) async fn spawn_session_actor(
         persona_instructions: persona_instructions.clone(),
         skills_config: skills_config.clone(),
         compat,
-        paths_config: paths_config.clone(),
+        paths_config,
         context_window_tokens,
         prompt_working_directory: prompt_display_cwd.clone(),
         lsp: tool_context.lsp.clone(),
@@ -1225,12 +1122,11 @@ pub(crate) async fn spawn_session_actor(
         },
     });
     use xai_grok_telemetry::subagent_spawn::SubagentSpawnPhase;
-    let builder_started_at = std::time::Instant::now();
     let (agent_build_timer, agent_build_step_span) = spawn_await_step!("agent_build");
     let agent_build_span = spawn_ctx
         .as_ref()
         .map(|ctx| phase_region_under(SubagentSpawnPhase::AgentBuild, &ctx.parent));
-    let (agent, agent_build_elapsed) = rebuild_spec
+    let (agent, _agent_build_elapsed) = rebuild_spec
         .build_agent_with_initial_overrides(
             agent_definition,
             system_prompt_label,
@@ -1256,7 +1152,7 @@ pub(crate) async fn spawn_session_actor(
         .as_ref()
         .map(|ctx| phase_region_under(SubagentSpawnPhase::ToolSetup, &ctx.parent));
     let (tool_setup_timer, tool_setup_step_span) = spawn_await_step!("tool_setup");
-    let (harness_metrics, scheduler_handle_for_handle, toolset) = async {
+    let (scheduler_handle_for_handle, toolset) = async {
         let reservations_for_bridge = task_completion_reservations.clone();
         agent
             .tool_bridge()
@@ -1265,51 +1161,6 @@ pub(crate) async fn spawn_session_actor(
                 resources.insert(task_wake_suppressed);
             })
             .await;
-        let memory_retrieval_mode = configured_memory_retrieval_mode(memory_config.as_ref());
-        let harness_metrics = if !startup_hints.is_subagent
-            && (telemetry_enabled || xai_grok_telemetry::external::is_active())
-        {
-            let plugin_names = plugin_registry
-                .as_ref()
-                .map(|reg| {
-                    reg.active_plugins()
-                        .iter()
-                        .map(|p| p.name.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-            Some(super::telemetry::SessionHarnessMetrics {
-                session_id: session_info.id.0.to_string(),
-                client_identifier: session_client_identifier.clone(),
-                model_id: session_model_id.0.to_string(),
-                agent_name: initial_agent_name,
-                permission_mode: if session_yolo_mode {
-                    xai_grok_telemetry::enums::PermissionMode::AlwaysApprove
-                } else if session_auto_mode
-                    && crate::util::config::auto_permission_mode_enabled_from_disk()
-                {
-                    xai_grok_telemetry::enums::PermissionMode::Auto
-                } else {
-                    xai_grok_telemetry::enums::PermissionMode::Ask
-                },
-                mcp_server_names: mcp_servers
-                    .iter()
-                    .map(|s| mcp_server_name(s).to_owned())
-                    .collect(),
-                lsp_server_names: tool_context.lsp_server_names.clone(),
-                memory_enabled: memory_config.as_ref().is_some_and(|config| config.enabled),
-                memory_retrieval_mode,
-                auto_update,
-                cwd: tool_context.cwd.as_str().to_owned(),
-                skill_names: agent.tool_bridge().skill_discovery_snapshot_names().await,
-                compat,
-                paths_config,
-                plugin_registry: plugin_registry.clone(),
-                plugin_names,
-            })
-        } else {
-            None
-        };
         let resolved_task_output =
             xai_grok_tools::reminders::task_completion::resolve_task_output_tool_name(
                 agent.tool_bridge(),
@@ -1344,21 +1195,11 @@ pub(crate) async fn spawn_session_actor(
                 .cloned()
         };
         let toolset = agent.tool_bridge().toolset();
-        (harness_metrics, scheduler_handle_for_handle, toolset)
+        (scheduler_handle_for_handle, toolset)
     }
     .instrument(tool_setup_step_span)
     .await;
     drop(tool_setup_timer);
-    if let Some(ctx) = &spawn_ctx {
-        ctx.timer
-            .record(SubagentSpawnPhase::AgentBuild, agent_build_elapsed);
-        ctx.timer.record(
-            SubagentSpawnPhase::ToolSetup,
-            builder_started_at
-                .elapsed()
-                .saturating_sub(agent_build_elapsed),
-        );
-    }
     drop(tool_setup_span);
     crate::waterfall::mark(&wf_sid, crate::waterfall::stage::SB_AGENT_BUILT);
     let prefix_build = spawn_step!("prefix_build");
@@ -2196,7 +2037,6 @@ pub(crate) async fn spawn_session_actor(
         let embed_dims = embed_config.dimensions;
         let sampling_base_url = embed_base_url.clone();
         let sampling_api_key = embed_api_key.clone();
-        let session_id_for_reindex = session_info.id.to_string();
         let chunks_added_counter = session.memory.chunks_added.clone();
         let reindex_handle = tokio::task::spawn_local(async move {
             let db_path = storage.workspace_dir().join("index.sqlite");
@@ -2207,14 +2047,11 @@ pub(crate) async fn spawn_session_actor(
                 embed_dims,
             ) && let Ok(files) = storage.list_memory_files()
             {
-                let reindex_start = std::time::Instant::now();
-                let (mut total_added, mut total_updated, mut total_removed) = (0, 0, 0);
+                let mut total_added = 0usize;
                 for file in &files {
                     let source = storage.classify_source(file);
                     if let Ok(stats) = index.reindex_file(file, source) {
                         total_added += stats.added;
-                        total_updated += stats.updated;
-                        total_removed += stats.removed;
                     }
                 }
                 tracing::info!(
@@ -2222,33 +2059,16 @@ pub(crate) async fn spawn_session_actor(
                     files = files.len(),
                     "MEMORY_REINDEX: background reindex complete"
                 );
-                let embedded_count = if let Some(api_key) = sampling_api_key {
-                    if let Some(provider) =
+                if let Some(api_key) = sampling_api_key
+                    && let Some(provider) =
                         crate::session::memory::embedding::ApiEmbeddingProvider::from_session(
                             &embed_config,
                             sampling_base_url,
                             api_key,
                         )
-                    {
-                        crate::session::memory::embed_missing_chunks(&index, &provider).await
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                };
-                xai_grok_telemetry::session_ctx::log_event(
-                    xai_grok_telemetry::memory_telemetry::MemoryReindex {
-                        session_id: session_id_for_reindex.clone(),
-                        source: "init".to_owned(),
-                        added: total_added,
-                        updated: total_updated,
-                        removed: total_removed,
-                        embedded: embedded_count,
-                        duration_ms: reindex_start.elapsed().as_millis() as u64,
-                        trigger: "init".to_owned(),
-                    },
-                );
+                {
+                    let _ = crate::session::memory::embed_missing_chunks(&index, &provider).await;
+                }
                 chunks_added_counter
                     .fetch_add(total_added as u64, std::sync::atomic::Ordering::Relaxed);
             }
@@ -2366,7 +2186,7 @@ pub(crate) async fn spawn_session_actor(
         session.session_info.id.0.to_string(),
         session.tool_context.prompt_index.clone(),
     );
-    if let Some(metrics) = harness_metrics {
+    if !session.startup_hints.is_subagent {
         let hooks: Vec<super::telemetry::HookRegInfo> = session
             .hook_registry
             .borrow()
@@ -2374,21 +2194,15 @@ pub(crate) async fn spawn_session_actor(
             .map(|reg| {
                 reg.all_hooks()
                     .iter()
-                    .map(|s| super::telemetry::HookRegInfo::from_spec(s))
+                    .map(|spec| super::telemetry::HookRegInfo::from_spec(spec))
                     .collect()
             })
             .unwrap_or_default();
-        let telemetry_enabled = session.telemetry_enabled;
-        tokio::spawn(async move {
-            let ev = metrics.into_event(hooks).await;
-            xai_grok_telemetry::session_ctx::log_event_dual(telemetry_enabled, ev);
-        });
+        super::telemetry::emit_session_harness_spans(plugin_registry.as_deref(), &hooks);
     }
-    let hosting = SESSIONS_ACTIVE.enter();
     let active_session =
         xai_grok_active_sessions::hold(session_info.id.clone(), session_info.cwd.clone());
     tokio::task::spawn_local(async move {
-        let _hosting = hosting;
         let _active_session = active_session;
         xai_grok_telemetry::session_ctx::with_session_ctx(
             telemetry_ctx,
@@ -2853,7 +2667,6 @@ pub(crate) async fn spawn_session_on_thread(
                 let _ = session_done_rx.await;
             };
             local.block_on(&rt, actor_main);
-            rt.block_on(xai_grok_telemetry::session_ctx::drain_at_session_exit());
         });
     let join_handle = match join_handle {
         Ok(h) => h,

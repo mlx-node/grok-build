@@ -302,9 +302,6 @@ name = "session_create_subphase_timers"
 required-features = ["test-support"]
 
 [[test]]
-name = "sessions_active_gauge"
-required-features = ["test-support"]
-[[test]]
 name = "spawn_actor_timers"
 required-features = ["test-support"]
 
