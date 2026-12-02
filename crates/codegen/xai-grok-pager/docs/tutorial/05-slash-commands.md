@@ -1,36 +1,32 @@
 # Slash Commands
 
-Type `/` on an empty prompt and a searchable dropdown of commands appears.
-A few worth knowing on day one:
+Type `/` on an empty prompt to open a searchable menu of commands and
+user-invocable skills. Essentials for day one:
 
 | Command | What it does |
 |---------|--------------|
 | `/help` | Browse every command and keyboard shortcut |
-| `/model` | Switch models or reasoning effort |
-| `/resume` | Pick up a previous session where you left off |
+| `/model` | Switch local MLX or custom models (`/effort` sets reasoning) |
+| `/resume` | Pick up a previous (or foreign) session |
 | `/new` | Start a fresh session |
-| `/compact` | Compress a long conversation to free up context |
-| `/btw` | Send Grok an aside *without* interrupting its current task |
-| `/rewind` (alias `/undo`) | Rewind the conversation to an earlier turn |
-| `/docs` | Full How-to Guides, in the TUI or on the web |
-| `/feedback` | Send feedback to the team |
+| `/compact` | Compress conversation history to free up context |
+| `/btw` | Ask a side question *without* interrupting the current turn |
+| `/recap` | Summarize the session so far |
+| `/rewind` (`/undo`) | Rewind the conversation to an earlier turn |
+| `/usage` | Inspect local session token and cost usage |
+| `/docs` | Open the built-in How-to Guides (or `/docs web`) |
 
-Two of those deserve a second look:
+Two power moves worth remembering:
 
-- **`/compact`** compresses the conversation history to free up context.
-  Check context usage anytime with `/context` — Grok also auto-compacts
-  when the window fills up.
-- **`/rewind`** (or **`/undo`**) rewinds the conversation to an earlier
-  turn, dropping later turns (file changes are left as-is).
+- **`/compact`** frees context; check usage anytime with **`/context`** —
+  `mlx-agent` also auto-compacts as the window fills.
+- **`/rewind`** (or **`/undo`**) drops later conversation turns while
+  leaving your files untouched.
 
 ## The command palette
 
-Press **`Ctrl+P`** (or `?` from the scrollback) to open the command palette —
-one searchable list of every command, shortcut, and skill. There's also a
-full shortcuts cheatsheet on `Ctrl+.` (use `Ctrl+X` if your terminal
-swallows it).
-
-You don't need to memorize anything: `/` and `Ctrl+P` will always show you
-what's available.
+Press **`Ctrl+P`** (or `?` in scrollback) for one searchable palette of
+every command, shortcut, and skill. Press **`Ctrl+.`** (or `Ctrl+X`) for
+the full shortcuts cheatsheet.
 
 *Go deeper: `/docs Slash Commands`*

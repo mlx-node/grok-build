@@ -1,39 +1,37 @@
 # Plan Mode & Permissions
 
-Grok asks before doing anything risky — and can plan before it codes.
+`mlx-agent` asks before doing anything risky — and can plan before writing
+code.
 
 ## Permissions
 
-When Grok wants to run a risky command or edit a file, it pauses and asks:
-allow once, always allow that kind of action, or deny.
+When `mlx-agent` wants to edit a file, call an MCP tool, or run a write or
+network shell command, it pauses and asks: allow once, always allow that
+pattern (remembered per project in `~/.mlx-agent/sessions/<scope>/permission.toml`,
+or `permission_<client>.toml` per client — not `config.toml`; see
+`/docs Permissions and Safety` / `22-permissions-and-safety.md`), or deny.
 
-Reading is always free: file reads, searches, and safe read-only commands
-(`ls`, `git status`, `grep`, …) never prompt. Chained commands are
-checked piece by piece — `ls && rm -rf tmp` still prompts for the `rm`.
+Read-only tools (`read_file`, `grep`, `list_dir`) and safe read-only shell
+commands (`ls`, `git status`, `rg`, …) never prompt. Chained commands are
+checked piece by piece — `ls && rm -rf tmp` still prompts for `rm`.
 
-Trust the session? `/always-approve` (or `Ctrl+O`) skips the prompts.
+Trust the session? **`/always-approve`** (or **`Ctrl+O`**) skips prompts.
 
 ## Plan mode
 
-For bigger or more ambiguous tasks, use **plan mode**: Grok explores the
-codebase read-only, designs an approach, and presents a plan you approve
-*before* any code is written.
+For larger or ambiguous changes, enter **plan mode**: `mlx-agent` explores
+the codebase read-only and presents a plan for approval *before* editing.
 
-- **`Shift+Tab`** (prompt focused) cycles the mode: Normal → Plan → Auto →
-  Always-approve. Auto is skipped when the auto-mode gate is off.
-- **`/plan`** enters plan mode directly; `/plan <task>` plans that task in
-  one step.
+- **`Shift+Tab`** (prompt focused) cycles modes: Normal → Plan → Auto →
+  Always-approve (Auto appears when `[auto_mode] enabled = true`).
+- **`/plan`** enters plan mode; `/plan <task>` plans that task directly.
 
-When the plan is ready: `a` approves, `c` comments on a specific line,
-`s` requests changes — Grok iterates until you're happy, then implements.
+In the plan viewer: `a` approves, `c` adds a line comment, `s` requests
+changes — iterate until the plan is right, then implement.
 
-A good habit: plan mode for "how should we even do this?", normal mode for
-"just do it".
+## Background long commands
 
-## Long-running commands
-
-A build or test run hogging the turn? **`Ctrl+B`** sends it to the
-background — Grok keeps working and you're notified when it finishes
-(`Ctrl+G` shows the tasks pane).
+A build or test run hogging the turn? **`Ctrl+B`** moves it to the
+background so you can keep working (`Ctrl+G` opens the tasks pane).
 
 *Go deeper: `/docs Plan Mode` or `/docs Permissions and Safety`*

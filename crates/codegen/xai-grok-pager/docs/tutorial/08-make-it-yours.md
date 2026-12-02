@@ -2,18 +2,18 @@
 
 ## The easiest way: just ask
 
-Grok knows its own capabilities and can configure itself. Try:
+`mlx-agent` knows its own capabilities and can edit its own config. Try:
 
-- *"add the Postgres MCP server for our staging db"*
+- *"add the Postgres MCP server for our local db"*
 - *"switch to a light theme"*
 - *"write an AGENTS.md for this repo"*
 
-If you'd rather drive, everything below has a command too.
+If you'd rather configure things manually, everything has a command too.
 
-## Teach Grok your project: AGENTS.md
+## Teach your project: AGENTS.md
 
-Drop an `AGENTS.md` file in your repo root with build commands, conventions,
-and gotchas. Grok reads it automatically in every session — it's the single
+Drop an `AGENTS.md` in your repo root with build commands, conventions, and
+gotchas. `mlx-agent` loads it automatically on every session — the single
 highest-leverage customization:
 
 ```markdown
@@ -22,19 +22,15 @@ highest-leverage customization:
 - Never edit files under generated/
 ```
 
-## Teach Grok your facts: memory
+## Themes, models, and extensions
 
-Start a prompt with `#` (or use `/remember`) to save a note for future
-sessions: `# the staging deploy uses eu-west`.
+- **`/theme`** — pick a theme (or `auto` to follow your OS); **`/settings`**
+  (`F2`) edits `~/.mlx-agent/config.toml`; **`/vim-mode`** enables vim keys.
+- **`/model`** — switch between local MLX checkpoints from `/v1/models` and
+  custom BYOK endpoints configured in `~/.mlx-agent/config.toml`.
+- **Skills** (`/skills`), **MCP servers** (`/mcps`), **hooks** (`/hooks`),
+  **plugins** (`/plugins`), and **Rhai workflows** (`/workflows`).
 
-## Looks, keys, and extensions
-
-- **`/theme`** — color themes (or `auto` to follow your OS); **`/settings`**
-  (or `F2`) for everything else; **`/vim-mode`** if that's your thing.
-- **Skills** (`/skills`) — reusable prompt packages; user-invocable skills
-  become slash commands automatically.
-- **MCP servers** (`/mcps`) and **plugins & hooks** (`/plugins`, `/hooks`).
-
-Start with `AGENTS.md` and a theme; add the rest when you need it.
+Start with `AGENTS.md` and a theme; layer on MCP servers and hooks as needed.
 
 *Go deeper: `/docs Project Rules (AGENTS.md)`, `/docs Skills`, or `/docs MCP Servers`*

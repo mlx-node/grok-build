@@ -16,6 +16,13 @@ pub struct TutorialTopic {
     pub go_deeper: Option<&'static str>,
 }
 
+impl TutorialTopic {
+    /// The markdown with agent home paths formatted for this process's `$GROK_HOME`.
+    pub fn display_content(&self) -> String {
+        xai_dirs::rewrite_doc_paths(self.content, &xai_dirs::display_grok_home())
+    }
+}
+
 macro_rules! topic {
     ($file:literal, $title:literal, $blurb:literal, $go_deeper:expr) => {
         TutorialTopic {
@@ -62,8 +69,8 @@ pub static TUTORIAL_TOPICS: &[TutorialTopic] = &[
     ),
     topic!(
         "06-worktrees.md",
-        "Parallel Work: Worktrees",
-        "isolated sessions on one repo",
+        "Parallel Work: Worktrees & Dashboard",
+        "isolated worktrees & /dashboard",
         Some("Session Management")
     ),
     topic!(
@@ -75,13 +82,13 @@ pub static TUTORIAL_TOPICS: &[TutorialTopic] = &[
     topic!(
         "08-make-it-yours.md",
         "Make It Yours",
-        "just ask: AGENTS.md, memory, themes",
+        "just ask: AGENTS.md, skills, themes",
         Some("Project Rules (AGENTS.md)")
     ),
     topic!(
         "09-where-next.md",
         "Where to Go Next",
-        "guides, feedback, and good habits",
+        "guides, --minimal, and good habits",
         None
     ),
 ];

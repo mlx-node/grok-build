@@ -1,12 +1,12 @@
 # MCP Servers
 
-MCP (Model Context Protocol) servers extend Grok with external tool integrations. They let Grok interact with any service that implements the MCP standard.
+MCP (Model Context Protocol) servers extend `mlx-agent` with external tool integrations. They let `mlx-agent` interact with any service that implements the MCP standard.
 
 ---
 
 ## What Are MCP Servers?
 
-An MCP server is a process that exposes tools to Grok over a standardized protocol. When you configure an MCP server, its tools become available to the model alongside Grok's built-in tools. The model can discover and call these tools during a session.
+An MCP server is a process or endpoint that exposes tools to `mlx-agent` over a standardized protocol. When you configure an MCP server, its tools become available to the model alongside `mlx-agent`'s built-in tools. The model can discover and call these tools during a session.
 
 For example, a GitHub MCP server might expose tools like `create_issue`, `list_pull_requests`, and `search_code`. A database server might expose `query`, `list_tables`, and `describe_schema`.
 
@@ -16,13 +16,13 @@ See the [MCP specification](https://modelcontextprotocol.io) for protocol detail
 
 ## Configuration
 
-MCP servers are configured in `~/.grok/config.toml` under `[mcp_servers.<name>]` sections.
+MCP servers are configured in `~/.mlx-agent/config.toml` under `[mcp_servers.<name>]` sections.
 
-To distribute MCP servers to a team, or to restrict which servers users may run (`allowedMcpServers` / `deniedMcpServers` in `requirements.toml` / `managed_config.toml`, with Claude `managed-settings.json` advisory for foreign-defined servers), see [Distribute across an organization](09-plugins.md#distribute-across-an-organization) in the Plugins guide.
+To distribute MCP servers across machines, or to restrict which servers users may run (`allowedMcpServers` / `deniedMcpServers` in local `requirements.toml` / `managed_config.toml`, with Claude `managed-settings.json` advisory for foreign-defined servers), see [Distribute across an organization](09-plugins.md#distribute-across-an-organization) in the Plugins guide.
 
 ### stdio Transport (Local Process)
 
-Grok spawns a local process and communicates over stdin/stdout:
+`mlx-agent` spawns a local process and communicates over stdin/stdout:
 
 ```toml
 [mcp_servers.my-server]
@@ -46,10 +46,10 @@ tool_timeouts = { slow_op = 120 }     # Per-tool timeout overrides, seconds
 > inline (full payload spilled under the session `mcp/` folder). Default is
 > **20_000 bytes**. Override via:
 >
-> - env `GROK_MAX_MCP_OUTPUT_BYTES` or `MAX_MCP_OUTPUT_BYTES` (bytes; Grok-native
->   wins if both set; Claude-style name, but we bound by **bytes** not tokens)
-> - `config.toml` — user-level (`~/.grok/config.toml`) **or repo-level**
->   (`.grok/config.toml` anywhere on the cwd → git-root chain; the deepest
+> - env `GROK_MAX_MCP_OUTPUT_BYTES` or `MAX_MCP_OUTPUT_BYTES` (bytes; `GROK_MAX_MCP_OUTPUT_BYTES`
+>   wins if both are set; Claude-style name, bounded by **bytes** rather than tokens)
+> - `config.toml` — user-level (`~/.mlx-agent/config.toml`) **or repo-level**
+>   (`.mlx-agent/config.toml` anywhere on the cwd → git-root chain; the deepest
 >   file wins, and the repo value applies only once the folder is trusted):
 >
 > ```toml
@@ -57,7 +57,7 @@ tool_timeouts = { slow_op = 120 }     # Per-tool timeout overrides, seconds
 > max_output_bytes = 40000
 > ```
 >
-> Precedence: requirements.toml > env > repo `.grok/config.toml` >
+> Precedence: local `requirements.toml` > env > repo `.mlx-agent/config.toml` >
 > user/managed config > default. Repo edits apply to running sessions in that
 > directory via config hot-reload.
 
@@ -72,15 +72,14 @@ headers = { "Authorization" = "Bearer token" }
 ```
 
 MCP data-plane requests (JSON-RPC and SSE) and the anonymous-access probe carry a
-default `User-Agent: grok-cli/<version>` header, where `<version>` is the Grok binary
+default `User-Agent: grok-cli/<version>` header, where `<version>` is the `mlx-agent` binary
 version. OAuth discovery, client registration, and token requests are issued by the
 rmcp OAuth client and keep its own behavior (no default `User-Agent`). A valid
 `User-Agent` entry in the server's `headers` overrides the default; an invalid
 configured `User-Agent` value is dropped by header parsing (with a warning), so such a
 server still receives the default. Exception: Figma MCP servers (server name `figma`,
-legacy managed name `grok_com_figma`, or a `figma.com` host — all case-insensitive)
-send the bare token `grok-cli` with no version unless the config supplies its own
-`User-Agent`.
+or a `figma.com` host — case-insensitive) send the bare token `grok-cli` with no version
+unless the config supplies its own `User-Agent`.
 
 ### Streamable HTTP with Session ID
 
@@ -90,6 +89,16 @@ url = "https://mcp.example.com/api/mcp"
 headers = { "x-mcp-session-id" = "{{session_id}}" }
 ```
 
+### ACP SDK Reverse-Channel Transport (In-Process SDK Servers)
+
+When embedding `mlx-agent` through the Agent Client Protocol (ACP), a host SDK can expose in-process MCP servers without spawning a subprocess or opening a network port. The host registers them in `session/new` via `_meta["x.ai/mcp/servers"]` (entries of `{ "name", "serverId" }` — note `_meta` keys do not carry a leading underscore). `mlx-agent` then bridges MCP JSON-RPC requests back to the host over the ACP reverse channel using the raw JSON-RPC wire method `_x.ai/mcp/sdk_call` (SDK `ext_method` name `x.ai/mcp/sdk_call`, since `agent-client-protocol` prepends/strips the leading `_` on the wire — see [Agent Mode — Extension methods](15-agent-mode.md#extension-methods)):
+
+```json
+{"jsonrpc": "2.0", "id": 1, "method": "_x.ai/mcp/sdk_call", "params": {"serverId": "srv_0", "message": {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}}}
+```
+
+Tool calls route through the same `search_tool` / `use_tool` catalog as stdio and HTTP/SSE servers. This bridge is currently half-duplex (client-to-server requests and responses only; server-initiated notifications, `sampling/createMessage`, `roots/list`, and elicitation are not bridged).
+
 ---
 
 ## CLI Management
@@ -98,86 +107,86 @@ Manage MCP servers from the command line without editing config files:
 
 ```bash
 # List configured MCP servers
-grok mcp list
-grok mcp list --json          # Machine-readable output
+mlx-agent mcp list
+mlx-agent mcp list --json          # Machine-readable output
 
 # Add a stdio server. Everything after -- is the server command, so flags
-# like -y reach the server instead of being parsed by grok.
-grok mcp add filesystem -- npx -y @modelcontextprotocol/server-filesystem /path/to/dir
+# like -y reach the server instead of being parsed by mlx-agent.
+mlx-agent mcp add filesystem -- npx -y @modelcontextprotocol/server-filesystem /path/to/dir
 
 # Add a stdio server with environment variables (-e is repeatable)
-grok mcp add postgres -e DATABASE_URL=postgres://localhost/mydb -- npx -y @modelcontextprotocol/server-postgres
+mlx-agent mcp add postgres -e DATABASE_URL=postgres://localhost/mydb -- npx -y @modelcontextprotocol/server-postgres
 
 # Add a remote HTTP server
-grok mcp add --transport http sentry https://mcp.sentry.dev/mcp
+mlx-agent mcp add --transport http context7 https://mcp.context7.com/mcp
 
 # Add a remote server with an authentication header (--header is repeatable)
-grok mcp add --transport http api https://mcp.example.com/mcp --header "Authorization: Bearer YOUR_TOKEN"
+mlx-agent mcp add --transport http api https://mcp.example.com/mcp --header "Authorization: Bearer YOUR_TOKEN"
 
 # Add a remote SSE server
-grok mcp add --transport sse linear https://mcp.linear.app/sse
+mlx-agent mcp add --transport sse linear https://mcp.linear.app/sse
 
 # Remove a server
-grok mcp remove github
+mlx-agent mcp remove github
 
 # Enable or disable a local/TOML (or compat-sourced) server
-grok mcp enable github
-grok mcp disable github
+mlx-agent mcp enable github
+mlx-agent mcp disable github
 
 # Diagnose a server's configuration and connectivity
-grok mcp doctor               # Check every configured server
-grok mcp doctor github        # Check one server
-grok mcp doctor --json        # Machine-readable output
+mlx-agent mcp doctor               # Check every configured server
+mlx-agent mcp doctor github        # Check one server
+mlx-agent mcp doctor --json        # Machine-readable output
 ```
 
 The transport defaults to `stdio`; pass `--transport http` or `--transport sse` for remote servers.
 
-By default `grok mcp add` writes to `~/.grok/config.toml` (`--scope user`). Use `--scope project` to write to `.grok/config.toml` in the current directory instead, which can be committed and shared with your team (see [Project-Scoped MCP Servers](#project-scoped-mcp-servers)). Header and environment variable values are stored verbatim, so reference secrets as `${VAR}` instead of pasting them into a committed project config (see [Example Configurations](#example-configurations)). `grok mcp list` shows servers from both scopes, marking project-scoped ones with `(project)` and disabled ones with `(disabled)`.
+By default `mlx-agent mcp add` writes to `~/.mlx-agent/config.toml` (`--scope user`). Use `--scope project` to write to `.mlx-agent/config.toml` in the current directory instead, which can be committed and shared with your team (see [Project-Scoped MCP Servers](#project-scoped-mcp-servers)). Header and environment variable values are stored verbatim, so reference secrets as `${VAR}` instead of pasting them into a committed project config (see [Example Configurations](#example-configurations)). `mlx-agent mcp list` shows servers from both scopes, marking project-scoped ones with `(project)` and disabled ones with `(disabled)`.
 
-`grok mcp remove` searches both scopes and exits 0 after removing the server. It exits 1 when the name is not found, or when the name is defined in both user and project scope — pass `--scope` to say which one to remove.
+`mlx-agent mcp remove` searches both scopes and exits 0 after removing the server. It exits 1 when the name is not found, or when the name is defined in both user and project scope — pass `--scope` to say which one to remove.
 
-`grok mcp enable` / `disable` persist the personal on/off state to user `~/.grok/config.toml` (`disabled_mcp_servers`, and `[mcp_servers.<name>].enabled` when that entry exists). Scope:
+`mlx-agent mcp enable` / `disable` persist the personal on/off state to user `~/.mlx-agent/config.toml` (`disabled_mcp_servers`, and `[mcp_servers.<name>].enabled` when that entry exists). Scope:
 
-- **Known names:** user/project Grok TOML, names already on the disabled list, compat sources (`.mcp.json`, Claude, Cursor), and **plugin** MCP servers (same discovery as doctor/`/mcps`).
-- **Enable only:** if the cwd-nearest project definition has sticky `enabled = false`, that single key is cleared (comments preserved); disable never rewrites project configs.
-- **Not full `/mcps` parity:** gateway connectors (`managed_gateway:…`, stored under `disabled_mcp_tools.__managed_gateway_connectors`) stay Space-only in the TUI. Idempotent; unknown names exit 1.
+- **Known names:** user/project `mlx-agent` TOML, names already on the disabled list, compat sources (`.mcp.json`, Claude, Cursor), and **plugin** MCP servers (same discovery as `doctor`/`/mcps`).
+- **Enable only:** if the cwd-nearest project definition has sticky `enabled = false`, that single key is cleared (comments preserved); `disable` never rewrites project configs.
+- **Exit behavior:** idempotent; unknown names exit 1.
 
-Breaking changes from earlier releases: `--env` now takes one `KEY=value` per flag (use `-e A=1 -e B=2`, not `--env A=1 B=2`), and server names may only contain letters, numbers, hyphens, and underscores.
+Note on flag syntax: `--env` / `-e` takes one `KEY=value` per flag (use `-e A=1 -e B=2`, not `--env A=1 B=2`), and server names may only contain letters, numbers, hyphens, and underscores.
 
 ---
 
 ## Project-Scoped MCP Servers
 
-MCP servers can be configured per-project by placing a `.grok/config.toml` in your repository:
+MCP servers can be configured per-project by placing a `.mlx-agent/config.toml` in your repository:
 
 ```
 my-project/
-  .grok/
+  .mlx-agent/
     config.toml
   src/
   ...
 ```
 
 ```toml
-# .grok/config.toml
+# .mlx-agent/config.toml
 [mcp_servers.linear]
 url = "https://mcp.linear.app/mcp"
 enabled = true
 ```
 
-When a server exposes a native HTTP/SSE endpoint, prefer the `url` form over wrapping it in a stdio proxy such as `npx mcp-remote <url>`. Grok handles HTTP/SSE and OAuth directly, so the native form avoids an extra subprocess per session. It also registers Grok's own OAuth client with the provider.
+When a server exposes a native HTTP/SSE endpoint, prefer the `url` form over wrapping it in a stdio proxy such as `npx mcp-remote <url>`. `mlx-agent` handles HTTP/SSE and OAuth directly, so the native form avoids an extra subprocess per session and registers `mlx-agent`'s own OAuth client with the provider.
 
-Grok walks from the current directory up to the git repo root, loading `.grok/config.toml` at each level:
+`mlx-agent` walks from the current directory up to the git repo root, loading `.mlx-agent/config.toml` at each level:
 
 | Location | Scope | Priority |
 |----------|-------|----------|
-| `~/.grok/config.toml` | All projects | Lowest |
-| `<repo-root>/.grok/config.toml` | This repository | Medium |
-| `<cwd>/.grok/config.toml` | Current directory | Highest |
+| `~/.mlx-agent/config.toml` | All projects | Lowest |
+| `<repo-root>/.mlx-agent/config.toml` | This repository | Medium |
+| `<cwd>/.mlx-agent/config.toml` | Current directory | Highest |
 
 If a project defines a server with the same name as a global one, the project version replaces it entirely (fields are not merged).
 
-Project-scoped files contribute `[mcp_servers]`, `[plugins]`, and `[permission]` entries. Grok reads most other config sections only from `~/.grok/config.toml`.
+Project-scoped files contribute `[mcp_servers]`, `[plugins]`, and `[permission]` entries. `mlx-agent` reads most other config sections only from `~/.mlx-agent/config.toml`.
 
 ---
 
@@ -189,9 +198,9 @@ MCP tools are namespaced with the server name to avoid collisions. The catalog k
 - Server `github` with tool `create_issue` becomes `github__create_issue`
 - A tool segment may start with a digit: server `auth` with tool `2fa_enable` becomes `auth__2fa_enable`
 
-### What Grok admits
+### What `mlx-agent` admits
 
-Grok admits a listed tool into the session catalog when all of these hold (`xai-grok-mcp` `qualify_mcp_tool_name`):
+`mlx-agent` admits a listed tool into the session catalog when all of these hold (`qualify_mcp_tool_name`):
 
 | Part | Rule |
 | --- | --- |
@@ -202,9 +211,9 @@ Grok admits a listed tool into the session catalog when all of these hold (`xai-
 
 A rejected tool is skipped. The log line is `Skipping MCP tool` with the reason. The rest of that server's tools still load.
 
-The **64-character** cap is a provider **function-name** budget. It applies to the meta-tools `search_tool` and `use_tool` themselves. It does **not** apply to catalog keys. A `server__tool` name longer than 64 characters stays in the catalog. The model still calls it through `use_tool` with that full name. Grok used to drop those tools at 64 characters. It no longer does.
+The **64-character** cap is a provider **function-name** budget. It applies to the meta-tools `search_tool` and `use_tool` themselves. It does **not** apply to catalog keys. A `server__tool` name longer than 64 characters stays in the catalog. The model still calls it through `use_tool` with that full name.
 
-The server name in `[mcp_servers.<name>]` / `grok mcp add` is the catalog prefix. A name that starts with a digit is a valid TOML key. Catalog admission still rejects it (`InvalidServerName`). Rename the server so it starts with a letter or underscore.
+The server name in `[mcp_servers.<name>]` / `mlx-agent mcp add` is the catalog prefix. A name that starts with a digit is a valid TOML key, but catalog admission rejects it (`InvalidServerName`). Rename the server so it starts with a letter or underscore.
 
 A server name that ends with `_` makes `server__tool` contain `___`. Admission skips that key (`InvalidOrAmbiguousQualifiedName`).
 
@@ -214,20 +223,21 @@ A server name that ends with `_` makes `server__tool` contain `___`. Admission s
 
 ## Toggle Servers at Runtime
 
-You can enable or disable MCP servers without restarting Grok (TUI `/mcps` or CLI — see [CLI Management](#cli-management)).
+You can enable or disable MCP servers without restarting `mlx-agent` (TUI `/mcps` or CLI — see [CLI Management](#cli-management)).
 
 ### The /mcps Modal
 
 Open the MCP servers modal in the TUI:
 
 - Run `/mcps` as a slash command
-- Or press `Ctrl+L` (non–VS Code family) and navigate to the MCP Servers tab; on VS Code family use `/plugins` or `/mcp` and open the MCP Servers tab
+- Or press `Ctrl+L` (non–VS Code family) and navigate to the MCP Servers tab; on VS Code family use `/plugins` or `/mcps` and open the MCP Servers tab
 
 From the modal you can:
 
 - See each server's source, enabled state, and tool count
-- Enable or disable a server with `Space`
-- Expand a server to view the tools it provides
+- Enable or disable a server (or an individual tool) with `Space`
+- Expand a server with `Enter` to view the tools it provides
+- Filter by status (`All` / `Enabled` / `Disabled`) with `f`
 - Refresh the list with `r` after you edit `config.toml`
 - Authenticate an OAuth server with `i`
 - Add a server with `a`, or remove a local server with `x` (the modal asks for confirmation; press lowercase `y` to remove, or any other key to cancel)
@@ -243,7 +253,7 @@ The model has access to two built-in tools for working with MCP servers:
 
 ## File-backed MCP arguments
 
-On the Rust-shell local filesystem (Linux, macOS, and Windows), `use_tool` accepts exactly one form:
+On the local filesystem (Linux, macOS, and Windows), `use_tool` accepts exactly one form:
 
 | Form | Call | File contents |
 |------|------|---------------|
@@ -270,32 +280,32 @@ Nested JSON strings are not decoded again; remote `file` and `tool_input_file` k
 
 Sources must be complete regular UTF-8 JSON objects, at most **8 MiB**. Malformed/trailing JSON, duplicate envelope keys, missing fields, null paths, and non-object invocation arguments are rejected. Each prepared batch permits **16 MiB** of source input and **32 MiB** of serialized effective invocations, including hook rewrites. File operations have a **10-second** deadline excluding permission waits. These limits do not change ordinary read windows, guarantee remote acceptance, or interrupt kernel I/O.
 
-Read authorization and path, memory, symlink, and opted-in ignored-file restrictions apply before loading; transport reads do not satisfy read-before-edit. Target hooks then see loaded arguments, and separate MCP approval shows the resolved target and source. Hooks may rewrite arguments, not retarget or load another file. Authentication retries reuse the approved snapshot even if the file changes. History retains the authored reference; capped hooks/approvals see effective arguments. Server echoes and hook-added context remain unchanged.
+Read authorization and path, symlink, and opted-in ignored-file restrictions apply before loading; transport reads do not satisfy read-before-edit. Target hooks then see loaded arguments, and separate MCP approval shows the resolved target and source. Hooks may rewrite arguments, not retarget or load another file. Authentication retries reuse the approved snapshot even if the file changes. History retains the authored reference; capped hooks/approvals see effective arguments. Server echoes and hook-added context remain unchanged.
 
-ACP client filesystems do not yet support bounded acquisition and reject file mode without agent-local fallback. File-backed invocation is supported only through Rust-shell `use_tool`; other embedding hosts reject unresolved file inputs, and direct MCP APIs remain unchanged.
+ACP client filesystems do not yet support bounded acquisition and reject file mode without agent-local fallback. File-backed invocation is supported only through `mlx-agent`'s local `use_tool`; other embedding hosts reject unresolved file inputs, and direct MCP APIs remain unchanged.
 
 ---
 
 ## Compatibility
 
-Grok loads MCP server configurations from multiple sources for compatibility:
+`mlx-agent` loads MCP server configurations from multiple sources for compatibility:
 
 | Source | Format | Location | Configurable |
 |--------|--------|----------|-------------|
-| `config.toml` | Native Grok config | `~/.grok/config.toml`, `.grok/config.toml` | Always on |
+| `config.toml` | Native `mlx-agent` config | `~/.mlx-agent/config.toml`, `.mlx-agent/config.toml` | Always on |
 | `.claude.json` | Claude Code format | `~/.claude.json` | `[compat.claude] mcps` |
 | `.cursor/mcp.json` | Cursor format | `~/.cursor/mcp.json`, `<project>/.cursor/mcp.json` | `[compat.cursor] mcps` |
 | `.mcp.json` | MCP standard format | Project root (cwd to git root) | Loaded unless you have imported or dismissed the Claude import prompt (the import marker is set) |
 
-All sources are merged in priority order: config.toml > Claude > Cursor > `.mcp.json`. Servers from higher-priority sources take precedence when names conflict.
+All sources are merged in priority order: `config.toml` > Claude > Cursor > `.mcp.json`. Servers from higher-priority sources take precedence when names conflict.
 
-The Claude and Cursor MCP sources are scanned by default. To disable scanning for a specific vendor, set `[compat.<vendor>] mcps = false` in `~/.grok/config.toml` or the corresponding environment variable (`GROK_CURSOR_MCPS_ENABLED`, `GROK_CLAUDE_MCPS_ENABLED`). See [Configuration](05-configuration.md#harness-compatibility) for details. Use `grok inspect` to see which MCP servers were loaded and their vendor origin (`[cursor]`, `[claude]`).
+The Claude and Cursor MCP sources are scanned by default. To disable scanning for a specific vendor, set `[compat.<vendor>] mcps = false` in `~/.mlx-agent/config.toml` or the corresponding environment variable (`GROK_CURSOR_MCPS_ENABLED`, `GROK_CLAUDE_MCPS_ENABLED`). See [Configuration](05-configuration.md#harness-compatibility) for details. Use `mlx-agent inspect` to see which MCP servers were loaded and their vendor origin (`[cursor]`, `[claude]`).
 
 ---
 
 ## MCP OAuth
 
-For MCP servers that require OAuth authentication, Grok handles the credential flow automatically. When an MCP server requests OAuth credentials, Grok opens a browser-based authorization flow and stores the resulting tokens for future use.
+For MCP servers that require OAuth authentication, `mlx-agent` handles the credential flow automatically. When an MCP server requests OAuth credentials, `mlx-agent` opens a browser-based authorization flow and stores the resulting tokens for future use.
 
 ---
 
@@ -305,19 +315,19 @@ Use the `url` form for hosted MCP servers and the `command` / `args` form for lo
 
 ### Native HTTP (hosted services)
 
-You must authenticate OAuth-based MCP servers before you can use them. Grok stores the resulting tokens under `~/.grok/mcp_credentials.json` as local plaintext with owner-only file permissions (`0600` on Unix). Prefer full-disk encryption on the host. After you edit `config.toml`, press `r` in the `/mcps` modal to refresh the server list.
+You must authenticate OAuth-based MCP servers before you can use them. `mlx-agent` stores the resulting tokens under `~/.mlx-agent/mcp_credentials.json` as local plaintext with owner-only file permissions (`0600` on Unix). Prefer full-disk encryption on the host. After you edit `config.toml`, press `r` in the `/mcps` modal to refresh the server list.
 
 ```toml
 [mcp_servers.linear]
 url = "https://mcp.linear.app/mcp"
 enabled = true
 
-[mcp_servers.sentry]
-url = "https://mcp.sentry.dev/mcp"
+[mcp_servers.github]
+url = "https://api.githubcopilot.com/mcp/"
 enabled = true
 
-[mcp_servers.mixpanel]
-url = "https://mcp.mixpanel.com/mcp"
+[mcp_servers.context7]
+url = "https://mcp.context7.com/mcp"
 enabled = true
 ```
 
@@ -332,7 +342,7 @@ enabled = true
 Authorization = "Bearer <token>"
 ```
 
-To avoid putting secrets in the config file, reference an environment variable with `${VAR}` (or `${VAR:-default}`). Grok expands string fields in `[mcp_servers.*]` — `url`, `command`, `args`, and the values in `env` and `headers` — at load time:
+To avoid putting secrets in the config file, reference an environment variable with `${VAR}` (or `${VAR:-default}`). `mlx-agent` expands string fields in `[mcp_servers.*]` — `url`, `command`, `args`, and the values in `env` and `headers` — at load time:
 
 ```toml
 [mcp_servers.internal-tools]
@@ -341,7 +351,7 @@ enabled = true
 headers = { "Authorization" = "Bearer ${INTERNAL_MCP_TOKEN}" }
 ```
 
-When another process keeps a short-lived token in a file (a credential helper, a sidecar, or a cron job), point `bearer_token_file` at it. Grok reads the file on every request to the server and sends `Authorization: Bearer <contents>`, with surrounding whitespace trimmed, so a rotated token takes effect on the next request without restarting Grok or reconnecting the server:
+When another process keeps a short-lived token in a file (a credential helper, a sidecar, or a cron job), point `bearer_token_file` at it. `mlx-agent` reads the file on every request to the server and sends `Authorization: Bearer <contents>`, with surrounding whitespace trimmed, so a rotated token takes effect on the next request without restarting `mlx-agent` or reconnecting the server:
 
 ```toml
 [mcp_servers.internal-tools]
@@ -377,7 +387,7 @@ tool_timeout_sec = 120
 tool_timeouts = { slow_analysis = 300, quick_lookup = 10 }
 ```
 
-On Windows, npm installs launchers like `npx`, `npm`, `pnpm`, and `yarn` as `.cmd` batch shims (there is no `npx.exe`). Grok resolves a bare `command` such as `npx` to its real launcher path on `PATH` (honoring `PATHEXT`) before spawning, so these work without manually wrapping them in `cmd /c`. A `command` given as an absolute path or one containing a path separator is used as-is.
+On Windows, npm installs launchers like `npx`, `npm`, `pnpm`, and `yarn` as `.cmd` batch shims (there is no `npx.exe`). `mlx-agent` resolves a bare `command` such as `npx` to its real launcher path on `PATH` (honoring `PATHEXT`) before spawning, so these work without manually wrapping them in `cmd /c`. A `command` given as an absolute path or one containing a path separator is used as-is.
 
 ---
 
@@ -388,8 +398,7 @@ A partial list of MCP servers you can configure with the `url` or `command` form
 | Server | Transport | Endpoint / Package |
 |--------|-----------|--------------------|
 | Linear | HTTP (OAuth) | `https://mcp.linear.app/mcp` |
-| Sentry | HTTP (OAuth) | `https://mcp.sentry.dev/mcp` |
-| Mixpanel | HTTP (OAuth) | `https://mcp.mixpanel.com/mcp` |
+| Context7 | HTTP | `https://mcp.context7.com/mcp` |
 | Filesystem | stdio | `@modelcontextprotocol/server-filesystem` |
 | Git | stdio | `@modelcontextprotocol/server-git` |
 | GitHub | stdio | `@modelcontextprotocol/server-github` |
@@ -410,7 +419,7 @@ Subagents inherit the parent session’s connected MCP servers by default, inclu
 
 If a child lists `search_tool` / `use_tool` but returns an empty catalog, check that:
 
-1. The parent session actually connected the server (see Extensions / `grok inspect`)
+1. The parent session actually connected the server (see Extensions / `mlx-agent inspect`)
 2. The agent’s `mcpInheritance` is not `none` or a filter that excludes the server
 3. Plugin agents cannot declare their own `mcpServers` in frontmatter — they only see parent-connected servers
 
@@ -430,15 +439,15 @@ npx -y @modelcontextprotocol/server-filesystem /path
 startup_timeout_sec = 30
 ```
 
-For stdio servers, Grok captures the process's standard error to `~/.grok/logs/mcp/<server>.stderr.log`, truncated on each launch. Check this file when a server starts but fails to handshake:
+For stdio servers, `mlx-agent` captures the process's standard error to `~/.mlx-agent/logs/mcp/<server>.stderr.log`, truncated on each launch. Check this file when a server starts but fails to handshake:
 
 ```bash
-tail -f ~/.grok/logs/mcp/filesystem.stderr.log
+tail -f ~/.mlx-agent/logs/mcp/filesystem.stderr.log
 ```
 
 ### Blocked by organization policy
 
-If native TOML policy or Claude `managed-settings.json` sets `deniedMcpServers`, a nonempty `allowedMcpServers`, or `allowManagedMcpServersOnly`, Grok drops non-matching servers at merge time and logs `MCP server blocked by managed settings policy`. Native grok layers bind every server; the Claude file binds foreign-defined servers only. `grok inspect` shows the lists, lockdown scope, and each remaining server. Details and examples: [Restrict which MCP servers can run](09-plugins.md#restrict-which-mcp-servers-can-run).
+If local native TOML policy (`managed_config.toml` or `requirements.toml`) or Claude `managed-settings.json` sets `deniedMcpServers`, a nonempty `allowedMcpServers`, or `allowManagedMcpServersOnly`, `mlx-agent` drops non-matching servers at merge time and logs `MCP server blocked by managed settings policy`. Native `mlx-agent` layers bind every server; the Claude file binds foreign-defined servers only. `mlx-agent inspect` shows the lists, lockdown scope, and each remaining server. Details and examples: [Restrict which MCP servers can run](09-plugins.md#restrict-which-mcp-servers-can-run).
 
 ### A listed tool never appears
 
@@ -449,22 +458,25 @@ The server starts and `tools/list` returns the tool, but `/mcps` and `search_too
 3. Confirm the tool name uses only `[A-Za-z0-9_-]`. Dots and colons in the raw MCP name are skipped.
 4. Do not shorten a `server__tool` key to 64 characters. Catalog keys may be up to 256. The 64-character cap is only for `search_tool` / `use_tool` as function names. See [Tool Naming](#tool-naming).
 
-This is separate from a tool that is missing on the **first** prompt because the handshake is still running. Send a second prompt after the server is up, or run `grok mcp doctor`.
+This is separate from a tool that is missing on the **first** prompt because the handshake is still running. Send a second prompt after the server is up, or run `mlx-agent mcp doctor`.
 
 ### Viewing Server Status
 
-Use `grok inspect` to see all loaded MCP servers and their sources:
+Use `mlx-agent inspect` to see all loaded MCP servers and their sources:
 
 ```bash
-grok inspect          # Human-readable
-grok inspect --json   # Machine-readable
+mlx-agent inspect          # Human-readable
+mlx-agent inspect --json   # Machine-readable
 ```
 
 ### Debug Logging
 
+Write debug logs inside a private user-owned directory (never `/tmp`), and review/redact them before sharing (debug logs can include shell command text and tool arguments):
+
 ```bash
-RUST_LOG=debug GROK_LOG_FILE=/tmp/grok.log grok
-tail -f /tmp/grok.log
+mkdir -p ~/.mlx-agent/debug && chmod 700 ~/.mlx-agent/debug
+RUST_LOG=debug GROK_LOG_FILE=~/.mlx-agent/debug/mlx-agent.log mlx-agent
+tail -f ~/.mlx-agent/debug/mlx-agent.log
 ```
 
 Look for log entries containing `mcp` to trace server startup, tool discovery, and tool call execution.

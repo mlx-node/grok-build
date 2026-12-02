@@ -1,17 +1,23 @@
 # Custom Models
 
-Grok connects to custom model endpoints for alternative providers, self-hosted models, and overriding built-in settings. This guide explains how to select models, configure endpoints, and integrate third-party providers.
+`mlx-agent` (part of **mlx-node** and **Portato**) works with local MLX models out of the box and connects to custom model endpoints for alternative providers, self-hosted inference servers, and per-model overrides. This guide explains how model discovery works, how to select models, and how to configure local or third-party endpoints.
 
 ---
 
 ## Default Models
 
-By default, Grok uses models hosted by SpaceXAI, and new sessions start with `grok-4.5`. Default models require no configuration. Authenticate with `grok login` or an API key, then start a session.
+By default, `mlx-agent` targets a local inference server at `http://127.0.0.1:8080/v1` and auto-discovers models from its `/v1/models` endpoint:
+
+- When launched via `mlx agent`, `mlx-node` spawns `mlx serve` automatically with your `~/.mlx-node/models` checkpoints. Discovered MLX models use the Anthropic Messages protocol (`/v1/messages`) and forward `reasoning_effort` in the request extra body when supported by the server.
+- When no local server is reachable at startup, `mlx-agent` falls back to its built-in offline catalog entry (`mlx-local`).
+- Alongside local inference, `mlx-agent` supports bring-your-own-key (BYOK) cloud and self-hosted endpoints — including Ollama, vLLM, llama.cpp, Anthropic, OpenAI, OpenRouter, AWS Bedrock, and the xAI API — using `[model.<id>]`, `[model_providers.<id>]`, and `[auth_provider.<name>]`.
 
 List all available models:
 
 ```bash
-grok models
+mlx-agent models
+# Or through mlx-node:
+mlx agent models
 ```
 
 ---
@@ -21,7 +27,9 @@ grok models
 ### CLI Flag
 
 ```bash
-grok -p "Hello" -m grok-4.6
+mlx-agent -p "Hello" -m qwen3-coder
+# Or through mlx-node:
+mlx agent -p "Hello" -m qwen3-coder
 ```
 
 ### Slash Command
@@ -29,45 +37,53 @@ grok -p "Hello" -m grok-4.6
 In the TUI, switch models during a session:
 
 ```
-/model grok-4.6
+/model qwen3-coder
 ```
 
 Or use the alias:
 
 ```
-/m grok-4.6
+/m qwen3-coder
 ```
 
 ### Model Picker (Ctrl+M)
 
-Press `Ctrl+M` from the scrollback pane to open the model picker. It lists all available models, both built-in and custom, and lets you switch with a single keystroke. With the prompt focused, `Ctrl+M` toggles multiline input instead -- use `/model` to switch without leaving the prompt.
-
-### Fleet allowlist (`requirements.toml`)
-
-Enterprise hosts can pin the **selectable** set — not only the default — in signed `requirements.toml`. That list **replaces** any user `allowed_models` (it is not a union), so `/model`, `Ctrl+M`, and `-m` cannot offer models outside it.
-
-```toml
-[models]
-default = "grok-4.5"
-allowed_models = ["grok-4.5", "grok-4*"]
-```
-
-A fleet pin matches the **model id** (not a user-chosen catalog key), so a local `[model.<name>]` entry cannot widen the set. User-config `allowed_models` still matches catalog key or model id. Omit the key to leave user config standing. An empty array is unrestricted. A present-but-unreadable pin fail-closes (nothing selectable). A default or `-m` value outside the pinned set is rejected once the model catalog is fetched — contact your administrator; the list is not user-editable.
+Press `Ctrl+M` from the scrollback pane to open the model picker. It lists all available models — discovered from `/v1/models`, built-in, and custom — and lets you switch with a single keystroke. With the prompt focused, `Ctrl+M` toggles multiline input instead; use `/model` to switch without leaving the prompt.
 
 ### Config Default
 
-Set a persistent default in `~/.grok/config.toml`:
+Set a persistent default in `~/.mlx-agent/config.toml`:
 
 ```toml
 [models]
-default = "grok-4.5"
+default = "qwen3-coder"
 ```
+
+You can also restrict the models offered in your picker with `allowed_models` (glob patterns matching either the catalog key or the model ID; an empty array is unrestricted):
+
+```toml
+[models]
+default = "qwen3-coder"
+allowed_models = ["qwen3-*", "mlx-local"]
+```
+
+### Local Model Allowlist (`requirements.toml`)
+
+Administrators on shared workstations can pin the **selectable** set — not only the default — in a local `requirements.toml` file (under `~/.mlx-agent/requirements.toml` or the system config directory). That list **replaces** any user `allowed_models` (it is not a union), so `/model`, `Ctrl+M`, and `-m` cannot offer models outside it:
+
+```toml
+[models]
+default = "qwen3-coder"
+allowed_models = ["qwen3-*", "mlx-local"]
+```
+
+A `requirements.toml` pin matches the **model ID** (not a user-chosen catalog key), so a local `[model.<name>]` entry cannot widen the set. User-config `allowed_models` matches either catalog key or model ID. Omit `allowed_models` to leave user config standing; an empty array is unrestricted. A missing, unreadable, or invalid-TOML `requirements.toml` file is skipped (its pins do not apply — `fail_closed = true` applies only to invalid `[[version_overrides]]` in a parsed file, while an enforcing `[sandbox].profile` always fails startup). Inside a parsed `requirements.toml`, a malformed `allowed_models` pin (for example a non-array, a non-string entry, or an invalid glob pattern) fails closed (nothing selectable), and a default or `-m` value outside the pinned set is rejected once the model catalog loads.
 
 ---
 
 ## Supported API Backends
 
-Grok supports three API backends. Set `api_backend` in your `[model.*]` config to choose which protocol the model uses:
+`mlx-agent` supports three wire protocols. Set `api_backend` in your `[model.*]` or `[model_providers.*]` config to choose which protocol the model uses:
 
 | Value | API | Default |
 |-------|-----|---------|
@@ -75,51 +91,53 @@ Grok supports three API backends. Set `api_backend` in your `[model.*]` config t
 | `"responses"` | OpenAI Responses (`/v1/responses`) | |
 | `"messages"` | Anthropic Messages (`/v1/messages`) | |
 
-When you omit `api_backend`, Grok uses `chat_completions`.
+When you omit `api_backend`, `mlx-agent` uses `chat_completions`. (Models discovered from `mlx serve` use `messages` automatically.)
 
-To send provider-specific authentication or version headers -- for example, Anthropic's `x-api-key` -- use the `extra_headers` field described below. Grok sends those headers verbatim with every request to the endpoint.
+To send provider-specific authentication or version headers — for example, Anthropic's `x-api-key` — use `extra_headers` (or `env_http_headers` for secrets from environment variables). `mlx-agent` sends those headers verbatim with every request to the endpoint.
 
 ---
 
 ## Configuring Custom Models
 
-Add custom model endpoints in `~/.grok/config.toml` under `[model.<name>]` sections:
+Add custom model endpoints in `~/.mlx-agent/config.toml` under `[model.<name>]` sections:
 
 ```toml
 [model.my-model]
-model = "model-id"                        # Model identifier sent to the API
-base_url = "https://api.example.com/v1"   # OpenAI-compatible endpoint
-name = "Display Name"                     # Shown in the model picker
-description = "Model description"          # Optional description
-api_key = "sk-..."                        # API key for this provider (optional)
-env_key = "XAI_API_KEY"                   # Env var holding the API key (optional; string or array)
-api_backend = "chat_completions"          # "chat_completions", "responses", or "messages"
-reasoning_summary = "concise"             # Responses API only: "none", "auto", "concise", or "detailed"
-temperature = 0.7                         # Sampling temperature
-top_p = 0.95                              # Nucleus sampling parameter
-max_completion_tokens = 8192              # Maximum tokens per response
-context_window = 128000                   # Total context window in tokens
-extra_headers = { "x-api-key" = "sk-..." } # Extra request headers, sent verbatim (optional)
-query_params = { api-version = "2026-07-22" } # Query params appended to every request URL (optional)
+model = "model-id"                                    # Model identifier sent to the API
+base_url = "https://api.example.com/v1"               # Endpoint base URL
+name = "Display Name"                                 # Shown in the model picker
+description = "Model description"                     # Optional description
+api_key = "sk-..."                                    # API key for this provider (optional)
+env_key = "MY_PROVIDER_API_KEY"                       # Env var holding the API key (optional; string or array)
+api_backend = "chat_completions"                      # "chat_completions", "responses", or "messages"
+reasoning_summary = "concise"                         # Responses API only: "none", "auto", "concise", or "detailed"
+temperature = 0.7                                     # Sampling temperature
+top_p = 0.95                                          # Nucleus sampling parameter
+max_completion_tokens = 8192                          # Maximum tokens per response
+context_window = 128000                               # Total context window in tokens
+extra_headers = { "x-api-key" = "sk-..." }            # Extra request headers, sent verbatim (optional)
+query_params = { api-version = "2026-07-22" }         # Query params appended to every request URL (optional)
 env_http_headers = { "X-Tenant" = "TENANT_TOKEN" }    # Headers from env vars, resolved at client build (optional)
 ```
 
 ### Credential Resolution
 
-Grok resolves the API key in this order:
+`mlx-agent` resolves the API key for a model in this order:
 
 1. The `api_key` field in the model config
 2. The environment variable(s) named by `env_key` — a single string or an array of names. The first set, non-empty value wins (for example `env_key = ["ANTHROPIC_AUTH_TOKEN", "LC_ANTHROPIC_AUTH_TOKEN"]` for SSH `LC_*` forwarding)
-3. Your signed-in session token (from `grok login`), for a model with no `api_key`/`env_key` of its own
-4. The `XAI_API_KEY` environment variable (global fallback; Grok also accepts `GROK_CODE_XAI_API_KEY` for backward compatibility)
+3. A named `[auth_provider.<name>]` referenced by `auth_provider` on the model or its `[model_providers.<id>]` block
+4. The `XAI_API_KEY` environment variable (global fallback; `mlx-agent` also accepts `GROK_CODE_XAI_API_KEY` for backward compatibility)
+
+Local endpoints that do not enforce authentication (such as `mlx serve`, Ollama, or llama.cpp) do not require any API key.
 
 ### Context Window
 
-The `context_window` value tells Grok when to trigger auto-compaction. When you override a known model, Grok inherits that model's context window. When you define a new model and omit `context_window`, Grok defaults to 200,000 tokens, so set it explicitly to match your provider.
+The `context_window` value tells `mlx-agent` when to trigger auto-compaction. When you override a discovered or built-in model, `mlx-agent` inherits that model's context window. When you define a new model and omit `context_window`, `mlx-agent` defaults to 200,000 tokens, so set it explicitly to match your provider or local checkpoint configuration.
 
 ### Request Size Limit
 
-`max_request_bytes` is the largest request body your endpoint accepts. Grok evicts older inline images from the conversation to stay under it, so a session with many screenshots keeps working instead of being rejected. When you omit it, Grok picks the default for the `api_backend`: 30 MB for `messages`, and 50 MiB for `chat_completions` and `responses`. Set it only when your host enforces a different cap.
+`max_request_bytes` is the largest request body your endpoint accepts. `mlx-agent` evicts older inline images from the conversation to stay under it, so a session with many screenshots keeps working instead of being rejected. When you omit it, `mlx-agent` picks the default for the `api_backend`: 30 MB for `messages`, and 50 MiB for `chat_completions` and `responses`. Set it only when your host enforces a different cap.
 
 The cap is a property of the endpoint, so it also works on a shared `[model_providers.<id>]` block, where every model pointing at that provider inherits it; a `max_request_bytes` on the model itself overrides the provider's value.
 
@@ -141,14 +159,14 @@ max_request_bytes = 20000000   # per-model override
 
 ### Global Default Headers
 
-To apply the same headers to *every* model in the catalog -- built-in, prefetched from `/v1/models`, or custom -- set them once under the global `[models]` section instead of repeating them per model:
+To apply the same headers to *every* model in the catalog — built-in, discovered from `/v1/models`, or custom — set them once under the global `[models]` section instead of repeating them per model:
 
 ```toml
 [models]
 extra_headers = { "X-Request-Tags" = "team=example,env=prod" }
 ```
 
-These act as a base for each model's inference requests. A per-model `[model.<id>].extra_headers` entry overrides the global default **per key** (matched case-insensitively): a key set on the model wins, while any global-only keys are still inherited by that model. Like the per-model field, they ride on that model's inference calls -- not on separate services such as image generation or video generation -- which makes them handy for attribution tags (for example, cost tracking) without re-declaring them whenever a new model appears.
+These act as a base for each model's inference requests. A per-model `[model.<id>].extra_headers` entry overrides the global default **per key** (matched case-insensitively): a key set on the model wins, while any global-only keys are still inherited by that model. Like the per-model field, they ride on each model's inference calls, which makes them handy for attribution tags (for example, cost tracking) without re-declaring them whenever a new model appears.
 
 ### Global Default Values
 
@@ -156,25 +174,25 @@ A few common per-model settings can also be set once under `[models]` as a defau
 
 ```toml
 [models]
-temperature                 = 0.7
-top_p                       = 0.95
-max_completion_tokens       = 8192
-max_retries                 = 8
-rate_limit_retry_threshold  = 4
-inference_idle_timeout_secs = 600
+temperature                      = 0.7
+top_p                            = 0.95
+max_completion_tokens            = 8192
+max_retries                      = 8
+rate_limit_retry_threshold       = 4
+inference_idle_timeout_secs      = 600
 subagent_rate_limit_max_attempts = 8
-stream_tool_calls           = true
+stream_tool_calls                = true
 ```
 
-This is a small, fixed set of environment-wide knobs. Settings that identify a specific model (`model`, `base_url`, `api_key`, `context_window`, ...) cannot be defaulted this way, and a few settings with their own dedicated configuration -- auto-compaction (`[session]`), the system-prompt label (`[agent]`), and reasoning effort (`[models].default_reasoning_effort`) -- keep their existing homes.
+This is a small, fixed set of environment-wide knobs. Settings that identify a specific model (`model`, `base_url`, `api_key`, `context_window`, ...) cannot be defaulted this way, and a few settings with their own dedicated configuration — auto-compaction (`[session]`), the system-prompt label (`[agent]`), and reasoning effort (`[models].default_reasoning_effort`) — keep their existing homes.
 
-`rate_limit_retry_threshold` and `subagent_rate_limit_max_attempts` select different 429 retry paths for subagents. Configuring `rate_limit_retry_threshold` makes the sampler own those retries and disables the separate subagent wait loop, including its 150-second cumulative wait budget and wait telemetry. `subagent_rate_limit_max_attempts` applies only when the sampler threshold is unset.
+`rate_limit_retry_threshold` and `subagent_rate_limit_max_attempts` select different 429 retry paths for subagents. Configuring `rate_limit_retry_threshold` makes the sampler own those retries and disables the separate subagent wait loop (including its 150-second cumulative wait budget). `subagent_rate_limit_max_attempts` applies only when the sampler threshold is unset.
 
 > **Note on `stream_tool_calls`:** this one affects request *shape*, not just sampling. A few endpoints (some BYOK providers) expect it left unset; if a global `stream_tool_calls = true` causes problems for such a model, opt that model out with `stream_tool_calls = false` in its `[model.<id>]` block.
 
 ### Request Query Parameters
 
-Some gateways route or version on the query string. `query_params` appends percent-encoded query parameters to every request Grok makes for a model. For example, a gateway that selects an API version this way:
+Some gateways route or version on the query string. `query_params` appends percent-encoded query parameters to every request `mlx-agent` makes for a model. For example, a gateway that selects an API version this way:
 
 ```toml
 [model.my-gateway]
@@ -198,7 +216,9 @@ base_url = "https://gateway.example/v1"
 env_http_headers = { "X-Tenant-Token" = "GATEWAY_TENANT_TOKEN" }
 ```
 
-Grok reads each variable when it builds the client for a session and places the value in the request headers only, never on disk. A header is skipped when its variable is unset or blank, and a resolved value overrides an `extra_headers` entry of the same name. Use `extra_headers` for a static value and `env_http_headers` for one that comes from the environment.
+`mlx-agent` reads each variable when it builds the client for a session and places the value in the request headers only, never on disk. A header is skipped when its variable is unset or blank, and a resolved value overrides an `extra_headers` entry of the same name. Use `extra_headers` for a static value and `env_http_headers` for one that comes from the environment.
+
+> **Security note:** Point `base_url` at a trusted `https://` endpoint that does not redirect cross-origin. Non-standard headers such as `x-api-key`, `env_http_headers`, and `extra_headers` are not stripped on HTTP redirects.
 
 Both fields also work on a shared `[model_providers.<id>]` block. A model that points at a provider with `model_provider = "<id>"` inherits the provider's `query_params` and `env_http_headers` when it sets none of its own, matching how `extra_headers` is inherited.
 
@@ -210,39 +230,52 @@ Both fields also work on a shared `[model_providers.<id>]` block. A model that p
 [model.legacy]
 model = "legacy-model"
 base_url = "https://gateway.example/v1"
-notice = { severity = "warning", text = "This model is deprecated on Oct 15. Switch to grok-4.6.", label = "deprecated" }
+notice = { severity = "warning", text = "This model is deprecated on Oct 15. Switch to qwen3-coder.", label = "deprecated" }
 ```
 
-`severity` sets the banner color and is `info`, `warning`, or `critical`. It defaults to `info`. `text` is required, and long text wraps. `label` is an optional short tag shown before the text. A custom models endpoint can send the same object as `notice` or `_meta.notice` on a model entry. To remove a notice a built-in or remote model carries, set `notice = { text = "" }`.
+`severity` sets the banner color and is `info`, `warning`, or `critical`. It defaults to `info`. `text` is required, and long text wraps. `label` is an optional short tag shown before the text. A custom models endpoint can send the same object as `notice` or `_meta.notice` on a model entry. To remove a notice a discovered or built-in model carries, set `notice = { text = "" }`.
 
 ---
 
-## Overriding Built-in Models
+## Overriding Discovered or Built-in Models
 
-You can override specific fields of built-in models without redefining everything. Only specify the fields you want to change:
+You can override specific fields of a discovered `/v1/models` model or built-in model without redefining everything. Only specify the fields you want to change:
 
 ```toml
-# Override only the API key for a default model
-[model.grok-4.6]
-api_key = "my-api-key"
-
-# Override temperature and add a custom API key
-[model.grok-4.6]
+# Override temperature for a locally served model
+[model.qwen3-coder]
 temperature = 0.5
-api_key = "sk-custom"
+
+# Override temperature and max completion tokens on the fallback model
+[model.mlx-local]
+temperature = 0.4
+max_completion_tokens = 16384
 ```
 
-When you override a built-in model, Grok starts with the default configuration (including the correct `base_url`), then applies only the fields you specify. Unspecified fields inherit from the default.
+When you override a known model, `mlx-agent` starts with the discovered or built-in configuration (including its `base_url` and `api_backend`), then applies only the fields you specify. Unspecified fields inherit from the base entry.
 
 ### Priority Order
 
-1. Your config (`[model.*]`) -- highest priority
-2. Prefetched models from remote `/v1/models`
-3. Hardcoded defaults -- lowest priority
+1. Your config (`[model.*]`) — highest priority
+2. Models discovered from `/v1/models` (local `mlx serve` or custom endpoint)
+3. Built-in offline fallback (`mlx-local`) — lowest priority
 
 ---
 
 ## Provider Examples
+
+### Local MLX (`mlx serve`)
+
+With `mlx-node`, running `mlx agent` starts `mlx serve` automatically on `http://127.0.0.1:8080/v1` and discovers your models from `~/.mlx-node/models` with no config needed. To point at a remote or non-default `mlx serve` instance, either set `GROK_MODELS_BASE_URL` or define a `[model.*]` block:
+
+```toml
+[model.mlx-studio]
+model = "qwen3-coder"
+base_url = "http://mac-studio.local:8080/v1"
+name = "Qwen3 Coder (Mac Studio)"
+api_backend = "messages"
+context_window = 262144
+```
 
 ### Anthropic (Claude)
 
@@ -255,10 +288,11 @@ base_url = "https://api.anthropic.com/v1"
 name = "Claude Opus 4.6"
 api_backend = "messages"
 context_window = 200000
-extra_headers = { "x-api-key" = "sk-ant-...", "anthropic-version" = "2023-06-01" }
+env_http_headers = { "x-api-key" = "ANTHROPIC_API_KEY" }
+extra_headers = { "anthropic-version" = "2023-06-01" }
 ```
 
-The `messages` backend uses the Anthropic Messages protocol. Anthropic authenticates with an `x-api-key` header rather than `Authorization: Bearer`, so pass your key through `extra_headers`, which Grok sends verbatim.
+The `messages` backend uses the Anthropic Messages protocol. Anthropic authenticates with an `x-api-key` header rather than `Authorization: Bearer`, so pass your key through `env_http_headers` (or `extra_headers`), which `mlx-agent` sends verbatim. Keep `base_url` pointed at a trusted `https://` endpoint that does not redirect cross-origin (non-standard headers like `x-api-key`, `env_http_headers`, and `extra_headers` are not stripped on HTTP redirects).
 
 ### OpenAI (Chat Completions)
 
@@ -270,11 +304,11 @@ name = "GPT-4o"
 env_key = "OPENAI_API_KEY"
 ```
 
-`api_backend` defaults to `"chat_completions"`, so you don't need to set it explicitly for OpenAI.
+`api_backend` defaults to `"chat_completions"`, so you do not need to set it explicitly for OpenAI.
 
 ### OpenAI (Responses API)
 
-If your provider supports the newer Responses API:
+If your provider supports the Responses API:
 
 ```toml
 [model.gpt-4o-responses]
@@ -285,25 +319,52 @@ api_backend = "responses"
 env_key = "OPENAI_API_KEY"
 ```
 
-On the Responses API, Grok asks for a `concise` reasoning summary by default; that is what the reasoning text shown in the UI comes from. `reasoning_summary` changes the request: `detailed` or `auto` for a fuller summary, or `none` to omit the field for gateways that reject it.
+On the Responses API, `mlx-agent` asks for a `concise` reasoning summary by default; that is what the reasoning text shown in the UI comes from. `reasoning_summary` changes the request: `detailed` or `auto` for a fuller summary, or `none` to omit the field for gateways that reject it.
+
+### OpenRouter
+
+```toml
+[model.openrouter-sonnet]
+model = "anthropic/claude-sonnet-4"
+base_url = "https://openrouter.ai/api/v1"
+name = "Claude Sonnet (OpenRouter)"
+env_key = "OPENROUTER_API_KEY"
+context_window = 200000
+```
+
+### xAI API (BYOK)
+
+To call the xAI API as a per-model BYOK entry while keeping local MLX discovery at `http://127.0.0.1:8080/v1`, pair an explicit `https://` `base_url` with a dedicated environment variable (such as `XAI_BYOK_API_KEY`) rather than exporting global `XAI_API_KEY`:
+
+```toml
+[model.xai-grok]
+model = "grok-4"
+base_url = "https://api.x.ai/v1"
+name = "Grok 4 (xAI API)"
+api_backend = "responses"
+env_key = "XAI_BYOK_API_KEY"
+context_window = 256000
+```
+
+> **Security note:** In MLX builds, startup `/v1/models` catalog discovery blocks `api.x.ai` directly — use a per-model BYOK entry like `[model.xai-grok]` above (or a supported non-xAI gateway) instead of pointing catalog discovery at `api.x.ai`. Startup `/v1/models` discovery sends `Authorization: Bearer $XAI_API_KEY` to whichever catalog URL is configured, and inference for standard catalog models without per-model URLs falls back to `models_base_url` → `cli_chat_proxy_base_url` (default `http://127.0.0.1:8080/v1`; built-in offline fallback uses `xai_api_base_url`). Note that `[endpoints]` TOML keys in `config.toml` take precedence over `GROK_*` environment defaults — check/remove stale local `[endpoints]` entries and verify effective discovery and inference URLs before exporting a shared `XAI_API_KEY` (setting trusted `https://` values for **both** `xai_api_base_url` and `models_base_url`, and leaving `models_list_url` unset or set to a trusted `https://` URL). For mixed local MLX + cloud setups, use dedicated per-model `env_key` credentials instead.
 
 ### AWS Bedrock (Mantle)
 
-Bedrock's OpenAI-compatible gateway rejects `reasoning.summary`, so set `reasoning_summary = "none"`. It authenticates with a Bedrock API key as a bearer token; the example below mints a short-lived one through a named auth provider:
+Bedrock's OpenAI-compatible gateway rejects `reasoning.summary`, so set `reasoning_summary = "none"`. It authenticates with a Bedrock API key as a bearer token; the example below mints a short-lived one through a named `[auth_provider.<name>]`:
 
 ```toml
 [auth_provider.bedrock]
 command = "aws-bedrock-token"   # prints a Bedrock API key on stdout (e.g. via aws-bedrock-token-generator)
 token_ttl_secs = 3600
 
-[model."bedrock-grok-4.6"]
-model = "xai.grok-4.6"
+[model.bedrock-model]
+model = "anthropic.claude-sonnet-4-v1"
 base_url = "https://bedrock-mantle.us-west-2.api.aws/openai/v1"
-name = "Grok 4.6 (Bedrock)"
+name = "Claude Sonnet (Bedrock)"
 api_backend = "responses"
 reasoning_summary = "none"
 auth_provider = "bedrock"
-context_window = 500000
+context_window = 200000
 ```
 
 ### Ollama (Local Models)
@@ -311,13 +372,26 @@ context_window = 500000
 Run models locally with [Ollama](https://ollama.ai):
 
 ```toml
-[model.ollama-codellama]
-model = "codellama"
+[model.ollama-qwen]
+model = "qwen2.5-coder:32b"
 base_url = "http://localhost:11434/v1"
-name = "CodeLlama (Ollama)"
+name = "Qwen2.5 Coder (Ollama)"
 ```
 
-Make sure Ollama is running (`ollama serve`) and the model is pulled (`ollama pull codellama`).
+Make sure Ollama is running (`ollama serve`) and the model is pulled (`ollama pull qwen2.5-coder:32b`).
+
+### vLLM / llama.cpp (Local OpenAI-Compatible Server)
+
+Any local server implementing OpenAI Chat Completions, OpenAI Responses, or Anthropic Messages works out of the box:
+
+```toml
+[model.local-vllm]
+model = "Qwen/Qwen3-Coder-30B-A3B-Instruct"
+base_url = "http://localhost:8000/v1"
+name = "Local vLLM"
+context_window = 131072
+temperature = 0.7
+```
 
 ### Together AI
 
@@ -329,38 +403,31 @@ name = "Mixtral 8x7B"
 env_key = "TOGETHER_API_KEY"
 ```
 
-### Local OpenAI-Compatible Server
-
-Any server that implements the OpenAI Chat Completions or Responses API:
-
-```toml
-[model.local-llama]
-model = "llama-3.1-70b"
-base_url = "http://localhost:8080/v1"
-name = "Local Llama"
-temperature = 0.8
-```
-
 ---
 
 ## Custom Models Endpoint
 
-Point Grok at a custom OpenAI-compatible `/v1/models` endpoint instead of the default. Use this when your models sit behind a corporate gateway or a self-hosted inference service.
+Point `mlx-agent` at a custom OpenAI-compatible `/v1/models` endpoint instead of the default `http://127.0.0.1:8080/v1`. Use this when your models sit behind a shared gateway, a LAN inference box, or a self-hosted inference service.
 
 ### Environment Variables
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `GROK_MODELS_BASE_URL` | Yes | Base URL for inference. Grok fetches the model list from `{base_url}/models`. |
-| `XAI_API_KEY` | Yes | API key sent as `Authorization: Bearer`. Grok also accepts `GROK_CODE_XAI_API_KEY`. |
-| `GROK_MODELS_LIST_URL` | No | Override the model-list URL when it differs from `{base_url}/models`. |
+| `GROK_MODELS_BASE_URL` | Yes | Base URL for custom-endpoint inference. `mlx-agent` also fetches the model list from `{base_url}/models`. |
+| `GROK_XAI_API_BASE_URL` | Recommended with `XAI_API_KEY` | Base URL for default API-key inference and built-in model fallback (default: `http://127.0.0.1:8080/v1`). Set alongside `GROK_MODELS_BASE_URL` when using a shared cloud `XAI_API_KEY`. |
+| `XAI_API_KEY` | Conditional | API key sent as `Authorization: Bearer` when the endpoint requires auth (`GROK_CODE_XAI_API_KEY` is also accepted). Optional for local/LAN servers that ignore auth headers. |
+| `GROK_MODELS_LIST_URL` | No | Override the model-list URL for catalog discovery **only** when it differs from `{base_url}/models`. Does **not** change the inference base URL — always pair with `GROK_MODELS_BASE_URL` (or `GROK_CLI_CHAT_PROXY_BASE_URL`). |
 
 ### Setup
 
+> Check user and system `config.toml` `[endpoints]` tables first (`[endpoints]` TOML keys take precedence over `GROK_*` environment defaults), and unset any inherited `GROK_MODELS_LIST_URL` (or set it to a trusted `https://` URL) before exporting a shared `XAI_API_KEY`:
+
 ```bash
 export GROK_MODELS_BASE_URL="https://api.acme.com/v1"
-export XAI_API_KEY="xai-..."
-grok
+export GROK_XAI_API_BASE_URL="https://api.acme.com/v1"
+unset GROK_MODELS_LIST_URL
+export XAI_API_KEY="sk-..."
+mlx-agent
 ```
 
 ### Config File Alternative
@@ -368,91 +435,72 @@ grok
 ```toml
 [endpoints]
 models_base_url = "https://api.acme.com/v1"
+xai_api_base_url = "https://api.acme.com/v1"
 
 # Override only the API key for a specific model
-[model.grok-4.6]
+[model.my-model]
 api_key = "my-api-key"
 ```
 
-When you use `[endpoints]` with partial model overrides, Grok inherits the `base_url` from the endpoints config. You do not need to specify it in each `[model.*]` section. `XAI_API_KEY` is still required. A per-model `api_key` or `env_key` authenticates inference requests for that model. The startup model-list fetch always uses `XAI_API_KEY`.
+When you use `[endpoints]` with partial model overrides, `mlx-agent` inherits the `base_url` from the endpoints config, so you do not need to repeat it in each `[model.*]` section. A per-model `api_key`, `env_key`, or `auth_provider` authenticates inference requests for that model; the startup `/v1/models` fetch uses `XAI_API_KEY` when set.
 
 ### Auth Behavior
 
-When you set `models_base_url`, Grok authenticates the model-list request with `XAI_API_KEY` only (`Authorization: Bearer`). That request never uses your `grok login` session. With an external auth provider (`auth_provider_command`) and no `XAI_API_KEY`, it sends the provider's token instead. Otherwise, if `XAI_API_KEY` is unset, the fetch fails with an error asking you to set it. Inference requests to the custom host authenticate separately. An `api_key` or `env_key` on each model makes those requests use an API key too.
-
----
-
-## Web Search Model
-
-The `web_search` tool uses a separate model. Configure it with:
-
-```toml
-[models]
-web_search = "grok-4.5"
-```
-
-Or via environment variable:
-
-```bash
-export GROK_WEB_SEARCH_MODEL="grok-4.5"
-```
-
-If you point web search at a custom model, you also need a `[model.*]` entry so Grok can reach it. Server-side ("backend") web search runs only when the model sets `supports_backend_search = true` (and the build enables backend search); it does not depend on `api_backend`:
-
-```toml
-[models]
-web_search = "my-custom-model"
-
-[model.my-custom-model]
-model = "my-custom-model"
-supports_backend_search = true
-```
+When you set `models_base_url`, `mlx-agent` sends `Authorization: Bearer $XAI_API_KEY` on the startup `/v1/models` request if `XAI_API_KEY` is set. Before exporting a shared `XAI_API_KEY`, set trusted `https://` values for **both** `GROK_XAI_API_BASE_URL` / `[endpoints].xai_api_base_url` and `GROK_MODELS_BASE_URL` / `[endpoints].models_base_url`, and leave `GROK_MODELS_LIST_URL` / `[endpoints].models_list_url` unset or set it to a trusted `https://` URL. Note that in MLX builds, startup `/v1/models` catalog discovery blocks `api.x.ai` directly (use per-model BYOK or a supported non-xAI gateway such as `https://gateway.example.com/v1`). **Never set `GROK_MODELS_LIST_URL` (`[endpoints].models_list_url`) alone with `XAI_API_KEY`**: it changes catalog discovery only, while inference for standard catalog models without per-model URLs still falls back to `models_base_url` → `cli_chat_proxy_base_url` (default `http://127.0.0.1:8080/v1`) and sends `XAI_API_KEY` over plaintext HTTP to localhost. Similarly, setting `GROK_XAI_API_BASE_URL` alone is not safe if `[endpoints].models_base_url` or `models_list_url` is configured. For mixed local + cloud setups, leave `XAI_API_KEY` unset and configure dedicated per-model `env_key` credentials on each cloud `[model.<id>]` entry instead. For non-xAI local or LAN endpoints where `XAI_API_KEY` is unset, `mlx-agent` sends a placeholder bearer token (`mlx-local`) so unauthenticated local servers still return their catalog; endpoints that enforce bearer authentication require `XAI_API_KEY`. Inference requests authenticate separately per model via `api_key`, `env_key`, `auth_provider`, or fallback `XAI_API_KEY`.
 
 ---
 
 ## Using Custom Models
 
 ```bash
-# List available models (including custom)
-grok models
+# List available models (discovered and custom)
+mlx-agent models
 
 # Use in the TUI via slash command
 /model my-model
 
 # Use in headless mode
-grok -p "Hello" -m my-model
+mlx-agent -p "Hello" -m my-model
 
-# Set as default in config.toml:
+# Set as default in ~/.mlx-agent/config.toml:
 [models]
 default = "my-model"
 ```
 
 ---
 
-## Enterprise Deployment
+## Shared / Managed Deployment
 
-A complete config for an enterprise deployment with custom models:
+A complete config for a team or shared workstation pointing at an internal inference gateway with a short-lived token command:
 
 ```toml
-[cli]
-auto_update = false
+# ~/.mlx-agent/config.toml (or managed_config.toml)
+[auth_provider.acme]
+command = "/usr/local/bin/my-company-auth-provider"
+token_ttl_secs = 3600
 
-[auth]
-auth_provider_command = "/usr/local/bin/my-company-auth-provider"
-auth_provider_label = "Acme Corp"
-auth_token_ttl = 3600
+[model_providers.acme-gateway]
+base_url = "https://llm-proxy.acme.com/v1"
+api_backend = "messages"
+auth_provider = "acme"
 
 [models]
-default = "company-grok"
+default = "company-coder"
 
-[model.company-grok]
-model = "grok-4.6"
-base_url = "https://grok-proxy.acme.com/"
-name = "Grok 4.6 (Proxy)"
-context_window = 128000
+[model.company-coder]
+model = "qwen3-coder-30b"
+model_provider = "acme-gateway"
+name = "Acme Coder (Proxy)"
+context_window = 131072
+```
 
-[features]
-telemetry = false
+To restrict users on that machine to approved model IDs only, place a local `requirements.toml` alongside the system config (or `~/.mlx-agent/requirements.toml`):
+
+```toml
+# requirements.toml
+[models]
+default = "company-coder"
+allowed_models = ["qwen3-coder-*", "mlx-local"]
 ```
 
 ---
@@ -463,9 +511,9 @@ telemetry = false
 
 ```bash
 # List available models
-grok models
+mlx-agent models
 
-# Check config.toml for typos in [model.*] sections
+# Check ~/.mlx-agent/config.toml for typos in [model.*] sections
 ```
 
 ### Connection Errors
@@ -473,15 +521,22 @@ grok models
 Verify the endpoint is reachable:
 
 ```bash
+# Default local mlx serve endpoint
+curl -s http://127.0.0.1:8080/v1/models
+
+# Authenticated remote endpoint
 curl -s https://api.example.com/v1/models \
   -H "Authorization: Bearer $XAI_API_KEY"
 ```
 
 ### Debug Logging
 
+Write debug logs inside a private user-owned directory (never `/tmp`), and review/redact them before sharing (debug logs can include shell commands and tool arguments):
+
 ```bash
-RUST_LOG=debug GROK_LOG_FILE=/tmp/grok.log grok
-tail -f /tmp/grok.log
+mkdir -p ~/.mlx-agent/debug && chmod 700 ~/.mlx-agent/debug
+RUST_LOG=debug GROK_LOG_FILE=~/.mlx-agent/debug/mlx-agent.log mlx-agent
+tail -f ~/.mlx-agent/debug/mlx-agent.log
 ```
 
 Look for log entries containing `model` or `sampling` to trace model selection and API calls.

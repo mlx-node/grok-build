@@ -1,7 +1,7 @@
-//! `/docs` opens How-to Guides (in-TUI) or the online Build docs.
+//! `/docs` opens How-to Guides (in-TUI) or the online mlx-node docs.
 //!
 //! Bare `/docs` opens the same DocPicker as command-palette "How-to Guides".
-//! `/docs web` opens https://docs.x.ai/build/overview in the browser.
+//! `/docs web` opens the mlx-node CLI documentation in the browser.
 //! `/docs <title>` opens a single guide by title (case-insensitive).
 
 use crate::app::actions::Action;
@@ -10,8 +10,8 @@ use crate::slash::command::{
     AppCtx, ArgItem, CommandExecCtx, CommandResult, SlashCommand, slash_meta,
 };
 
-/// The online Build docs landing page, hardcoded like other TUI deep-links; docs.x.ai can redirect if the path moves.
-pub const BUILD_DOCS_URL: &str = "https://docs.x.ai/build/overview";
+/// The online mlx-node agent docs landing page.
+pub const BUILD_DOCS_URL: &str = "https://github.com/mlx-node/mlx-node/blob/main/docs/cli.md#mlx-agent";
 
 pub struct DocsCommand;
 
@@ -19,7 +19,7 @@ impl SlashCommand for DocsCommand {
     slash_meta! {
         name: "docs",
         aliases: ["howto", "guides"],
-        description: "Open How-to Guides or online Build docs",
+        description: "Open How-to Guides or online mlx-node docs",
         usage: "/docs [web|title]",
         takes_args: true,
         args_required: false,
@@ -38,7 +38,7 @@ impl SlashCommand for DocsCommand {
                 display: "web".into(),
                 match_text: "web".into(),
                 insert_text: "web".into(),
-                description: "Open docs.x.ai/build in the browser".into(),
+                description: "Open mlx-node agent docs in the browser".into(),
             },
         ];
         items.extend(all_titles().map(|title| ArgItem {

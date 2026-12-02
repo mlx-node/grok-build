@@ -281,23 +281,159 @@ fn canonical_leaf(path: &Path) -> PathBuf {
     }
 }
 
-/// Rewrite grok-build's paths in the shipped docs: `~/.grok` becomes `display_home`, and a `.grok` folder name
-/// followed by `/`, `` ` ``, `\`, `,`, a space, a line end or the end becomes `.mlx-agent`. Names such as
-/// `.grok-plugin` and dotted names such as `ai.x.grok` are kept.
+/// Rewrite agent home paths in the shipped docs: `~/.grok` and `~/.mlx-agent` become `display_home`,
+/// and a `.grok` folder name followed by `/`, `` ` ``, `\`, `,`, a space, a line end or the end becomes
+/// `.mlx-agent`. Names such as `.grok-plugin` and dotted names such as `ai.x.grok` are kept.
+///
+/// Inside shell fenced code blocks (`sh`, `bash`, `zsh`, `shell`), when `display_home` contains
+/// whitespace or shell metacharacters, unquoted rewritten path tokens are POSIX single-quoted so
+/// copy-pasted commands keep working.
 pub fn rewrite_doc_paths(text: &str, display_home: &str) -> String {
-    const HOME: &str = "~/.grok";
+    let quote_needed = needs_shell_quoting(display_home);
+    let mut out = String::with_capacity(text.len());
+    let mut active_fence: Option<(char, usize, bool)> = None;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        let in_shell_fence = match active_fence {
+            Some((ch, count, is_shell)) => {
+                if is_fence_close(trimmed, ch, count) {
+                    active_fence = None;
+                    false
+                } else {
+                    is_shell
+                }
+            }
+            None => {
+                if let Some((ch, count, info)) = parse_fence_open(trimmed) {
+                    active_fence = Some((ch, count, is_shell_fence_lang(info)));
+                }
+                false
+            }
+        };
+        out.push_str(&rewrite_doc_line(
+            line,
+            display_home,
+            quote_needed && in_shell_fence,
+        ));
+    }
+    out
+}
+
+fn needs_shell_quoting(path: &str) -> bool {
+    if path == format!("~/{AGENT_DIR_NAME}") {
+        return false;
+    }
+    path.is_empty()
+        || path.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '\'' | '"'
+                        | '\\'
+                        | '$'
+                        | '`'
+                        | '*'
+                        | '?'
+                        | '['
+                        | ']'
+                        | '('
+                        | ')'
+                        | '{'
+                        | '}'
+                        | ';'
+                        | '&'
+                        | '|'
+                        | '<'
+                        | '>'
+                        | '#'
+                        | '~'
+                        | '!'
+                )
+        })
+}
+
+fn posix_single_quote(s: &str) -> String {
+    let mut quoted = String::with_capacity(s.len() + 2);
+    quoted.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+fn parse_fence_open(trimmed: &str) -> Option<(char, usize, &str)> {
+    let fence_char = trimmed.chars().next()?;
+    if fence_char != '`' && fence_char != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == fence_char).count();
+    if count < 3 {
+        return None;
+    }
+    let info = trimmed.trim_start_matches(fence_char).trim();
+    if fence_char == '`' && info.contains('`') {
+        return None;
+    }
+    Some((fence_char, count, info))
+}
+
+fn is_fence_close(trimmed: &str, fence_char: char, min_count: usize) -> bool {
+    let count = trimmed.chars().take_while(|&c| c == fence_char).count();
+    count >= min_count && trimmed.trim_start_matches(fence_char).trim().is_empty()
+}
+
+fn is_shell_fence_lang(info: &str) -> bool {
+    let lang = info.split_whitespace().next().unwrap_or("");
+    matches!(lang, "sh" | "bash" | "zsh" | "shell")
+}
+
+fn is_shell_token_delim(c: char) -> bool {
+    c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '\'' | '"' | '`')
+}
+
+fn rewrite_doc_line(line: &str, display_home: &str, quote_shell_paths: bool) -> String {
+    const LEGACY_HOME: &str = "~/.grok";
+    const AGENT_HOME: &str = "~/.mlx-agent";
     const NAME: &str = ".grok";
     let ends_name = |rest: &str| {
         rest.chars()
             .next()
-            .is_none_or(|c| matches!(c, '/' | '`' | '\\' | ',' | ' ' | '\n'))
+            .is_none_or(|c| matches!(c, '/' | '`' | '\\' | ',' | ' ' | '\n' | '\r'))
     };
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
+    let is_shell_comment = quote_shell_paths && line.trim_start().starts_with('#');
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut escaped = false;
     while let Some(c) = rest.chars().next() {
-        if let Some(after) = rest.strip_prefix(HOME)
+        let unquoted_shell = quote_shell_paths
+            && !is_shell_comment
+            && !in_single_quote
+            && !in_double_quote
+            && !escaped;
+        if let Some(after) = rest
+            .strip_prefix(LEGACY_HOME)
+            .or_else(|| rest.strip_prefix(AGENT_HOME))
             && ends_name(after)
         {
+            if unquoted_shell {
+                let split_at = after.find(is_shell_token_delim).unwrap_or(after.len());
+                if let Some((token_tail, remaining)) = after.split_at_checked(split_at) {
+                    let mut full_path =
+                        String::with_capacity(display_home.len() + token_tail.len());
+                    full_path.push_str(display_home);
+                    full_path.push_str(token_tail);
+                    out.push_str(&posix_single_quote(&full_path));
+                    rest = remaining;
+                    continue;
+                }
+            }
             out.push_str(display_home);
             rest = after;
         } else if let Some(after) = rest.strip_prefix(NAME)
@@ -307,6 +443,17 @@ pub fn rewrite_doc_paths(text: &str, display_home: &str) -> String {
             out.push_str(AGENT_DIR_NAME);
             rest = after;
         } else {
+            if quote_shell_paths && !is_shell_comment {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' && !in_single_quote {
+                    escaped = true;
+                } else if c == '\'' && !in_double_quote {
+                    in_single_quote = !in_single_quote;
+                } else if c == '"' && !in_single_quote {
+                    in_double_quote = !in_double_quote;
+                }
+            }
             out.push(c);
             let mut chars = rest.chars();
             chars.next();
@@ -597,14 +744,100 @@ mod tests {
 
     #[test]
     fn rewrite_doc_paths_renames_grok_build_paths_only() {
-        let text = "See ~/.grok/config.toml, `~/.grok` and ~/.grok, then <repo>/.grok/skills, `.grok`, \
+        let text = "See ~/.grok/config.toml, `~/.grok`, ~/.mlx-agent/config.toml and ~/.grok, then <repo>/.grok/skills, `.grok`, \
                     .grok\\hooks and .grok lists. Keep .grok-plugin/plugin.json, `ai.x.grok`, grok_ws_url and \
                     $GROK_HOME.\nDisk usage for ~/.grok\n%USERPROFILE%\\.grok";
         assert_eq!(
             rewrite_doc_paths(text, "/h/.mlx-agent"),
-            "See /h/.mlx-agent/config.toml, `/h/.mlx-agent` and /h/.mlx-agent, then <repo>/.mlx-agent/skills, \
+            "See /h/.mlx-agent/config.toml, `/h/.mlx-agent`, /h/.mlx-agent/config.toml and /h/.mlx-agent, then <repo>/.mlx-agent/skills, \
              `.mlx-agent`, .mlx-agent\\hooks and .mlx-agent lists. Keep .grok-plugin/plugin.json, `ai.x.grok`, \
              grok_ws_url and $GROK_HOME.\nDisk usage for /h/.mlx-agent\n%USERPROFILE%\\.mlx-agent"
+        );
+    }
+
+    #[test]
+    fn rewrite_doc_paths_shell_quotes_paths_with_spaces_only_when_needed() {
+        let doc = "\
+See `~/.mlx-agent/debug/latest.txt`.
+
+```bash
+# Comment about ~/.mlx-agent/debug/
+tail -f ~/.mlx-agent/debug/latest.txt
+mkdir -p ~/.grok/hooks
+echo \"~/.mlx-agent/config.toml\"
+tail -f \"${GROK_HOME:-$HOME/.mlx-agent}/debug/latest.txt\"
+```
+";
+        // Default home stays unquoted so the shell expands `~`.
+        assert_eq!(
+            rewrite_doc_paths(doc, "~/.mlx-agent"),
+            "\
+See `~/.mlx-agent/debug/latest.txt`.
+
+```bash
+# Comment about ~/.mlx-agent/debug/
+tail -f ~/.mlx-agent/debug/latest.txt
+mkdir -p ~/.mlx-agent/hooks
+echo \"~/.mlx-agent/config.toml\"
+tail -f \"${GROK_HOME:-$HOME/.mlx-agent}/debug/latest.txt\"
+```
+"
+        );
+
+        // Custom `$GROK_HOME` with spaces gets POSIX single-quoted on unquoted shell commands.
+        assert_eq!(
+            rewrite_doc_paths(doc, "/Users/me/Agent Data"),
+            "\
+See `/Users/me/Agent Data/debug/latest.txt`.
+
+```bash
+# Comment about /Users/me/Agent Data/debug/
+tail -f '/Users/me/Agent Data/debug/latest.txt'
+mkdir -p '/Users/me/Agent Data/hooks'
+echo \"/Users/me/Agent Data/config.toml\"
+tail -f \"${GROK_HOME:-$HOME/.mlx-agent}/debug/latest.txt\"
+```
+"
+        );
+
+        // Single quotes inside `$GROK_HOME` are escaped for POSIX shells.
+        assert_eq!(
+            rewrite_doc_paths("```sh\nmkdir -p ~/.mlx-agent/hooks\n```\n", "/tmp/O'Neil's Dir"),
+            "```sh\nmkdir -p '/tmp/O'\\''Neil'\\''s Dir/hooks'\n```\n"
+        );
+    }
+
+    #[test]
+    fn rewrite_doc_paths_handles_doc_shell_commands_for_default_and_spaced_homes() {
+        let doc = "\
+```bash
+chmod +x ~/.mlx-agent/hooks/check.sh
+tail -f ~/.mlx-agent/debug/latest.txt
+tail -f ~/.mlx-agent/logs/mcp/filesystem.stderr.log
+mkdir -p ~/.mlx-agent/debug && chmod 700 ~/.mlx-agent/debug
+GROK_LOG_FILE=~/.mlx-agent/debug/mlx-agent.log RUST_LOG=debug mlx-agent
+RUST_LOG=debug mlx-agent -p \"...\" 2> ~/.mlx-agent/debug/headless.log
+cat ~/.mlx-agent/mcp.json
+```
+";
+        // Default home stays unquoted so the shell expands `~`.
+        assert_eq!(rewrite_doc_paths(doc, "~/.mlx-agent"), doc);
+
+        // Spaced custom home (e.g. MLX_AGENT_HOME="/Users/me/Agent Data" -> child GROK_HOME)
+        // rewrites every path and POSIX single-quotes the shell arguments.
+        assert_eq!(
+            rewrite_doc_paths(doc, "/Users/me/Agent Data"),
+            "\
+```bash
+chmod +x '/Users/me/Agent Data/hooks/check.sh'
+tail -f '/Users/me/Agent Data/debug/latest.txt'
+tail -f '/Users/me/Agent Data/logs/mcp/filesystem.stderr.log'
+mkdir -p '/Users/me/Agent Data/debug' && chmod 700 '/Users/me/Agent Data/debug'
+GROK_LOG_FILE='/Users/me/Agent Data/debug/mlx-agent.log' RUST_LOG=debug mlx-agent
+RUST_LOG=debug mlx-agent -p \"...\" 2> '/Users/me/Agent Data/debug/headless.log'
+cat '/Users/me/Agent Data/mcp.json'
+```
+"
         );
     }
 

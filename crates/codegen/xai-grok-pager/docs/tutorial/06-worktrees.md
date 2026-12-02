@@ -1,8 +1,8 @@
-# Parallel Work: Worktrees
+# Parallel Work: Worktrees & Dashboard
 
-Want Grok working on a feature while you (or another Grok session) work on
-something else in the same repo? **Git worktrees** give each session its own
-isolated checkout — no stepping on each other's changes, no stashing.
+Want `mlx-agent` working on a feature while you (or another session) edit
+the same repo? **Git worktrees** give each session an isolated checkout —
+no stashing, no stepping on each other's changes.
 
 ## Start a session in a worktree
 
@@ -13,22 +13,24 @@ isolated checkout — no stepping on each other's changes, no stashing.
 - **From the shell:**
 
   ```bash
-  grok --worktree=my-feature "refactor the auth module"
+  mlx agent --worktree=my-feature "refactor the parser"
+  # or directly: mlx-agent --worktree=my-feature "refactor the parser"
   ```
 
-  (Use `=` — otherwise the prompt is taken as the worktree name.)
+  (Use `=` so the prompt is not parsed as the worktree name.)
 
-## Why this is great
+## Fork & monitor with the Dashboard
 
-- Run two or three Grok sessions on the same repo simultaneously.
-- Experiments stay isolated — if a change doesn't work out, your main
-  checkout is untouched.
-- When the work is done, apply the changes back like any git branch.
+- **`/fork`** branches your current conversation into a parallel session —
+  optionally add a directive: `/fork try the async approach`.
+- **`/dashboard`** (or **`Ctrl+\`**, or `mlx-agent dashboard`) opens the
+  multi-session roster grouped by state: who needs input, who is working,
+  and who finished. Peek, dispatch replies, pin, or jump straight in.
+- Resuming later? `--resume <id> --worktree --restore-code` is the safest way
+  to check out the session's recorded Git `HEAD` commit in a fresh worktree
+  (`HEAD` only — staged, unstaged, and untracked edits are not restored;
+  in-place `--resume <id> --restore-code` stashes tracked and untracked edits
+  if `HEAD` differs, but excludes git-ignored files, which `git checkout` can
+  overwrite if tracked by the target commit).
 
-**`/fork`** copies your current conversation into a parallel session —
-add a directive to point it at a task: `/fork try the async approach`.
-
-Running several agents? The **dashboard** (`/dashboard` or `Ctrl+\`) shows
-every session grouped by state — who needs input, who's working, who's done.
-
-*Go deeper: `/docs Session Management`*
+*Go deeper: `/docs Session Management` or `/docs Agent Dashboard`*

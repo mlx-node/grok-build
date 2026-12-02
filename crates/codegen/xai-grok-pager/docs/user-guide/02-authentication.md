@@ -1,368 +1,281 @@
 # Authentication
 
-Grok supports several authentication methods, including interactive browser login, enterprise single sign-on (SSO), and headless CI/CD runners.
+`mlx-agent` works out of the box with local MLX models without any account sign-in or API key, and supports bring-your-own-key (BYOK) cloud APIs, reusable credential helper commands, mTLS client certificates, and MCP server authentication.
 
 ---
 
-## Browser Login (Default)
+## Local MLX & OpenAI/Anthropic-Compatible Endpoints (Default)
 
-On first launch, Grok opens your browser to authenticate with grok.com:
+### Via `mlx agent`
 
-```bash
-grok
-```
+When you run `mlx agent` through `@mlx-node/cli`, the launcher handles local server startup and loopback authentication automatically:
 
-Grok stores credentials in `~/.grok/auth.json` and reuses them across sessions. Grok refreshes access tokens automatically in the background. When a token can't be refreshed, Grok prompts you to sign in again. Credentials without a server-provided expiry fall back to a 30-day lifetime.
+1. Spawns `mlx serve --port 0 --auth-token <token>` on `127.0.0.1` against `~/.mlx-node/models`.
+2. Passes `GROK_MODELS_BASE_URL`, `GROK_XAI_API_BASE_URL`, `GROK_CLI_CHAT_PROXY_BASE_URL`, and `XAI_API_KEY` (set to the ephemeral loopback token) to `mlx-agent`.
+3. Discovers available models from the server's `/v1/models` endpoint.
 
-### Credential storage
+No configuration or API key is required, and the local server exits automatically when `mlx agent` closes.
 
-Tokens in `~/.grok/auth.json` (and MCP OAuth tokens in `~/.grok/mcp_credentials.json`) are written with owner-only permissions (`0600` on Unix). Anyone with filesystem access to those paths can use the credentials, so:
+### Running `mlx-agent` Standalone
 
-- Prefer full-disk encryption (FileVault, BitLocker, LUKS, or equivalent).
-- Do not copy `auth.json` or `mcp_credentials.json` into shared directories, tickets, or chat.
-- On multi-user hosts, keep `$HOME` / `$GROK_HOME` private to your account.
+When invoked directly, `mlx-agent` defaults to `http://127.0.0.1:8080/v1`, auto-discovers models via `/v1/models`, and automatically sends a placeholder bearer token (`mlx-local`) to non-xAI endpoints when no API key is configured. Any local OpenAI- or Anthropic-compatible server (`mlx serve`, Ollama, vLLM, LM Studio, or an internal LAN host) works without setting credentials.
 
-### Re-authenticate
-
-To switch accounts or resolve an authentication problem, run:
-
-```bash
-grok login
-```
-
-Running `grok login` starts the sign-in flow again, replacing your cached session. By default, it opens your browser and signs in through SpaceXAI OAuth at `auth.x.ai`. Pass a flag to select a different flow:
-
-| Flag | Description |
-|------|-------------|
-| `--oauth` | Sign in through SpaceXAI OAuth at `auth.x.ai`. This is the default, so the flag is optional. |
-| `--device-auth` (alias `--device-code`) | Sign in with the device-code flow for headless or remote environments. |
-
-To sign out, run `grok logout`. It takes no flags and clears your cached credentials.
-
----
-
-## API Key
-
-For CI/CD, automation, or environments without browser access, use an API key from [console.x.ai](https://console.x.ai):
-
-```bash
-export XAI_API_KEY="xai-..."
-grok
-```
-
-Grok uses the API key as a fallback when no session token is active. If you have already signed in interactively, the stored session token takes precedence. To fall back to the API key, run `grok logout` or delete `~/.grok/auth.json`.
-
----
-
-## OIDC (Customer SSO)
-
-Authenticate developers through your own Identity Provider (IdP) -- such as Okta, Azure AD, or Auth0 -- instead of grok.com.
-
-### 1. Register a public client in your IdP
-
-- Grant type: Authorization Code with PKCE (Proof Key for Code Exchange)
-- Redirect URI: `http://127.0.0.1/callback` -- a loopback address. Grok binds a random port at sign-in time, and most IdPs treat the loopback redirect as port-agnostic per [RFC 8252](https://tools.ietf.org/html/rfc8252).
-- No client secret. PKCE replaces it.
-
-### 2. Configure the CLI
-
-Via config file:
-
-```toml
-# ~/.grok/config.toml
-[grok_com_config.oidc]
-issuer = "https://acme.okta.com"
-client_id = "0oa1b2c3d4e5f6g7h8i9"
-```
-
-Or via environment variables:
-
-```bash
-export GROK_OIDC_ISSUER="https://acme.okta.com"
-export GROK_OIDC_CLIENT_ID="0oa1b2c3d4e5f6g7h8i9"
-```
-
-You can also override the API endpoint to point at your own proxy:
-
-```bash
-export GROK_CLI_CHAT_PROXY_BASE_URL="https://grok-proxy.acme.com/v1"
-```
-
-### 3. Run `grok`
-
-The CLI discovers endpoints via `{issuer}/.well-known/openid-configuration`, opens the IdP login page, and stores tokens in `~/.grok/auth.json`. Tokens auto-refresh silently via the stored `refresh_token`.
-
-### Optional fields
-
-| Field | Default | Notes |
-|-------|---------|-------|
-| `scopes` | `["openid", "profile", "email", "offline_access", "api:access"]` | `offline_access` enables silent token refresh |
-| `audience` | None | Required by some IdPs (e.g., Auth0) |
-
----
-
-## External Auth Provider
-
-When browser-based login isn't possible -- for example, on sandboxed VMs, CI runners, or air-gapped networks -- delegate authentication to an external binary or script.
-
-### How It Works
-
-```
-+--------------+     sh -c     +------------------------+
-|     Grok     |-------------->|  your auth binary      |
-|              |               |                        |
-|  reads       |<-- stdout ----|  prints token          |
-|  auth.json   |               |                        |
-|              |   (stderr)    |  prints status/URLs    |--> surfaced to user
-+--------------+               +------------------------+
-```
-
-1. Grok runs your command via `sh -c "<command>"`
-2. Your binary runs whatever auth flow it needs (SSO, device code, certificate exchange)
-3. **stderr** carries human-readable output, such as login URLs and status messages. Grok reads stderr and surfaces it to the user; in the TUI, it turns the first `https://` URL into a clickable sign-in link.
-4. **stdout** is captured by Grok and saved as the access token
-5. Exit 0 = success; exit non-zero = Grok falls back to interactive login
-
-### The stdout / stderr Contract
-
-| Stream | What to print | Who sees it |
-|--------|---------------|-------------|
-| **stdout** | The token -- nothing else | Grok (parsed and stored in auth.json) |
-| **stderr** | Login URLs, status messages, errors | The user (Grok reads stderr and shows the sign-in URL as a clickable link in the TUI) |
-
-**Do not print anything to stdout except the token.** No progress messages, no debug output. Grok reads stdout, trims surrounding whitespace, and parses the result as a token.
-
-### stdout Token Format
-
-**Bare string** -- just the raw token:
-
-```
-eyJhbGciOiJSUzI1NiIs...
-```
-
-**JSON** -- with optional refresh token, expiry, and issuer:
-
-```json
-{"access_token": "eyJhbGciOi...", "refresh_token": "ref-tok", "expires_in": 3600, "issuer": "https://idp.example.com"}
-```
-
-Use JSON if your tokens expire and you want Grok to automatically re-run the binary before expiry.
-
-JSON fields:
-
-| Field | Required | Meaning |
-|-------|----------|---------|
-| `access_token` | yes | Bearer token Grok sends to the xAI API |
-| `refresh_token` | no | Stored for reference. Grok refreshes by re-running your binary, not with an OAuth refresh grant |
-| `expires_in` | no | Token lifetime in seconds; enables proactive refresh before expiry |
-| `issuer` | no | Identifies the token's issuer |
-
-### Configuration
-
-Via config file:
-
-```toml
-# ~/.grok/config.toml
-[auth]
-auth_provider_command = "/usr/local/bin/my-auth-provider"
-auth_provider_label = "Acme Corp"   # optional -- customizes the TUI login button
-auth_token_ttl = 3600               # optional -- token lifetime in seconds
-```
-
-Or via environment variables:
-
-```bash
-export GROK_AUTH_PROVIDER_COMMAND="/usr/local/bin/my-auth-provider"
-export GROK_AUTH_PROVIDER_LABEL="Acme Corp"
-export GROK_AUTH_TOKEN_TTL=3600
-```
-
-### Token Refresh
-
-Grok runs your binary on two different contracts, and `GROK_AUTH_EXPIRED` is how
-it tells them apart. Each run fully replaces the stored credential, so emit the
-same JSON fields (such as `issuer`) on every invocation, including refreshes.
-
-- **`GROK_AUTH_EXPIRED=1` — a headless refresh.** Grok is re-minting over a
-  credential it already holds: a near-expiry rotation, or a token the server
-  rejected. Nobody is watching. stdin is closed, your stderr is swallowed, and
-  the binary is given a few seconds before it is killed. Mint silently or exit
-  non-zero — never block.
-- **Unset — a sign-in.** `grok login`, the sign-in screen, or the escalation
-  Grok performs when a headless run couldn't mint. A user is waiting, your
-  stderr reaches them, and you have 300 seconds — enough for a browser round
-  trip or a device code.
-
-```bash
-#!/bin/sh
-if [ "$GROK_AUTH_EXPIRED" = "1" ]; then
-    # Headless: silent refresh only. Declining is the fast, correct answer
-    # when your SSO session has lapsed and only the user can renew it.
-    echo "Refreshing token..." >&2
-    TOKEN=$(my-company-auth --refresh --silent) || exit 1
-else
-    echo "Authenticating via Acme Corp SSO..." >&2
-    TOKEN=$(my-company-auth --login --interactive)
-fi
-
-if [ -z "$TOKEN" ]; then
-    echo "Authentication failed" >&2
-    exit 1
-fi
-
-echo "{\"access_token\": \"$TOKEN\", \"expires_in\": 3600}"
-```
-
-When the headless run can't produce a token, Grok stops treating the stored
-credential as usable and starts the sign-in flow instead — the same one you get
-on a machine that has never signed in, with your binary's stderr shown, so a
-device-code URL or a browser prompt reaches you. Exiting promptly on
-`GROK_AUTH_EXPIRED=1` is what makes that handover fast; a binary that blocks
-instead makes you wait out the refresh timeout on every start. Mid-session, the
-turn fails with a re-auth prompt and `/login` re-runs the binary interactively.
-
-One case stays ambiguous, and only in **leader mode** (`--leader`, or
-`[cli] use_leader = true`; off by default): with no credential at all, the
-leader makes one extra attempt in the background just after startup, and that
-run has the variable unset, like a sign-in. A binary that mints without help
-(service account, keytab, mounted token) succeeds there and the session heals
-itself. One that must prompt just sits, up to the 300s sign-in ceiling —
-nothing waits on it, the sign-in screen is already up, and that run's stderr
-goes to `~/.grok/leader.log` rather than to you.
-
-### Environment Variables
+Override the default endpoint with environment variables when pointing at another host or port:
 
 | Variable | Description |
 |----------|-------------|
-| `GROK_AUTH_PROVIDER_COMMAND` | Path to your auth binary |
-| `GROK_AUTH_PROVIDER_LABEL` | Display name on the TUI login screen (e.g., "Acme Corp") |
-| `GROK_AUTH_TOKEN_TTL` | Token lifetime in seconds (for bare-string tokens without `expires_in`) |
-| `GROK_AUTH_EXPIRED` | Set to `1` on a headless refresh: don't prompt, and don't hand back a cached token. Unset on a sign-in, where a user is attached |
-| `GROK_AUTH_EARLY_INVALIDATION_SECS` | Seconds before expiry to proactively refresh (default: 300) |
-
----
-
-## Device Code Flow
-
-For headless environments (SSH sessions, Docker containers, remote VMs) where no browser is available locally:
+| `GROK_XAI_API_BASE_URL` | Base URL for default API-key inference and built-in model fallback (default: `http://127.0.0.1:8080/v1`) |
+| `GROK_MODELS_BASE_URL` | Base URL for `/models` discovery and custom-endpoint inference |
+| `GROK_MODELS_LIST_URL` | Full URL overriding `{base}/models` for catalog discovery only (does not change the inference base URL) |
+| `GROK_CLI_CHAT_PROXY_BASE_URL` | Override default proxy base URL (default: `http://127.0.0.1:8080/v1`) |
 
 ```bash
-grok login --device-auth    # or: grok login --device-code
-```
-
-This prints a URL and code to the terminal. Open the URL on any device, enter the code, and complete authentication. Grok polls until the login is confirmed.
-
-You can also implement the device-code flow through an [External Auth Provider](#external-auth-provider) for full control.
-
----
-
-## Automatic Credential Refresh
-
-Grok automatically refreshes expired credentials:
-
-- **Before expiry:** If your auth provider returned `expires_in` (JSON output) or you set `auth_token_ttl`, Grok re-runs the auth binary ~5 minutes before expiry.
-- **On auth error:** If the server returns 401 Unauthorized, Grok refreshes the credentials and retries the request.
-- **OIDC:** If a `refresh_token` is available, Grok silently refreshes via your IdP without re-opening the browser.
-
-Tune the refresh buffer:
-
-```bash
-# Refresh 5 minutes before expiry (default)
-export GROK_AUTH_EARLY_INVALIDATION_SECS=300
-
-# Disable the proactive buffer: refresh at expiry or on a 401 (set to 0)
-export GROK_AUTH_EARLY_INVALIDATION_SECS=0
+GROK_XAI_API_BASE_URL=http://127.0.0.1:11434/v1 \
+GROK_MODELS_BASE_URL=http://127.0.0.1:11434/v1 \
+mlx-agent
 ```
 
 ---
 
-## Hot Reload
+## API Key (`XAI_API_KEY`) & Per-Model BYOK Credentials
 
-Grok picks up changes to `~/.grok/auth.json` automatically. If you update credentials externally (for example, with a script that writes new tokens), Grok uses the new credentials on the next API call without a restart.
+### Shared Catalog & Endpoint API Key (`XAI_API_KEY`)
+
+When pointing `mlx-agent` at a remote OpenAI-compatible gateway `/v1/models` catalog that authenticates with a shared bearer token, before exporting `XAI_API_KEY` (the legacy variable `GROK_CODE_XAI_API_KEY` is also accepted when `XAI_API_KEY` is unset), set trusted `https://` values for **both** `GROK_XAI_API_BASE_URL` / `[endpoints].xai_api_base_url` and `GROK_MODELS_BASE_URL` / `[endpoints].models_base_url`, and leave `GROK_MODELS_LIST_URL` / `[endpoints].models_list_url` unset or set it to a trusted `https://` URL:
+
+```bash
+export GROK_MODELS_BASE_URL="https://gateway.example.com/v1"
+export GROK_XAI_API_BASE_URL="https://gateway.example.com/v1"
+unset GROK_MODELS_LIST_URL
+export XAI_API_KEY="sk-..."
+mlx-agent
+```
+
+In MLX builds, startup `/v1/models` catalog discovery blocks `api.x.ai` directly — to call `api.x.ai`, configure a per-model BYOK `[model.<id>]` entry below (with a dedicated `env_key`) or route through a supported gateway.
+
+> **Security warning:** Never export a cloud API key in `XAI_API_KEY` (or `GROK_CODE_XAI_API_KEY`) while either catalog discovery or inference still defaults to `http://127.0.0.1:8080/v1`, and note that `[endpoints]` keys in `config.toml` take precedence over `GROK_*` environment variables — check or remove stale local `[endpoints]` entries (`models_base_url`, `models_list_url`, `xai_api_base_url`) and verify the effective discovery and inference URLs before exporting a shared key. In particular, **never set `GROK_MODELS_LIST_URL` (`[endpoints].models_list_url`) alone with `XAI_API_KEY`**: `GROK_MODELS_LIST_URL` only changes where `/models` is fetched, while inference for standard catalog models without per-model URLs still falls back to `models_base_url` → `cli_chat_proxy_base_url` (default `http://127.0.0.1:8080/v1`) and sends `XAI_API_KEY` over plaintext HTTP to localhost. Always configure trusted `https://` values for **both** `[endpoints].xai_api_base_url` / `GROK_XAI_API_BASE_URL` and `[endpoints].models_base_url` / `GROK_MODELS_BASE_URL` (and ensure `[endpoints].models_list_url` / `GROK_MODELS_LIST_URL` is unset or also a trusted `https://` URL). For mixed local MLX + cloud setups, leave `XAI_API_KEY` unset and configure each cloud model under `[model.<id>]` with a dedicated `env_key` and explicit `https://` `base_url` below.
+
+### Per-Model Credentials in `config.toml`
+
+Configure individual cloud or self-hosted endpoints in `~/.mlx-agent/config.toml` under `[model.<id>]`. Setting a dedicated `env_key` (and `auth_scheme = "x_api_key"` or `env_http_headers`) scopes those credentials to that `[model.<id>]` entry — they are not sent to localhost `/v1/models` discovery or to other models. Point `base_url` at a trusted `https://` endpoint that does not redirect cross-origin, since non-standard headers such as `x-api-key`, `env_http_headers`, and `extra_headers` are not stripped on HTTP redirects:
+
+```toml
+[model.claude-sonnet]
+model = "claude-sonnet-4-6"
+name = "Claude Sonnet 4.6"
+base_url = "https://api.anthropic.com/v1"
+api_backend = "messages"
+auth_scheme = "x_api_key"
+env_key = "ANTHROPIC_API_KEY"
+extra_headers = { "anthropic-version" = "2023-06-01" }
+context_window = 200000
+
+[model.openai-gpt]
+model = "gpt-5"
+name = "GPT-5"
+base_url = "https://api.openai.com/v1"
+api_backend = "responses"
+env_key = ["OPENAI_API_KEY", "LC_OPENAI_API_KEY"]
+env_http_headers = { "OpenAI-Organization" = "OPENAI_ORG_ID" }
+context_window = 200000
+```
+
+Supported credential and header fields on `[model.<id>]`:
+
+| Field | Description |
+|-------|-------------|
+| `api_key` | Static key literal for this model |
+| `env_key` | Environment variable name (string) or ordered fallback list (array); the first set, non-empty variable wins (useful for SSH `LC_*` forwarding) |
+| `auth_scheme` | `"bearer"` (default, sends `Authorization: Bearer <key>`) or `"x_api_key"` (sends `x-api-key: <key>`) |
+| `extra_headers` | Map of static headers sent verbatim with every request |
+| `env_http_headers` | Map of `Header-Name = "ENV_VAR"`, resolved from the process environment when the HTTP client is built |
+| `auth_provider` | Name of a `[auth_provider.<name>]` credential helper table (see below) |
+
+### Shared Provider Templates (`[model_providers.<id>]`)
+
+When several models share the same gateway, base URL, headers, or credential setup, define a reusable template under `[model_providers.<id>]` and reference it with `model_provider = "<id>"`:
+
+```toml
+[model_providers.corp-gateway]
+base_url = "https://llm.internal.example.com/v1"
+api_backend = "chat_completions"
+auth_provider = "corp-sso"
+env_http_headers = { "X-Team" = "CORP_TEAM_ID" }
+
+[model.team-coder]
+model = "coder-32b"
+name = "Team Coder 32B"
+model_provider = "corp-gateway"
+context_window = 131072
+```
+
+A model inherits `base_url`, `api_backend`, `api_key`, `env_key`, `auth_provider`, `extra_headers`, `env_http_headers`, `query_params`, and `context_window` from its provider unless the model sets its own values. See [Custom Models](11-custom-models.md) for the full provider and model reference.
+
+### Credential Resolution Order
+
+For each model request, `mlx-agent` resolves credentials from highest to lowest priority:
+
+1. **Per-model `api_key`** (or inherited from `[model_providers.<id>]`)
+2. **Per-model `env_key`** (first set, non-empty environment variable)
+3. **Per-model `auth_provider`** (in-memory token minted by `[auth_provider.<name>]`)
+4. **`XAI_API_KEY`** (falling back to legacy `GROK_CODE_XAI_API_KEY`)
+5. **Placeholder bearer (`mlx-local`)** on non-xAI endpoints when no credential is set
+
+Setting a static `api_key` or resolving `env_key` on a model takes precedence over `auth_provider`, so the helper does not run when a static key is already active.
 
 ---
 
-## Auth Precedence
+## Custom Credential Helpers (`[auth_provider.<name>]`)
 
-Grok resolves credentials for each request in this order, highest to lowest:
+For short-lived tokens, corporate gateways, or custom token-exchange scripts, define a named credential helper in `~/.mlx-agent/config.toml` (or another trusted local config layer — `[auth_provider.*]` is never honored from project `.mlx-agent/config.toml` or `GROK_CONFIG` overlays) and reference it from `[model.<id>]` or `[model_providers.<id>]`.
 
-1. **Per-model `api_key` or `env_key`** -- set under `[model.<name>]` in `config.toml`. Wins whenever present.
-2. **Active session token** -- obtained through browser, OIDC/OAuth2, or external-provider login and stored in `~/.grok/auth.json`.
-3. **`XAI_API_KEY`** -- fallback when no session token is active.
+### Configuration
 
-When more than one login flow is configured, Grok populates the session token from the first available source, highest to lowest:
+```toml
+# ~/.mlx-agent/config.toml
+[auth_provider.corp-sso]
+command = "/usr/local/bin/corp-llm-token"
+args = ["--audience", "llm-gateway"]    # optional; when set, execs directly without a shell
+token_ttl_secs = 3600                   # optional fallback lifetime when output has no expires_in
+timeout_secs = 30                       # optional; clamped to 1..=600 (default: 30)
+cwd = "~/.config/corp-llm"              # optional working directory (~ expands to home)
 
-1. **External auth provider** (`auth_provider_command`)
-2. **Enterprise OIDC** -- when OIDC is configured, through `[grok_com_config.oidc]` in `config.toml` or the `GROK_OIDC_ISSUER` and `GROK_OIDC_CLIENT_ID` environment variables
-3. **SpaceXAI OAuth2 browser login** -- the default
+[model.corp-model]
+model = "internal-coder"
+name = "Internal Coder"
+base_url = "https://llm.corp.example.com/v1"
+auth_provider = "corp-sso"
+```
 
-During a session, the active method handles all mid-session refreshes.
+| Field | Required | Default | Description |
+|-------|----------|---------|-------------|
+| `command` | Yes | — | Command to run. Without `args`, runs via the platform shell; with `args` (even `[]`), executes directly |
+| `args` | No | unset | Argument vector for direct execution |
+| `token_ttl_secs` | No | unset | Fallback token lifetime in seconds when stdout carries no `expires_in` and the token is not a JWT with `exp`. Set above 60s (the proactive refresh margin) |
+| `timeout_secs` | No | `30` | Maximum seconds to wait before killing the helper's process group (clamped to `1..=600`) |
+| `cwd` | No | unset | Working directory for the command (`~` expands to your home directory) |
+
+### stdout / stderr Contract
+
+- **stdin** is closed (`/dev/null`). Helpers must run non-interactively.
+- **stdout** must print only the credential (capped at 1 MiB) — either a **raw single-line token** or a **JSON object**:
+
+Bare token:
+
+```text
+eyJhbGciOiJSUzI1NiIs...
+```
+
+JSON payload:
+
+```json
+{"access_token": "eyJhbGciOi...", "refresh_token": "ref-tok", "expires_in": 3600}
+```
+
+| JSON Field | Required | Meaning |
+|------------|----------|---------|
+| `access_token` | Yes | Single-line bearer token (no control characters) |
+| `refresh_token` | No | Stored in memory and passed back on the next mint via `GROK_AUTH_PROVIDER_REFRESH_TOKEN` |
+| `expires_in` | No | Lifetime in seconds; enables proactive refresh before expiry |
+
+Output beginning with `{` is strictly parsed as a JSON token payload and fails closed if invalid or missing `access_token`.
+
+- **stderr** is captured (up to 64 KiB) for failure diagnostics in debug logs so it never corrupts the TUI.
+
+### In-Memory Caching, Rotation, and Env Scrubbing
+
+- **In-memory only:** Minted tokens are cached in process memory per provider name (shared across sessions in the same process) and are never written to disk.
+- **Proactive refresh:** `mlx-agent` re-runs the helper when a cached token is within 60 seconds of expiry (from `expires_in`, `token_ttl_secs`, or a JWT `exp` claim), or immediately if you edit `command`, `args`, `token_ttl_secs`, or `cwd`.
+- **401 recovery:** If the server rejects a token with `401 Unauthorized`, `mlx-agent` re-runs the helper once and retries (guarded by a 30-second fresh-mint window so a newly minted rejected token does not loop).
+- **Rotation environment variables:** On re-mint, `mlx-agent` passes context from the previous cached token to the helper:
+  - `GROK_AUTH_EXPIRED=1` — set when re-minting over an expired or `401`-rejected cached token
+  - `GROK_AUTH_PROVIDER_ACCESS_TOKEN` — the previous cached access token
+  - `GROK_AUTH_PROVIDER_REFRESH_TOKEN` — the previous `refresh_token` (if returned via JSON)
+  - `GROK_AUTH_PROVIDER_EXPIRES_AT` — RFC 3339 expiry timestamp of the previous token (if known)
+- **First-party env scrubbing:** Before spawning the helper, `mlx-agent` strips first-party credential environment variables (such as `XAI_API_KEY`) from the child environment so third-party helpers cannot inherit them.
+
+Example helper script (read `GROK_AUTH_PROVIDER_REFRESH_TOKEN` from the inherited environment rather than passing it in argv, so the token is not exposed in process listings such as `ps` or `/proc`):
+
+```bash
+#!/bin/sh
+set -eu
+
+if [ "${GROK_AUTH_EXPIRED:-0}" = "1" ] && [ -n "${GROK_AUTH_PROVIDER_REFRESH_TOKEN:-}" ]; then
+    # corp-auth reads GROK_AUTH_PROVIDER_REFRESH_TOKEN from its inherited environment
+    exec corp-auth refresh --json
+fi
+
+exec corp-auth mint --audience llm-gateway --json
+```
 
 ---
 
-## Grove Git credentials (not this page's `grok login`)
+## mTLS Client Certificates
 
+To authenticate to an HTTPS model gateway with mutual TLS, set `mtls_cert_dir` on the `[model.<id>]` entry:
 
-**`~/.grok/auth.json` is never read for Git.** `grok login` does not create a Git credential and `grok logout` does not revoke one; the daemon builds its own credential cell from `auth_mode` in Grove config. Those credentials are managed with `grove status` and `grove reload-credentials` -- see [grok clone](27-grok-clone.md#authentication) for the failure classes and their next steps.
+```toml
+[model.mtls-gateway]
+model = "internal-model"
+name = "Internal mTLS Model"
+base_url = "https://llm-mtls.corp.example.com/v1"
+mtls_cert_dir = "/etc/certs/llm-client"
+```
+
+`mlx-agent` loads the client certificate and private key from `mtls_cert_dir` using:
+
+- `client.crt` and `client.key` (preferred when either file exists in the directory), or
+- `tls.crt` and `tls.key` (fallback when neither `client.*` file is present).
+
+Configuration rules enforced for `mtls_cert_dir`:
+
+- `base_url` must be defined in the **same** `[model.<id>]` table and must be an `https://` URL with a host.
+- `api_base_url` must not be set on that model or its `[model_providers.<id>]` template (an mTLS identity is pinned to a single destination).
+- Requests using `mtls_cert_dir` do not follow HTTP redirects.
 
 ---
 
-## Related settings
+## MCP Server Authentication
 
-Coding-data sharing — **Coding data, retention, and training** in Settings,
-which `/privacy` opens — does not change these config knobs:
+Remote HTTP and SSE MCP servers configured under `[mcp_servers.<name>]` support three authentication modes:
 
-| Setting | How to set it |
-|---------|---------------|
-| `[features] telemetry` | `config.toml` or `GROK_TELEMETRY_ENABLED` |
-| `[telemetry] trace_upload` | `config.toml` or `GROK_TELEMETRY_TRACE_UPLOAD` |
-| External OpenTelemetry | `GROK_EXTERNAL_OTEL` / `[telemetry] otel_*`. See [Monitoring Usage](24-monitoring-usage.md). |
+- **Environment variable token (`bearer_token_env_var` or `${VAR}` in `headers`):** Reads a static token from your environment.
+- **Token file (`bearer_token_file`):** Points to an absolute or `~/` file path that `mlx-agent` re-reads on every request (whitespace trimmed), allowing an external credential helper or sidecar to rotate short-lived tokens atomically without restarting.
+- **MCP OAuth:** For OAuth-enabled remote MCP servers, `mlx-agent` stores tokens in `~/.mlx-agent/mcp_credentials.json` with owner-only permissions (`0600` on Unix). Keep `$HOME` / `$GROK_HOME` private and avoid copying `mcp_credentials.json` into shared directories.
 
-On team accounts, only a team admin can change coding-data sharing.
-Team admins can also enable or disable Zero Data Retention (ZDR) for their team.
-See [How to enable ZDR](https://docs.x.ai/developers/faq/security#how-to-enable-zdr).
-When ZDR is on, coding-data sharing cannot be changed at all — the settings
-row shows `ZDR` in place of the value. ZDR does not turn off external OTEL
-or `user.email` — see [ZDR and this stream](24-monitoring-usage.md#zdr-and-this-stream).
-
-See [Monitoring Usage](24-monitoring-usage.md#related-settings) and [Configuration](05-configuration.md#telemetry).
+See [MCP Servers](07-mcp-servers.md) for full MCP authentication examples.
 
 ---
 
 ## Troubleshooting
 
-### Debug logging
+### Local server unreachable
 
-Set `RUST_LOG` to control the verbosity of the file log and headless stderr output. (The TUI's on-screen tracing pane uses a fixed filter and ignores `RUST_LOG`.) In the TUI, file logging defaults to `DEBUG`; in headless mode (`-p`), `RUST_LOG` defaults to `off` so only the answer is printed — set `RUST_LOG=error` (or broader) to see logs on stderr.
-
-In the TUI, set `GROK_LOG_FILE` to an absolute path to write logs to that file:
+If `mlx-agent` cannot load models from a standalone local server, verify the server is running and answering `/v1/models`:
 
 ```bash
-GROK_LOG_FILE=/tmp/grok.log RUST_LOG=debug grok
-tail -f /tmp/grok.log
+curl -sS http://127.0.0.1:8080/v1/models
 ```
 
-`GROK_LOG_FILE` is treated as a literal file path. A relative value such as `1` writes a file named `1` in the current directory.
+If your server listens on another host or port, pass `GROK_XAI_API_BASE_URL` and `GROK_MODELS_BASE_URL` (or launch via `mlx agent`, which spawns and wires `mlx serve` automatically).
 
-In headless mode, logs go to stderr. Redirect them to a file:
+### `401 Unauthorized` or missing `env_key`
+
+- Confirm the environment variable named by `env_key` is exported and non-empty in the shell launching `mlx-agent`.
+- For Anthropic Messages endpoints that expect an `x-api-key` header instead of `Authorization: Bearer`, set `auth_scheme = "x_api_key"` (or provide the header in `extra_headers`).
+- If using `[auth_provider.<name>]`, run the helper command directly from your terminal and verify it prints a valid single-line token or JSON payload to stdout and exits with status `0`. Capture helper stderr with `--debug` or by writing `GROK_LOG_FILE` to a private user-owned directory (never `/tmp`), and review/redact debug logs before sharing:
+
+  ```bash
+  mkdir -p ~/.mlx-agent/debug && chmod 700 ~/.mlx-agent/debug
+  GROK_LOG_FILE=~/.mlx-agent/debug/mlx-agent.log mlx-agent
+  ```
+
+### Diagnostic commands
 
 ```bash
-RUST_LOG=debug grok -p "hello" 2> /tmp/grok.log
+mlx-agent doctor      # Check terminal, clipboard, color, input, and notification setup
+mlx-agent inspect     # Show discovered config layers, models, MCP servers, and extensions
+mlx-agent models      # Query and print the resolved model catalog
 ```
 
-### Common log messages
-
-| Log message | What it means |
-|-------------|---------------|
-| `auth: running external auth provider (headless refresh)` / `(interactive login)` | Grok is running your binary, and on which contract |
-| `auth: external auth provider returned fresh token` | Grok parsed and stored the token |
-| `auth: external auth provider failed` | Binary exited non-zero or stdout was empty |
-| `auth: external auth provider timed out (likely needs interactive auth), killing` | Binary did not exit before the timeout and was killed |
-| `auth: failed to start external auth provider` | Command could not be spawned (binary not found) |
-
-### Common fixes
-
-- **"Authentication failed"** -- Run `grok logout` to clear cached credentials, then `grok login` to sign in again.
-- **Token expires too quickly** -- Set `auth_token_ttl` or return `expires_in` in your auth provider's JSON output.
-- **OIDC redirect fails** -- Ensure your IdP allows loopback redirect URIs (`http://127.0.0.1/callback`).
-- **External auth provider not found** -- Check that the `auth_provider_command` path is correct and the binary is executable.
+(When installed via `@mlx-node/cli`, you can run these as `mlx agent doctor`, `mlx agent inspect`, and `mlx agent models` — they execute directly without spawning `mlx serve`.)

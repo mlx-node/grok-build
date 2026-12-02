@@ -13,7 +13,7 @@ pub struct Doc {
 }
 
 impl Doc {
-    /// The markdown with grok-build's `~/.grok` and `.grok` paths named as this agent's.
+    /// The markdown with agent home paths formatted for this process's `$GROK_HOME`.
     pub fn display_content(&self) -> String {
         xai_dirs::rewrite_doc_paths(self.content, &xai_dirs::display_grok_home())
     }
@@ -60,7 +60,7 @@ pub static USER_GUIDE: &[Doc] = &[
     guide!(
         "02-authentication.md",
         "Authentication",
-        "Browser login, API keys, OIDC, external auth providers"
+        "Local MLX endpoints, API keys, and external credential helpers"
     ),
     guide!(
         "03-keyboard-shortcuts.md",
@@ -105,7 +105,7 @@ pub static USER_GUIDE: &[Doc] = &[
     guide!(
         "11-custom-models.md",
         "Custom Models",
-        "BYOK, Ollama, OpenAI-compatible endpoints"
+        "Local MLX discovery, BYOK, Anthropic & OpenAI-compatible endpoints"
     ),
     guide!(
         "12-project-rules.md",
@@ -120,7 +120,7 @@ pub static USER_GUIDE: &[Doc] = &[
     guide!(
         "15-agent-mode.md",
         "Agent Mode and IDE Integration",
-        "ACP stdio transport, WebSocket relay, SDK integration"
+        "ACP stdio transport, local server mode, and SDK integration"
     ),
     guide!(
         "16-subagents.md",
@@ -158,11 +158,6 @@ pub static USER_GUIDE: &[Doc] = &[
         "Live multi-session roster: peek, dispatch, pin, stop, and search"
     ),
     guide!(
-        "24-monitoring-usage.md",
-        "Monitoring Usage (External OpenTelemetry)",
-        "Export usage metrics to a customer OpenTelemetry collector"
-    ),
-    guide!(
         "25-status-line.md",
         "Status Line",
         "A bottom row of live session context, or the output of your own script"
@@ -172,14 +167,6 @@ pub static USER_GUIDE: &[Doc] = &[
         "Configuration Reference",
         "Field list for config.toml, managed_config.toml, and requirements.toml"
     ),
-    // Direct include_str! so gazelle can put this file in compile_data.
-    // `guide!` hides the path inside concat!($file) and gazelle cannot see it.
-    Doc {
-        filename: "27-grok-clone.md",
-        title: "grok clone",
-        description: "Depth-1 Grove clone, --full-history, and safe deepen/switch commands",
-        content: include_str!("../docs/user-guide/27-grok-clone.md"),
-    },
 ];
 
 /// Non-user-guide reference docs. Bundled via `include_str!` so they are available at runtime without a docs path.
@@ -235,18 +222,118 @@ pub fn default_howto_entries() -> Vec<DocEntry> {
         .collect()
 }
 
-/// Extract user-guide docs to `<grok_home>/docs/user-guide/`.
+fn is_symlink_path(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// Atomically write an extracted doc without following a destination symlink.
 ///
-/// Called from the pager binary startup so the model can read them from disk.
+/// Refuses to write if `dest` already exists as a symlink (leaving both the
+/// symlink and its target untouched). Otherwise writes to a unique sibling temp
+/// file with `create_new(true)` and renames it into place, which never follows
+/// a destination symlink even under a race.
+fn write_doc_safely(dest: &std::path::Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    match std::fs::symlink_metadata(dest) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("refusing to follow destination symlink: {}", dest.display()),
+            ));
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("destination is not a regular file: {}", dest.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    let parent = dest.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("destination has no parent directory: {}", dest.display()),
+        )
+    })?;
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("doc.md");
+    let pid = std::process::id();
+
+    let (tmp_path, mut file) = loop {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{name}.{pid}.{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+
+    if let Err(e) = file.write_all(content.as_bytes()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(file);
+
+    if let Err(e) = std::fs::rename(&tmp_path, dest) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Extract user-guide docs to `<grok_home>/docs/user-guide/` and reference docs to
+/// `<grok_home>/docs/`.
+///
+/// Called from the pager binary startup so the model can read them from disk and relative
+/// links between guides and reference docs (such as `../custom-hooks.md`) resolve cleanly.
 pub fn extract_user_guide_docs(grok_home: &std::path::Path) {
-    let docs_dir = grok_home.join("docs").join("user-guide");
+    let docs_root = grok_home.join("docs");
+    let docs_dir = docs_root.join("user-guide");
+    if is_symlink_path(&docs_root) {
+        tracing::warn!(
+            path = %docs_root.display(),
+            "Refusing to extract docs through symlinked docs directory"
+        );
+        return;
+    }
+    if let Err(e) = std::fs::create_dir_all(&docs_root) {
+        tracing::warn!(error = %e, "Failed to create docs directory");
+        return;
+    }
+    if is_symlink_path(&docs_dir) {
+        tracing::warn!(
+            path = %docs_dir.display(),
+            "Refusing to extract docs through symlinked user-guide directory"
+        );
+        return;
+    }
     if let Err(e) = std::fs::create_dir_all(&docs_dir) {
         tracing::warn!(error = %e, "Failed to create user-guide docs directory");
         return;
     }
     for doc in USER_GUIDE {
-        if let Err(e) = std::fs::write(docs_dir.join(doc.filename), doc.display_content()) {
+        if let Err(e) = write_doc_safely(&docs_dir.join(doc.filename), &doc.display_content()) {
             tracing::debug!(error = %e, filename = doc.filename, "Failed to extract user-guide doc");
+        }
+    }
+    for doc in REFERENCE_DOCS {
+        if let Err(e) = write_doc_safely(&docs_root.join(doc.filename), &doc.display_content()) {
+            tracing::debug!(error = %e, filename = doc.filename, "Failed to extract reference doc");
         }
     }
     // Clean up stale managed docs (files removed from USER_GUIDE since last run).
@@ -369,6 +456,21 @@ mod tests {
                 doc.filename
             );
         }
+        for doc in REFERENCE_DOCS {
+            let path = tmp.path().join("docs").join(doc.filename);
+            assert!(
+                path.exists(),
+                "Expected reference doc {} to exist",
+                doc.filename
+            );
+            let got = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(
+                got,
+                doc.display_content(),
+                "Content mismatch for {}",
+                doc.filename
+            );
+        }
         assert!(
             !docs_dir.join("99-removed.md").exists(),
             "Stale doc should be cleaned up"
@@ -377,6 +479,172 @@ mod tests {
             docs_dir.join("notes.md").exists(),
             "User file should not be deleted"
         );
+    }
+
+    #[cfg(unix)]
+    #[serial_test::serial(GROK_HOME)]
+    #[test]
+    fn extract_does_not_write_through_destination_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let docs_root = tmp.path().join("docs");
+        let docs_dir = docs_root.join("user-guide");
+        std::fs::create_dir_all(&docs_dir).unwrap();
+
+        let ref_doc = &REFERENCE_DOCS[0];
+        let guide_doc = &USER_GUIDE[0];
+        let ref_victim = outside.path().join("victim-ref.md");
+        let guide_victim = outside.path().join("victim-guide.md");
+        std::fs::write(&ref_victim, "sentinel-ref").unwrap();
+        std::fs::write(&guide_victim, "sentinel-guide").unwrap();
+
+        let ref_link = docs_root.join(ref_doc.filename);
+        let guide_link = docs_dir.join(guide_doc.filename);
+        symlink(&ref_victim, &ref_link).unwrap();
+        symlink(&guide_victim, &guide_link).unwrap();
+
+        extract_user_guide_docs(tmp.path());
+
+        assert_eq!(
+            std::fs::read_to_string(&ref_victim).unwrap(),
+            "sentinel-ref",
+            "Reference doc extraction must not write through destination symlink"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&guide_victim).unwrap(),
+            "sentinel-guide",
+            "User-guide doc extraction must not write through destination symlink"
+        );
+        assert!(
+            std::fs::symlink_metadata(&ref_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "Reference destination symlink should stay untouched"
+        );
+        assert!(
+            std::fs::symlink_metadata(&guide_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "User-guide destination symlink should stay untouched"
+        );
+
+        // Non-symlink docs are still extracted normally and leave no .tmp files behind.
+        for doc in USER_GUIDE.iter().skip(1) {
+            let path = docs_dir.join(doc.filename);
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                doc.display_content(),
+                "Non-symlink user-guide doc {} should be extracted",
+                doc.filename
+            );
+        }
+        for doc in REFERENCE_DOCS.iter().skip(1) {
+            let path = docs_root.join(doc.filename);
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                doc.display_content(),
+                "Non-symlink reference doc {} should be extracted",
+                doc.filename
+            );
+        }
+        for dir in [&docs_root, &docs_dir] {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                assert!(
+                    !name.ends_with(".tmp"),
+                    "Unexpected leftover temp file {name} in {}",
+                    dir.display()
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[serial_test::serial(GROK_HOME)]
+    #[test]
+    fn extract_refuses_symlinked_docs_directories() {
+        use std::os::unix::fs::symlink;
+
+        // Symlinked <grok_home>/docs directory
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        symlink(outside.path(), tmp.path().join("docs")).unwrap();
+        extract_user_guide_docs(tmp.path());
+        assert_eq!(
+            std::fs::read_dir(outside.path()).unwrap().count(),
+            0,
+            "Extraction must not write into a symlinked docs directory"
+        );
+
+        // Symlinked <grok_home>/docs/user-guide directory
+        let tmp2 = tempfile::tempdir().unwrap();
+        let outside2 = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp2.path().join("docs")).unwrap();
+        symlink(outside2.path(), tmp2.path().join("docs").join("user-guide")).unwrap();
+        extract_user_guide_docs(tmp2.path());
+        assert_eq!(
+            std::fs::read_dir(outside2.path()).unwrap().count(),
+            0,
+            "Extraction must not write into a symlinked user-guide directory"
+        );
+    }
+
+    #[test]
+    fn extracted_docs_relative_markdown_links_resolve() {
+        let tmp = tempfile::tempdir().unwrap();
+        extract_user_guide_docs(tmp.path());
+        let docs_root = tmp.path().join("docs");
+        let canonical_root = std::fs::canonicalize(&docs_root).unwrap();
+        let docs_dir = docs_root.join("user-guide");
+
+        let mut files: Vec<std::path::PathBuf> = USER_GUIDE
+            .iter()
+            .map(|doc| docs_dir.join(doc.filename))
+            .collect();
+        files.extend(REFERENCE_DOCS.iter().map(|doc| docs_root.join(doc.filename)));
+
+        for file in files {
+            let content = std::fs::read_to_string(&file).unwrap();
+            let mut rest = content.as_str();
+            while let Some(idx) = rest.find("](") {
+                rest = &rest[idx + 2..];
+                let Some(end) = rest.find(')') else {
+                    break;
+                };
+                let target = &rest[..end];
+                rest = &rest[end + 1..];
+                if target.starts_with("http://")
+                    || target.starts_with("https://")
+                    || target.starts_with("mailto:")
+                    || target.starts_with('#')
+                {
+                    continue;
+                }
+                let path_part = target.split(['#', '?']).next().unwrap_or("");
+                if path_part.is_empty() {
+                    continue;
+                }
+                let resolved = file.parent().unwrap().join(path_part);
+                assert!(
+                    resolved.exists(),
+                    "Broken relative markdown link `{target}` in {} (resolved to {})",
+                    file.display(),
+                    resolved.display()
+                );
+                let canonical_resolved = std::fs::canonicalize(&resolved).unwrap();
+                assert!(
+                    canonical_resolved.starts_with(&canonical_root),
+                    "Relative markdown link `{target}` in {} escapes extracted docs root {}",
+                    file.display(),
+                    canonical_root.display()
+                );
+            }
+        }
     }
 
     #[test]
@@ -397,12 +665,36 @@ mod tests {
         for kept in [
             ".mlx-agent/",
             "`.grok-plugin/marketplace.json`",
-            "macOS MDM `ai.x.grok`",
+            "GROK_HOME",
         ] {
             assert!(
                 all.contains(kept),
                 "{kept:?} missing from the extracted docs"
             );
         }
+    }
+
+    #[test]
+    fn agent_mode_task_completed_example_deserializes() {
+        let doc = find_doc("Agent Mode and IDE Integration").expect("15-agent-mode.md");
+        let marker = "```json\n{\n  \"jsonrpc\": \"2.0\",\n  \"method\": \"_x.ai/task_completed\"";
+        let start = doc
+            .content
+            .find(marker)
+            .expect("expected _x.ai/task_completed JSON example in 15-agent-mode.md");
+        let json_start = start + "```json\n".len();
+        let rest = doc.content.get(json_start..).expect("slice");
+        let end = rest.find("\n```").expect("closing fence");
+        let raw = rest.get(..end).expect("json body");
+        let envelope: serde_json::Value =
+            serde_json::from_str(raw).expect("valid JSON-RPC notification");
+        assert_eq!(envelope["method"], "_x.ai/task_completed");
+        let notif: xai_grok_shell::extensions::notification::SessionNotification =
+            serde_json::from_value(envelope["params"].clone())
+                .expect("params must deserialize as SessionNotification");
+        assert!(matches!(
+            notif.update,
+            xai_grok_shell::extensions::notification::SessionUpdate::TaskCompleted { .. }
+        ));
     }
 }

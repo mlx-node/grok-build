@@ -1,64 +1,83 @@
 # Configuration
 
-Grok reads settings from config files, environment variables, and CLI flags. This page covers the common options. The field list for `config.toml`, `managed_config.toml`, and `requirements.toml` is [26-config-reference.md](26-config-reference.md) (extracted to `~/.grok/docs/user-guide/` on launch).
+`mlx-agent` reads settings from local config files, environment variables, and CLI flags. This page covers the common options. The full field list for `config.toml`, `managed_config.toml`, and `requirements.toml` is in [26-config-reference.md](26-config-reference.md) (extracted to `~/.mlx-agent/docs/user-guide/` on launch).
 
 ---
 
-## Precedence
+## Precedence and Local Config Layers
 
 Settings resolve highest-priority first:
 
-1. **CLI flags** (e.g. `--yolo`, `--model`, `--sandbox`)
-2. **Environment variables** (e.g. `XAI_API_KEY`, `GROK_MEMORY`)
-3. **`requirements.toml` / MDM** (org-enforced; clamps every config layer below, including the overlay)
-4. **`GROK_CONFIG` / `GROK_CONFIG_PATH` overlay** (above `config.toml` and managed, below `requirements.toml` / MDM)
-5. **config.toml** (`~/.grok/config.toml`)
-6. **`managed_config.toml`** (org-deployed defaults; below `config.toml`)
+1. **CLI flags** (e.g. `--yolo`, `--model`, `--minimal`, `--no-leader`)
+2. **Environment variables** (e.g. `XAI_API_KEY`, `GROK_DEFAULT_MODEL`, `GROK_WORKFLOWS` — note: `[endpoints]` TOML keys in config files override the `GROK_MODELS_BASE_URL` / `GROK_MODELS_LIST_URL` / `GROK_XAI_API_BASE_URL` environment defaults)
+3. **Local `requirements.toml` layers** — `/etc/grok/requirements.toml` (Unix, highest) over `$GROK_HOME/requirements.toml`; admin-enforced local policy files that clamp every config layer below, including overlays
+4. **`GROK_CONFIG` / `GROK_CONFIG_PATH` overlay** (deep-merged above `config.toml` and `managed_config.toml`, below `requirements.toml`)
+5. **User `config.toml`** (`~/.mlx-agent/config.toml`, or `$GROK_HOME/config.toml`)
+6. **Local `managed_config.toml` layers** — `$GROK_HOME/managed_config.toml` over `/etc/grok/managed_config.toml` (Unix); local administrator defaults below user `config.toml`
 7. **Built-in defaults**
 
-Within the config-file tier, the layers merge lowest-to-highest: `managed_config.toml` → `config.toml` → `GROK_CONFIG` overlay → `requirements.toml` / MDM. So `requirements.toml` and MDM clamp **both** your `config.toml` and the overlay.
+Every config layer above is a **local file on disk** — `mlx-agent` performs no remote config sync.
 
-`GROK_CONFIG` / `GROK_CONFIG_PATH` (tier 4) are config **overlays**: a merged config layer, not direct-setting environment variables like `XAI_API_KEY` (tier 2). They set config keys (subject to the allowlist below), so read them as part of the config-file tier rather than the env-var tier.
+Within the config-file tier, the layers merge lowest-to-highest:
+
+```
+/etc/grok/managed_config.toml        (Unix system defaults)
+  → $GROK_HOME/managed_config.toml   (user-dir managed defaults)
+  → $GROK_HOME/config.toml           (user config — default: $HOME/.mlx-agent/config.toml)
+  → GROK_CONFIG / GROK_CONFIG_PATH   (inline/file allowlisted overlay)
+  → $GROK_HOME/requirements.toml     (user-dir local policy)
+  → /etc/grok/requirements.toml      (Unix system local policy)
+```
+
+In addition, project-scoped `.mlx-agent/config.toml` files contribute `[mcp_servers]`, `[plugins]`, `[permission]`, and `[mcp] max_output_bytes` (see [Project-scoped configuration](#project-scoped-configuration)).
+
+When launching through `@mlx-node/cli` (`mlx agent`), override the agent home directory with `MLX_AGENT_HOME` (the launcher maps it to `GROK_HOME` for the binary). When invoking `mlx-agent` directly, set `GROK_HOME`.
+
+`GROK_CONFIG` / `GROK_CONFIG_PATH` (tier 4) are config **overlays**: a merged config layer, not direct-setting environment variables like `XAI_API_KEY` (tier 2). They set config keys subject to the allowlist below.
 
 ### Injecting config with `GROK_CONFIG`
 
-A harness or ACP client that launches `grok agent stdio` can inject settings without writing a `config.toml` or relocating `$GROK_HOME`:
+A harness or ACP client that launches `mlx-agent agent stdio` can inject settings without writing a `config.toml` or relocating `$GROK_HOME`:
 
 - **`GROK_CONFIG`**: an inline JSON object overlay.
 - **`GROK_CONFIG_PATH`**: an *additional* file overlay (not a replacement for `config.toml`), a JSON or TOML file read by its extension (`.json` → JSON, else TOML). `GROK_CONFIG` wins if both are set. An empty `GROK_CONFIG` is treated as unset, and a malformed one logs a warning and falls through to `GROK_CONFIG_PATH`.
 
-The overlay is **deep-merged** on top of your `config.toml` (it overrides only the keys it sets), placed above the user/managed layers but **below** `requirements.toml` / MDM so an enterprise pin still wins. A malformed blob is ignored with a warning. This mirrors `CODEX_CONFIG` from the `codex-acp` adapter (a JSON object merged into the session config); Grok is ACP-native, so the overlay lives in the agent itself. It only affects settings read from the merged config, and it is **not** a permission-escalation path. The overlay is confined, fail-closed, to an **allowlist** of soft settings (`models`, `features`, a narrowed `toolset`, and a `shell_environment_policy` limited to its filter fields, which select among env names the launcher already controls and cannot inject an env value into tool subprocesses); every other table is dropped at the choke point, so the overlay cannot spawn commands, set auth policy, redirect network traffic, elevate trust, or add a discovery source. Even on the allowlisted settings, a specific set of security gates read the raw disk layers rather than the overlay. The `ConfigLayers::env_overlay` rustdoc is the canonical list of what the overlay can and cannot reach and which gates read it overlay-free; see also the [internal environment-variables reference](../internal/22-environment-variables.md). Use `GROK_DEFAULT_SELECTED_PERMISSION` for headless permission control. For example, to set the default reasoning effort:
+The overlay is **deep-merged** on top of your `config.toml` (it overrides only the keys it sets), placed above the user/managed layers but **below** `requirements.toml` so local policy pins still win. A malformed blob is ignored with a warning. This mirrors `CODEX_CONFIG` from the `codex-acp` adapter; `mlx-agent` is ACP-native, so the overlay lives in the agent itself.
+
+The overlay is confined, fail-closed, to an **allowlist** of soft settings (`models`, `features`, a narrowed `toolset`, and `shell_environment_policy` filter fields, which select among env names the launcher already controls and cannot inject values into tool subprocesses); every other table is dropped at the choke point, so the overlay cannot spawn commands, configure `[auth_provider.*]`, redirect network traffic, elevate trust, or add a discovery source. Use `GROK_DEFAULT_SELECTED_PERMISSION` for headless permission control. For example, to set the default reasoning effort:
 
 ```bash
-GROK_CONFIG='{"models": {"default_reasoning_effort": "high"}}' grok agent stdio
+GROK_CONFIG='{"models": {"default_reasoning_effort": "high"}}' mlx-agent agent stdio
 ```
 
 ---
 
 ## config.toml (main configuration)
 
-Location: `~/.grok/config.toml`. If the file is missing, Grok uses its built-in defaults, so you only need to set the values you want to override.
+Location: `~/.mlx-agent/config.toml` (or `$GROK_HOME/config.toml`). If the file is missing, `mlx-agent` uses its built-in defaults, so you only need to set the values you want to override.
 
 ### General settings
 
 ```toml
 [cli]
-auto_update = true                     # check for updates on launch
+use_leader = false                     # connect to a shared leader process (default: false; override with --leader / --no-leader)
+
+[dashboard]
+enabled = true                         # enable the Agent Dashboard (default: true; or GROK_AGENT_DASHBOARD=0)
 
 [agent]
-# name = "grok-build"                  # default agent on interactive `grok` (no --plan / --agent-profile)
+# name = "my-custom-agent"             # default agent on interactive launch (no --plan / --agent-profile)
 # definition = "/path/to/agent.md"     # path wins over name if both are set
 
 [models]
-default = "grok-4.5"                   # model used for new sessions
-web_search = "grok-4.5"                # model used by the web_search tool
+# default = "Qwen3.8-27B-UD-Q4_K_XL"   # model used for new sessions (or GROK_DEFAULT_MODEL / -m)
 # Optional picker allowlist (globs on catalog key or model id). Empty = unrestricted.
-# A signed policy pin replaces this list (model id only) and cannot be widened from here.
-# allowed_models = ["grok-4.5", "grok-4*"]
+# A local requirements.toml pin replaces this list (model id only) and cannot be widened from here.
+# allowed_models = ["Qwen3.8-*", "mlx-local"]
 
 # Defaults applied to every model; a per-model [model.<id>] value always wins.
-# See "Custom Models" for the per-model overrides and full details.
-extra_headers = { "X-Request-Tags" = "team=example,env=prod" }
+# See "Custom Models" for per-model overrides and full details.
+extra_headers = { "X-Request-Tags" = "team=example" }
 temperature = 0.7
 top_p = 0.95
 max_completion_tokens = 8192
@@ -70,6 +89,10 @@ stream_tool_calls = true
 [ui]
 simple_mode = true                     # readline-style prompt editing (default); false = vim editing in the prompt
 vim_mode = false                       # vim-style scrollback navigation keys (default: false)
+screen_mode = "fullscreen"             # default render mode: "fullscreen" | "minimal"
+                                       # (unset → fullscreen); set via /settings → Default screen mode
+render_mermaid = "auto"                # Mermaid diagrams: "auto" | "on" (inline art + clickable [Copy Source])
+                                       # or "off" (inline art alone)
 max_thoughts_width = 120               # max column width for reasoning display
 default_selected_permission = "always_allow_all_sessions" # preselected row on the FIRST approval prompt
 remember_tool_approvals = true         # show per-command "Always allow" options on permission prompts;
@@ -85,19 +108,10 @@ page_flip_on_send = true               # pin a just-sent prompt at the top of th
                                        # so sending never moves the scroll position
 follow_up_behavior = "queue"           # mid-turn follow-ups: "queue" (wait for turn end; default) or
                                        # "steer" (plain Enter still queues visibly, then injects at the
-                                       # next tool/model safe gap). See Keyboard Shortcuts → Mid-turn.
-screen_mode = "fullscreen"             # default render mode: "fullscreen" | "minimal"
-                                       # (unset → fullscreen); set via /settings → Default screen mode
+                                       # next tool/model safe gap). See Keyboard Shortcuts → During an active turn.
 
 [features]
-telemetry = false                      # anonymous usage telemetry
-feedback = true                        # feedback system (default: true)
-lsp_tools = false                      # expose the lsp tool
-codebase_indexing = true               # code graph indexing (default: true)
 two_pass_compaction = false            # prefire two-pass compaction (default: false)
-remote_fetch = true                    # allow optional online model-catalog fetches (default: true;
-                                       # set false for firewalled/air-gapped deployments; background
-                                       # managed-config sync has its own switch: managed_config)
 
 [session]
 auto_compact_threshold_percent = 85    # auto-compact at this % of context window (default: 85)
@@ -105,21 +119,11 @@ load_envrc = true                      # load .envrc environment variables
 
 [tools]
 respect_gitignore = false              # default: false; set true to make every tool skip gitignored files
-
-# Optional caps on parallel media generation in a single model step.
-# Per tool name. First 2×-or-more burst: discard that step and retry once.
-# Any other over-cap (including a second 2× burst) keeps the first K.
-# Defaults: image 8, video 4.
-# Env vars GROK_MAX_PARALLEL_IMAGE_GEN_CALLS / GROK_MAX_PARALLEL_VIDEO_GEN_CALLS
-# override these values (see environment-variables doc).
-# [tools.media_gen]
-# max_parallel_image_gen_calls = 8
-# max_parallel_video_gen_calls = 4
 ```
 
 ### Default agent
 
-Interactive `grok` uses `[agent]` in `config.toml` when you do not pass `--plan`, `--ask-user`, or `--agent-profile`:
+Interactive `mlx-agent` uses `[agent]` in `config.toml` when you do not pass `--plan` or `--agent-profile`:
 
 ```toml
 [agent]
@@ -127,7 +131,7 @@ name = "my-custom-agent"
 # definition = "/path/to/agent.md"   # path wins over name
 ```
 
-`definition` is a markdown file with YAML frontmatter. `name` is a built-in or discovered agent (`~/.grok/agents/`, `.grok/agents/`). If the named agent is missing, Grok uses `GROK_AGENT`, then the built-in default. `--agent-profile`, `--plan`, and `--ask-user` still override that session. Field list: [26-config-reference.md](26-config-reference.md).
+`definition` is a markdown file with YAML frontmatter. `name` is a built-in or discovered agent (`~/.mlx-agent/agents/`, `.mlx-agent/agents/`). If the named agent is missing, `mlx-agent` uses `GROK_AGENT`, then the built-in default. `--agent-profile` and `--plan` still override that session. Field list: [26-config-reference.md](26-config-reference.md).
 
 #### Input mode
 
@@ -145,7 +149,7 @@ To switch the prompt to vim-style editing:
 simple_mode = false
 ```
 
-You can also flip it from the settings pane (`/settings` → **Disable vim input mode**); Grok writes your choice to `[ui] simple_mode`. `simple_mode` and `vim_mode` are independent — one governs the prompt editor, the other governs scrollback navigation. See [Keyboard Shortcuts](03-keyboard-shortcuts.md) for the full binding reference.
+You can also flip it from the settings pane (`/settings` → **Disable vim input mode**); `mlx-agent` writes your choice to `[ui] simple_mode`. `simple_mode` and `vim_mode` are independent — one governs the prompt editor, the other governs scrollback navigation. See [Keyboard Shortcuts](03-keyboard-shortcuts.md) for the full binding reference.
 
 #### Default selected permission
 
@@ -178,11 +182,11 @@ You can also override this with `GROK_DEFAULT_SELECTED_PERMISSION`, which is han
 | `false` (default) | Bare-letter and `Shift+letter` keys (`j`/`k`, `h`/`l`, `g`/`G`, `y`/`Y`, `o`/`O`, `r`, `x`, `e`/`E`, `H`/`L`, plus `i`) are suppressed in the scrollback: pressing one focuses the prompt and types the character. Arrows, `Tab`, `Space`, `PageUp`/`PageDown`, and every `Ctrl+letter` shortcut still navigate. `Esc` is **not** a scrollback key — it never cancels a running turn (`Ctrl+C` does), and while idle follows the clear / rewind policy (see [Keyboard Shortcuts](03-keyboard-shortcuts.md#escape)). |
 | `true` | All vim-style scrollback bindings are active, exactly as listed in [Keyboard Shortcuts](03-keyboard-shortcuts.md). Esc behavior is the same in both settings. |
 
-Toggle it at runtime with `/vim-mode`, or from `/settings` → **Vim scrollback navigation**. Grok writes the change to `[ui] vim_mode` immediately and applies it to every future pager session, including new agents and subagents in the same process. There's no per-session override — `config.toml` is the source of truth on next launch. `vim_mode` is independent of `simple_mode`.
+Toggle it at runtime with `/vim-mode`, or from `/settings` → **Vim scrollback navigation**. `mlx-agent` writes the change to `[ui] vim_mode` immediately and applies it to every future pager session, including new agents and subagents in the same process. There's no per-session override — `config.toml` is the source of truth on next launch. `vim_mode` is independent of `simple_mode`.
 
 #### Screen mode
 
-`[ui] screen_mode` is the **default render mode** for plain `grok` launches. Set it from `/settings` → **Default screen mode** (restart required) or edit `config.toml` by hand — both write the file. CLI flags (`--minimal` / `--fullscreen`) and slash commands (`/minimal` / `/fullscreen`) are session-scoped and do **not** write this key; after a slash switch, the reverse command returns you for that session only.
+`[ui] screen_mode` is the **default render mode** for plain launches. Set it from `/settings` → **Default screen mode** (restart required) or edit `config.toml` by hand — both write the file. CLI flags (`--minimal` / `--fullscreen`) and slash commands (`/minimal` / `/fullscreen`) are session-scoped and do **not** write this key; after a slash switch, the reverse command returns you for that session only.
 
 | Value | Behavior |
 |-------|----------|
@@ -191,6 +195,16 @@ Toggle it at runtime with `/vim-mode`, or from `/settings` → **Vim scrollback 
 | `"minimal"` | Sticky minimal (scrollback-native) mode. |
 
 A CLI flag always wins over the config value for that invocation.
+
+#### Mermaid diagrams
+
+Fenced ` ```mermaid ` blocks render inline as Unicode box-drawing diagrams in every terminal. `[ui] render_mermaid` controls the clickable affordance row shown underneath each diagram:
+
+| Value | Behavior |
+|-------|----------|
+| `"auto"` (default) | Show the inline Unicode diagram with the clickable `◇ mermaid   [Copy Source]` row underneath. |
+| `"on"` | Identical to `"auto"`. |
+| `"off"` | Show the inline Unicode diagram alone, without the `[Copy Source]` row. |
 
 #### Snap prompt to top on send
 
@@ -216,7 +230,7 @@ invert_scroll = false
 # scroll_lines = 3
 ```
 
-Each setting also has an environment-variable override, applied on first load only (again, handy for headless / test runs): `GROK_SCROLL_SPEED`, `GROK_SCROLL_MODE`, `GROK_INVERT_SCROLL` (`1`/`true`/`0`/`false`), and `GROK_SCROLL_LINES`. Precedence: env var → `config.toml` → default. Unrecognized values fall back to the default, and out-of-range numbers clamp.
+Each setting also has an environment-variable override, applied on first load only (handy for headless / test runs): `GROK_SCROLL_SPEED`, `GROK_SCROLL_MODE`, `GROK_INVERT_SCROLL` (`1`/`true`/`0`/`false`), and `GROK_SCROLL_LINES`. Precedence: env var → `config.toml` → default. Unrecognized values fall back to the default, and out-of-range numbers clamp.
 
 ### Tool configuration
 
@@ -228,70 +242,54 @@ output_byte_limit = 20000              # max captured output in bytes (default: 
 [toolset.ask_user_question]
 timeout_enabled = true                 # false = wait forever for answers (default: true)
 timeout_secs = 1800                    # seconds to wait when enabled (default: 1800 / 30 min)
-
-[toolset.web_fetch]
-proxy_endpoint = "https://proxy.example.com"   # egress proxy URL
-allowed_domains = ["docs.rs", "x.ai"]          # override the built-in allowlist
-allow_local = false                            # true = allow localhost / 127.0.0.0/8 / ::1 only
-
-[toolset.web_search]
-# Restrict web_search to these domains (max 5). Mutually exclusive with excluded_domains.
-allowed_domains = ["docs.x.ai", "arxiv.org"]
-# ...or block these domains instead (leave allowed_domains unset):
-# excluded_domains = ["reddit.com", "pinterest.com"]
 ```
 
-`allow_local` is off by default (SSRF fail-closed). Turn it on (or set `GROK_WEB_FETCH_ALLOW_LOCAL=1`) and `web_fetch` may reach **explicit** loopback hosts only — private, link-local, and cloud-metadata ranges stay blocked. Resolution: TOML > env > default off.
+`[toolset.ask_user_question]` is honored across **`requirements.toml`**, **`managed_config.toml`**, and your user **`config.toml`**. Precedence: requirements → env (`GROK_ASK_USER_QUESTION_TIMEOUT_ENABLED` / `GROK_ASK_USER_QUESTION_TIMEOUT_SECS`) → user config → managed → defaults. Set `timeout_enabled = false` in your user config to disable the automatic questionnaire timeout for yourself; `timeout_secs` must be a positive integer. You can also toggle `timeout_enabled` from `/settings` → **Ask-Question timeout** (under Agent & Approval); changes apply to newly started sessions.
 
-`[toolset.web_search]` constrains the `web_search` tool's domains — the allowlist/blocklist the search itself runs under (not a post-filter). `allowed_domains` and `excluded_domains` are **mutually exclusive**; if you set both, the allowlist wins and the blocklist is dropped with a warning. An empty or absent list is unbounded. This applies to both the backend-hosted search (models with server-side search) and the client-side fallback. A configured policy is **authoritative**: it cannot be bypassed by the model — the model's own per-call `allowed_domains` is ignored whenever you have set `allowed_domains` or `excluded_domains` here (so a blocklist is a real block). The model's per-call allowlist only applies when you have configured nothing. Resolution: requirements → user `config.toml` → managed → default (unset). Config is read at session start, so edit it before starting a session — changes don't apply mid-session.
+### Endpoints, credential helpers, and custom models
 
-`[toolset.ask_user_question]` is honored across **requirements.toml**, **managed config**, and your user **`config.toml`**. Precedence: requirements → env (`GROK_ASK_USER_QUESTION_TIMEOUT_ENABLED` / `GROK_ASK_USER_QUESTION_TIMEOUT_SECS`) → user config → managed → defaults. Set `timeout_enabled = false` in your user config to disable the automatic questionnaire timeout for yourself; `timeout_secs` must be a positive integer. You can also toggle `timeout_enabled` from `/settings` → **Ask-Question timeout** (under Agent & Approval); changes apply to newly started sessions.
+By default, `mlx-agent` targets `http://127.0.0.1:8080/v1`, auto-discovers models via `/v1/models`, and requires no API key for local or non-xAI endpoints (`mlx agent` spawns `mlx serve --port 0` and passes `GROK_MODELS_BASE_URL`, `GROK_XAI_API_BASE_URL`, `GROK_CLI_CHAT_PROXY_BASE_URL`, and `XAI_API_KEY` automatically).
 
-### Authentication
-
-See [Authentication](02-authentication.md) for the full story.
+Add custom endpoints, shared provider templates, or credential helpers in `~/.mlx-agent/config.toml`:
 
 ```toml
-[auth]
-auth_provider_command = "/usr/local/bin/my-auth-provider"
-auth_provider_label = "Acme Corp"
-auth_token_ttl = 3600
+# Named credential helper (loaded only from trusted local config layers)
+[auth_provider.corp-sso]
+command = "/usr/local/bin/corp-llm-token"
+args = ["--audience", "llm-gateway"]   # optional; when set, execs directly without a shell
+token_ttl_secs = 3600                  # fallback lifetime when output has no expires_in
+timeout_secs = 30                      # clamped to 1..=600 (default: 30)
+cwd = "~/.config/corp-llm"             # optional (~ expands to home)
 
-[grok_com_config.oidc]
-issuer = "https://acme.okta.com"
-client_id = "0oa1b2c3d4e5f6g7h8i9"
-# scopes = ["openid", "profile", "email", "offline_access", "api:access"]
-# audience = "https://api.acme.com"
-```
+# Shared provider template inherited by models with model_provider = "corp-gateway"
+[model_providers.corp-gateway]
+base_url = "https://llm.corp.example.com/v1"
+api_backend = "chat_completions"       # "chat_completions" | "responses" | "messages"
+auth_provider = "corp-sso"
+env_http_headers = { "X-Team" = "CORP_TEAM_ID" }
 
-### Custom models
-
-Add custom model endpoints to use alternative providers or self-hosted models.
-
-```toml
+# Individual model entry
 [model.my-model]
-model = "model-id"                    # model identifier sent to API
-base_url = "https://api.example.com/v1"  # OpenAI-compatible endpoint
-name = "Display Name"                 # shown in model picker
+model = "model-id"                     # model identifier sent to API
+base_url = "https://api.example.com/v1" # OpenAI/Anthropic-compatible endpoint
+name = "Display Name"                  # shown in model picker
 description = "Model description"      # optional
-api_key = "sk-..."                    # API key for this provider
-env_key = "XAI_API_KEY"               # env var(s) holding the API key; string or array (first set, non-empty wins)
-temperature = 0.7                     # sampling temperature (0.0-2.0)
-top_p = 0.95                          # nucleus sampling parameter
-max_completion_tokens = 8192          # max tokens per response
-context_window = 128000               # context window size (for auto-compact)
+# model_provider = "corp-gateway"      # optional template reference
+api_backend = "chat_completions"       # "chat_completions" | "responses" | "messages"
+auth_scheme = "bearer"                 # "bearer" (default) | "x_api_key"
+api_key = "sk-..."                     # static API key for this model
+env_key = "OPENAI_API_KEY"             # env var(s) holding the API key; string or array (first set, non-empty wins)
+# auth_provider = "corp-sso"           # named [auth_provider.<name>] helper
+# mtls_cert_dir = "/etc/certs/client"  # directory with client.crt+client.key or tls.crt+tls.key (HTTPS base_url only)
+temperature = 0.7                      # sampling temperature (0.0-2.0)
+top_p = 0.95                           # nucleus sampling parameter
+max_completion_tokens = 8192           # max tokens per response
+context_window = 128000                # context window size (for auto-compact)
 query_params = { api-version = "2026-07-22" } # query params appended to every request URL
-env_http_headers = { "X-Tenant" = "TENANT_TOKEN" }    # request headers from env vars, resolved at client build
+env_http_headers = { "X-Tenant" = "TENANT_TOKEN" } # request headers from env vars, resolved at client build
 ```
 
-Credential resolution: `api_key` > `env_key` > signed-in session token > `XAI_API_KEY`. See [Custom Models](11-custom-models.md#request-query-parameters) for `query_params` and `env_http_headers`, and [Configuration Reference](26-config-reference.md) for `[shell_environment_policy]`, which restricts the environment variables tool subprocesses inherit.
-
-To override a built-in model, use its name as the section key and set only the fields you need:
-
-```toml
-[model.grok-4.6]
-api_key = "my-api-key"
-```
+Credential resolution: `api_key` > `env_key` > `auth_provider` > `XAI_API_KEY` > placeholder bearer (`mlx-local`) on non-xAI endpoints. See [Authentication](02-authentication.md) for `[auth_provider.<name>]` and `mtls_cert_dir` details, [Custom Models](11-custom-models.md) for provider templates and `query_params`/`env_http_headers`, and [Configuration Reference](26-config-reference.md) for `[shell_environment_policy]`, which restricts the environment variables tool subprocesses inherit.
 
 ### MCP servers
 
@@ -304,25 +302,23 @@ args = ["-y", "@modelcontextprotocol/server-github"]
 env = { GITHUB_PERSONAL_ACCESS_TOKEN = "ghp_xxx" }
 enabled = true                        # enable/disable (default: true)
 startup_timeout_sec = 30              # init timeout in seconds (default: 30)
-tool_timeout_sec = 6000              # tool call timeout in seconds (default: 6000)
-tool_timeouts = { create_issue = 120 }  # per-tool timeout overrides
+tool_timeout_sec = 6000               # tool call timeout in seconds (default: 6000)
+tool_timeouts = { create_issue = 120 } # per-tool timeout overrides
 
 [mcp_servers.postgres]
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-postgres", "postgresql://user:pass@localhost/db"]
 
 [mcp_servers.my-streamable-server]
-url = "https://mcp.example.com/api/mcp"  # HTTP/SSE transport
+url = "https://mcp.example.com/api/mcp" # HTTP/SSE transport
 headers = { "x-mcp-session-id" = "{{session_id}}" }
 ```
 
-Remote (HTTP/SSE) servers receive a default `User-Agent: grok-cli/<version>` header; a
-valid `User-Agent` entry in `headers` overrides it (Figma servers receive bare
-`grok-cli`). See [MCP servers](07-mcp-servers.md) for details.
+Remote (HTTP/SSE) servers receive a default `User-Agent: grok-cli/<version>` header; a valid `User-Agent` entry in `headers` overrides it (Figma servers receive bare `grok-cli`). See [MCP servers](07-mcp-servers.md) for details.
 
-MCP servers can also be set per-project in `.grok/config.toml`. Project-scoped config contributes `[mcp_servers]`, `[plugins]`, and `[permission]` rules; every other section loads only from `~/.grok/config.toml`.
+MCP servers can also be set per-project in `.mlx-agent/config.toml`. Project-scoped config contributes `[mcp_servers]`, `[plugins]`, `[permission]` rules, and `[mcp] max_output_bytes`; every other section loads only from `~/.mlx-agent/config.toml`.
 
-Priority for `[mcp_servers]` and `[plugins]`: `.grok/config.toml` (current dir) > `<repo-root>/.grok/config.toml` > `~/.grok/config.toml`. `[permission]` rules aren't overridden by priority — they merge across all files with `deny` > `ask` > `allow` (see [22-permissions-and-safety.md](22-permissions-and-safety.md)).
+Priority for `[mcp_servers]` and `[plugins]`: `.mlx-agent/config.toml` (current dir) > `<repo-root>/.mlx-agent/config.toml` > `~/.mlx-agent/config.toml`. `[permission]` rules aren't overridden by priority — they merge across all files with `deny` > `ask` > `allow` (see [22-permissions-and-safety.md](22-permissions-and-safety.md)).
 
 ### Subagents
 
@@ -336,7 +332,7 @@ explore = true                        # enable/disable specific types
 plan = false
 
 [subagents.models]
-explore = "grok-4.6"               # route to different models
+explore = "Qwen3.8-27B-UD-Q4_K_XL"    # route to different models
 ```
 
 To pin the model a subagent uses, set its entry under `[subagents.models]`.
@@ -345,14 +341,14 @@ To pin the model a subagent uses, set its entry under `[subagents.models]`.
 
 `/goal` has two drivers, chosen by the background-workflows setting. With workflows enabled, the host-owned workflow engine evaluates rounds and drives completion verification; with them disabled, `/goal` falls back to the legacy model-facing `update_goal` tool. Whether `/goal` is available at all is a separate switch (the goal feature setting).
 
-Background workflows — the `workflow` tool, named `.grok/workflows/*.rhai` scripts, `/deep-research`, and `/workflow` launches — are **on by default**. Disable with config, env, or remote settings.
+Background workflows — the `workflow` tool, named `.mlx-agent/workflows/*.rhai` scripts, `/deep-research`, and `/workflow` launches — are **on by default**. Disable with config or `GROK_WORKFLOWS=0`:
 
 ```toml
 [workflows]
 enabled = false                       # disable background workflows (or GROK_WORKFLOWS=0)
 ```
 
-Project workflows are discovered from `<repo-root>/.grok/workflows/`; user workflows from `~/.grok/workflows/`. Discovery and invocation key off the script's `meta.name`, so keep each filename aligned with its `meta.name`. Built-ins win over project names, and project names win over user names, so keep names unique across scopes.
+Project workflows are discovered from `<repo-root>/.mlx-agent/workflows/`; user workflows from `~/.mlx-agent/workflows/`. Discovery and invocation key off the script's `meta.name`, so keep each filename aligned with its `meta.name`. Built-ins win over project names, and project names win over user names, so keep names unique across scopes.
 
 Each launch gets a session-unique display handle such as `deep-research-2`. That handle is what you see in the `/workflow runs` dashboard and pass to `/workflow pause`, `resume`, or `stop` — the internal run IDs never surface in commands. A numbered handle isn't a reusable definition name, so the dashboard disables **save** until you pick a new unique `meta.name` and save the edited script yourself. See [Slash Commands](04-slash-commands.md) for examples.
 
@@ -367,7 +363,7 @@ disabled = ["wip-skill"]              # skill names to keep listed but inactive
 
 ### Harness compatibility
 
-Control vendor compatibility for Cursor, Claude, and Codex. Every cell defaults to `true`. Session cells stay staged and inert until a foreign-session scanner consumes them, and each tool needs both its `sessions` cell and the matching `resume-claude`, `resume-codex`, or `resume-cursor` skill — a missing skill means zero foreign-session filesystem I/O.
+Control vendor compatibility for Cursor, Claude, and Codex. Every cell defaults to `true`. Foreign session discovery (`sessions = true`) requires both the tool's `sessions` cell and the matching `resume-claude` or `resume-codex` skill — a missing skill means zero foreign-session filesystem I/O.
 
 ```toml
 [compat.cursor]
@@ -376,7 +372,7 @@ rules = true      # scan ~/.cursor/rules/ and <dir>/.cursor/rules/
 agents = true     # scan ~/.cursor/ for named instruction files
 mcps = true       # scan ~/.cursor/mcp.json and <cwd>/.cursor/mcp.json
 hooks = true      # scan ~/.cursor/hooks.json and <cwd>/.cursor/hooks.json
-sessions = true   # staged; no scanner consumer yet
+sessions = true   # reserved for Cursor session scanning
 
 [compat.claude]
 skills = true     # scan ~/.claude/skills/ and <cwd>/.claude/skills/
@@ -384,22 +380,20 @@ rules = true      # scan ~/.claude/rules/ and <dir>/.claude/rules/
 agents = true     # scan ~/.claude/ and <dir>/.claude/CLAUDE*.md
 mcps = true       # scan ~/.claude.json for MCP servers
 hooks = true      # scan ~/.claude/settings.json for hooks
-sessions = true   # staged; no scanner consumer yet
+sessions = true   # scan recent Claude Code sessions (when resume-claude skill is present)
 plugins = true    # Claude plugins and <dir>/.claude/agents/, ~/.claude/agents/
 
 [compat.codex]
-sessions = true   # staged; no scanner consumer yet
+sessions = true   # scan recent Codex sessions (when resume-codex skill is present)
 ```
 
 Codex's `skills`, `rules`, `agents`, `mcps`, and `hooks` cells are reserved and currently inert — they do not enable `.codex` discovery.
 
 For Claude and Cursor, `rules` and `agents` are independent: turning off named instruction files doesn't disable the home or project rules directory, and turning off rules doesn't disable named files. Claude's `agents` cell gates home-level `~/.claude/` named files and project `<dir>/.claude/CLAUDE*.md`; generic top-level `Claude.md`, `CLAUDE.md`, and `CLAUDE.local.md` stay recognized. Project rule paths are scanned at every directory from the repo root down to the current one.
 
-Claude's `plugins` cell gates every Claude plugin source: project `.claude/plugins/`, `~/.claude/plugins/`, `~/.claude/plugins/installed_plugins.json`, the marketplaces in `.claude/settings.json` and `known_marketplaces.json`, and the `enabledPlugins` list in `~/.claude/settings.json`. It also gates subagent definitions in `.claude/agents/` and `~/.claude/agents/`. Plugins from `--plugin-dir`, `_meta.pluginDirs`, `.grok/plugins/`, `~/.grok/plugins/`, Grok installs, and `[plugins].paths` still load.
+Claude's `plugins` cell gates every Claude plugin source: project `.claude/plugins/`, `~/.claude/plugins/`, `~/.claude/plugins/installed_plugins.json`, the marketplaces in `.claude/settings.json` and `known_marketplaces.json`, and the `enabledPlugins` list in `~/.claude/settings.json`. It also gates subagent definitions in `.claude/agents/` and `~/.claude/agents/`. Plugins from `--plugin-dir`, `_meta.pluginDirs`, `.mlx-agent/plugins/`, `~/.mlx-agent/plugins/`, `mlx-agent` installs, and `[plugins].paths` still load.
 
-Each cell can be set via environment variable or `config.toml`; see the environment-variables reference for the names. Resolution: env var > config.toml > default (on).
-
-`grok inspect` reports cells that still need session-start resolution as `?` until a value is available; cells with an explicit env or TOML value use that value. Affected discovery entries report `compatibilityStatus: "unresolved"` in JSON and `[compat unresolved]` in human output.
+`mlx-agent inspect` reports cells that still need session-start resolution as `?` until a value is available; cells with an explicit env or TOML value use that value. Affected discovery entries report `compatibilityStatus: "unresolved"` in JSON and `[compat unresolved]` in human output.
 
 ### Plugins
 
@@ -411,20 +405,18 @@ disabled = ["user/a1b2c3d4/noisy-plugin"]
 
 ### Hints
 
-`[hints]` holds small persisted UI preferences: remembered answers and modal layout. Grok writes these for you as you use the TUI, but you can edit or delete them by hand; removing a key restores the default.
+`[hints]` holds small persisted UI preferences: remembered answers and modal layout. `mlx-agent` writes these for you as you use the TUI, but you can edit or delete them by hand; removing a key restores the default.
 
-`[hints]` is read from the **effective config merge**, with the usual precedence: system managed → user `managed_config.toml` → user `config.toml` → user `requirements.toml` → system `requirements.toml`, higher layers winning. The TUI only ever **writes** these to your user `~/.grok/config.toml`.
+`[hints]` is read from the **effective config merge**, with the usual local precedence: system `managed_config.toml` → user `managed_config.toml` → user `config.toml` → user `requirements.toml` → system `requirements.toml`, higher layers winning. The TUI only ever **writes** these to your user `~/.mlx-agent/config.toml`.
 
 ```toml
 [hints]
-memory_modal_fullscreen = false        # remember the memory modal fullscreen state
 new_session_worktree_mode = "never"    # /new worktree prompt: "ask" | "always" | "never"
 fork_worktree_mode = "ask"             # /fork worktree prompt: "ask" | "always" | "never"
 ```
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `memory_modal_fullscreen` | bool | `false` | Remembers whether the memory modal was last opened fullscreen. |
 | `new_session_worktree_mode` | string | `"never"` | Worktree prompt for `/new`: `ask` shows the popup, `always` creates a worktree, `never` skips it. |
 | `fork_worktree_mode` | string | `"ask"` | Worktree prompt for `/fork`: `ask`, `always`, or `never`. |
 
@@ -470,44 +462,13 @@ items = ["action-required", "spinner", "activity", "session-name", "grok"]
 | VS Code | BEL | Yes | No |
 | Apple Terminal | BEL | No | No |
 | VTE (GNOME Terminal) | OSC 777 | Yes | No |
-| Grok Desktop | None (native) | N/A | N/A |
 | Unknown | BEL | No | No |
 
-With `method = "auto"`, Grok detects the terminal brand and picks the best protocol. Set `method` explicitly to override that.
+With `method = "auto"`, `mlx-agent` detects the terminal brand and picks the best protocol. Set `method` explicitly to override that.
 
-#### Notification hooks
+#### Notification hooks (inactive)
 
-Run your own commands when events fire. Hooks receive `$GROK_EVENT`, `$GROK_MESSAGE`, and `$GROK_SESSION_ID` in the environment.
-
-```toml
-# macOS native notification
-[[ui.notifications.hooks]]
-command = "terminal-notifier -title 'Grok' -message '$GROK_MESSAGE'"
-events = ["turn_complete", "approval_required"]
-only_unfocused = true
-timeout_secs = 10
-
-# Push to ntfy server
-[[ui.notifications.hooks]]
-command = "curl -s -d '$GROK_MESSAGE' ntfy.sh/my-grok-alerts"
-events = ["turn_complete"]
-only_unfocused = true
-timeout_secs = 10
-
-# Play a sound
-[[ui.notifications.hooks]]
-command = "afplay /System/Library/Sounds/Glass.aiff"
-events = ["turn_complete"]
-only_unfocused = true
-timeout_secs = 5
-```
-
-| Hook Option | Type | Default | Description |
-|-------------|------|---------|-------------|
-| `command` | string | (required) | Shell command to run. |
-| `events` | array | `[]` | Events that trigger this hook (empty = all events). |
-| `only_unfocused` | bool | `true` | Only fire when the terminal has lost focus. |
-| `timeout_secs` | integer | `10` | Kill the hook process after this many seconds. |
+> **Note:** `[[ui.notifications.hooks]]` is parsed for config compatibility only — the TUI notification service currently emits terminal notifications only and does not execute configured notification hook commands (and a malformed `[[ui.notifications.hooks]]` entry causes the `[ui.notifications]` block to fall back to defaults). To run shell commands on agent events (such as `Notification` or `Stop`), use [lifecycle hooks](10-hooks.md) instead.
 
 #### Troubleshooting
 
@@ -533,116 +494,77 @@ Minimal mode has no status-line row; it uses the terminal tab title instead (see
 
 Keyboard shortcuts are **not** configurable — all bindings are built in. See [Keyboard Shortcuts](03-keyboard-shortcuts.md) for the complete reference.
 
-### Telemetry
+### Local Debug & Performance Logging
 
-These are independent knobs (see [Monitoring Usage](24-monitoring-usage.md#related-settings)):
+All diagnostics and performance traces in `mlx-agent` stay **strictly local on disk** — nothing is uploaded to external telemetry backends.
 
-- **`[features] telemetry`** / `GROK_TELEMETRY_ENABLED` — the product-analytics master switch. `/privacy` doesn't change it.
-- **Coding data, retention, and training** — the Settings row `/privacy` opens; coding-data sharing, separate from telemetry.
-- **`[telemetry] trace_upload`** / `GROK_TELEMETRY_TRACE_UPLOAD` — session traces; follows telemetry when unset.
-- **`[telemetry] otel_*`** / `GROK_EXTERNAL_OTEL` — external OTEL to your own collector (below).
+| Mechanism | Output Path | What It Captures |
+|-----------|-------------|------------------|
+| `--debug` or `GROK_DEBUG_LOG=1` | `~/.mlx-agent/debug/<session_id>.txt` (plus `<role>-<pid>.txt` fallback and `latest.txt` symlink on Unix; files older than 7 days are pruned) | Per-session debug firehose across internal crates (ignores a narrow `RUST_LOG`). Set `GROK_DEBUG_LOG=/path/to/file.log` to write a single flat file instead. |
+| `--debug-file <FILE>` or `GROK_LOG_FILE=<path>` | `<path>` (used verbatim) | Single-file debug log respecting `RUST_LOG` (defaults to `DEBUG`). Takes precedence over `GROK_DEBUG_LOG`. |
+| Always-on unified log | `~/.mlx-agent/logs/unified.jsonl` | Structured internal operational and startup timing events. |
+| `GROK_HOOKS_LOG=1` (or `<path>`) | `~/.mlx-agent/logs/hooks.log` (or `<path>`) | Dedicated debug log for hook and plugin discovery, dispatch, and execution. |
+| `--log-sampling` or `GROK_LOG_SAMPLING=1` | `~/.mlx-agent/logs/sampling.jsonl` | JSONL log of model sampling events. |
+| `GROK_INSTRUMENTATION=log` \| `chrome` | `~/.mlx-agent/logs/instrumentation.log` or `~/.mlx-agent/logs/instrumentation.trace.json` (override with `GROK_INSTRUMENTATION_LOG`) | Structured timing instrumentation (`log`) or a `tracing-chrome` Chrome trace (`chrome`) viewable in `chrome://tracing` or Perfetto. |
+| `GROK_SPAN_PROFILE_OUT=<file\|dir>` | `<file>` or `<dir>/<label>-<pid>-<started_at>.folded` | Folded wall-time span stacks written on process exit (compatible with flamegraph tools). Pass a directory for multi-process runs. |
+| `mlx-agent trace --local <session_id>` | Local `.tar.gz` archive | Archives raw session files byte-for-byte (prompts, history, tool output — unredacted, `0600` on Unix) for offline local inspection (`--local` is required; remote trace upload is disabled). Keep full bundles local and redact before sharing. |
 
-When telemetry is on, enterprises running their own collector can redirect it or turn parts off under `[telemetry]`:
+Examples (create and lock down a private user-owned directory with `umask 077` before capturing debug logs or profiles, and review/redact debug logs before sharing since they can include shell command text):
 
-```toml
-[telemetry]
-events_url = "https://telemetry.your-company.com/events"  # send events to your own collector
-events_api_key = "your-collector-token"                   # auth for your collector, if required
-mixpanel_enabled = false                                  # disable Mixpanel product analytics
-trace_upload = false                                      # disable session/trace uploads (inherits the telemetry toggle when unset)
+```bash
+# Create a private debug/profile directory first
+mkdir -p ~/.mlx-agent/debug/profiles && chmod 700 ~/.mlx-agent/debug ~/.mlx-agent/debug/profiles
+
+# Per-session debug logs in ~/.mlx-agent/debug/
+(umask 077 && mlx agent --debug)
+
+# Tail the latest session debug log
+tail -f ~/.mlx-agent/debug/latest.txt
+
+# Single-file log with RUST_LOG filtering
+(umask 077 && GROK_LOG_FILE=~/.mlx-agent/debug/mlx-agent.log RUST_LOG=debug mlx-agent)
+
+# Capture a Chrome trace and folded wall-time profile inside the private directory
+(umask 077 && GROK_INSTRUMENTATION=chrome GROK_INSTRUMENTATION_LOG=~/.mlx-agent/debug/profiles/trace.json GROK_SPAN_PROFILE_OUT=~/.mlx-agent/debug/profiles mlx-agent)
+
+# Export a local session trace archive
+mlx-agent trace --local <session-id>
 ```
 
-Set these only to point telemetry at your own infrastructure or to switch parts off. The built-in endpoint and credentials are managed by Grok — leave them unset to use the defaults.
+### Example: Team / Custom Proxy Configuration
 
-The same `[telemetry]` table also configures the **external OpenTelemetry stream**, an independent opt-in (it doesn't require the telemetry toggle above) that ships a curated, content-free usage schema to your *own* OTLP collector. Collector auth comes from `OTEL_EXPORTER_OTLP_HEADERS` and is never stored on disk. See [Monitoring & Usage](24-monitoring-usage.md) for the full schema, env vars, and privacy model.
-
-```toml
-[telemetry]
-otel_enabled = true                                       # external OTEL master switch (= GROK_EXTERNAL_OTEL)
-otel_metrics_exporter = "otlp"                            # otlp | console | none
-otel_logs_exporter = "otlp"                               # otlp | console | none
-otel_endpoint = "https://collector.corp.example:4318"     # OTLP base endpoint
-otel_protocol = "http/protobuf"                           # http/protobuf | grpc
-otel_certificate = "/etc/ssl/corp-ca.pem"                 # optional: trust private CA (path only)
-otel_client_certificate = "/etc/ssl/client.crt"           # optional: mTLS client cert (path only)
-otel_client_key = "/etc/ssl/client.key"                   # optional: mTLS client key (path only)
-otel_log_user_prompts = false                             # content gate (admins pin via requirements)
-otel_log_assistant_responses = false                      # unset follows prompts; pin false for prompts-only
-otel_log_tool_details = true                              # metadata/preview; enterprise default on for SIEM join
-otel_log_tool_content = false                             # full-body gate; independent of details — does not imply names/paths
-```
-
-Listed `[telemetry] otel_*` keys in signed `requirements.toml` **pin** over
-process env (destination lock). `managed_config.toml` does not. There is no
-`headers` key — collector tokens stay in `OTEL_EXPORTER_OTLP_HEADERS`. See
-[Monitoring & Usage](24-monitoring-usage.md).
-
-### Version pinning
-
-Control which versions the CLI may auto-update to and which versions may run. Set
-these in `[cli]`, or in a managed layer for fleet-wide policy. Each has an
-environment override that can only tighten the bound, for CI and testing.
-
-> **Changed:** `minimum_version` no longer blocks startup. It is now a soft
-> anti-downgrade floor for the updater. For a hard floor that prevents old
-> versions from starting, use `required_minimum_version`.
+A complete local config for pointing `mlx-agent` at a shared internal proxy with a credential helper:
 
 ```toml
 [cli]
-minimum_version = "0.2.109"          # updater won't downgrade below this
-maximum_version = "0.2.180"          # updater won't install above this
-required_minimum_version = "0.2.100" # refuse to start below this
-required_maximum_version = "0.2.200" # refuse to start above this
-```
+use_leader = false
 
-- `minimum_version` (`GROK_MINIMUM_VERSION`) is a soft anti-downgrade floor. The
-  updater skips a target below it and keeps the current version. It never blocks
-  startup.
-- `maximum_version` (`GROK_MAXIMUM_VERSION`) is a soft ceiling. The updater caps
-  its target at it and never installs above it.
-- `required_minimum_version` (`GROK_REQUIRED_MINIMUM_VERSION`) and
-  `required_maximum_version` (`GROK_REQUIRED_MAXIMUM_VERSION`) are hard bounds. If
-  the running version is outside the range, the CLI exits at startup and instructs
-  the user to install an approved version. `grok update` and `grok --version` keep
-  working so an out-of-range install can recover.
-- Bounds resolve across config layers by tightening only: a floor takes the
-  highest value and a ceiling the lowest, so a managed bound can't be loosened,
-  and a user or environment bound can't cancel a managed hard bound. An invalid
-  value is ignored so a bad policy can't block startup.
-- An explicit `grok update --version X` is allowed above the ceiling, to recover
-  from a too-new install, and rejected below the hard floor.
+[auth_provider.corp-sso]
+command = "/usr/local/bin/corp-llm-token"
+args = ["--audience", "llm-gateway"]
+token_ttl_secs = 3600
+timeout_secs = 30
 
-### Enterprise deployment
-
-A complete config for enterprise use:
-
-```toml
-[cli]
-auto_update = false
-
-[auth]
-auth_provider_command = "/usr/local/bin/my-company-auth-provider"
-auth_provider_label = "Acme Corp"
-auth_token_ttl = 3600
+[model_providers.corp-proxy]
+base_url = "https://llm-proxy.acme.com/v1"
+api_backend = "chat_completions"
+auth_provider = "corp-sso"
 
 [models]
-default = "company-grok"
+default = "company-coder"
 
-[model.company-grok]
-model = "grok-4.6"
-base_url = "https://grok-proxy.acme.com/"
-name = "Grok 4.6 (Proxy)"
-context_window = 128000
-
-[features]
-telemetry = false
+[model.company-coder]
+model = "coder-32b"
+model_provider = "corp-proxy"
+name = "Company Coder 32B"
+context_window = 131072
 ```
 
 ---
 
 ## pager.toml (appearance configuration)
 
-Location: `~/.grok/pager.toml`. This controls the TUI's look and feel. Changes apply on restart.
+Location: `~/.mlx-agent/pager.toml`. This controls the TUI's look and feel. Changes apply on restart.
 
 ### Terminal
 
@@ -745,62 +667,61 @@ disable_plugins = false               # hide hooks/plugins UI entirely
 
 ## Environment variables
 
-The key ones. See the README for the complete list.
+The runtime binary preserves `GROK_*` and `XAI_API_KEY` environment variable names. When launching via `@mlx-node/cli` (`mlx agent`), the `MLX_*` launcher variables below also apply.
 
-### Authentication
-
-| Variable | Description |
-|----------|-------------|
-| `XAI_API_KEY` | API key from console.x.ai |
-| `GROK_AUTH_PROVIDER_COMMAND` | External auth binary path |
-| `GROK_AUTH_PROVIDER_LABEL` | Display name on TUI login screen |
-| `GROK_AUTH_TOKEN_TTL` | Token lifetime in seconds |
-| `GROK_AUTH_EARLY_INVALIDATION_SECS` | Seconds before expiry to refresh (default: 300) |
-| `GROK_OIDC_ISSUER` | OIDC issuer URL |
-| `GROK_OIDC_CLIENT_ID` | OIDC client ID |
-
-### Endpoints
+### Endpoints & credentials
 
 | Variable | Description |
 |----------|-------------|
-| `GROK_CLI_CHAT_PROXY_BASE_URL` | Override API proxy base URL |
+| `XAI_API_KEY` | Fallback API key (also passed automatically by `mlx agent` for its loopback server; legacy `GROK_CODE_XAI_API_KEY` is accepted as fallback) |
+| `GROK_XAI_API_BASE_URL` | Base URL for default API-key inference and built-in model fallback (default: `http://127.0.0.1:8080/v1`) |
+| `GROK_MODELS_BASE_URL` | Base URL for `/models` discovery and custom-endpoint inference |
+| `GROK_MODELS_LIST_URL` | Full URL overriding `{base}/models` for catalog discovery only (does not change the inference base URL) |
+| `GROK_CLI_CHAT_PROXY_BASE_URL` | Override default proxy base URL (default: `http://127.0.0.1:8080/v1`) |
+| `GROK_DEFAULT_MODEL` | Override default model for new sessions |
 
-### Features
-
-| Variable | Description |
-|----------|-------------|
-| `GROK_MEMORY` | Enable (`1`) or disable (`0`) cross-session memory |
-| `GROK_SUBAGENTS` | Enable (`1`) or disable (`0`) subagents |
-| `GROK_WORKFLOWS` | Enable (`1`) or disable (`0`) background workflows and select the `/goal` driver (default on: host-owned workflow driver; off: legacy `update_goal`) |
-| `GROK_WEB_FETCH` | Enable (`1`) or disable (`0`) the web_fetch tool |
-| `GROK_WEB_FETCH_ALLOW_LOCAL` | Allow `web_fetch` to explicit loopback hosts only (`localhost` / `127.0.0.0/8` / `::1`). Same as `[toolset.web_fetch] allow_local`. Default off; private/metadata stay blocked. |
-| `GROK_AGENT` | Custom agent definition path or name |
-| `GROK_EXIT_TIMEOUT_SECS` | Seconds after a quit is requested before the process is force-exited if teardown hangs (default: 20, `0` disables; a hard exit follows 5s later) |
-
-### Logging
+### `mlx agent` launcher (`@mlx-node/cli`)
 
 | Variable | Description |
 |----------|-------------|
-| `GROK_LOG_FILE` | Write logs to this file path (used verbatim as the path) |
-| `RUST_LOG` | Log level filter (e.g. `debug`); controls the `GROK_LOG_FILE` log and headless stderr output |
+| `MLX_MODELS_DIR` | Override the local models directory (default: `~/.mlx-node/models`) |
+| `MLX_AGENT_HOME` | Override the agent config home passed to `mlx-agent` as `GROK_HOME` (default: `$HOME/.mlx-agent`) |
+| `MLX_AGENT_BIN` | Path to a locally built `mlx-agent` binary (shadows the managed download in `~/.mlx-node/bin`) |
+| `MLX_AGENT_TAG` | Pin the release tag downloaded by `mlx agent update` |
 
-### Paths
+### Paths & config overlays
 
 | Variable | Description |
 |----------|-------------|
-| `GROK_HOME` | Override config directory (default: `~/.grok`) |
+| `GROK_HOME` | Override config directory for direct `mlx-agent` invocations (default: `$HOME/.mlx-agent`) |
+| `GROK_CONFIG` | Inline JSON config overlay (deep-merged above `config.toml`, below `requirements.toml`) |
+| `GROK_CONFIG_PATH` | Path to an additional JSON/TOML config overlay file |
 | `GROK_RESPECT_GITIGNORE` | Force gitignore filtering on (`1`) or off (`0`); overrides `[tools] respect_gitignore` |
 
-### Telemetry
+### Features & UI
 
 | Variable | Description |
 |----------|-------------|
-| `GROK_TELEMETRY_ENABLED` | Enable/disable telemetry |
-| `GROK_TELEMETRY_TRACE_UPLOAD` | Enable/disable session trace upload |
-| `GROK_TELEMETRY_MIXPANEL_ENABLED` | Enable/disable Mixpanel specifically |
-| `GROK_EXTERNAL_OTEL` | External OTEL to your collector (see [24-monitoring-usage.md](24-monitoring-usage.md)) |
-| `GROK_FEEDBACK_ENABLED` | Enable/disable feedback system |
-| `GROK_DEPLOYMENT_KEY` | Management API key for enterprise |
+| `GROK_THEME` | Force color theme name (or `auto` / `system`); `LC_GROK_THEME` is also accepted |
+| `GROK_AGENT_DASHBOARD` | Enable (`1`) or disable (`0`) the Agent Dashboard |
+| `GROK_SUBAGENTS` | Enable (`1`) or disable (`0`) subagents |
+| `GROK_WORKFLOWS` | Enable (`1`) or disable (`0`) background workflows and select the `/goal` driver (default on: host-owned workflow driver; off: legacy `update_goal`) |
+| `GROK_AGENT` | Custom agent definition path or name |
+| `GROK_DEFAULT_SELECTED_PERMISSION` | Override `[ui] default_selected_permission` |
+| `GROK_EXIT_TIMEOUT_SECS` | Seconds after a quit is requested before the process is force-exited if teardown hangs (default: 20, `0` disables; a hard exit follows 5s later) |
+
+### Local debug & performance logging
+
+| Variable | Description |
+|----------|-------------|
+| `GROK_DEBUG_LOG` | Set to `1` for per-session debug logs in `~/.mlx-agent/debug/`, or to a file path for a single flat file |
+| `GROK_LOG_FILE` | Write logs to this file path (used verbatim; respects `RUST_LOG` and overrides `GROK_DEBUG_LOG`) |
+| `RUST_LOG` | Log level filter (e.g. `debug`); controls `GROK_LOG_FILE` and headless stderr output |
+| `GROK_HOOKS_LOG` | Set to `1` (`~/.mlx-agent/logs/hooks.log`) or a custom file path to log hooks and plugins |
+| `GROK_LOG_SAMPLING` | Set to `1` (or pass `--log-sampling`) to write JSONL sampling events to `~/.mlx-agent/logs/sampling.jsonl` |
+| `GROK_INSTRUMENTATION` | `log` (`~/.mlx-agent/logs/instrumentation.log`) or `chrome` (`~/.mlx-agent/logs/instrumentation.trace.json`) |
+| `GROK_INSTRUMENTATION_LOG` | Override output path for `GROK_INSTRUMENTATION` |
+| `GROK_SPAN_PROFILE_OUT` | File or directory path for folded wall-time span stack profiles written on exit |
 
 ---
 
@@ -808,28 +729,32 @@ The key ones. See the README for the complete list.
 
 | Path | Description |
 |------|-------------|
-| `~/.grok/config.toml` | Main configuration file |
-| `~/.grok/pager.toml` | TUI appearance configuration |
-| `~/.grok/auth.json` | Authentication credentials (auto-managed) |
-| `~/.grok/sessions/` | Persisted sessions (organized by working directory) |
-| `~/.grok/memory/` | Cross-session memory files and index |
-| `~/.grok/skills/` | User-scoped skill definitions |
-| `~/.grok/plugins/` | User-scoped plugins |
-| `~/.grok/agents/` | User-scoped agent definitions |
-| `~/.grok/lsp.json` | LSP server configuration (user-scoped) |
-| `~/.grok/logs/` | Internal log files (e.g. `unified.jsonl`, MCP server logs) |
-| `.grok/config.toml` | Project-scoped MCP servers, plugins, and permission rules |
-| `.grok/skills/` | Project-scoped skill definitions |
-| `.grok/plugins/` | Project-scoped plugins |
-| `.grok/agents/` | Project-scoped agent definitions |
-| `.grok/hooks/` | Project-scoped hooks |
-| `.grok/lsp.json` | LSP server configuration |
+| `~/.mlx-agent/config.toml` | Main user configuration file |
+| `~/.mlx-agent/pager.toml` | TUI appearance configuration |
+| `~/.mlx-agent/managed_config.toml` | Optional local managed defaults (user home) |
+| `~/.mlx-agent/requirements.toml` | Optional local policy constraints (user home) |
+| `/etc/grok/managed_config.toml` | Optional system-wide local defaults (Unix) |
+| `/etc/grok/requirements.toml` | Optional system-wide local policy constraints (Unix) |
+| `~/.mlx-agent/mcp_credentials.json` | MCP OAuth tokens (`0600` on Unix) |
+| `~/.mlx-agent/sessions/` | Persisted sessions (organized by working directory) |
+| `~/.mlx-agent/skills/` | User-scoped skill definitions |
+| `~/.mlx-agent/plugins/` | User-scoped plugins |
+| `~/.mlx-agent/agents/` | User-scoped agent definitions |
+| `~/.mlx-agent/workflows/` | User-scoped Rhai workflows |
+| `~/.mlx-agent/logs/` | Internal logs (`unified.jsonl`, `sampling.jsonl`, `hooks.log`, `instrumentation.trace.json`, MCP server logs) |
+| `~/.mlx-agent/debug/` | Per-session debug firehose logs (`--debug` / `GROK_DEBUG_LOG=1`) |
+| `.mlx-agent/config.toml` | Project-scoped MCP servers, plugins, permission rules, and `[mcp] max_output_bytes` |
+| `.mlx-agent/skills/` | Project-scoped skill definitions |
+| `.mlx-agent/plugins/` | Project-scoped plugins |
+| `.mlx-agent/agents/` | Project-scoped agent definitions |
+| `.mlx-agent/hooks/` | Project-scoped hooks |
+| `.mlx-agent/workflows/` | Project-scoped Rhai workflows |
 
-### How Grok saves `config.toml`
+### How `mlx-agent` saves `config.toml`
 
-Writes to **`~/.grok/config.toml`** (`/settings`, `/vim-mode`, and other user-config saves) follow a leaf symlink. The atomic rename writes the referent (a file in your dotfiles repo). The link stays a link. If the link is dangling, the write creates the referent as a regular file.
+Writes to **`~/.mlx-agent/config.toml`** (`/settings`, `/vim-mode`, and other user-config saves) follow a leaf symlink. The atomic rename writes the referent (a file in your dotfiles repo). The link stays a link. If the link is dangling, the write creates the referent as a regular file.
 
-Writes to a **project** `.grok/config.toml` (MCP / plugin / permission edits) **replace** a leaf symlink with a regular file. That keeps a later save from following the link out of the repository.
+Writes to a **project** `.mlx-agent/config.toml` (MCP / plugin / permission edits) **replace** a leaf symlink with a regular file. That keeps a later save from following the link out of the repository.
 
 A user `config.toml` that cannot be parsed is not overwritten. Fix the syntax (or restore a backup) and save again.
 
@@ -837,36 +762,15 @@ A user `config.toml` that cannot be parsed is not overwritten. Fix the syntax (o
 
 ## Project-scoped configuration
 
-Some settings can be set per-project by placing files in `.grok/` inside your repository:
+Some settings can be set per-project by placing files in `.mlx-agent/` inside your repository:
 
 | File | What it configures |
 |------|--------------------|
-| `.grok/config.toml` | MCP servers, plugins, permission rules, and the `[mcp] max_output_bytes` tool-result cap (other sections load only from `~/.grok/config.toml`) |
-| `.grok/skills/` | Project-specific skills |
-| `.grok/hooks/` | Project-specific lifecycle hooks |
-| `.grok/agents/` | Project-specific agent definitions |
-| `.grok/lsp.json` | LSP server configuration |
-| `.grok/sandbox.toml` | Custom sandbox profiles |
+| `.mlx-agent/config.toml` | MCP servers, plugins, permission rules, and the `[mcp] max_output_bytes` tool-result cap (other sections load only from `~/.mlx-agent/config.toml`) |
+| `.mlx-agent/skills/` | Project-specific skills |
+| `.mlx-agent/hooks/` | Project-specific lifecycle hooks |
+| `.mlx-agent/agents/` | Project-specific agent definitions |
+| `.mlx-agent/workflows/` | Project-specific Rhai workflows |
 | `AGENTS.md` | Project instructions (system prompt) |
 
 Project-scoped MCP servers override global ones with the same name (full replacement, not a merge).
-
----
-
-## LSP servers
-
-Language servers power passive diagnostics and the optional `lsp` tool (see the [`lsp_tools`](#general-settings) feature flag). Definitions come from three sources and merge by server name:
-
-| Source | Location | Scope |
-|--------|----------|-------|
-| User | `~/.grok/lsp.json` | All projects |
-| Project | `.grok/lsp.json` | Current repository |
-| Plugin | A trusted plugin's `.lsp.json` file, or an inline `lspServers` block in its `plugin.json` | Wherever the plugin is enabled |
-
-When the same server name comes from more than one source, it resolves highest-priority first:
-
-1. **Project** — `.grok/lsp.json`
-2. **User** — `~/.grok/lsp.json`
-3. **Plugins** — file-based `.lsp.json`, then inline `lspServers`, in plugin load order
-
-Project and user entries replace lower-priority ones of the same name. Plugin entries only add servers whose names aren't already defined by a local file, so a local `lsp.json` always wins over a plugin. Plugin LSP servers load only after the plugin is trusted (see [Plugins](09-plugins.md)).

@@ -296,7 +296,7 @@ fn handle_list_input(ev: &Event, st: &mut TutorialState) -> TutorialOutcome {
 /// Intro copy shown above the topic list.
 /// It doesn't promise how long the tour takes, just what it is and how to leave.
 const INTRO_LINES: [&str; 2] = [
-    "Quick tips to get the most out of Grok Build.",
+    "Quick tips to get the most out of mlx-agent.",
     "Pick a topic. Esc when you're done.",
 ];
 
@@ -346,12 +346,13 @@ pub fn render_tutorial(buf: &mut Buffer, area: Rect, st: &mut TutorialState, com
                 clickable: false,
                 id: 0,
             });
+            let display_content = topic.display_content();
             crate::views::modal::render_doc_viewer_overlay_with_shortcuts(
                 buf,
                 area,
                 &mut st.window,
                 topic.title,
-                topic_body(topic.content),
+                topic_body(&display_content),
                 &mut st.scroll,
                 &mut st.cached_lines,
                 compact,
@@ -367,12 +368,13 @@ pub fn render_tutorial(buf: &mut Buffer, area: Rect, st: &mut TutorialState, com
             else {
                 return;
             };
+            let display_content = doc.display_content();
             crate::views::modal::render_doc_viewer_overlay(
                 buf,
                 area,
                 &mut st.window,
                 doc.title,
-                doc.content,
+                &display_content,
                 &mut st.scroll,
                 &mut st.cached_lines,
                 compact,
@@ -408,7 +410,7 @@ fn render_list(buf: &mut Buffer, area: Rect, st: &mut TutorialState, compact: bo
         },
     ];
     let modal_config = ModalWindowConfig {
-        title: "Welcome to Grok Build",
+        title: "Welcome to mlx-agent",
         tabs: None,
         shortcuts: &shortcuts,
         sizing: ModalSizing {

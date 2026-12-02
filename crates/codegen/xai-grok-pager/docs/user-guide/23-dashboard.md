@@ -14,7 +14,7 @@ disk), or the workflows run UI (`/workflow runs`).
 
 ## Opening the dashboard
 
-- **`grok dashboard`** — launch the TUI into the dashboard.
+- **`mlx-agent dashboard`** — launch the TUI into the dashboard.
 - **`/dashboard`** (aliases **`/agents-dashboard`**, **`/sessions`**) — open
   from inside a session.
 - **`Ctrl+\`** — same view as the slash command.
@@ -27,15 +27,15 @@ Hidden in minimal mode. Set `GROK_AGENT_DASHBOARD=0` or
 ## What you see
 
 ```
-  main ~/xai [Choose Ctrl+l]                    ◆ 2 awaiting │ ⋮ 1 working │ ◇ 1 idle
+  main ~/projects/app [Choose Ctrl+l]           ◆ 2 awaiting │ ⋮ 1 working │ ◇ 1 idle
 
   + New Agent                                Open Previous /resume │ Worktree Ctrl+w
 
 ▌● reviewer · audit token flow    Awaiting your input            2m
- ● implementer · fix login bug    Running: cargo test           12m
- ⋅ refactor · feat/login          Responding…                   24m
+ ● implementer · fix auth bug     Running: cargo test           12m
+ ⋅ refactor · feat/auth           Responding…                   24m
  ○ housekeeping                   idle                           1h
- ● implementer · add login tests  8 tools · 1.2k tok            14m
+ ● implementer · add auth tests   8 tools · 1.2k tok            14m
 ╭─────────────────────────────────────────────────────────────────╮
 │ ❯ Dispatch a new agent                                          │
 ╰─ dispatch ──────────────────────────────────────────────────────╯
@@ -77,7 +77,7 @@ the 8 freshest, plus any active within the last hour. The rest fold into a
 `→` (or click) to expand, `←` to re-fold. The Idle header always shows the
 true total. Folding is suspended while a filter or search is active.
 
-State icons match other session lists in Grok Build:
+State icons match other session lists in mlx-agent:
 
 - `⋅`/`:`/`⸬`/`⁙` — animated spinner for **Working**
 - `●` — filled circle for **Needs input**, **Completed**, **Failed**,
@@ -139,7 +139,7 @@ until you quit.
 
 Opening a row shows the agent's conversation in the **details view**. The
 session's own header row does the work — no extra title band: the agent's
-name leads it (`name │ main ~/xai`; omitted for an unnamed session), and on
+name leads it (`name │ main ~/projects/app`; omitted for an unnamed session), and on
 the right, after the usual chips, sit `‹ 2/5 ›` (your position among the
 dashboard's agents; hidden when there is only one) and `[Dashboard]`. Keys
 go to the attached agent; `Esc` / `Ctrl+\` (or `[Dashboard]`) return to the
@@ -195,10 +195,10 @@ navigation cursor, not a reply target — open an agent to talk to it.
 - Empty input → open the selected row, or create a new agent when
   `+ New Agent` is focused.
 
-`/usage` opens the usage modal over the dashboard. The dashboard has no
-session, so the **Usage limit** tab shows your account allowance while the
-two session tabs read "No active session"; open an agent for its context and
-token totals (`/context` and `/session-info` only work inside a session).
+`/usage` opens the usage modal over the dashboard to display local session
+token and cost usage. Because the dashboard has no active session, the session
+tabs read "No active session"; open an agent for its context, token, and cost
+totals (`/context` and `/session-info` also only work inside a session).
 `Esc` or `[✗]` closes it.
 
 `Ctrl+S` after typing dispatches **and** attaches; plain `Enter` stays on the
@@ -305,7 +305,7 @@ Prefixes (only inside search mode):
 
 ## Persistence
 
-Per-user preferences under `[dashboard]` in `~/.grok/config.toml`:
+Per-user preferences under `[dashboard]` in `~/.mlx-agent/config.toml`:
 
 ```toml
 [dashboard]
