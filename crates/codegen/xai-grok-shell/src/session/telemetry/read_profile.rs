@@ -283,7 +283,6 @@ fn map_role(role: xai_grok_tools::types::source_summary::ReadRole) -> ReadFileRo
         ReadRole::SkillEntry => ReadFileRole::SkillEntry,
         ReadRole::SkillSupport => ReadFileRole::SkillSupport,
         ReadRole::Instruction => ReadFileRole::Instruction,
-        ReadRole::Memory => ReadFileRole::Memory,
         ReadRole::Ordinary => ReadFileRole::Ordinary,
         ReadRole::Unknown => ReadFileRole::Unknown,
     }

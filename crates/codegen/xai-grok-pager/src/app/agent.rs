@@ -112,10 +112,6 @@ pub enum AgentCommand {
     /// Forking the current session into a peer (no-worktree path).
     /// Drives the spinner shown on the placeholder agent while the `x.ai/session/fork` request is in flight.
     ForkSession,
-    /// `/flush`: capture this session's memory now.
-    MemoryFlush,
-    /// `/dream`: consolidate memory now.
-    MemoryDream,
 }
 impl AgentCommand {
     /// Human-readable label for the status line (e.g., "Compacting").
@@ -127,8 +123,6 @@ impl AgentCommand {
             Self::RestoreWorktree => "Restoring session in worktree",
             Self::RestoreCode => "Restoring code",
             Self::ForkSession => "Forking session",
-            Self::MemoryFlush => "Flushing memory",
-            Self::MemoryDream => "Consolidating memory",
         }
     }
     /// The raw command text (e.g., "/compact").
@@ -140,8 +134,6 @@ impl AgentCommand {
             Self::RestoreWorktree => "worktree",
             Self::RestoreCode => "restore",
             Self::ForkSession => "fork",
-            Self::MemoryFlush => "/flush",
-            Self::MemoryDream => "/dream",
         }
     }
     /// Manual `/compact` or the idle family-switch compact that reuses the same cancel/status path.

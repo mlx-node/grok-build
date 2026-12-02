@@ -281,8 +281,6 @@ pub struct RuntimeResolutionContext<'a> {
     pub cli_subagents: Option<bool>,
     pub cli_web_search_model: Option<&'a str>,
     pub cli_session_summary_model: Option<&'a str>,
-    /// CLI memory override set by a legacy compatibility flag.
-    pub memory_enabled_override: Option<bool>,
     /// CLI `--disable-web-search` flag. ORed with config.toml value.
     pub disable_web_search: bool,
     /// CLI `--todo-gate` flag. Session-scoped, not persisted.
@@ -378,7 +376,9 @@ pub struct FeedbackUserConfig {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompactionConfig {
-    pub memory_flush: Option<crate::config::MemoryFlushSettings>,
+    /// Legacy `[compaction.memory_flush]` table tolerated on disk for backward compatibility.
+    #[serde(default, skip_serializing)]
+    pub memory_flush: Option<toml::Value>,
     pub pruning: Option<crate::config::PruningSettings>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -758,10 +758,12 @@ pub struct Config {
     pub disabled_mcp_tools: std::collections::HashMap<String, Vec<String>>,
     #[serde(default, skip_serializing)]
     pub subagents: crate::config::SubagentsConfig,
+    /// Legacy `[memory]` table tolerated on disk for backward compatibility.
     #[serde(default, skip_serializing)]
-    pub memory: crate::config::MemorySettings,
+    pub memory: Option<toml::Value>,
+    /// Legacy `[memory_v2]` table tolerated on disk for backward compatibility.
     #[serde(default, skip_serializing)]
-    pub memory_v2: crate::config::MemoryV2Settings,
+    pub memory_v2: Option<toml::Value>,
     #[serde(default, skip_serializing)]
     pub compaction: CompactionConfig,
     #[serde(default, skip_serializing)]
@@ -813,17 +815,13 @@ pub struct Config {
     pub default_yolo_mode: bool,
     /// Start sessions in auto permission mode (classifier) when no per-session override.
     pub default_auto_mode: bool,
-    /// CLI memory override preserved across config and remote-setting refreshes.
-    #[serde(skip)]
-    pub memory_enabled_override: Option<bool>,
     /// Original CLI subagents tri-state (`--no-subagents` is `Some(false)`), preserved for re-resolution when remote settings are refreshed on /new.
     #[serde(skip)]
     pub cli_subagents: Option<bool>,
-    /// Resolved memory configuration, including the disabled state so mode is
-    /// pinned when a session is spawned.
+    /// Resolved tool-result pruning configuration (`[compaction.pruning]`).
     /// Resolved by [`RuntimeResolutionContext`] in [`Config::resolve_runtime_fields`].
     #[serde(skip)]
-    pub memory_config: Option<crate::config::MemoryConfig>,
+    pub pruning_config: crate::config::PruningConfig,
     /// CLI override: path to an agent profile (.md file with YAML frontmatter).
     #[serde(skip)]
     pub agent_profile_path: Option<PathBuf>,
@@ -1097,8 +1095,8 @@ impl Default for Config {
             disabled_mcp_servers: Vec::new(),
             disabled_mcp_tools: std::collections::HashMap::new(),
             subagents: crate::config::SubagentsConfig::default(),
-            memory: crate::config::MemorySettings::default(),
-            memory_v2: crate::config::MemoryV2Settings::default(),
+            memory: None,
+            memory_v2: None,
             compaction: CompactionConfig::default(),
             managed_mcps: crate::config::ManagedMcpsConfig::default(),
             auth: None,
@@ -1141,9 +1139,8 @@ impl Default for Config {
             respect_gitignore: false,
             disable_zdr_incompatible_tools: false,
             path_not_found_hints: false,
-            memory_enabled_override: None,
             cli_subagents: None,
-            memory_config: None,
+            pruning_config: crate::config::PruningConfig::default(),
             managed_mcps_enabled: true,
             managed_mcp_gateway_tools_enabled: false,
             compat_resolved: CompatConfig::default(),
@@ -1161,7 +1158,6 @@ impl Default for Config {
 /// A key missing from it costs a visible false alarm, not a silent hole in the check. `image_edit` is left out on purpose, because only a pin sets it, so a plain entry in a user's config stays an unrecognized key.
 pub(crate) const UNMIRRORED_BOOLEAN_FEATURES: &[&str] = &[
     "campaigns",
-    "remember_mode",
     "remote_fetch",
     "zdr_access_enabled",
 ];
@@ -1659,9 +1655,7 @@ impl Config {
         self.session_summary_model = models.session_summary;
         self.image_description_model = models.image_description;
         self.prompt_suggest_model_pin = models.prompt_suggestion;
-        self.memory_enabled_override = ctx.memory_enabled_override;
-        let mem = self.resolve_memory(ctx.memory_enabled_override, ctx.remote_settings);
-        self.memory_config = Some(mem);
+        self.pruning_config = self.resolve_pruning(ctx.remote_settings);
         self.disable_web_search = self.disable_web_search || ctx.disable_web_search;
         self.todo_gate = ctx.todo_gate;
         self.laziness_debug_log = ctx.laziness_debug_log.map(std::path::Path::to_path_buf);
@@ -1676,22 +1670,13 @@ impl Config {
             ctx.remote_settings,
         );
     }
-    /// The memory resolution every backend applies.
-    pub fn resolve_memory(
+    /// Resolve `[compaction.pruning]` settings against optional remote settings.
+    pub fn resolve_pruning(
         &self,
-        memory_enabled_override: Option<bool>,
         remote: Option<&crate::util::config::RemoteSettings>,
-    ) -> crate::config::MemoryConfig {
-        let default_flush = crate::config::MemoryFlushSettings::default();
+    ) -> crate::config::PruningConfig {
         let default_pruning = crate::config::PruningSettings::default();
-        crate::config::MemoryConfig::resolve_settings(
-            memory_enabled_override,
-            &self.memory,
-            &self.memory_v2,
-            self.compaction
-                .memory_flush
-                .as_ref()
-                .unwrap_or(&default_flush),
+        crate::config::PruningConfig::resolve(
             self.compaction.pruning.as_ref().unwrap_or(&default_pruning),
             remote,
         )
@@ -1721,7 +1706,6 @@ impl Config {
             cli_subagents: self.cli_subagents,
             cli_web_search_model: cli_web_search_model.as_deref(),
             cli_session_summary_model: cli_session_summary_model.as_deref(),
-            memory_enabled_override: self.memory_enabled_override,
             disable_web_search: self.disable_web_search,
             todo_gate: self.todo_gate,
             laziness_debug_log: laziness_debug_log.as_deref(),

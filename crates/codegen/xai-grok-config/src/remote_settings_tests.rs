@@ -421,44 +421,8 @@ fn remote_settings_inference_idle_timeout_present() {
     assert_eq!(settings.inference_idle_timeout_secs, Some(180));
 }
 #[test]
-fn remote_settings_initial_injection_deserialize_present() {
-    let json = r#"{"memory_initial_injection_enabled": false, "memory_initial_injection_min_score": 0.66}"#;
-    let settings: RemoteSettings = serde_json::from_str(json).unwrap();
-    assert_eq!(settings.memory_initial_injection_enabled, Some(false));
-    assert_eq!(settings.memory_initial_injection_min_score, Some(0.66));
-}
-#[test]
-fn remote_settings_memory_v2_round_trips_and_defaults_absent() {
-    for expected in [true, false] {
-        let settings: RemoteSettings = serde_json::from_value(serde_json::json!({
-            "memory_v2": {
-                "enabled": expected,
-                "capture_status_enabled": expected,
-            },
-        }))
-        .unwrap();
-        let memory_v2 = settings.memory_v2.as_ref().unwrap();
-        assert_eq!(memory_v2.enabled, Some(expected));
-        assert_eq!(memory_v2.capture_status_enabled, Some(expected));
-        let round_trip: RemoteSettings =
-            serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
-        let memory_v2 = round_trip.memory_v2.as_ref().unwrap();
-        assert_eq!(memory_v2.enabled, Some(expected));
-        assert_eq!(memory_v2.capture_status_enabled, Some(expected));
-    }
-    let absent: RemoteSettings = serde_json::from_str("{}").unwrap();
-    assert_eq!(absent.memory_v2, None);
-}
-#[test]
-fn remote_settings_initial_injection_deserialize_absent() {
-    let json = r#"{"memory_enabled": true}"#;
-    let settings: RemoteSettings = serde_json::from_str(json).unwrap();
-    assert_eq!(settings.memory_initial_injection_enabled, None);
-    assert_eq!(settings.memory_initial_injection_min_score, None);
-}
-#[test]
 fn remote_settings_inference_idle_timeout_absent() {
-    let json = r#"{"memory_enabled": true}"#;
+    let json = r#"{}"#;
     let settings: RemoteSettings = serde_json::from_str(json).unwrap();
     assert_eq!(settings.inference_idle_timeout_secs, None);
 }

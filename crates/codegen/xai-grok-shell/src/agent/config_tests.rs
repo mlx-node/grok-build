@@ -345,7 +345,6 @@ fn resolve_runtime_fields_propagates_disable_zdr_incompatible_tools() {
             cli_subagents: None,
             cli_web_search_model: None,
             cli_session_summary_model: None,
-            memory_enabled_override: None,
             disable_web_search: false,
             todo_gate: false,
             laziness_debug_log: None,
@@ -363,34 +362,6 @@ fn resolve_runtime_fields_propagates_disable_zdr_incompatible_tools() {
     assert!(cfg.disable_zdr_incompatible_tools);
 }
 #[test]
-fn re_resolve_runtime_fields_refreshes_typed_memory_from_raw_config() {
-    let initial: toml::Value = toml::from_str(
-            "[memory]\nenabled = true\n[memory.search]\nmax_results = 6\n[memory_v2]\nenabled = false\ncapture_status_enabled = false",
-        )
-        .unwrap();
-    let updated: toml::Value = toml::from_str(
-            "[memory]\nenabled = true\n[memory.search]\nmax_results = 12\n[memory_v2]\nenabled = true\ncapture_status_enabled = true",
-        )
-        .unwrap();
-    let mut cfg = Config::new_from_toml_cfg(&initial).unwrap();
-    cfg.memory_enabled_override = Some(true);
-    cfg.re_resolve_runtime_fields(&updated);
-    let memory = cfg.memory_config.unwrap();
-    assert_eq!(memory.search.max_results, 12);
-    assert_eq!(memory.mode, crate::config::MemoryMode::V2);
-    assert!(memory.v2.capture_status_enabled);
-}
-#[test]
-fn resolved_memory_config_uses_isolated_v2_namespace() {
-    let raw: toml::Value =
-        toml::from_str("[memory]\nenabled = true\n[memory_v2]\nenabled = true").unwrap();
-    let mut cfg = Config::new_from_toml_cfg(&raw).unwrap();
-    cfg.re_resolve_runtime_fields(&raw);
-    let memory = cfg.memory_config.expect("resolved config is retained");
-    assert!(memory.enabled);
-    assert_eq!(memory.mode, crate::config::MemoryMode::V2);
-}
-#[test]
 fn resolve_runtime_fields_propagates_disable_web_search() {
     fn ctx(raw: &toml::Value, disable_web_search: bool) -> RuntimeResolutionContext<'_> {
         RuntimeResolutionContext {
@@ -400,7 +371,6 @@ fn resolve_runtime_fields_propagates_disable_web_search() {
             cli_subagents: None,
             cli_web_search_model: None,
             cli_session_summary_model: None,
-            memory_enabled_override: None,
             disable_web_search,
             todo_gate: false,
             laziness_debug_log: None,
@@ -6224,7 +6194,6 @@ fn resolve_runtime_fields_compat_asymmetric_sources() {
         cli_subagents: None,
         cli_web_search_model: None,
         cli_session_summary_model: None,
-        memory_enabled_override: None,
         disable_web_search: false,
         todo_gate: false,
         laziness_debug_log: None,
@@ -6248,7 +6217,6 @@ fn resolve_runtime_fields_interactive_defaults() {
         cli_subagents: None,
         cli_web_search_model: None,
         cli_session_summary_model: None,
-        memory_enabled_override: None,
         disable_web_search: false,
         todo_gate: false,
         laziness_debug_log: None,
@@ -6282,7 +6250,6 @@ fn resolve_runtime_fields_headless_defaults() {
         cli_subagents: None,
         cli_web_search_model: None,
         cli_session_summary_model: None,
-        memory_enabled_override: None,
         disable_web_search: false,
         todo_gate: false,
         laziness_debug_log: None,
@@ -6312,7 +6279,6 @@ fn resolve_runtime_fields_managed_gateway_tools_from_remote() {
         cli_subagents: None,
         cli_web_search_model: None,
         cli_session_summary_model: None,
-        memory_enabled_override: None,
         disable_web_search: false,
         todo_gate: false,
         laziness_debug_log: None,
@@ -6333,7 +6299,6 @@ fn resolve_runtime_fields_subagents_from_config() {
         cli_subagents: None,
         cli_web_search_model: None,
         cli_session_summary_model: None,
-        memory_enabled_override: None,
         disable_web_search: false,
         todo_gate: false,
         laziness_debug_log: None,
@@ -6354,7 +6319,6 @@ fn resolve_runtime_fields_cli_subagents_override() {
         cli_subagents: Some(true),
         cli_web_search_model: None,
         cli_session_summary_model: None,
-        memory_enabled_override: None,
         disable_web_search: false,
         todo_gate: false,
         laziness_debug_log: None,
@@ -6375,7 +6339,6 @@ fn resolve_runtime_fields_cli_no_subagents_disables_over_config() {
         cli_subagents: Some(false),
         cli_web_search_model: None,
         cli_session_summary_model: None,
-        memory_enabled_override: None,
         disable_web_search: false,
         todo_gate: false,
         laziness_debug_log: None,
@@ -6397,7 +6360,6 @@ fn resolve_runtime_fields_partial_subagents_table_stays_enabled() {
         cli_subagents: None,
         cli_web_search_model: None,
         cli_session_summary_model: None,
-        memory_enabled_override: None,
         disable_web_search: false,
         todo_gate: false,
         laziness_debug_log: None,
@@ -6420,7 +6382,6 @@ fn resolve_runtime_fields_gitignore_from_env() {
         cli_subagents: None,
         cli_web_search_model: None,
         cli_session_summary_model: None,
-        memory_enabled_override: None,
         disable_web_search: false,
         todo_gate: false,
         laziness_debug_log: None,
@@ -6442,7 +6403,6 @@ fn resolve_runtime_fields_model_overrides_from_cli() {
         cli_subagents: None,
         cli_web_search_model: Some("custom-ws"),
         cli_session_summary_model: Some("custom-ss"),
-        memory_enabled_override: None,
         disable_web_search: false,
         todo_gate: false,
         laziness_debug_log: None,
@@ -6468,7 +6428,6 @@ fn resolve_runtime_fields_path_hints_from_remote() {
         cli_subagents: None,
         cli_web_search_model: None,
         cli_session_summary_model: None,
-        memory_enabled_override: None,
         disable_web_search: false,
         todo_gate: false,
         laziness_debug_log: None,
@@ -6489,7 +6448,6 @@ fn resolve_runtime_fields_idempotent() {
         cli_subagents: None,
         cli_web_search_model: None,
         cli_session_summary_model: None,
-        memory_enabled_override: None,
         disable_web_search: false,
         todo_gate: false,
         laziness_debug_log: None,

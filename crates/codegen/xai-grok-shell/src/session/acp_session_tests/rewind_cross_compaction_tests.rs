@@ -764,3 +764,152 @@ async fn repair_is_refused_while_a_turn_runs() {
         })
         .await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn rewind_to_legacy_compaction_checkpoint_sanitizes_retired_memory() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (persistence_tx, _persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut actor = create_test_actor(0, 200_000, 80, gateway_tx, persistence_tx).await;
+
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            actor.session_info.id = acp::SessionId::new(format!("rw-legacy-mem-{unique}"));
+            let session_dir = crate::session::persistence::session_dir(&actor.session_info);
+            std::fs::create_dir_all(session_dir.join("compaction_checkpoints")).unwrap();
+
+            let custom_instruction = "CUSTOM_RULE: keep responses concise.";
+            let custom_memory_tag = "<memory>\nuser custom memory note\n</memory>";
+            let agent_memory_block = "<agent-memory>\nMemory directory: /repo/.mlx-agent/agent-memory/reviewer\nMemory file: /repo/.mlx-agent/agent-memory/reviewer/MEMORY.md\n\nKeep reviewer convention.\n</agent-memory>";
+            let human_quoted_prompt = "Why did the old log include this?\n<memory-context>\n## Relevant Memory from Past Sessions\n\nHUMAN_QUOTED_SNIPPET\n</memory-context>";
+
+            let ckpt_id = "ckpt-legacy-mem";
+            let ckpt_file = CompactionCheckpointFile {
+                checkpoint_id: ckpt_id.to_string(),
+                prompt_index_at_compaction: 5,
+                compacted_history: vec![
+                    ConversationItem::system(format!(
+                        "Base prompt.\n\n<memory>\nMemory is a user-controlled filesystem knowledge base of what earlier sessions learned.\nCKPT_RETIRED_V2_INSTRUCTIONS\n</memory>\n\n{custom_instruction}\n\n{custom_memory_tag}\n\n{agent_memory_block}\n\n<memory-context>\n## Global memory manifest\n**Scope root:** `/tmp/global`\n\nCKPT_RETIRED_SYSTEM_MANIFEST\n</memory-context>"
+                    )),
+                    ConversationItem::user_meta("UI0"),
+                    ConversationItem::user_meta("SUMMARY"),
+                    ConversationItem::system_reminder(
+                        "<system-reminder>\n## Active TODOs\n- keep-todo-after-rewind\n\n<memory-context>\n## Relevant Memory from Past Sessions\n\nCKPT_RETIRED_MIXED_REMINDER\n</memory-context>\n</system-reminder>",
+                    ),
+                    ConversationItem::system_reminder(
+                        "<memory-context>\n## Global memory manifest\n**Scope root:** `/tmp/global`\n\nCKPT_RETIRED_ONLY_REMINDER\n</memory-context>",
+                    ),
+                ],
+                schema_version: 1,
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                original_user_info: Some("UI0".to_string()),
+                reread_file_paths: vec![],
+            };
+            std::fs::write(
+                session_dir.join(format!("compaction_checkpoints/{ckpt_id}.json")),
+                serde_json::to_vec(&ckpt_file).unwrap(),
+            )
+            .unwrap();
+
+            let updates = vec![
+                user_chunk("P0", 0),
+                user_chunk("P1", 1),
+                user_chunk("P2", 2),
+                user_chunk("P3", 3),
+                user_chunk("P4", 4),
+                checkpoint_update(ckpt_id, 5),
+                user_chunk(human_quoted_prompt, 5),
+                agent_chunk("R5"),
+                user_chunk("P6", 6),
+            ];
+            let mut content = Vec::new();
+            for u in &updates {
+                let env = SessionUpdateEnvelope::from_update(u).unwrap();
+                content.extend(serde_json::to_vec(&env).unwrap());
+                content.push(b'\n');
+            }
+            std::fs::write(session_dir.join("updates.jsonl"), content).unwrap();
+
+            let mut snap = actor
+                .chat_state_handle
+                .snapshot()
+                .await
+                .expect("snapshot available");
+            snap.conversation = vec![
+                ConversationItem::system("CLEAN_LIVE_SYS"),
+                ConversationItem::user_meta("UI0"),
+                ConversationItem::user_meta("SUMMARY"),
+                ConversationItem::user(human_quoted_prompt),
+                ConversationItem::assistant("R5"),
+                ConversationItem::user("P6"),
+            ];
+            snap.prompt_index = 7;
+            snap.prompt_texts = (0..7).map(|i| format!("P{i}")).collect();
+            snap.last_compaction_prompt_index = Some(5);
+            actor.chat_state_handle.restore_snapshot(snap);
+
+            // Rewind to prompt 6 (post-compaction: reloads ckpt-legacy-mem + P5 + R5).
+            let resp = actor
+                .handle_rewind(RewindRequest {
+                    target_prompt_index: 6,
+                    force: true,
+                    mode: RewindMode::ConversationOnly,
+                })
+                .await
+                .expect("handle_rewind ok");
+            assert!(resp.success, "rewind should succeed: {resp:?}");
+
+            let restored = actor.chat_state_handle.get_conversation().await;
+            let req = actor
+                .chat_state_handle
+                .build_request(vec![], None, "conv".into(), "req-post-rewind".into())
+                .await
+                .expect("build_request after rewind");
+
+            let _ = std::fs::remove_dir_all(&session_dir);
+
+            for (label, items) in [("restored", &restored), ("build_request", &req.items)] {
+                let joined: String = items
+                    .iter()
+                    .map(ConversationItem::text_content)
+                    .collect::<Vec<_>>()
+                    .join("\n---\n");
+                for forbidden in [
+                    "CKPT_RETIRED_V2_INSTRUCTIONS",
+                    "CKPT_RETIRED_SYSTEM_MANIFEST",
+                    "CKPT_RETIRED_MIXED_REMINDER",
+                    "CKPT_RETIRED_ONLY_REMINDER",
+                ] {
+                    assert!(
+                        !joined.contains(forbidden),
+                        "{label}: retired memory leaked after rewind: {forbidden}\n{joined}"
+                    );
+                }
+                assert!(
+                    joined.contains(custom_instruction),
+                    "{label}: custom system instruction lost after rewind"
+                );
+                assert!(
+                    joined.contains(custom_memory_tag),
+                    "{label}: custom <memory> tag lost after rewind"
+                );
+                assert!(
+                    joined.contains(agent_memory_block),
+                    "{label}: <agent-memory> block lost after rewind"
+                );
+                assert!(
+                    joined.contains("keep-todo-after-rewind"),
+                    "{label}: non-memory TODO reminder lost after rewind"
+                );
+                assert!(
+                    joined.contains("HUMAN_QUOTED_SNIPPET"),
+                    "{label}: human prompt quoting <memory-context> must survive untouched"
+                );
+            }
+        })
+        .await;
+}

@@ -61,7 +61,7 @@ mod inbound_title_scrub_tests {
     fn leaves_other_variants_untouched() {
         let mut n = SessionNotification {
             session_id: agent_client_protocol::SessionId::new("s"),
-            update: SessionUpdate::MemoryFlushStarted,
+            update: SessionUpdate::Unknown,
             meta: Some(serde_json::json!({ TITLE_IS_MANUAL_META_KEY: true })),
         };
         scrub_inbound_session_summary(&mut n);

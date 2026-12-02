@@ -163,8 +163,6 @@ async fn main_and_compaction_bodies(signature: Option<&str>) -> (Value, Value) {
         .build_request(
             tools(),
             None,
-            false,
-            None,
             "conv".to_string(),
             "req".to_string(),
         )

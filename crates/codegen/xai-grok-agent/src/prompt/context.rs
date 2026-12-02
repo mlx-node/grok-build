@@ -99,17 +99,6 @@ pub struct PromptContext {
     pub persona_summaries: Vec<String>,
     /// ISO-8601 UTC timestamp captured at build time.
     pub build_timestamp_utc: String,
-    /// Whether the memory system is enabled for this session.
-    /// When true, the system prompt includes a `<memory>` section telling the model it can use `memory_search` and `memory_get`.
-    #[serde(default)]
-    pub memory_enabled: bool,
-    /// Whether isolated filesystem-based Memory is enabled.
-    #[serde(default)]
-    pub memory_v2_enabled: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_global_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_workspace_path: Option<String>,
     /// Role instructions to include in the system prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_instructions: Option<String>,
@@ -180,10 +169,6 @@ impl Default for PromptContext {
             agents_md_files: vec![],
             persona_summaries: vec![],
             build_timestamp_utc: chrono::Utc::now().to_rfc3339(),
-            memory_enabled: false,
-            memory_v2_enabled: false,
-            memory_global_path: None,
-            memory_workspace_path: None,
             role_instructions: None,
             persona_instructions: None,
             os_name: None,
@@ -229,10 +214,6 @@ impl PromptContext {
     /// These are the agent-specific values that get merged with the tool context in `TemplateRenderer::render_with_extra()`.
     pub fn placeholders(&self) -> serde_json::Value {
         serde_json::json!({
-            "memory_enabled": self.memory_enabled,
-            "memory_v2_enabled": self.memory_v2_enabled,
-            "memory_global_path": self.memory_global_path.as_deref().unwrap_or(""),
-            "memory_workspace_path": self.memory_workspace_path.as_deref().unwrap_or(""),
             "role_instructions": self.role_instructions.as_deref().unwrap_or(""),
             "persona_instructions": self.persona_instructions.as_deref().unwrap_or(""),
             "os_name": self.os_name.as_deref().unwrap_or(""),
@@ -321,10 +302,6 @@ mod tests {
             agents_md_files: vec![],
             persona_summaries: vec![],
             build_timestamp_utc: TEST_TIMESTAMP.to_string(),
-            memory_enabled: false,
-            memory_v2_enabled: false,
-            memory_global_path: None,
-            memory_workspace_path: None,
             role_instructions: None,
             persona_instructions: None,
             os_name: None,
@@ -460,8 +437,6 @@ mod tests {
     fn test_placeholders_contains_agent_fields() {
         let ctx = test_context();
         let p = ctx.placeholders();
-        assert_eq!(jp(&p, "/memory_enabled"), false);
-        assert_eq!(jp(&p, "/memory_v2_enabled"), false);
         assert!(p.get("role_instructions").is_some());
         assert!(p.get("persona_instructions").is_some());
         assert_eq!(jp(&p, "/system_prompt_label"), DEFAULT_SYSTEM_PROMPT_LABEL);
@@ -480,14 +455,12 @@ mod tests {
         assert_eq!(ctx.system_prompt_label, DEFAULT_SYSTEM_PROMPT_LABEL);
     }
     #[test]
-    fn test_placeholders_includes_all_eight_keys() {
+    fn test_placeholders_includes_all_keys() {
         let mut ctx = test_context();
         ctx.os_name = Some("linux".into());
         ctx.shell_path = Some("/bin/bash".into());
         ctx.working_directory = Some("/workspace".into());
         ctx.current_date = Some("2026-03-26".into());
-        ctx.memory_enabled = true;
-        ctx.memory_v2_enabled = true;
         ctx.role_instructions = Some("test role".into());
         ctx.persona_instructions = Some("test persona".into());
         let p = ctx.placeholders();
@@ -495,8 +468,6 @@ mod tests {
         assert_eq!(jp(&p, "/shell_path"), "/bin/bash");
         assert_eq!(jp(&p, "/working_directory"), "/workspace");
         assert_eq!(jp(&p, "/current_date"), "2026-03-26");
-        assert_eq!(jp(&p, "/memory_enabled"), true);
-        assert_eq!(jp(&p, "/memory_v2_enabled"), true);
         assert_eq!(jp(&p, "/role_instructions"), "test role");
         assert_eq!(jp(&p, "/persona_instructions"), "test persona");
     }
@@ -634,10 +605,6 @@ mod tests {
                 "- **implementer** [user]: Code implementer".to_string(),
             ],
             build_timestamp_utc: TEST_TIMESTAMP.to_string(),
-            memory_enabled: true,
-            memory_v2_enabled: false,
-            memory_global_path: None,
-            memory_workspace_path: None,
             role_instructions: None,
             persona_instructions: None,
             os_name: None,
@@ -725,7 +692,6 @@ mod tests {
             shell_path => "/bin/bash",
             working_directory => "/workspace",
             current_date => "2026-03-26",
-            memory_enabled => true,
             role_instructions => "",
             persona_instructions => "",
             tools => minijinja::context! {
@@ -735,23 +701,9 @@ mod tests {
                     search => "grep",
                     execute => "run_terminal_cmd",
                     background_task_action => "get_task_output",
-                    memory_search => "memory_search",
-                    memory_get => "memory_get",
                 }
             },
         }
-    }
-    #[test]
-    fn child_rendered_prompt_includes_memory_section() {
-        let rendered = render_subagent_template(base_template_ctx());
-        assert!(
-            rendered.contains("<memory>"),
-            "should contain <memory> section"
-        );
-        assert!(
-            rendered.contains("memory_search"),
-            "should reference memory_search"
-        );
     }
     #[test]
     fn child_rendered_prompt_includes_user_info_block() {
@@ -785,7 +737,6 @@ mod tests {
             shell_path => "/bin/bash",
             working_directory => "/workspace",
             current_date => "2026-03-26",
-            memory_enabled => false,
             role_instructions => "Follow Rust conventions",
             persona_instructions => "You are a code reviewer",
             tools => minijinja::context! {
@@ -804,10 +755,7 @@ mod tests {
         assert!(rendered.contains("Follow Rust conventions"));
         assert!(rendered.contains("<persona>"));
         assert!(rendered.contains("You are a code reviewer"));
-        assert!(
-            !rendered.contains("<memory>"),
-            "memory should be absent when disabled"
-        );
+        assert!(!rendered.contains("<memory>"));
     }
     #[test]
     fn child_rendered_prompt_has_background_tasks_when_execute_available() {
@@ -836,7 +784,6 @@ mod tests {
             shell_path => "/bin/bash",
             working_directory => "/workspace",
             current_date => "2026-03-26",
-            memory_enabled => false,
             role_instructions => "",
             persona_instructions => "",
             tools => minijinja::context! {
@@ -860,7 +807,6 @@ mod tests {
             shell_path => "/bin/bash",
             working_directory => "/workspace",
             current_date => "2026-03-26",
-            memory_enabled => false,
             role_instructions => "",
             persona_instructions => "",
             tools => minijinja::context! {
@@ -889,7 +835,6 @@ mod tests {
             shell_path => "/bin/bash",
             working_directory => "/workspace",
             current_date => "2026-03-26",
-            memory_enabled => false,
             role_instructions => "",
             persona_instructions => "",
             tools => minijinja::context! {

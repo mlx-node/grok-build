@@ -289,6 +289,10 @@ impl SessionActor {
             let needs_replay = self.needs_compaction_replay().await;
 
             let mut conversation = self.chat_state_handle.get_conversation().await;
+            let prior_system_prompt = conversation.first().and_then(|item| match item {
+                ConversationItem::System(sys) => Some(sys.content.clone()),
+                _ => None,
+            });
 
             // Cross-compaction replay recomputes whether a compaction summary survives; `None` keeps the existing marker (standard truncation)
             let mut replay_compaction_marker: Option<Option<usize>> = None;
@@ -363,6 +367,20 @@ impl SessionActor {
                 // "Rewind to N" means restoring the state from before prompt N ran, keeping prompts 0..N-1; target 0 keeps only the session preamble
                 let keep_count = conversation_truncate_for_prompt(&conversation, target_index);
                 conversation.truncate(keep_count);
+            }
+
+            if needs_replay && sanitize_resumed_memory_history(&mut conversation, &mut None) {
+                if !matches!(conversation.first(), Some(ConversationItem::System(_))) {
+                    let fallback = prior_system_prompt
+                        .as_deref()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| self.agent.borrow().system_prompt().to_owned());
+                    install_system_prompt(&mut conversation, &mut None, false, false, &fallback);
+                }
+                tracing::info!(
+                    target_index,
+                    "Stripped retired cross-session memory blocks from rewound compaction checkpoint history"
+                );
             }
 
             self.cancel_active_sampling_requests();

@@ -374,7 +374,6 @@ fn block_failed(block: &ToolCallBlock) -> bool {
         ToolCallBlock::Search(b) => !b.is_success(),
         ToolCallBlock::WebFetch(b) => !b.is_success(),
         ToolCallBlock::WebSearch(b) => !b.is_success(),
-        ToolCallBlock::MemorySearch(b) => !b.is_success(),
         ToolCallBlock::IntegrationSearch(b) => !b.is_success(),
         ToolCallBlock::Skill(b) => !b.is_success(),
         ToolCallBlock::Execute(b) => !b.is_success(),

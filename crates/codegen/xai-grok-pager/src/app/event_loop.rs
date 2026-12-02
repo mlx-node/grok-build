@@ -251,14 +251,8 @@ struct AgentLoadOutcome {
     /// `x.ai/runningPromptId` from the reload response: the turn another client is driving mid-reconnect.
     /// Adopted at finalize (mirrors the `SessionLoaded` adoption in `dispatch.rs`).
     running_prompt_id: Option<String>,
-    /// Persistent-memory implementation pinned by the re-spawned actor.
-    memory_mode: Option<xai_grok_shell::config::MemoryMode>,
 }
-type ReconnectLoadState = (
-    bool,
-    Option<String>,
-    Option<xai_grok_shell::config::MemoryMode>,
-);
+type ReconnectLoadState = (bool, Option<String>);
 /// Fields of the reconnect `session/load`, derived from the agent being reloaded.
 /// `None` when the agent has no session yet.
 struct ReconnectLoadPlan {
@@ -1119,7 +1113,6 @@ pub(crate) async fn run(
         ("--tools", args.cli_tools.is_some()),
         ("--disallowed-tools", args.cli_disallowed_tools.is_some()),
         ("--max-turns", args.max_turns.is_some()),
-        ("--memory-flush", args.memory_flush),
     ];
     for &(flag, set) in headless_only {
         if set {
@@ -2343,10 +2336,6 @@ pub(crate) async fn run(
                                                     effects::parse_session_load_running_prompt_id(
                                                         resp.meta.as_ref(),
                                                     ),
-                                                memory_mode:
-                                                    effects::parse_session_memory_mode(
-                                                        resp.meta.as_ref(),
-                                                    ),
                                             });
                                         }
                                         Err(e) => {
@@ -2356,7 +2345,6 @@ pub(crate) async fn run(
                                                 agent_id,
                                                 success: false,
                                                 running_prompt_id: None,
-                                                memory_mode: None,
                                             });
                                         }
                                     }
@@ -2428,16 +2416,7 @@ pub(crate) async fn run(
                 let mut loads: std::collections::HashMap<_, _> = outcome
                     .loads
                     .into_iter()
-                    .map(|l| {
-                        (
-                            l.agent_id,
-                            (
-                                l.success,
-                                l.running_prompt_id,
-                                l.memory_mode,
-                            ),
-                        )
-                    })
+                    .map(|l| (l.agent_id, (l.success, l.running_prompt_id)))
                     .collect();
                 // Resolved BEFORE the finalize loop drains `loads` via `remove` (see `reconnect_restore_outcome`)
                 let active_agent_id = match app.active_view {
@@ -2452,12 +2431,8 @@ pub(crate) async fn run(
                 );
                 restore_dashboard_peek_before_reload(&mut app.dashboard, &mut app.agents);
                 for id in &pending.agent_ids {
-                    let (ok, running_prompt_id, memory_mode) =
-                        loads.remove(id).unwrap_or((false, None, None));
+                    let (ok, running_prompt_id) = loads.remove(id).unwrap_or((false, None));
                     if let Some(agent) = app.agents.get_mut(id) {
-                        if ok {
-                            agent.memory_mode = memory_mode;
-                        }
                         agent.finalize_reload_and_maybe_adopt(
                             pending.generation,
                             ok,
@@ -4119,8 +4094,8 @@ mod tests {
         let active = AgentId(0);
         let background = AgentId(1);
         let mut loads = std::collections::HashMap::new();
-        loads.insert(active, (true, None, None));
-        loads.insert(background, (false, None, None));
+        loads.insert(active, (true, None));
+        loads.insert(background, (false, None));
         let pending = vec![active, background];
         let (all_restored, active_restored) =
             reconnect_restore_outcome(true, &pending, &loads, Some(active));
@@ -4140,8 +4115,8 @@ mod tests {
         let active = AgentId(0);
         let background = AgentId(1);
         let mut loads = std::collections::HashMap::new();
-        loads.insert(active, (false, None, None));
-        loads.insert(background, (true, None, None));
+        loads.insert(active, (false, None));
+        loads.insert(background, (true, None));
         let pending = vec![active, background];
         let (all_restored, active_restored) =
             reconnect_restore_outcome(true, &pending, &loads, Some(active));
@@ -4157,7 +4132,7 @@ mod tests {
         use super::super::agent::AgentId;
         let active = AgentId(0);
         let mut loads = std::collections::HashMap::new();
-        loads.insert(active, (true, None, None));
+        loads.insert(active, (true, None));
         let pending = vec![active];
         let (all_restored, active_restored) =
             reconnect_restore_outcome(true, &pending, &loads, Some(active));
@@ -4182,7 +4157,7 @@ mod tests {
         use super::super::agent::AgentId;
         let background = AgentId(1);
         let mut loads = std::collections::HashMap::new();
-        loads.insert(background, (true, None, None));
+        loads.insert(background, (true, None));
         let pending = vec![background];
         let (all_restored, active_restored) =
             reconnect_restore_outcome(true, &pending, &loads, None);

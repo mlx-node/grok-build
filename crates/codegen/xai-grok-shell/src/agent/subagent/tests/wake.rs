@@ -1797,3 +1797,295 @@ async fn retry_spawn_names_the_attempt_it_retries() {
         })
         .await;
 }
+
+/// End-to-end `run_shell_child` regression test for scoped subagent memory (`memory: project`):
+/// 1. First spawn with no `MEMORY.md` receives `<agent-memory>` with the resolved directory and
+///    `MEMORY.md` path in its sampled system prompt, and initializes the directory on disk.
+/// 2. After writing `MEMORY.md` at that path, a subsequent spawn receives the saved note in
+///    `<agent-memory>`.
+#[tokio::test(flavor = "current_thread")]
+async fn run_shell_child_scoped_memory_fresh_then_saved_notes() {
+    use xai_grok_agent::config::{AgentDefinition, MemoryScope};
+    use xai_grok_test_support::Conversation;
+    use xai_grok_tools::implementations::grok_build::task::backend::{
+        ChannelBackend, SubagentBackend,
+    };
+    use xai_grok_tools::implementations::grok_build::task::coordinator::{
+        CoordinatorConfig, SubagentCoordinator,
+    };
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let workdir = tempfile::TempDir::new().expect("workdir");
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.set_conversations([
+                Conversation::nth(1).reply("first run done"),
+                Conversation::nth(2).reply("second run done"),
+            ]);
+            let (parent_cmd_tx, parent_cmd_rx) = mpsc::unbounded_channel();
+            let usage_ack = tokio::task::spawn_local(acknowledge_parent_usage(parent_cmd_rx));
+
+            let agent_name = "scoped-project-agent";
+            let mut scoped_def = AgentDefinition::general_purpose();
+            scoped_def.name = agent_name.to_owned();
+            scoped_def.memory = Some(MemoryScope::Project);
+            scoped_def.prompt_body = Some("Inspect project state.".to_owned());
+
+            let metas: Vec<tempfile::TempDir> = (0..2)
+                .map(|_| tempfile::TempDir::new().expect("meta dir"))
+                .collect();
+            let contexts: Vec<SubagentSpawnContext> = metas
+                .iter()
+                .map(|meta| {
+                    let mut ctx = ctx_with_toggle(HashMap::new());
+                    configure_completion_harness(
+                        &mut ctx,
+                        &server,
+                        RunShellChildHarnessConfig::new(
+                            meta.path().to_path_buf(),
+                            InitialAttemptBehavior::Normal,
+                        ),
+                    );
+                    ctx.parent_cwd = workdir.path().to_path_buf();
+                    ctx.parent_cmd_tx = Some(parent_cmd_tx.clone());
+                    let mut cfg = crate::agent::config::Config::default();
+                    cfg.cli_agents = vec![scoped_def.clone()];
+                    ctx.agent_config = Some(cfg);
+                    ctx
+                })
+                .collect();
+            drop(parent_cmd_tx);
+
+            let (gateway, _gateway_rx) = test_gateway_with_receiver();
+            let (command_tx, command_rx) =
+                SubagentCoordinator::<RunShellChildTestRunner>::channel();
+            let coordinator = tokio::task::spawn_local(
+                SubagentCoordinator::from_channel(
+                    command_rx,
+                    RunShellChildTestRunner::new(contexts, false, gateway),
+                    CoordinatorConfig::default(),
+                )
+                .run(),
+            );
+            let backend = ChannelBackend::for_coordinator_session(command_tx, "setup-parent");
+
+            let expected_dir = MemoryScope::Project
+                .resolve_dir(agent_name, workdir.path())
+                .path;
+            let memory_md = expected_dir.join("MEMORY.md");
+            assert!(!expected_dir.exists());
+
+            // Spawn 1: fresh scoped subagent (no MEMORY.md yet).
+            let mut first_req = auto_wake_test_request(&uuid::Uuid::now_v7().to_string());
+            first_req.subagent_type = agent_name.to_owned();
+            first_req.prompt = "Check memory path.".to_owned();
+            first_req.run_in_background = false;
+            let first_res = backend.spawn(first_req, None).await.expect("first spawn");
+            assert!(first_res.success, "first spawn failed: {:?}", first_res.error);
+            assert!(
+                expected_dir.is_dir(),
+                "fresh scoped subagent spawn must initialize memory dir on disk"
+            );
+
+            let first_sys = server
+                .conversation(1)
+                .expect("first conversation recorded")
+                .first_system_prompt()
+                .expect("first system prompt")
+                .to_owned();
+            assert!(first_sys.contains("<agent-memory>"), "{first_sys}");
+            assert!(
+                first_sys.contains(&format!("Memory directory: {}", expected_dir.display())),
+                "first spawn system prompt missing resolved memory dir: {first_sys}"
+            );
+            assert!(
+                first_sys.contains(&memory_md.display().to_string()),
+                "first spawn system prompt missing MEMORY.md path: {first_sys}"
+            );
+
+            // Persist a note at the resolved MEMORY.md path.
+            let saved_note = "Project note: cargo test uses --locked.";
+            std::fs::write(&memory_md, saved_note).expect("write MEMORY.md");
+
+            // Spawn 2: subsequent spawn reads the persisted note into <agent-memory>.
+            let mut second_req = auto_wake_test_request(&uuid::Uuid::now_v7().to_string());
+            second_req.subagent_type = agent_name.to_owned();
+            second_req.prompt = "Recall saved note.".to_owned();
+            second_req.run_in_background = false;
+            let second_res = backend.spawn(second_req, None).await.expect("second spawn");
+            assert!(
+                second_res.success,
+                "second spawn failed: {:?}",
+                second_res.error
+            );
+
+            let second_sys = server
+                .conversation(2)
+                .expect("second conversation recorded")
+                .first_system_prompt()
+                .expect("second system prompt")
+                .to_owned();
+            assert!(second_sys.contains("<agent-memory>"), "{second_sys}");
+            assert!(
+                second_sys.contains(saved_note),
+                "second spawn system prompt missing saved note: {second_sys}"
+            );
+            assert!(
+                !second_sys.contains("No MEMORY.md exists yet"),
+                "second spawn must not report missing MEMORY.md"
+            );
+
+            drop(backend);
+            coordinator.await.expect("coordinator");
+            usage_ack.abort();
+            assert_eq!(server.finish_scripts(), Vec::new());
+        })
+        .await;
+}
+
+/// End-to-end `run_shell_child` regression test ensuring a `memory: project` child spawned with
+/// `capability_mode: ReadOnly` never receives `search_replace` or `write` tools and gets
+/// read-only `<agent-memory>` guidance, whereas a `ReadWrite` child still gets edit/write tools.
+#[tokio::test(flavor = "current_thread")]
+async fn run_shell_child_read_only_scoped_memory_has_no_write_tools() {
+    use xai_grok_agent::config::{AgentDefinition, MemoryScope};
+    use xai_grok_test_support::Conversation;
+    use xai_grok_tools::implementations::grok_build::task::backend::{
+        ChannelBackend, SubagentBackend,
+    };
+    use xai_grok_tools::implementations::grok_build::task::coordinator::{
+        CoordinatorConfig, SubagentCoordinator,
+    };
+    use xai_tool_types::SubagentCapabilityMode;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let workdir = tempfile::TempDir::new().expect("workdir");
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.set_conversations([
+                Conversation::nth(1).reply("ro run done"),
+                Conversation::nth(2).reply("rw run done"),
+            ]);
+            let (parent_cmd_tx, parent_cmd_rx) = mpsc::unbounded_channel();
+            let usage_ack = tokio::task::spawn_local(acknowledge_parent_usage(parent_cmd_rx));
+
+            let agent_name = "scoped-cap-agent";
+            let mut scoped_def = AgentDefinition::general_purpose();
+            scoped_def.name = agent_name.to_owned();
+            scoped_def.memory = Some(MemoryScope::Project);
+            scoped_def.prompt_body = Some("Inspect project state.".to_owned());
+
+            let metas: Vec<tempfile::TempDir> = (0..2)
+                .map(|_| tempfile::TempDir::new().expect("meta dir"))
+                .collect();
+            let contexts: Vec<SubagentSpawnContext> = metas
+                .iter()
+                .map(|meta| {
+                    let mut ctx = ctx_with_toggle(HashMap::new());
+                    configure_completion_harness(
+                        &mut ctx,
+                        &server,
+                        RunShellChildHarnessConfig::new(
+                            meta.path().to_path_buf(),
+                            InitialAttemptBehavior::Normal,
+                        ),
+                    );
+                    ctx.parent_cwd = workdir.path().to_path_buf();
+                    ctx.parent_cmd_tx = Some(parent_cmd_tx.clone());
+                    let mut cfg = crate::agent::config::Config::default();
+                    cfg.cli_agents = vec![scoped_def.clone()];
+                    ctx.agent_config = Some(cfg);
+                    ctx
+                })
+                .collect();
+            drop(parent_cmd_tx);
+
+            let (gateway, _gateway_rx) = test_gateway_with_receiver();
+            let (command_tx, command_rx) =
+                SubagentCoordinator::<RunShellChildTestRunner>::channel();
+            let coordinator = tokio::task::spawn_local(
+                SubagentCoordinator::from_channel(
+                    command_rx,
+                    RunShellChildTestRunner::new(contexts, false, gateway),
+                    CoordinatorConfig::default(),
+                )
+                .run(),
+            );
+            let backend = ChannelBackend::for_coordinator_session(command_tx, "setup-parent");
+
+            let expected_dir = MemoryScope::Project
+                .resolve_dir(agent_name, workdir.path())
+                .path;
+
+            // Spawn 1: ReadOnly capability override.
+            let mut ro_req = auto_wake_test_request(&uuid::Uuid::now_v7().to_string());
+            ro_req.subagent_type = agent_name.to_owned();
+            ro_req.prompt = "Inspect read-only.".to_owned();
+            ro_req.run_in_background = false;
+            ro_req.runtime_overrides.capability_mode = Some(SubagentCapabilityMode::ReadOnly);
+            let ro_res = backend.spawn(ro_req, None).await.expect("ro spawn");
+            assert!(ro_res.success, "ro spawn failed: {:?}", ro_res.error);
+            assert!(
+                !expected_dir.exists(),
+                "read-only scoped child must not create memory dir on disk"
+            );
+
+            let ro_conv = server.conversation(1).expect("ro conversation recorded");
+            let ro_tools = ro_conv.requests()[0].offered_tool_names();
+            assert!(
+                ro_tools.iter().any(|name| name == "read_file"),
+                "read-only child must keep read_file: {ro_tools:?}"
+            );
+            assert!(
+                !ro_tools
+                    .iter()
+                    .any(|name| name == "search_replace" || name == "write"),
+                "read-only child must not offer search_replace or write: {ro_tools:?}"
+            );
+            let ro_sys = ro_conv.first_system_prompt().expect("ro system prompt");
+            assert!(ro_sys.contains("<agent-memory>"), "{ro_sys}");
+            assert!(ro_sys.contains("Access: read-only"), "{ro_sys}");
+            assert!(!ro_sys.contains("Create or update"), "{ro_sys}");
+
+            // Spawn 2: ReadWrite capability override.
+            let mut rw_req = auto_wake_test_request(&uuid::Uuid::now_v7().to_string());
+            rw_req.subagent_type = agent_name.to_owned();
+            rw_req.prompt = "Inspect read-write.".to_owned();
+            rw_req.run_in_background = false;
+            rw_req.runtime_overrides.capability_mode = Some(SubagentCapabilityMode::ReadWrite);
+            let rw_res = backend.spawn(rw_req, None).await.expect("rw spawn");
+            assert!(rw_res.success, "rw spawn failed: {:?}", rw_res.error);
+            assert!(
+                expected_dir.is_dir(),
+                "read-write scoped child must initialize memory dir on disk"
+            );
+
+            let rw_conv = server.conversation(2).expect("rw conversation recorded");
+            let rw_tools = rw_conv.requests()[0].offered_tool_names();
+            assert!(
+                rw_tools.iter().any(|name| name == "read_file"),
+                "read-write child must offer read_file: {rw_tools:?}"
+            );
+            assert!(
+                rw_tools.iter().any(|name| name == "search_replace"),
+                "read-write child must offer search_replace: {rw_tools:?}"
+            );
+            assert!(
+                rw_tools.iter().any(|name| name == "write"),
+                "read-write child must offer write: {rw_tools:?}"
+            );
+            let rw_sys = rw_conv.first_system_prompt().expect("rw system prompt");
+            assert!(rw_sys.contains("<agent-memory>"), "{rw_sys}");
+            assert!(rw_sys.contains("Create or update"), "{rw_sys}");
+
+            drop(backend);
+            coordinator.await.expect("coordinator");
+            usage_ack.abort();
+            assert_eq!(server.finish_scripts(), Vec::new());
+        })
+        .await;
+}

@@ -29,8 +29,6 @@ pub mod import_claude;
 pub mod jump;
 pub mod loop_cmd;
 pub mod mcps;
-pub mod memory;
-pub mod memory_ops;
 pub mod model;
 pub mod multiline;
 pub mod new;
@@ -39,7 +37,6 @@ pub mod plan;
 pub mod plugin;
 pub mod queue;
 pub mod recap;
-pub mod remember;
 pub mod rename;
 pub mod resume;
 pub mod rewind;
@@ -85,10 +82,6 @@ pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
         Arc::new(loop_cmd::LoopCommand),
         Arc::new(plan::PlanCommand),
         Arc::new(view_plan::ViewPlanCommand),
-        Arc::new(remember::RememberCommand),
-        Arc::new(memory::MemoryCommand),
-        Arc::new(memory_ops::FlushCommand),
-        Arc::new(memory_ops::DreamCommand),
         Arc::new(recap::RecapCommand),
         Arc::new(rewind::RewindCommand),
         Arc::new(jump::JumpCommand),
@@ -435,41 +428,6 @@ mod tests {
         };
         let cmd = model::ModelCommand;
         assert!(cmd.suggest_args(&ctx, "").is_none());
-    }
-    #[test]
-    fn remember_no_args_enters_remember_mode() {
-        let models = ModelState::default();
-        let mut ctx = make_ctx(&models);
-        let cmd = remember::RememberCommand;
-        let result = cmd.run(&mut ctx, "");
-        assert!(matches!(
-            result,
-            CommandResult::Action(Action::EnterRememberMode)
-        ));
-    }
-    #[test]
-    fn remember_with_args_sends_note() {
-        let models = ModelState::default();
-        let mut ctx = make_ctx(&models);
-        let cmd = remember::RememberCommand;
-        let result = cmd.run(&mut ctx, "important detail");
-        match result {
-            CommandResult::Action(Action::SendRememberNote(text)) => {
-                assert_eq!(text, "important detail");
-            }
-            other => panic!("expected SendRememberNote, got {other:?}"),
-        }
-    }
-    #[test]
-    fn remember_whitespace_only_enters_remember_mode() {
-        let models = ModelState::default();
-        let mut ctx = make_ctx(&models);
-        let cmd = remember::RememberCommand;
-        let result = cmd.run(&mut ctx, "   ");
-        assert!(matches!(
-            result,
-            CommandResult::Action(Action::EnterRememberMode)
-        ));
     }
     fn run_usage(args: &str) -> CommandResult {
         let models = ModelState::default();

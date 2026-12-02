@@ -15,7 +15,7 @@ use super::attempt_runner::{
 };
 use super::handle_request::{
     CHILD_ACTOR_ACK_TIMEOUT, PARENT_ACK_TIMEOUT, TaskModelAdmissionError,
-    admit_explicit_tool_model, agent_memory_scope_for_mode, child_actor_query,
+    admit_explicit_tool_model, child_actor_query, configure_scoped_agent_memory,
     explicit_tool_model, inherit_parent_skills, mark_child_usage_not_applied_with_fallback,
     reparent_surviving_child_tasks,
 };
@@ -32,18 +32,6 @@ fn test_snapshot(
     result: &SubagentResult,
 ) -> SubagentSnapshot {
     terminal_snapshot(request, result, None, None, 0)
-}
-#[test]
-fn v2_disables_legacy_agent_memory_scope() {
-    let scope = Some(xai_grok_agent::config::MemoryScope::Project);
-    assert_eq!(
-            agent_memory_scope_for_mode(scope, crate::config::MemoryMode::V2),
-            None
-        );
-    assert_eq!(
-            agent_memory_scope_for_mode(scope, crate::config::MemoryMode::Legacy),
-            scope
-        );
 }
 #[test]
 fn canonical_total_tokens_does_not_double_count_reasoning() {
@@ -182,7 +170,6 @@ fn wedged_child_handle() -> (
         resolved_tool_overrides: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
         spawn_snapshot: crate::session::SpawnSnapshot {
             applied_tool_overrides: None,
-            memory_mode: None,
         },
         hunk_tracker_handle,
         chat_state_handle: xai_chat_state::ChatStateHandle::noop(),
@@ -2803,4 +2790,252 @@ async fn workflow_children_list_skills_from_the_parent_session_registry() {
     let mut ctx = child_ctx();
     inherit_parent_skills(&mut ctx, &task_request, true).await;
     assert!(!has_probe_skill(&ctx), "a task child keeps the process plugin snapshot");
+}
+
+#[tokio::test]
+async fn scoped_agent_memory_renders_resolved_path_when_fresh_and_loads_saved_notes() {
+    use xai_grok_agent::config::{AgentDefinition, MemoryScope};
+    use xai_grok_tools::computer::local::LocalTerminalBackend;
+    use xai_grok_tools::notification::ToolNotificationHandle;
+
+    struct CleanupDir(Option<std::path::PathBuf>);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            if let Some(path) = self.0.take() {
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
+    }
+
+    let workdir = tempfile::tempdir().expect("workdir");
+    let unique_suffix = uuid::Uuid::new_v4();
+
+    for scope in [MemoryScope::Project, MemoryScope::Local, MemoryScope::User] {
+        let agent_name = format!("scoped-mem-{}-{unique_suffix}", <&str>::from(scope));
+        let expected_dir = scope.resolve_dir(&agent_name, workdir.path()).path;
+        let _cleanup = CleanupDir(
+            (scope == MemoryScope::User && !expected_dir.exists())
+                .then(|| expected_dir.clone()),
+        );
+
+        let base_def = || {
+            let mut def = AgentDefinition::general_purpose();
+            def.name = agent_name.clone();
+            def.memory = Some(scope);
+            def.prompt_body = Some("You are a scoped memory test agent.".to_owned());
+            def
+        };
+
+        // 1. Fresh spawn: no MEMORY.md yet — directory is created and resolved path is rendered.
+        let mut fresh_def = base_def();
+        let resolved_dir = configure_scoped_agent_memory(&mut fresh_def, scope, workdir.path());
+        assert_eq!(resolved_dir, expected_dir);
+        assert!(
+            resolved_dir.is_dir(),
+            "{scope:?}: scoped memory dir should be created on disk"
+        );
+        let memory_md = resolved_dir.join("MEMORY.md");
+        assert!(!memory_md.exists());
+
+        let fresh_agent = xai_grok_agent::AgentBuilder::new(
+            workdir.path().to_path_buf(),
+            std::sync::Arc::new(LocalTerminalBackend::new()),
+            ToolNotificationHandle::noop(),
+        )
+        .from_definition(fresh_def)
+        .with_write_file_enabled(true)
+        .build()
+        .await
+        .expect("fresh scoped agent builds");
+        let fresh_prompt = fresh_agent.system_prompt();
+        assert!(
+            fresh_prompt.contains("<agent-memory>"),
+            "{scope:?}: fresh prompt must contain <agent-memory>: {fresh_prompt}"
+        );
+        assert!(
+            fresh_prompt.contains(&format!("Memory directory: {}", resolved_dir.display())),
+            "{scope:?}: fresh prompt must include resolved memory directory"
+        );
+        assert!(
+            fresh_prompt.contains(&memory_md.display().to_string()),
+            "{scope:?}: fresh prompt must include resolved MEMORY.md path"
+        );
+
+        // 2. Write MEMORY.md at the resolved path, then verify a subsequent spawn receives it.
+        let saved_note = format!("Saved note for {agent_name}: always run cargo check --locked.");
+        std::fs::write(&memory_md, &saved_note).expect("write MEMORY.md");
+
+        let mut reload_def = base_def();
+        configure_scoped_agent_memory(&mut reload_def, scope, workdir.path());
+        let reload_agent = xai_grok_agent::AgentBuilder::new(
+            workdir.path().to_path_buf(),
+            std::sync::Arc::new(LocalTerminalBackend::new()),
+            ToolNotificationHandle::noop(),
+        )
+        .from_definition(reload_def)
+        .with_write_file_enabled(true)
+        .build()
+        .await
+        .expect("reloaded scoped agent builds");
+        let reload_prompt = reload_agent.system_prompt();
+        assert!(
+            reload_prompt.contains("<agent-memory>"),
+            "{scope:?}: reloaded prompt must contain <agent-memory>"
+        );
+        assert!(
+            reload_prompt.contains(&format!("Memory directory: {}", resolved_dir.display())),
+            "{scope:?}: reloaded prompt must keep resolved memory directory"
+        );
+        assert!(
+            reload_prompt.contains(&saved_note),
+            "{scope:?}: reloaded prompt must include saved MEMORY.md contents"
+        );
+        assert!(
+            !reload_prompt.contains("No MEMORY.md exists yet"),
+            "{scope:?}: reloaded prompt must not claim MEMORY.md is missing"
+        );
+    }
+}
+
+#[tokio::test]
+async fn scoped_agent_memory_respects_read_only_and_read_write_capabilities() {
+    use xai_grok_agent::config::{AgentDefinition, MemoryScope};
+    use xai_grok_tools::computer::local::LocalTerminalBackend;
+    use xai_grok_tools::notification::ToolNotificationHandle;
+    use xai_tool_types::SubagentCapabilityMode;
+
+    let workdir = tempfile::tempdir().expect("workdir");
+    let agent_name = "scoped-ro-rw-agent";
+    let expected_dir = MemoryScope::Project
+        .resolve_dir(agent_name, workdir.path())
+        .path;
+    let memory_md = expected_dir.join("MEMORY.md");
+
+    // 1. ReadOnly child: apply_child_tool_policy + configure_scoped_agent_memory must NOT
+    //    re-introduce search_replace or write, must NOT create the directory on disk, and
+    //    must render read-only <agent-memory> guidance.
+    let mut ro_def = AgentDefinition::general_purpose();
+    ro_def.name = agent_name.to_owned();
+    ro_def.memory = Some(MemoryScope::Project);
+    ro_def.capability_mode = Some(SubagentCapabilityMode::ReadOnly);
+    ro_def.prompt_body = Some("Audit code without editing files.".to_owned());
+    xai_grok_subagent_resolution::apply_child_tool_policy(
+        &mut ro_def,
+        Some(SubagentCapabilityMode::ReadOnly),
+        false,
+    );
+    let ro_dir = configure_scoped_agent_memory(&mut ro_def, MemoryScope::Project, workdir.path());
+    assert_eq!(ro_dir, expected_dir);
+    assert!(
+        !expected_dir.exists(),
+        "read-only child must not create scoped memory dir on disk"
+    );
+
+    let ro_agent = xai_grok_agent::AgentBuilder::new(
+        workdir.path().to_path_buf(),
+        std::sync::Arc::new(LocalTerminalBackend::new()),
+        ToolNotificationHandle::noop(),
+    )
+    .from_definition(ro_def)
+    .with_write_file_enabled(true)
+    .build()
+    .await
+    .expect("read-only scoped agent builds");
+    let ro_tools: Vec<String> = ro_agent
+        .tool_bridge()
+        .tool_definitions()
+        .await
+        .into_iter()
+        .map(|t| t.function.name)
+        .collect();
+    assert!(
+        ro_tools.iter().any(|name| name == "read_file"),
+        "read-only child should keep read_file: {ro_tools:?}"
+    );
+    assert!(
+        !ro_tools
+            .iter()
+            .any(|name| name == "search_replace" || name == "write"),
+        "read-only child must NOT receive search_replace or write tools: {ro_tools:?}"
+    );
+    let ro_prompt = ro_agent.system_prompt();
+    assert!(ro_prompt.contains("<agent-memory>"), "{ro_prompt}");
+    assert!(ro_prompt.contains("read-only"), "{ro_prompt}");
+    assert!(ro_prompt.contains(&memory_md.display().to_string()), "{ro_prompt}");
+    assert!(
+        !ro_prompt.contains("Create or update"),
+        "read-only child must not be instructed to create or update MEMORY.md: {ro_prompt}"
+    );
+
+    // 2. ReadWrite child: gets read_file, search_replace, and write, creates the memory dir,
+    //    and renders writable <agent-memory> guidance.
+    let mut rw_def = AgentDefinition::general_purpose();
+    rw_def.name = agent_name.to_owned();
+    rw_def.memory = Some(MemoryScope::Project);
+    rw_def.capability_mode = Some(SubagentCapabilityMode::ReadWrite);
+    rw_def.prompt_body = Some("Maintain notes and edit files.".to_owned());
+    xai_grok_subagent_resolution::apply_child_tool_policy(
+        &mut rw_def,
+        Some(SubagentCapabilityMode::ReadWrite),
+        false,
+    );
+    let rw_dir = configure_scoped_agent_memory(&mut rw_def, MemoryScope::Project, workdir.path());
+    assert_eq!(rw_dir, expected_dir);
+    assert!(
+        expected_dir.is_dir(),
+        "read-write child should initialize scoped memory dir on disk"
+    );
+
+    let rw_agent = xai_grok_agent::AgentBuilder::new(
+        workdir.path().to_path_buf(),
+        std::sync::Arc::new(LocalTerminalBackend::new()),
+        ToolNotificationHandle::noop(),
+    )
+    .from_definition(rw_def)
+    .with_write_file_enabled(true)
+    .build()
+    .await
+    .expect("read-write scoped agent builds");
+    let rw_tools: Vec<String> = rw_agent
+        .tool_bridge()
+        .tool_definitions()
+        .await
+        .into_iter()
+        .map(|t| t.function.name)
+        .collect();
+    assert!(
+        rw_tools.iter().any(|name| name == "read_file"),
+        "read-write child should have read_file: {rw_tools:?}"
+    );
+    assert!(
+        rw_tools.iter().any(|name| name == "search_replace"),
+        "read-write child should have search_replace: {rw_tools:?}"
+    );
+    assert!(
+        rw_tools.iter().any(|name| name == "write"),
+        "read-write child should have write: {rw_tools:?}"
+    );
+    let rw_prompt = rw_agent.system_prompt();
+    assert!(rw_prompt.contains("Create or update"), "{rw_prompt}");
+    assert!(!rw_prompt.contains("Access: read-only"), "{rw_prompt}");
+
+    // 3. When read_file is denied, MEMORY.md contents must NOT be injected into the prompt.
+    std::fs::write(&memory_md, "SECRET_MEMORY_NOTE").expect("write MEMORY.md");
+    let mut no_read_def = AgentDefinition::general_purpose();
+    no_read_def.name = agent_name.to_owned();
+    no_read_def.memory = Some(MemoryScope::Project);
+    no_read_def.capability_mode = Some(SubagentCapabilityMode::ReadOnly);
+    no_read_def.disallowed_tools = vec!["read_file".to_owned()];
+    no_read_def.prompt_body = Some("No-read child.".to_owned());
+    xai_grok_subagent_resolution::apply_child_tool_policy(
+        &mut no_read_def,
+        Some(SubagentCapabilityMode::ReadOnly),
+        false,
+    );
+    let _ = configure_scoped_agent_memory(&mut no_read_def, MemoryScope::Project, workdir.path());
+    let body = no_read_def.prompt_body.as_deref().unwrap_or("");
+    assert!(
+        !body.contains("SECRET_MEMORY_NOTE") && !body.contains("<agent-memory>"),
+        "denied read_file child must not receive MEMORY.md contents: {body}"
+    );
 }

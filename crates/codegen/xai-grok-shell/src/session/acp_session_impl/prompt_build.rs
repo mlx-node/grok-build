@@ -330,90 +330,652 @@ pub(super) fn install_system_prompt(
         }
     }
 }
-/// A resumed head keeps its enriched prompt, but its `<memory>` section must match this
-/// process's memory state: a `/memory` toggle persists the section into the head, while
-/// enablement is re-resolved from config on every spawn. On a mismatch the fresh prompt replaces
-/// the head; an injected manifest block is kept only while memory is on. Returns whether it changed.
-pub(super) fn reconcile_resumed_memory_section(
-    conversation: &mut [ConversationItem],
-    system_prompt: &str,
-) -> bool {
-    let Some(ConversationItem::System(sys)) = conversation.first_mut() else {
-        return false;
-    };
-    let manifest_start = sys.content.find(xai_chat_state::MEMORY_CONTEXT_OPEN_TAG);
-    let head_prompt = manifest_start
-        .and_then(|start| sys.content.get(..start))
-        .unwrap_or(&sys.content);
-    let fresh_has_memory = has_memory_section(system_prompt);
-    if has_memory_section(head_prompt) == fresh_has_memory {
-        return false;
+
+const RETIRED_MEMORY_CONTEXT_OPEN_TAG: &str = "<memory-context>";
+const RETIRED_MEMORY_CONTEXT_CLOSE_TAG: &str = "</memory-context>";
+const RETIRED_MEMORY_SECTION_OPEN_TAG: &str = "<memory>";
+const RETIRED_MEMORY_SECTION_CLOSE_TAG: &str = "</memory>";
+const AGENT_MEMORY_OPEN_TAG: &str = "<agent-memory>";
+const AGENT_MEMORY_CLOSE_TAG: &str = "</agent-memory>";
+
+/// Remove `text[start..end]` and normalize the newline seam around the removed block.
+fn splice_removed_block(text: &str, start: usize, end: usize) -> String {
+    let before = text.get(..start).unwrap_or("");
+    let after = text.get(end..).unwrap_or("");
+    let before_trimmed = before.trim_end_matches(['\r', '\n']);
+    let after_trimmed = after.trim_start_matches(['\r', '\n']);
+    let before_nl = before
+        .get(before_trimmed.len()..)
+        .unwrap_or("")
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count();
+    let after_nl = after
+        .get(..after.len() - after_trimmed.len())
+        .unwrap_or("")
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count();
+
+    if before_trimmed.is_empty() {
+        after_trimmed.to_string()
+    } else if after_trimmed.is_empty() {
+        before_trimmed.to_string()
+    } else if before_trimmed.ends_with("<system-reminder>")
+        || before_trimmed.ends_with("<system_reminder>")
+        || after_trimmed.starts_with("</system-reminder>")
+        || after_trimmed.starts_with("</system_reminder>")
+    {
+        format!("{before_trimmed}\n{after_trimmed}")
+    } else if before_nl >= 2 || after_nl >= 2 {
+        format!("{before_trimmed}\n\n{after_trimmed}")
+    } else if before_nl >= 1 || after_nl >= 1 {
+        format!("{before_trimmed}\n{after_trimmed}")
+    } else {
+        format!("{before_trimmed}{after_trimmed}")
     }
-    let manifest_block = manifest_start
-        .filter(|_| fresh_has_memory)
-        .and_then(|start| sys.content.get(start..))
-        .map(str::to_owned);
-    sys.content = match manifest_block {
-        Some(block) => std::sync::Arc::<str>::from(format!(
-            "{}\n\n{block}",
-            system_prompt.trim_end_matches('\n')
-        )),
-        None => std::sync::Arc::<str>::from(system_prompt),
-    };
-    true
 }
-/// The `<memory>` block rendered by `templates/prompt.md` when `memory_v2_enabled` is set.
-fn has_memory_section(prompt: &str) -> bool {
-    prompt.contains("\n<memory>\n")
+
+fn at_line_start(text: &str, pos: usize) -> bool {
+    pos == 0 || text.as_bytes().get(pos - 1) == Some(&b'\n')
 }
-#[cfg(test)]
-mod reconcile_resumed_memory_section_tests {
-    use super::reconcile_resumed_memory_section;
-    use xai_chat_state::MEMORY_CONTEXT_OPEN_TAG;
-    use xai_grok_sampling_types::conversation::ConversationItem;
-    const WITH_MEMORY: &str = "rules\n\n<memory>\nuse memory\n</memory>\n\nmore";
-    const WITHOUT_MEMORY: &str = "rules\n\nmore";
-    fn head(conv: &[ConversationItem]) -> &str {
-        match conv.first() {
-            Some(ConversationItem::System(s)) => s.content.as_ref(),
-            _ => panic!("first item is not System"),
+
+fn at_line_end(text: &str, pos: usize) -> bool {
+    match text.as_bytes().get(pos) {
+        None | Some(b'\n') => true,
+        Some(b'\r') => text.as_bytes().get(pos + 1) == Some(&b'\n'),
+        _ => false,
+    }
+}
+
+/// Find byte spans of `<agent-memory>...</agent-memory>` blocks that must never be modified.
+fn protected_agent_memory_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut search_from = 0;
+    while let Some(rel_start) = text
+        .get(search_from..)
+        .and_then(|s| s.find(AGENT_MEMORY_OPEN_TAG))
+    {
+        let start = search_from + rel_start;
+        let after_open = start + AGENT_MEMORY_OPEN_TAG.len();
+        if at_line_start(text, start) && at_line_end(text, after_open) {
+            let mut close_from = after_open;
+            let mut matched_end = None;
+            while let Some(rel_close) = text
+                .get(close_from..)
+                .and_then(|s| s.find(AGENT_MEMORY_CLOSE_TAG))
+            {
+                let close_start = close_from + rel_close;
+                let end = close_start + AGENT_MEMORY_CLOSE_TAG.len();
+                if at_line_start(text, close_start) && at_line_end(text, end) {
+                    matched_end = Some(end);
+                    break;
+                }
+                close_from = end;
+            }
+            if let Some(end) = matched_end {
+                ranges.push((start, end));
+                search_from = end;
+                continue;
+            }
+        }
+        // Also protect same-line `<agent-memory>...</agent-memory>` blocks.
+        let line_end = text
+            .get(after_open..)
+            .and_then(|s| s.find('\n'))
+            .map(|rel| after_open + rel)
+            .unwrap_or(text.len());
+        if let Some(rel_close) = text
+            .get(after_open..line_end)
+            .and_then(|s| s.find(AGENT_MEMORY_CLOSE_TAG))
+        {
+            let end = after_open + rel_close + AGENT_MEMORY_CLOSE_TAG.len();
+            ranges.push((start, end));
+            search_from = end;
+            continue;
+        }
+        search_from = after_open;
+    }
+    ranges
+}
+
+fn range_containing(ranges: &[(usize, usize)], pos: usize) -> Option<(usize, usize)> {
+    ranges
+        .iter()
+        .copied()
+        .find(|&(start, end)| pos >= start && pos < end)
+}
+
+fn overlaps_any_range(ranges: &[(usize, usize)], start: usize, end: usize) -> bool {
+    ranges
+        .iter()
+        .any(|&(r_start, r_end)| start < r_end && end > r_start)
+}
+
+fn is_inside_markdown_fence(prefix: &str) -> bool {
+    let mut in_fence = false;
+    for line in prefix.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
         }
     }
-    #[test]
-    fn matching_heads_are_left_alone() {
-        let mut conv = vec![ConversationItem::system(format!(
-            "{WITH_MEMORY} (enriched)"
-        ))];
-        assert!(!reconcile_resumed_memory_section(&mut conv, WITH_MEMORY));
-        assert_eq!(head(&conv), format!("{WITH_MEMORY} (enriched)"));
-        let mut conv = vec![ConversationItem::system(WITHOUT_MEMORY)];
-        assert!(!reconcile_resumed_memory_section(&mut conv, WITHOUT_MEMORY));
+    in_fence
+}
+
+/// Recognize historical runtime-emitted `<memory>\n...\n</memory>` prompt sections
+/// from `templates/prompt.md` (v2 and legacy) and `templates/subagent_prompt.md` (legacy).
+/// Custom user instructions containing literal `<memory>...</memory>` blocks do not match.
+fn is_runtime_retired_memory_section(inner: &str) -> bool {
+    let trimmed = inner.trim();
+    trimmed.starts_with(
+        "Memory is a user-controlled filesystem knowledge base of what earlier sessions learned.",
+    ) || (trimmed.contains("Global memory, shared across workspaces:")
+        && trimmed.contains("Workspace memory, specific to this workspace:")
+        && trimmed.contains("observations/_inbox/"))
+        || (trimmed.starts_with("Use `")
+            && trimmed.contains("to recall past decisions and context."))
+}
+
+/// Recognize historical runtime-emitted `<memory-context>...</memory-context>` blocks
+/// from `memory_context::format_memory_reminder` (legacy) and
+/// `memory_context::format_v2_memory_context` (v2).
+fn is_runtime_retired_memory_context(inner: &str) -> bool {
+    let trimmed = inner.trim_start();
+    trimmed.starts_with("## Relevant Memory from Past Sessions")
+        || trimmed.starts_with("## Global memory manifest")
+        || trimmed.starts_with("## Workspace memory manifest")
+}
+
+/// Find the byte span `(start, end)` of the first line-delimited `<tag>...</tag>` block
+/// outside `protected_ranges` whose body satisfies `predicate`.
+/// When `allow_same_line` is false, both open and close tags must occupy their own lines
+/// (used for `<memory>\n...\n</memory>` so inline mentions are never matched).
+fn find_matching_line_tag_block(
+    text: &str,
+    open_tag: &str,
+    close_tag: &str,
+    allow_same_line: bool,
+    protected_ranges: &[(usize, usize)],
+    predicate: impl Fn(&str) -> bool,
+) -> Option<(usize, usize)> {
+    let mut search_from = 0;
+    while let Some(rel_start) = text.get(search_from..).and_then(|s| s.find(open_tag)) {
+        let start = search_from + rel_start;
+        let after_open = start + open_tag.len();
+        if let Some((_, protected_end)) = range_containing(protected_ranges, start) {
+            search_from = protected_end;
+            continue;
+        }
+        if !at_line_start(text, start) {
+            search_from = after_open;
+            continue;
+        }
+        if !allow_same_line && !at_line_end(text, after_open) {
+            search_from = after_open;
+            continue;
+        }
+        let mut close_from = after_open;
+        let mut matched_close = None;
+        while let Some(rel_close) = text.get(close_from..).and_then(|s| s.find(close_tag)) {
+            let close_start = close_from + rel_close;
+            let end = close_start + close_tag.len();
+            if let Some((_, protected_end)) = range_containing(protected_ranges, close_start) {
+                close_from = protected_end;
+                continue;
+            }
+            let close_ok = at_line_end(text, end)
+                && (allow_same_line || at_line_start(text, close_start))
+                && !is_inside_markdown_fence(text.get(after_open..close_start).unwrap_or(""));
+            if close_ok {
+                matched_close = Some((close_start, end));
+                break;
+            }
+            close_from = end;
+        }
+        let Some((close_start, end)) = matched_close else {
+            return None;
+        };
+        if overlaps_any_range(protected_ranges, start, end) {
+            search_from = after_open;
+            continue;
+        }
+        // If an earlier unclosed `<memory>` line precedes a real `<memory>\n...\n</memory>` block,
+        // skip the unclosed one so intervening custom text is preserved.
+        if !allow_same_line
+            && let Some(inner_start) = text
+                .get(after_open..close_start)
+                .and_then(|inner| {
+                    let mut pos = 0;
+                    while let Some(rel) = inner.get(pos..).and_then(|s| s.find(open_tag)) {
+                        let abs = after_open + pos + rel;
+                        let abs_after = abs + open_tag.len();
+                        if range_containing(protected_ranges, abs).is_none()
+                            && at_line_start(text, abs)
+                            && at_line_end(text, abs_after)
+                        {
+                            return Some(abs);
+                        }
+                        pos += rel + open_tag.len();
+                    }
+                    None
+                })
+        {
+            search_from = inner_start;
+            continue;
+        }
+        let inner = text.get(after_open..close_start).unwrap_or("");
+        if predicate(inner) {
+            return Some((start, end));
+        }
+        search_from = end;
     }
-    #[test]
-    fn memory_now_off_drops_section_and_manifest() {
-        let manifest = format!("{MEMORY_CONTEXT_OPEN_TAG}\nindex\n</memory-context>");
-        let mut conv = vec![ConversationItem::system(format!(
-            "{WITH_MEMORY}\n\n{manifest}"
-        ))];
-        assert!(reconcile_resumed_memory_section(&mut conv, WITHOUT_MEMORY));
-        assert_eq!(head(&conv), WITHOUT_MEMORY);
+    None
+}
+
+/// Remove `<system-reminder>` / `<system_reminder>` wrappers whose body is now empty/whitespace,
+/// never modifying anything inside `<agent-memory>...</agent-memory>`.
+/// Only called after stripping a `<memory-context>` block from the same string.
+fn strip_empty_reminder_wrappers(mut text: String) -> String {
+    for (open, close) in [
+        ("<system-reminder>", "</system-reminder>"),
+        ("<system_reminder>", "</system_reminder>"),
+    ] {
+        let mut search_from = 0;
+        while let Some(rel_start) = text.get(search_from..).and_then(|s| s.find(open)) {
+            let start = search_from + rel_start;
+            let protected = protected_agent_memory_ranges(&text);
+            if let Some((_, protected_end)) = range_containing(&protected, start) {
+                search_from = protected_end;
+                continue;
+            }
+            let inner_start = start + open.len();
+            let Some(rel_end) = text.get(inner_start..).and_then(|s| s.find(close)) else {
+                break;
+            };
+            let inner_end = inner_start + rel_end;
+            let end = inner_end + close.len();
+            if overlaps_any_range(&protected, start, end) {
+                search_from = inner_start;
+                continue;
+            }
+            if text
+                .get(inner_start..inner_end)
+                .is_some_and(|inner| inner.trim().is_empty())
+            {
+                text = splice_removed_block(&text, start, end);
+                search_from = 0;
+            } else {
+                search_from = end;
+            }
+        }
     }
-    #[test]
-    fn memory_now_on_adds_section_and_keeps_manifest() {
-        let manifest = format!("{MEMORY_CONTEXT_OPEN_TAG}\nindex\n</memory-context>");
-        let mut conv = vec![ConversationItem::system(format!(
-            "{WITHOUT_MEMORY}\n\n{manifest}"
-        ))];
-        assert!(reconcile_resumed_memory_section(&mut conv, WITH_MEMORY));
-        assert_eq!(head(&conv), format!("{WITH_MEMORY}\n\n{manifest}"));
+    text
+}
+
+/// Strip retired runtime-emitted cross-session `<memory-context>...</memory-context>` and
+/// `<memory>...</memory>` blocks from a persisted system message. Returns `None` if nothing
+/// changed. Strictly preserves custom system instructions and `<agent-memory>...</agent-memory>`.
+fn strip_retired_memory_from_system(text: &str) -> Option<String> {
+    let mut current = text.to_owned();
+    let mut stripped_context = false;
+    loop {
+        let protected = protected_agent_memory_ranges(&current);
+        let Some((start, end)) = find_matching_line_tag_block(
+            &current,
+            RETIRED_MEMORY_CONTEXT_OPEN_TAG,
+            RETIRED_MEMORY_CONTEXT_CLOSE_TAG,
+            true,
+            &protected,
+            is_runtime_retired_memory_context,
+        ) else {
+            break;
+        };
+        current = splice_removed_block(&current, start, end);
+        stripped_context = true;
     }
+    if stripped_context {
+        current = strip_empty_reminder_wrappers(current);
+    }
+    let mut stripped_section = false;
+    loop {
+        let protected = protected_agent_memory_ranges(&current);
+        let Some((start, end)) = find_matching_line_tag_block(
+            &current,
+            RETIRED_MEMORY_SECTION_OPEN_TAG,
+            RETIRED_MEMORY_SECTION_CLOSE_TAG,
+            false,
+            &protected,
+            is_runtime_retired_memory_section,
+        ) else {
+            break;
+        };
+        current = splice_removed_block(&current, start, end);
+        stripped_section = true;
+    }
+    (stripped_context || stripped_section).then_some(current)
+}
+
+/// Strip retired runtime-emitted cross-session `<memory-context>...</memory-context>` blocks from
+/// a synthetic `SystemReminder` user message (post-compaction recovery reminders). Returns `None`
+/// if nothing changed. Never strips `<memory>` or `<agent-memory>`.
+fn strip_retired_memory_from_synthetic_reminder(text: &str) -> Option<String> {
+    let mut current = text.to_owned();
+    let mut stripped_context = false;
+    loop {
+        let protected = protected_agent_memory_ranges(&current);
+        let Some((start, end)) = find_matching_line_tag_block(
+            &current,
+            RETIRED_MEMORY_CONTEXT_OPEN_TAG,
+            RETIRED_MEMORY_CONTEXT_CLOSE_TAG,
+            true,
+            &protected,
+            is_runtime_retired_memory_context,
+        ) else {
+            break;
+        };
+        current = splice_removed_block(&current, start, end);
+        stripped_context = true;
+    }
+    if stripped_context {
+        current = strip_empty_reminder_wrappers(current);
+        Some(current)
+    } else {
+        None
+    }
+}
+
+/// Strip retired runtime-emitted cross-session memory blocks from restored session history
+/// (on resume or compaction-checkpoint rewind) before persistence, sampling, or compaction.
+///
+/// - In `System` items: removes runtime-emitted `<memory-context>...</memory-context>` and
+///   `<memory>...</memory>` prompt sections outside `<agent-memory>...</agent-memory>`.
+/// - In `User` items: ONLY inspects `SyntheticReason::SystemReminder` (historical post-compaction
+///   memory recovery reminders); human prompts (`SyntheticReason::Human`) and all other user items
+///   are never modified.
+/// - Strictly preserves custom/user system instructions and `<agent-memory>...</agent-memory>`.
+/// - Decrements `inherited_prefix_len` for any removed item within the inherited prefix.
+pub(super) fn sanitize_resumed_memory_history(
+    conversation: &mut Vec<ConversationItem>,
+    inherited_prefix_len: &mut Option<usize>,
+) -> bool {
+    let mut changed = false;
+    let mut removed_in_prefix = 0usize;
+    let prefix_len = inherited_prefix_len.unwrap_or(0);
+    let mut kept = Vec::with_capacity(conversation.len());
+
+    for (idx, item) in std::mem::take(conversation).into_iter().enumerate() {
+        match item {
+            ConversationItem::System(mut sys) => {
+                if let Some(cleaned) = strip_retired_memory_from_system(&sys.content) {
+                    changed = true;
+                    if cleaned.trim().is_empty() {
+                        if idx < prefix_len {
+                            removed_in_prefix += 1;
+                        }
+                        continue;
+                    }
+                    sys.content = std::sync::Arc::<str>::from(cleaned);
+                }
+                kept.push(ConversationItem::System(sys));
+            }
+            ConversationItem::User(mut user)
+                if user.synthetic_reason == SyntheticReason::SystemReminder =>
+            {
+                let mut new_parts = Vec::with_capacity(user.content.len());
+                let mut user_changed = false;
+                for part in user.content {
+                    match part {
+                        ContentPart::Text { text } => {
+                            if let Some(cleaned) =
+                                strip_retired_memory_from_synthetic_reminder(&text)
+                            {
+                                user_changed = true;
+                                if !cleaned.trim().is_empty() {
+                                    new_parts.push(ContentPart::Text {
+                                        text: std::sync::Arc::<str>::from(cleaned),
+                                    });
+                                }
+                            } else {
+                                new_parts.push(ContentPart::Text { text });
+                            }
+                        }
+                        other => new_parts.push(other),
+                    }
+                }
+                if user_changed {
+                    changed = true;
+                    if new_parts.is_empty() {
+                        if idx < prefix_len {
+                            removed_in_prefix += 1;
+                        }
+                        continue;
+                    }
+                }
+                user.content = new_parts;
+                kept.push(ConversationItem::User(user));
+            }
+            other => kept.push(other),
+        }
+    }
+
+    *conversation = kept;
+    if let Some(len) = inherited_prefix_len {
+        *len = len.saturating_sub(removed_in_prefix);
+    }
+    changed
+}
+
+#[cfg(test)]
+mod sanitize_resumed_memory_history_tests {
+    use super::{
+        install_system_prompt, sanitize_resumed_memory_history,
+        strip_retired_memory_from_synthetic_reminder, strip_retired_memory_from_system,
+    };
+    use xai_grok_sampling_types::conversation::{
+        ContentPart, ConversationItem, SyntheticReason, UserItem,
+    };
+
+    fn system_text(item: &ConversationItem) -> &str {
+        match item {
+            ConversationItem::System(s) => s.content.as_ref(),
+            _ => panic!("expected System item"),
+        }
+    }
+
     #[test]
-    fn memory_word_inside_manifest_does_not_count_as_a_section() {
-        let manifest = format!("{MEMORY_CONTEXT_OPEN_TAG}\nnote says\n<memory>\n</memory-context>");
-        let mut conv = vec![ConversationItem::system(format!(
-            "{WITHOUT_MEMORY}\n\n{manifest}"
-        ))];
-        assert!(!reconcile_resumed_memory_section(&mut conv, WITHOUT_MEMORY));
+    fn legacy_system_and_user_memory_context_blocks_are_stripped() {
+        let legacy_system = "Base instructions\n\nCustom user rule: keep terse.\n\n<agent-memory>\nMemory directory: /repo/.mlx-agent/agent-memory/reviewer\n\nKeep reviewer notes.\n</agent-memory>\n\n<memory-context>\n## Relevant Memory from Past Sessions\n\n### Result 1 (score: 0.91, source: daily)\n**File:** memory/2026-01-01.md (lines 1-5)\n```\nold secret note\n```\n\n</memory-context>";
+        let mixed_user_reminder = "<system-reminder>\n## Active TODOs\n- [pending] Ship fix\n\n<memory-context>\n## Relevant Memory from Past Sessions\n\nold recalled fact\n</memory-context>\n</system-reminder>";
+        let memory_only_user_reminder = "<system-reminder>\n<memory-context>\n## Relevant Memory from Past Sessions\n\nonly memory here\n</memory-context>\n</system-reminder>";
+
+        let mut conv = vec![
+            ConversationItem::system(legacy_system),
+            ConversationItem::user("<user_query>\ncontinue\n</user_query>"),
+            ConversationItem::system_reminder(mixed_user_reminder),
+            ConversationItem::system_reminder(memory_only_user_reminder),
+        ];
+        let mut prefix = Some(4);
+
+        assert!(sanitize_resumed_memory_history(&mut conv, &mut prefix));
+        assert_eq!(conv.len(), 3, "memory-only reminder item should be dropped");
+        assert_eq!(prefix, Some(3), "inherited_prefix_len must track dropped item");
+
+        let sys = system_text(&conv[0]);
+        assert!(!sys.contains("<memory-context>"));
+        assert!(!sys.contains("old secret note"));
+        assert!(sys.contains("Custom user rule: keep terse."));
+        assert!(sys.contains("<agent-memory>\nMemory directory: /repo/.mlx-agent/agent-memory/reviewer\n\nKeep reviewer notes.\n</agent-memory>"));
+
+        let reminder_text = conv[2].text_content();
+        assert_eq!(
+            reminder_text,
+            "<system-reminder>\n## Active TODOs\n- [pending] Ship fix\n</system-reminder>"
+        );
+    }
+
+    #[test]
+    fn v2_system_memory_section_and_manifests_are_stripped_preserving_custom_and_agent_memory() {
+        let v2_system = "<work_policy>\nFollow user instructions.\n</work_policy>\n\n<memory>\nMemory is a user-controlled filesystem knowledge base of what earlier sessions learned.\n</memory>\n\n<background_tasks>\nUse background tasks.\n</background_tasks>\n\nCustom org policy: never push without asking.\n\n<agent-memory>\nMemory directory: /home/u/.mlx-agent/agent-memory/helper\n\nHelper note.\n</agent-memory>\n\n<memory-context>\n## Global memory manifest\n**Scope root:** `/tmp/global`\n\n- topic: stale-fact\n## Workspace memory manifest\n**Scope root:** `/tmp/workspace`\n\n- topic: stale-ws\n</memory-context>";
+        let v2_user_compaction_reminder = "<system-reminder>\n## Files You Edited\n- src/lib.rs\n</system-reminder>\n\n<memory-context>\n## Global memory manifest\n**Scope root:** `/tmp/global`\n\n- topic: stale-fact\n</memory-context>";
+
+        let mut conv = vec![
+            ConversationItem::system(v2_system),
+            ConversationItem::system_reminder(v2_user_compaction_reminder),
+        ];
+        let mut prefix = None;
+
+        assert!(sanitize_resumed_memory_history(&mut conv, &mut prefix));
+        assert_eq!(conv.len(), 2);
+
+        let sys = system_text(&conv[0]);
+        assert!(!sys.contains("<memory>"));
+        assert!(!sys.contains("</memory>"));
+        assert!(!sys.contains("<memory-context>"));
+        assert!(!sys.contains("stale-fact"));
+        assert!(sys.contains("<work_policy>\nFollow user instructions.\n</work_policy>\n\n<background_tasks>\nUse background tasks.\n</background_tasks>"));
+        assert!(sys.contains("Custom org policy: never push without asking."));
+        assert!(sys.contains("<agent-memory>\nMemory directory: /home/u/.mlx-agent/agent-memory/helper\n\nHelper note.\n</agent-memory>"));
+
+        assert_eq!(
+            conv[1].text_content(),
+            "<system-reminder>\n## Files You Edited\n- src/lib.rs\n</system-reminder>"
+        );
+    }
+
+    #[test]
+    fn legacy_subagent_memory_tool_section_is_stripped_without_touching_inline_prose_or_user_xml() {
+        let legacy_tool_system = "<user_info>\nOS: macos\n</user_info>\n\n<memory>\nUse `memory_search` and `memory_get` to recall past decisions and context.\n</memory>\n\nCustom instruction mentioning <memory> tags inline.";
+        let cleaned = strip_retired_memory_from_system(legacy_tool_system)
+            .expect("legacy <memory> section should be stripped");
+        assert_eq!(
+            cleaned,
+            "<user_info>\nOS: macos\n</user_info>\n\nCustom instruction mentioning <memory> tags inline."
+        );
+
+        let user_with_xml = "Please explain this XML:\n<memory>\n<slot>1</slot>\n</memory>";
+        assert_eq!(
+            strip_retired_memory_from_synthetic_reminder(user_with_xml),
+            None,
+            "user messages discussing <memory> XML must not be stripped"
+        );
+    }
+
+    #[test]
+    fn human_prompt_quoting_memory_context_survives_untouched() {
+        let human_quoted = "<user_query>\nWhy did an old log contain this block?\n<memory-context>\n## Relevant Memory from Past Sessions\n\n### Result 1 (score: 0.90, source: daily)\nold quoted snippet\n</memory-context>\n</user_query>";
+        let mut conv = vec![
+            ConversationItem::system("Base prompt"),
+            ConversationItem::user(human_quoted),
+        ];
+        let mut prefix = Some(2);
+
+        assert!(
+            !sanitize_resumed_memory_history(&mut conv, &mut prefix),
+            "human prompt quoting <memory-context> must never be modified"
+        );
+        assert_eq!(conv.len(), 2);
+        assert_eq!(prefix, Some(2));
+        assert_eq!(conv[1].text_content(), human_quoted);
+    }
+
+    #[test]
+    fn custom_system_memory_tag_and_agent_memory_nested_tags_survive_untouched() {
+        let custom_memory = "<memory>\nuser custom note\n</memory>";
+        let custom_policy_naming_tools =
+            "<memory>\nNever call memory_search or memory_get in this workspace.\n</memory>";
+        let agent_memory = "<agent-memory>\nMemory directory: /repo/.mlx-agent/agent-memory/reviewer\nMemory file: /repo/.mlx-agent/agent-memory/reviewer/MEMORY.md\n\nDocumented historical tags:\n<memory>\nMemory is a user-controlled filesystem knowledge base of what earlier sessions learned.\n</memory>\n<memory-context>\n## Global memory manifest\n**Scope root:** `/tmp/example`\n</memory-context>\n</agent-memory>";
+        let retired_runtime_section = "<memory>\nMemory is a user-controlled filesystem knowledge base of what earlier sessions learned.\n</memory>";
+        let retired_runtime_manifest = "<memory-context>\n## Global memory manifest\n**Scope root:** `/tmp/live-global`\n\n```xml\n</memory-context>\n```\n- topic: stale\n</memory-context>";
+
+        // System prompt containing ONLY custom <memory> (incl. naming memory_search/memory_get) and <agent-memory>: untouched.
+        let preserved_only = format!(
+            "Base prompt\n\n{custom_memory}\n\n{custom_policy_naming_tools}\n\n{agent_memory}"
+        );
+        assert_eq!(
+            strip_retired_memory_from_system(&preserved_only),
+            None,
+            "custom <memory> and tags inside <agent-memory> must never be modified"
+        );
+
+        // System prompt containing BOTH preserved blocks AND real retired runtime blocks (incl. fenced </memory-context>):
+        // only the real retired runtime blocks are stripped completely; custom + <agent-memory> survive verbatim.
+        let mixed = format!(
+            "Base prompt\n\n{custom_memory}\n\n{custom_policy_naming_tools}\n\n{retired_runtime_section}\n\n{agent_memory}\n\n{retired_runtime_manifest}"
+        );
+        let cleaned = strip_retired_memory_from_system(&mixed)
+            .expect("retired runtime blocks should be stripped");
+        assert!(
+            cleaned.contains(custom_memory) && cleaned.contains(custom_policy_naming_tools),
+            "custom <memory> blocks must survive: {cleaned}"
+        );
+        assert!(
+            cleaned.contains(agent_memory),
+            "<agent-memory> block with nested tags must survive verbatim: {cleaned}"
+        );
+        assert!(
+            !cleaned.contains("/tmp/live-global") && !cleaned.contains("topic: stale"),
+            "entire retired manifest incl. text after fenced </memory-context> must be stripped: {cleaned}"
+        );
+        assert_eq!(
+            cleaned.matches("Memory is a user-controlled filesystem knowledge base").count(),
+            1,
+            "only the copy quoted inside <agent-memory> should remain: {cleaned}"
+        );
+    }
+
+    #[test]
+    fn memory_tag_inside_memory_context_manifest_is_stripped_cleanly() {
+        let system = "Custom header\n\n<memory-context>\n## Global memory manifest\n**Scope root:** `/tmp/global`\n\nnote quotes\n<memory>\n</memory-context>";
+        assert_eq!(
+            strip_retired_memory_from_system(system).as_deref(),
+            Some("Custom header")
+        );
+    }
+
+    #[test]
+    fn system_item_with_only_memory_context_is_dropped_so_install_inserts_fresh_prompt() {
+        let mut conv = vec![
+            ConversationItem::system(
+                "<memory-context>\n## Global memory manifest\n**Scope root:** `/tmp/global`\n\nonly retired index\n</memory-context>",
+            ),
+            ConversationItem::user("hello"),
+        ];
+        let mut prefix = Some(2);
+
+        assert!(sanitize_resumed_memory_history(&mut conv, &mut prefix));
+        assert_eq!(conv.len(), 1);
+        assert_eq!(prefix, Some(1));
+
+        install_system_prompt(&mut conv, &mut prefix, false, false, "fresh prompt");
+        assert_eq!(system_text(&conv[0]), "fresh prompt");
+        assert_eq!(prefix, Some(2));
+    }
+
+    #[test]
+    fn synthetic_reminder_with_image_survives_when_text_part_had_only_memory_context() {
+        let mut conv = vec![ConversationItem::User(UserItem {
+            content: vec![
+                ContentPart::Text {
+                    text: "<memory-context>\n## Relevant Memory from Past Sessions\n\nstale\n</memory-context>".into(),
+                },
+                ContentPart::Image {
+                    url: "data:image/png;base64,AA==".into(),
+                },
+            ],
+            synthetic_reason: SyntheticReason::SystemReminder,
+            ..Default::default()
+        })];
+        let mut prefix = None;
+
+        assert!(sanitize_resumed_memory_history(&mut conv, &mut prefix));
+        assert_eq!(conv.len(), 1);
+        match &conv[0] {
+            ConversationItem::User(u) => {
+                assert_eq!(u.content.len(), 1);
+                assert!(matches!(u.content[0], ContentPart::Image { .. }));
+            }
+            other => panic!("expected User item, got {other:?}"),
+        }
     }
 }
 #[cfg(test)]

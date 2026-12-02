@@ -4,12 +4,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::chunks::ChunkKind;
 use crate::types::{
-    ContentMatch, FuzzyMatch, GitBranchInfo, GitDiff, GitMetadata, GitStatus, Hunk, MemoryChunk,
+    ContentMatch, FuzzyMatch, GitBranchInfo, GitDiff, GitMetadata, GitStatus, Hunk,
     PermissionPolicy, PluginInfo, ProjectConfig, ResolvedFile, RipgrepStats, SkillInfo,
 };
 
 /// Streaming chunk for an ops call. Most variants are unary; `FuzzyMatch` and `RipgrepHit` stream, and ripgrep ends with one `RipgrepDone`.
-/// No `Eq`: [`MemoryChunks`](Self::MemoryChunks) carries an optional `f32` score. `PartialEq` is enough for round-trip tests.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum OpsChunk {
@@ -38,12 +37,10 @@ pub enum OpsChunk {
     Envrc(BTreeMap<String, String>),
     /// Response to `WorkspaceOpsRequest::ResolveFileRefs`.
     ResolvedFiles(Vec<ResolvedFile>),
-    /// Response to `WorkspaceOpsRequest::MemorySearch`.
-    MemoryChunks(Vec<MemoryChunk>),
     /// Response to `WorkspaceOpsRequest::InstallPlugin` (one plugin metadata snapshot for the freshly-installed plugin).
     Plugin(PluginInfo),
 
-    /// Acknowledgement for void ops (`ActOnHunk`, `MemoryWrite`, `RefreshPlugins` accepted, ...).
+    /// Acknowledgement for void ops (`ActOnHunk`, `RefreshPlugins` accepted, ...).
     Ack,
 
     /// One match for `WorkspaceOpsRequest::FuzzySearch` (zero or more).
@@ -69,7 +66,6 @@ impl OpsChunk {
             Self::Permissions(_) => ChunkKind::Permissions,
             Self::Envrc(_) => ChunkKind::Envrc,
             Self::ResolvedFiles(_) => ChunkKind::ResolvedFiles,
-            Self::MemoryChunks(_) => ChunkKind::MemoryChunks,
             Self::Plugin(_) => ChunkKind::Plugin,
             Self::Ack => ChunkKind::Ack,
             Self::FuzzyMatch(_) => ChunkKind::FuzzyMatch,
@@ -97,7 +93,6 @@ mod tests {
             OpsChunk::Permissions(PermissionPolicy::default()),
             OpsChunk::Envrc(BTreeMap::new()),
             OpsChunk::ResolvedFiles(vec![]),
-            OpsChunk::MemoryChunks(vec![]),
             OpsChunk::Plugin(PluginInfo::default()),
             OpsChunk::Ack,
             OpsChunk::FuzzyMatch(FuzzyMatch::default()),

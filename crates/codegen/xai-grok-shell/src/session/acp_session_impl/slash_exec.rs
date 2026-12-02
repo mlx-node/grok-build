@@ -38,17 +38,8 @@ impl SessionActor {
                 );
                 ok_end_turn(0, None)
             }
-            // Prompt-turn path for clients without the pager-local `/flush` and `/dream`;
-            // the pager calls `x.ai/memory/flush` and `x.ai/memory/dream` instead.
-            BuiltinAction::FlushMemory => {
-                let response = self.memory_flush_command().await;
-                self.send_host_turn_slash_command_output(&response.summary())
-                    .await;
-                ok_end_turn(0, None)
-            }
-            BuiltinAction::Dream => {
-                let response = self.memory_dream_command().await;
-                self.send_host_turn_slash_command_output(&response.summary())
+            BuiltinAction::FlushMemory | BuiltinAction::Dream => {
+                self.send_host_turn_slash_command_output("Memory is not available in this build.")
                     .await;
                 ok_end_turn(0, None)
             }
@@ -641,20 +632,8 @@ impl SessionActor {
             }
             BuiltinAction::Feedback { text } => self.execute_feedback_command(text).await,
             BuiltinAction::MemoryBrowse => {
-                match self.memory_listing() {
-                    Ok(listing) => {
-                        self.send_xai_notification(XaiSessionUpdate::MemoryFiles {
-                            files: listing.files,
-                            enabled: listing.enabled,
-                            disabled_reason: listing.disabled_reason,
-                            capture_enabled: listing.capture_enabled,
-                            dream_enabled: listing.dream_enabled,
-                        })
-                        .await;
-                    }
-                    // No modal: an empty list would render as a fresh store.
-                    Err(e) => self.send_host_turn_slash_command_output(&e).await,
-                }
+                self.send_host_turn_slash_command_output("Memory is not available in this build.")
+                    .await;
                 ok_end_turn(0, None)
             }
             // GoalSet is handled directly in handle_prompt, before this function is called

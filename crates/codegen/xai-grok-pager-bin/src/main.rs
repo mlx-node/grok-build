@@ -746,13 +746,11 @@ async fn run_agent_command(
         cli_subagents: None,
         cli_web_search_model: None,
         cli_session_summary_model: None,
-        memory_enabled_override: None,
         disable_web_search,
         todo_gate: false,
         laziness_debug_log: None,
         storage_mode: None,
     });
-    let agent_memory_config = agent_config.memory_config.clone();
     let runtime = AgentRuntime::from_args(&agent_args, &agent_config, &raw_config);
     let requested_confinement = xai_grok_sandbox::requested_confinement_profile();
     let LeaderMode {
@@ -943,7 +941,6 @@ async fn run_agent_command(
                 xai_grok_shell::agent::app::LeaderRunOptions {
                     no_exit_on_disconnect: a.no_exit_on_disconnect,
                     auto_update_check: None,
-                    memory_config: agent_memory_config,
                     cursor_worker,
                 },
             )
@@ -1472,16 +1469,8 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                      Set XAI_API_KEY or configure a provider in config.toml."
                 );
             }
-            Command::Memory(memory_args) => {
-                let config = xai_grok_shell::config::load_effective_config()?;
-                let mode = xai_grok_shell::config::MemoryConfig::resolve(
-                    args.experimental_memory,
-                    args.no_memory,
-                    &config,
-                    None,
-                )
-                .mode;
-                return xai_grok_pager::memory_cmd::run(memory_args, mode);
+            Command::Memory { .. } => {
+                anyhow::bail!("Cross-session memory is not supported in mlx-agent.");
             }
             Command::Wrap(ref wrap_args) => {
                 return xai_grok_pager::wrap_cmd::run(wrap_args);
@@ -1501,15 +1490,7 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
         args.prompt_json.as_deref(),
         args.prompt_file.as_deref(),
     )?;
-    if headless_prompt.is_some() || args.memory_flush {
-        if args.memory_flush
-            && headless_prompt.is_none()
-            && args.resume_session.is_none()
-            && args.load_session.is_none()
-            && !args.continue_last_session
-        {
-            anyhow::bail!("--memory-flush without a prompt requires --resume/-r or --continue/-c");
-        }
+    if headless_prompt.is_some() {
         init_tracing_simple(HEADLESS_ENTRYPOINT);
         let launch_yolo = xai_grok_shell::util::config::effective_yolo_for_launch(
             args.yolo,
@@ -1529,8 +1510,6 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
         {
             args.output_format = xai_grok_pager::headless::OutputFormat::Json;
         }
-        let memory_enabled_override = args.memory_enabled_override();
-        let memory_flush = args.memory_flush;
         return xai_grok_pager::headless::run_single_turn(
             headless_prompt,
             args.verbatim,
@@ -1566,8 +1545,6 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                 background_wait_timeout: std::time::Duration::from_secs(
                     args.background_wait_timeout_secs,
                 ),
-                memory_flush,
-                memory_enabled_override,
             },
         )
         .await;
@@ -1597,6 +1574,14 @@ mod tests {
         let parsed = PagerArgs::try_parse_from(["grok", "logout"]).unwrap();
         assert!(matches!(parsed.command, Some(Command::Logout { .. })));
         assert!(parsed.prompt.is_none());
+        for args in [
+            vec!["grok", "memory"],
+            vec!["grok", "memory", "list", "--json"],
+        ] {
+            let parsed = PagerArgs::try_parse_from(args).unwrap();
+            assert!(matches!(parsed.command, Some(Command::Memory { .. })));
+            assert!(parsed.prompt.is_none());
+        }
     }
     #[test]
     fn headless_resume_parses_restore_code_flag() {

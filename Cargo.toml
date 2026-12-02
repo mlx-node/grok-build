@@ -36,7 +36,6 @@ members = [
     "crates/codegen/xai-grok-markdown",
     "crates/codegen/xai-grok-markdown-core",
     "crates/codegen/xai-grok-mcp",
-    "crates/codegen/xai-grok-memory",
     "crates/codegen/xai-grok-models",
     "crates/codegen/xai-grok-pager",
     "crates/codegen/xai-grok-pager-bin",
@@ -279,7 +278,6 @@ xai-grok-login = { path = "crates/codegen/xai-grok-login" }
 xai-grok-markdown = { path = "crates/codegen/xai-grok-markdown" }
 xai-grok-markdown-core = { path = "crates/codegen/xai-grok-markdown-core" }
 xai-grok-mcp = { path = "crates/codegen/xai-grok-mcp" }
-xai-grok-memory = { path = "crates/codegen/xai-grok-memory" }
 xai-grok-models = { path = "crates/codegen/xai-grok-models" }
 xai-grok-permission-rules = { path = "crates/codegen/xai-grok-permission-rules" }
 xai-grok-sampler = { path = "crates/codegen/xai-grok-sampler" }

@@ -11,7 +11,7 @@ use xai_grok_pager_diff::DiffHunk;
 use super::blocks::mermaid_content::DiagramAffordance;
 use super::blocks::{
     AgentMessageBlock, BgTaskBlock, BtwBlock, ContextInfoBlock, EditToolCallBlock,
-    ExecuteToolCallBlock, LineRange, ListDirToolCallBlock, MemoryCaptureBlock, OtherToolCallBlock,
+    ExecuteToolCallBlock, LineRange, ListDirToolCallBlock, OtherToolCallBlock,
     ReadToolCallBlock, SearchFileMatch, SearchToolCallBlock, SessionEvent, SessionEventBlock,
     SubagentBlock, SubagentBlockKind, SystemMessageBlock, ThinkingBlock, ToolCallBlock,
     UserPromptBlock, WorkflowBlock,
@@ -319,8 +319,6 @@ pub enum RenderBlock {
     Btw(BtwBlock),
     /// `/context` snapshot with categorical bar and breakdown.
     ContextInfo(ContextInfoBlock),
-    /// Debug-only generated memory details.
-    MemoryCapture(MemoryCaptureBlock),
 }
 
 /// Delegate a method call to the inner block variant.
@@ -339,7 +337,6 @@ macro_rules! delegate_block {
             RenderBlock::Workflow(b) => b.$method($($arg),*),
             RenderBlock::Btw(b) => b.$method($($arg),*),
             RenderBlock::ContextInfo(b) => b.$method($($arg),*),
-            RenderBlock::MemoryCapture(b) => b.$method($($arg),*),
         }
     };
 }
@@ -544,14 +541,6 @@ impl RenderBlock {
 
     pub fn agent_message(text: impl Into<String>) -> Self {
         RenderBlock::AgentMessage(AgentMessageBlock::new(text))
-    }
-
-    pub fn memory_capture(
-        from_turn: u32,
-        through_turn: u32,
-        entries: Vec<xai_grok_shell::extensions::notification::MemoryCaptureDebugEntry>,
-    ) -> Self {
-        RenderBlock::MemoryCapture(MemoryCaptureBlock::new(from_turn, through_turn, entries))
     }
 
     /// Create an empty streaming agent message block.
@@ -892,8 +881,7 @@ impl RenderBlock {
             }
             RenderBlock::System(_)
             | RenderBlock::SessionEvent(_)
-            | RenderBlock::ContextInfo(_)
-            | RenderBlock::MemoryCapture(_) => None,
+            | RenderBlock::ContextInfo(_) => None,
             RenderBlock::Btw(_) => Some(theme.accent_plan),
             RenderBlock::Stub(block) => Some(block.accent_color),
         }
@@ -1034,7 +1022,6 @@ impl RenderBlock {
                 Some(b.content().rendered_plain_text()),
             ]),
             RenderBlock::ContextInfo(b) => join_searchable([Some(b.model.clone())]),
-            RenderBlock::MemoryCapture(b) => join_searchable([Some(b.searchable_text())]),
             RenderBlock::ToolCall(tc) => tc.searchable_text(),
         }
     }
@@ -1360,7 +1347,6 @@ mod searchable_text_tests {
     use super::*;
     use crate::scrollback::blocks::SearchLineMatch;
     use crate::scrollback::blocks::tool::WebSearchToolCallBlock;
-    use crate::scrollback::blocks::tool::memory_search::{MemoryResult, MemorySearchToolCallBlock};
     use std::time::Duration;
     use xai_grok_shell::session::ContextInfo;
 
@@ -1490,25 +1476,6 @@ mod searchable_text_tests {
         let text = block.searchable_text().expect("list dir text");
         assert!(text.contains("/tmp/proj"), "got: {text:?}");
         assert!(text.contains("a.txt"), "got: {text:?}");
-    }
-
-    #[test]
-    fn memory_search_indexes_query_and_results() {
-        let mut mem = MemorySearchToolCallBlock::new("deployment process");
-        mem.results = vec![MemoryResult {
-            score: 0.9,
-            source: "global".into(),
-            path: "MEMORY.md".into(),
-            start_line: 1,
-            end_line: 5,
-            snippet: "use graphite for PRs".into(),
-        }];
-        let block = RenderBlock::ToolCall(ToolCallBlock::MemorySearch(mem));
-        let text = block.searchable_text().expect("memory search text");
-        assert!(text.contains("deployment process"), "got: {text:?}");
-        assert!(text.contains("global"), "got: {text:?}");
-        assert!(text.contains("MEMORY.md"), "got: {text:?}");
-        assert!(text.contains("use graphite for PRs"), "got: {text:?}");
     }
 
     #[test]

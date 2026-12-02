@@ -7,8 +7,6 @@ pub mod context;
 pub mod definition;
 pub mod description;
 pub mod error;
-pub mod memory_backend;
-pub mod memory_v2;
 pub mod output;
 pub mod params_validation;
 pub mod process_manager;
@@ -34,7 +32,6 @@ pub use compat::{
 };
 pub use context::TruncationConfig;
 pub use definition::{FunctionTool, ToolDefinition, ToolType};
-pub use memory_backend::MemoryBackend;
 pub use process_manager::{KillOutcome, KillSource, TaskSnapshot, format_system_time_rfc3339};
 pub use schema::GrokIntegerSchema;
 pub use session_mode::SessionMode;

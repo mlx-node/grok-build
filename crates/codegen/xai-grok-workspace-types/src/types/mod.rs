@@ -16,7 +16,6 @@ pub mod files;
 pub mod git;
 pub mod hunk;
 pub mod interaction;
-pub mod memory;
 pub mod permission;
 pub mod plan_mode;
 pub mod plugins;
@@ -35,7 +34,6 @@ pub use git::{
 };
 pub use hunk::{Hunk, HunkAction};
 pub use interaction::{UserAnswer, UserQuestion, UserQuestionOption};
-pub use memory::MemoryChunk;
 pub use permission::{PermissionDecision, PermissionRequest};
 pub use plan_mode::{PlanModeDecision, PlanModeTransition};
 pub use plugins::{HookInfo, PluginInfo};

@@ -3,8 +3,8 @@
 #[cfg(test)]
 use super::test_fixtures;
 use super::{
-    AgentDeferredSend, AgentPane, AgentView, PromptInputMode, PromptMode, is_bang_key, is_hash_key,
-    remember_mode_enabled, resolve_action,
+    AgentDeferredSend, AgentPane, AgentView, PromptInputMode, PromptMode, is_bang_key,
+    resolve_action,
 };
 use crate::actions::{ActionId, ActionRegistry, When};
 use crate::app::actions::Action;
@@ -409,20 +409,7 @@ impl AgentView {
             return InputOutcome::Changed;
         }
 
-        // 0d2. Remember mode activation: `#` on empty prompt enters remember mode.
-        //     Gated by `[features] remember_mode = true` in config.toml (default: off).
-        if self.prompt_input_mode == PromptInputMode::Normal
-            && is_hash_key(key)
-            && self.prompt.text().is_empty()
-            && !self.prompt.file_search_visible()
-            && !self.prompt.history_search.is_active()
-            && remember_mode_enabled()
-        {
-            self.prompt_input_mode = PromptInputMode::Remember;
-            return InputOutcome::Changed;
-        }
-
-        // 0e. Exit special input mode on empty prompt using per-mode exit keys (Bash/Remember: Backspace/Esc/Ctrl+W/U/C).
+        // 0e. Exit special input mode on empty prompt using per-mode exit keys (Bash: Backspace/Esc/Ctrl+W/U/C).
         //     With non-empty text, Esc falls through to Esc policy (cancel / mid-turn swallow / clear / rewind). Mode is preserved for re-focus.
         if self.prompt_input_mode.is_exit_key(key) && self.prompt.text().is_empty() {
             self.prompt_input_mode = PromptInputMode::Normal;
@@ -503,15 +490,8 @@ impl AgentView {
                         return InputOutcome::Changed;
                     }
                     if let Some(text) = self.prompt.try_send() {
-                        // Remember mode with slash_accepted_send: treat as normal SendPrompt (the slash path accepted a no-arg command)
-                        let action_mode = if self.prompt_input_mode == PromptInputMode::Remember
-                            && slash_accepted_send
-                        {
-                            PromptInputMode::Normal
-                        } else {
-                            self.prompt_input_mode
-                        };
-                        let action = action_mode.send_action(text);
+                        let _ = slash_accepted_send;
+                        let action = self.prompt_input_mode.send_action(text);
                         self.prompt_input_mode = PromptInputMode::Normal;
                         return InputOutcome::Action(action);
                     }
@@ -854,10 +834,8 @@ impl AgentView {
     /// Commit a recalled history entry into the composer.
     /// Shared by the keyboard accept and the mouse click, which drifted apart once and left the mouse path holding a duplicate draft.
     pub(in crate::app) fn accept_history_entry(&mut self, text: &str) {
-        // Restore bash mode from a `! ` history entry unless Remember is active.
-        if self.prompt_input_mode != PromptInputMode::Remember
-            && let Some(cmd) = text.strip_prefix("! ")
-        {
+        // Restore bash mode from a `! ` history entry.
+        if let Some(cmd) = text.strip_prefix("! ") {
             self.prompt_input_mode = PromptInputMode::Bash;
             self.prompt.set_text_discarding_images(cmd);
         } else if self.prompt_input_mode == PromptInputMode::Bash {

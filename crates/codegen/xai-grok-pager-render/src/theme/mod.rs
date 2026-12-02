@@ -241,8 +241,6 @@ impl Theme {
 
             accent_verify: q(self.accent_verify),
 
-            accent_remember: q(self.accent_remember),
-
             selection_border: q(self.selection_border),
             hover_border: q(self.hover_border),
             prompt_border: q(self.prompt_border),
@@ -516,9 +514,8 @@ impl Theme {
             // Red family: error states and diff deletes
             accent_error: red,
             diff_delete_fg: red,
-            // Green family: success states, remember mode, diff inserts
+            // Green family: success states, diff inserts
             accent_success: green,
-            accent_remember: green,
             diff_insert_fg: green,
             // Blue family: system messages, skill invocations, fuzzy search matches
             accent_system: blue,

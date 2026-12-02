@@ -22,8 +22,12 @@ pub enum Command {
     Mcp(crate::mcp_cmd::McpArgs),
     /// Manage plugins and marketplace sources
     Plugin(crate::plugin_cmd::PluginArgs),
-    /// Manage cross-session memory
-    Memory(crate::memory_cmd::MemoryArgs),
+    /// Reserved compatibility subcommand; cross-session memory is not supported
+    #[command(hide = true)]
+    Memory {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+        _args: Vec<String>,
+    },
     /// List available models and exit
     Models,
     /// List, search, or restore sessions
@@ -510,25 +514,6 @@ pub struct PagerArgs {
     /// Disable structured question prompts from the agent.
     #[arg(long = "no-ask-user", hide = true)]
     pub no_ask_user: bool,
-    /// Legacy compatibility flag for enabling cross-session memory.
-    #[arg(
-        long = "experimental-memory",
-        conflicts_with = "no_memory",
-        hide = true
-    )]
-    pub experimental_memory: bool,
-    /// Legacy compatibility flag for disabling cross-session memory.
-    #[arg(
-        long = "no-memory",
-        conflicts_with = "experimental_memory",
-        hide = true
-    )]
-    pub no_memory: bool,
-    /// Run a memory flush after the headless turn (or instead of a prompt when resuming). Calls `x.ai/memory/flush` and waits for the flush LLM.
-    /// resuming). Calls `x.ai/memory/flush` and waits for the flush LLM.
-    /// Headless only: `/flush` as `-p` text is not a reliable flush trigger.
-    #[arg(long = "memory-flush", hide = true)]
-    pub memory_flush: bool,
     /// Agent name or definition file path.
     #[arg(long = "agent", value_name = "NAME")]
     pub agent: Option<String>,
@@ -675,24 +660,6 @@ fn strip_cur_dir(path: PathBuf) -> PathBuf {
         .collect()
 }
 impl PagerArgs {
-    pub fn memory_enabled_override(&self) -> Option<bool> {
-        if self.experimental_memory {
-            Some(true)
-        } else if self.no_memory {
-            Some(false)
-        } else {
-            None
-        }
-    }
-    pub(crate) fn memory_override_flag(&self) -> Option<&'static str> {
-        if self.experimental_memory {
-            Some("--experimental-memory")
-        } else if self.no_memory {
-            Some("--no-memory")
-        } else {
-            None
-        }
-    }
     /// Parse CLI arguments without applying side effects.
     pub fn parse_cli() -> Self {
         let bin_name = std::env::args()
@@ -765,7 +732,6 @@ impl PagerArgs {
         let policy = if self.single.is_some()
             || self.prompt_json.is_some()
             || self.prompt_file.is_some()
-            || self.memory_flush
         {
             HeadlessPolicy::Include
         } else {

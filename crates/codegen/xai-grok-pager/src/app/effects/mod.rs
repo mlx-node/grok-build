@@ -10,9 +10,7 @@ use super::{agent, dispatch};
 pub use helpers::CompactError;
 pub(crate) use helpers::timed_out_while;
 pub use session_list::ConversationsPartial;
-pub(super) use helpers::{
-    parse_session_load_running_prompt_id, parse_session_memory_mode,
-};
+pub(super) use helpers::parse_session_load_running_prompt_id;
 pub(crate) use helpers::{
     RestoreProgressMsg, SessionFlags, acp_send_bounded, compact_error,
     is_disk_full_error, parse_worktree_restore_payload, parse_worktree_strategy_summary,
@@ -225,15 +223,11 @@ pub(crate) fn execute(
                             }),
                                 ),
                             );
-                            TaskResult::WithPinnedMemoryMode {
+                            TaskResult::SessionCreated {
                                 agent_id,
-                                memory_mode: parse_session_memory_mode(resp.meta.as_ref()),
-                                result: Box::new(TaskResult::SessionCreated {
-                                    agent_id,
-                                    session_id: resp.session_id,
-                                    models: resp.models,
-                                    modes: resp.modes,
-                                }),
+                                session_id: resp.session_id,
+                                models: resp.models,
+                                modes: resp.modes,
                             }
                         }
                         Err(e) => {
@@ -392,18 +386,14 @@ pub(crate) fn execute(
                         .await;
                     match result {
                         Ok(resp) => {
-                            TaskResult::WithPinnedMemoryMode {
+                            TaskResult::WorktreeSessionCreated {
                                 agent_id,
-                                memory_mode: parse_session_memory_mode(resp.meta.as_ref()),
-                                result: Box::new(TaskResult::WorktreeSessionCreated {
-                                    agent_id,
-                                    session_id: resp.session_id,
-                                    worktree_path: worktree_root,
-                                    session_cwd,
-                                    models: resp.models,
-                                    modes: resp.modes,
-                                    strategy_summary,
-                                }),
+                                session_id: resp.session_id,
+                                worktree_path: worktree_root,
+                                session_cwd,
+                                models: resp.models,
+                                modes: resp.modes,
+                                strategy_summary,
                             }
                         }
                         Err(e) => {
@@ -464,19 +454,15 @@ pub(crate) fn execute(
                             let running_prompt_id = parse_session_load_running_prompt_id(
                                 resp.meta.as_ref(),
                             );
-                            TaskResult::WithPinnedMemoryMode {
+                            TaskResult::SessionLoaded {
                                 agent_id,
-                                memory_mode: parse_session_memory_mode(resp.meta.as_ref()),
-                                result: Box::new(TaskResult::SessionLoaded {
-                                    agent_id,
-                                    session_id: acp_session_id,
-                                    models: resp.models,
-                                    modes: resp.modes,
-                                    code_restored,
-                                    restore_summary,
-                                    restore_degree,
-                                    running_prompt_id,
-                                }),
+                                session_id: acp_session_id,
+                                models: resp.models,
+                                modes: resp.modes,
+                                code_restored,
+                                restore_summary,
+                                restore_degree,
+                                running_prompt_id,
                             }
                         }
                         Err(e) => {
@@ -1984,14 +1970,6 @@ pub(crate) fn execute(
                     TaskResult::CancelComplete
                 });
         }
-        Effect::PersistMemoryFullscreen { fullscreen } => {
-            persist_hint(
-                tasks,
-                "memory_modal_fullscreen",
-                fullscreen,
-                "memory fullscreen",
-            );
-        }
         Effect::PersistDashboard(persisted) => {
             tasks
                 .spawn(async move {
@@ -2307,153 +2285,6 @@ pub(crate) fn execute(
                     };
                     TaskResult::PluginsListLoaded {
                         agent_id,
-                        result,
-                    }
-                });
-        }
-        Effect::FetchMemoryList { agent_id, session_id } => {
-            use xai_grok_shell::extensions::memory::{
-                MEMORY_LIST_METHOD, MemoryListRequest, MemoryListing,
-            };
-            let tx = acp_tx.clone();
-            tasks
-                .spawn(async move {
-                    let req_body = MemoryListRequest {
-                        session_id: session_id.0.to_string(),
-                    };
-                    let req = acp::ExtRequest::new(
-                        MEMORY_LIST_METHOD,
-                        serde_json::value::to_raw_value(&req_body)
-                            .expect("serialize memory/list params")
-                            .into(),
-                    );
-                    let result = match acp_send(req, &tx).await {
-                        Ok(resp) => {
-                            serde_json::from_str::<MemoryListing>(resp.0.get())
-                                .map_err(|_| "Couldn't read the shell's reply.".to_string())
-                        }
-                        Err(e) => {
-                            Err(
-                                sanitize_user_error(&format!(
-                        "Couldn't load memory: {e}"
-                    )),
-                            )
-                        }
-                    };
-                    TaskResult::MemoryListLoaded {
-                        agent_id,
-                        result,
-                    }
-                });
-        }
-        Effect::MemoryToggle { agent_id, session_id, enabled } => {
-            use xai_grok_shell::extensions::memory::{
-                MEMORY_TOGGLE_METHOD, MemoryToggleRequest, MemoryToggleResponse,
-            };
-            let tx = acp_tx.clone();
-            tasks
-                .spawn(async move {
-                    let req_body = MemoryToggleRequest {
-                        session_id: session_id.0.to_string(),
-                        enabled,
-                    };
-                    let req = acp::ExtRequest::new(
-                        MEMORY_TOGGLE_METHOD,
-                        serde_json::value::to_raw_value(&req_body)
-                            .expect("serialize memory/toggle params")
-                            .into(),
-                    );
-                    let result = match acp_send(req, &tx).await {
-                        Ok(resp) => {
-                            serde_json::from_str::<MemoryToggleResponse>(resp.0.get())
-                                .map_err(|_| "Couldn't read the shell's reply.".to_string())
-                        }
-                        Err(e) => {
-                            Err(
-                                sanitize_user_error(
-                                    &format!(
-                        "Couldn't change memory state: {e}"
-                    ),
-                                ),
-                            )
-                        }
-                    };
-                    TaskResult::MemoryToggleResult {
-                        agent_id,
-                        result,
-                    }
-                });
-        }
-        Effect::MemoryFlush { agent_id, session_id } => {
-            use xai_grok_shell::extensions::memory::{
-                MEMORY_FLUSH_METHOD, MemoryFlushResponse,
-            };
-            let tx = acp_tx.clone();
-            tasks
-                .spawn(async move {
-                    let result = memory_command_request::<
-                        MemoryFlushResponse,
-                    >(MEMORY_FLUSH_METHOD, &session_id, &tx)
-                        .await;
-                    TaskResult::MemoryFlushComplete {
-                        agent_id,
-                        result,
-                    }
-                });
-        }
-        Effect::MemoryDream { agent_id, session_id } => {
-            use xai_grok_shell::extensions::memory::{
-                MEMORY_DREAM_METHOD, MemoryDreamResponse,
-            };
-            let tx = acp_tx.clone();
-            tasks
-                .spawn(async move {
-                    let result = memory_command_request::<
-                        MemoryDreamResponse,
-                    >(MEMORY_DREAM_METHOD, &session_id, &tx)
-                        .await;
-                    TaskResult::MemoryDreamComplete {
-                        agent_id,
-                        result,
-                    }
-                });
-        }
-        Effect::MemoryForget { agent_id, session_id, path, expected_content_hash } => {
-            use xai_grok_shell::extensions::memory::{
-                MEMORY_FORGET_METHOD, MemoryForgetRequest, MemoryForgetResponse,
-            };
-            let tx = acp_tx.clone();
-            tasks
-                .spawn(async move {
-                    let req_body = MemoryForgetRequest {
-                        session_id: session_id.0.to_string(),
-                        path: path.clone(),
-                        expected_content_hash,
-                    };
-                    let req = acp::ExtRequest::new(
-                        MEMORY_FORGET_METHOD,
-                        serde_json::value::to_raw_value(&req_body)
-                            .expect("serialize memory/forget params")
-                            .into(),
-                    );
-                    let result = match acp_send(req, &tx).await {
-                        Ok(resp) => {
-                            serde_json::from_str::<MemoryForgetResponse>(resp.0.get())
-                                .map_err(|_| "Couldn't read the shell's reply.".to_string())
-                        }
-                        Err(e) => {
-                            Err(
-                                sanitize_user_error(
-                                    &format!(
-                        "Couldn't delete the note: {e}"
-                    ),
-                                ),
-                            )
-                        }
-                    };
-                    TaskResult::MemoryForgetResult {
-                        agent_id,
-                        path,
                         result,
                     }
                 });
@@ -3412,84 +3243,6 @@ pub(crate) fn execute(
                                 nonce,
                             }
                         }
-                    }
-                });
-        }
-        Effect::RewriteMemoryNote {
-            agent_id,
-            session_id,
-            raw_text,
-            context_summary,
-            nonce,
-        } => {
-            let tx = acp_tx.clone();
-            tasks
-                .spawn(async move {
-                    use xai_grok_shell::extensions::memory::{
-                        MEMORY_REWRITE_METHOD, MemoryRewriteRequest,
-                    };
-                    let request = acp::ExtRequest::new(
-                        MEMORY_REWRITE_METHOD,
-                        serde_json::value::to_raw_value(
-                                &MemoryRewriteRequest {
-                                    session_id: session_id.0.to_string(),
-                                    raw_text: raw_text.clone(),
-                                    context_summary,
-                                },
-                            )
-                            .expect("serialize memory/rewrite params")
-                            .into(),
-                    );
-                    match acp_send(request, &tx).await {
-                        Ok(resp) => {
-                            let parsed: serde_json::Value = serde_json::from_str(
-                                    resp.0.get(),
-                                )
-                                .unwrap_or_default();
-                            let text = parsed
-                                .get("result")
-                                .and_then(|r| r.get("rewritten"))
-                                .or_else(|| parsed.get("rewritten"))
-                                .and_then(|v| v.as_str())
-                                .map(String::from)
-                                .unwrap_or(raw_text);
-                            TaskResult::MemoryNoteRewritten {
-                                agent_id,
-                                result: Ok(text),
-                                nonce,
-                            }
-                        }
-                        Err(_) => {
-                            TaskResult::MemoryNoteRewritten {
-                                agent_id,
-                                result: Ok(raw_text),
-                                nonce,
-                            }
-                        }
-                    }
-                });
-        }
-        Effect::SaveMemoryNote { agent_id, text, cwd, pinned_mode } => {
-            tasks
-                .spawn(async move {
-                    let result = tokio::task::spawn_blocking(move || {
-                            let mode = match pinned_mode {
-                                Some(mode) => mode,
-                                None => xai_grok_shell::config::load_memory_mode()?,
-                            };
-                            let storage = xai_grok_shell::session::memory::MemoryStorage::new_for_mode(
-                                &cwd,
-                                None,
-                                mode,
-                            );
-                            storage.save_remember_note(&text)
-                        })
-                        .await
-                        .map_err(|e| format!("task join error: {e}"))
-                        .and_then(|r| r.map_err(|e| format!("{e}")));
-                    TaskResult::MemoryNoteSaved {
-                        agent_id,
-                        result,
                     }
                 });
         }

@@ -29,10 +29,7 @@ use super::modes::{
     dispatch_cycle_mode, dispatch_enter_plan_mode, dispatch_show_plan, dispatch_toggle_yolo,
     set_permission_mode, set_plan_mode, set_yolo_mode,
 };
-use super::notes::{
-    dispatch_enter_remember_mode, dispatch_save_remember_note_from_modal, dispatch_send_btw,
-    dispatch_send_recap, dispatch_send_remember_note,
-};
+use super::notes::{dispatch_send_btw, dispatch_send_recap};
 use super::permissions::{
     dispatch_permission_cancel, dispatch_permission_followup, dispatch_permission_select,
 };
@@ -1010,9 +1007,6 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::ShowPlan => dispatch_show_plan(app),
         Action::EnterPlanMode { description } => dispatch_enter_plan_mode(app, description),
         Action::SetPlanMode(kind) => set_plan_mode(app, kind),
-        Action::EnterRememberMode => dispatch_enter_remember_mode(app),
-        Action::SendRememberNote(text) => dispatch_send_remember_note(app, text),
-        Action::SaveRememberNoteFromModal => dispatch_save_remember_note_from_modal(app),
         Action::SendBtw { question, images } => dispatch_send_btw(app, question, images),
         Action::SendRecap { auto } => dispatch_send_recap(app, auto),
         Action::ToggleYolo => dispatch_toggle_yolo(app),
@@ -1247,62 +1241,6 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             model_id,
             effort,
         } => dispatch_agent_type_mismatch_answered(app, start_new, model_id, effort),
-        Action::PersistMemoryFullscreen(fs) => {
-            vec![Effect::PersistMemoryFullscreen { fullscreen: fs }]
-        }
-        Action::MemoryForget {
-            path,
-            expected_content_hash,
-        } => {
-            if let ActiveView::Agent(id) = app.active_view
-                && let Some(agent) = app.agents.get(&id)
-                && let Some(session_id) = agent.session.session_id.clone()
-            {
-                return vec![Effect::MemoryForget {
-                    agent_id: id,
-                    session_id,
-                    path,
-                    expected_content_hash,
-                }];
-            }
-            vec![]
-        }
-        Action::OpenMemoryModal => {
-            if let ActiveView::Agent(id) = app.active_view
-                && let Some(agent) = app.agents.get(&id)
-                && let Some(session_id) = agent.session.session_id.clone()
-            {
-                return vec![Effect::FetchMemoryList {
-                    agent_id: id,
-                    session_id,
-                }];
-            }
-            vec![]
-        }
-        Action::MemoryToggle { enabled } => {
-            if let ActiveView::Agent(id) = app.active_view
-                && let Some(agent) = app.agents.get(&id)
-                && let Some(session_id) = agent.session.session_id.clone()
-            {
-                return vec![Effect::MemoryToggle {
-                    agent_id: id,
-                    session_id,
-                    enabled,
-                }];
-            }
-            vec![]
-        }
-        Action::MemoryCopy { text } => {
-            let delivery = crate::clipboard::copy_text_or_file(&text);
-            with_active_agent(app, |agent| {
-                if let Some(crate::views::modal::ActiveModal::MemoryBrowser { state }) =
-                    agent.active_modal.as_mut()
-                {
-                    state.report_copy(&delivery);
-                }
-            });
-            vec![]
-        }
         Action::SuspendForEditor {
             path,
             refresh_agents_modal,

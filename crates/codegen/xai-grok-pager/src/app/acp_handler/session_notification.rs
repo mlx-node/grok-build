@@ -301,11 +301,7 @@ pub(super) fn handle_session_notification_with_origin(
         | XaiSessionUpdate::AutoCompactFailed { .. }
         | XaiSessionUpdate::AutoCompactCancelled { .. }
         | XaiSessionUpdate::RetryState(_)
-        | XaiSessionUpdate::ImageDropped { .. }
-        | XaiSessionUpdate::MemoryFlushCompleted { .. }
-        | XaiSessionUpdate::MemoryCaptureActivity { .. }
-        | XaiSessionUpdate::MemoryDreamCompleted { .. }
-        | XaiSessionUpdate::MemorySessionSaved { .. }) => {
+        | XaiSessionUpdate::ImageDropped { .. }) => {
             let changed = apply_compaction_or_retry_update(agent, update, is_api_key_auth);
             if let XaiSessionUpdate::AutoCompactCompleted { .. } = update {
                 agent.todo.update_todos(Vec::new());
@@ -1175,27 +1171,6 @@ pub(super) fn handle_session_notification_with_origin(
             }
             actually_changed
         }
-        XaiSessionUpdate::MemoryFiles {
-            files,
-            enabled,
-            disabled_reason,
-            capture_enabled,
-            dream_enabled,
-        } => {
-            let listing = xai_grok_shell::extensions::memory::MemoryListing {
-                files,
-                enabled,
-                disabled_reason,
-                capture_enabled,
-                dream_enabled,
-            };
-            agent.active_modal = Some(crate::views::modal::ActiveModal::MemoryBrowser {
-                state: Box::new(crate::views::memory_modal::MemoryModalState::from_listing(
-                    listing,
-                )),
-            });
-            true
-        }
         update @ XaiSessionUpdate::WorkflowUpdated { .. } => ingest_workflow_update(agent, update),
         XaiSessionUpdate::GoalUpdated {
             goal_id,
@@ -1479,9 +1454,6 @@ pub(super) fn handle_child_session_notification(
         | XaiSessionUpdate::AutoCompactFailed { .. }
         | XaiSessionUpdate::AutoCompactCancelled { .. }
         | XaiSessionUpdate::RetryState(_)
-        | XaiSessionUpdate::MemoryFlushCompleted { .. }
-        | XaiSessionUpdate::MemoryDreamCompleted { .. }
-        | XaiSessionUpdate::MemorySessionSaved { .. }
         | XaiSessionUpdate::HookAnnotation { .. } => {
             let mut changed = false;
             if let Some(child_view) = agent.child_view_for_live_update_mut(child_sid) {
@@ -1697,28 +1669,6 @@ pub(crate) fn apply_session_event_for_test(
 ) -> bool {
     apply_session_event(update, session, scrollback, false)
 }
-fn memory_capture_system_message(
-    activity: &str,
-    from_turn: u32,
-    through_turn: u32,
-    attempt: u32,
-) -> String {
-    let activity = match activity {
-        "queued" => "queued",
-        "running" => "running",
-        "completed" => "completed",
-        "no_op" => "completed with no changes",
-        "retry" => "scheduled for retry",
-        "failed" => "failed",
-        _ => "updated",
-    };
-    let attempt_suffix = if attempt > 1 {
-        format!(" (attempt {attempt})")
-    } else {
-        String::new()
-    };
-    format!("Memory capture {activity} for turns {from_turn}-{through_turn}{attempt_suffix}")
-}
 pub(super) fn apply_session_event(
     update: &XaiSessionUpdate,
     session: &mut AgentSession,
@@ -1795,30 +1745,6 @@ pub(super) fn apply_session_event(
             let message = notes.join("\n");
             tracing::info!("Image dropped: {message}");
             scrollback.push_block(RenderBlock::system(message));
-            true
-        }
-        XaiSessionUpdate::MemoryCaptureActivity {
-            activity,
-            from_turn,
-            through_turn,
-            attempt,
-            detail: _,
-            memories,
-        } => {
-            if activity == "completed" && !memories.is_empty() {
-                scrollback.push_block(RenderBlock::memory_capture(
-                    *from_turn,
-                    *through_turn,
-                    memories.clone(),
-                ));
-                return true;
-            }
-            scrollback.push_block(RenderBlock::system(memory_capture_system_message(
-                activity,
-                *from_turn,
-                *through_turn,
-                *attempt,
-            )));
             true
         }
         _ => false,
@@ -2012,15 +1938,4 @@ pub(crate) fn detect_plan_mode_change_replayed(
         (true, false) => PlanModeTransition::Exited,
         (false, false) | (true, true) => PlanModeTransition::Unchanged,
     })
-}
-#[cfg(test)]
-mod memory_capture_privacy_tests {
-    use super::memory_capture_system_message;
-    #[test]
-    fn trusted_capture_copy_only_accepts_typed_status_values() {
-        let untrusted = "failed: /Users/alice/private\nhttps://untrusted.example";
-        let message = memory_capture_system_message(untrusted, 2, 4, 3);
-        assert_eq!(message, "Memory capture updated for turns 2-4 (attempt 3)");
-        assert!(!message.contains(untrusted));
-    }
 }

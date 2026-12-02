@@ -350,7 +350,6 @@ impl SessionContextFactory for WorkspaceSessionContextFactory {
             parent_scheduler_handle: None,
             skills: vec![],
             state_path: self.resolve_state_path(session_id),
-            memory_backend: None,
             app_builder_deployer_config: Default::default(),
             api_key_provider: None,
             system_reminder_tag: xai_grok_tools::reminders::DEFAULT_REMINDER_TAG,
@@ -444,7 +443,6 @@ pub mod test_support {
                 } else {
                     PathBuf::new()
                 },
-                memory_backend: None,
                 app_builder_deployer_config: Default::default(),
                 api_key_provider: None,
                 system_reminder_tag: xai_grok_tools::reminders::DEFAULT_REMINDER_TAG,

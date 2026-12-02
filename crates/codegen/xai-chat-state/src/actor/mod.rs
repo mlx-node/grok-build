@@ -358,22 +358,14 @@ impl ChatStateActor {
             // `BuildConversationRequest` keeps the guard: it runs between turns, never from background tasks.
             ChatStateCommand::BuildConversationRequest {
                 tool_definitions,
-                memory_reminder,
-                persist_memory_reminder,
                 trace,
                 conv_id,
                 req_id,
                 reply,
             } => {
                 self.ensure_conversation_integrity();
-                let request = self.build_conversation_request(
-                    tool_definitions,
-                    memory_reminder,
-                    persist_memory_reminder,
-                    trace,
-                    conv_id,
-                    req_id,
-                );
+                let request =
+                    self.build_conversation_request(tool_definitions, trace, conv_id, req_id);
                 let _ = reply.send(request);
             }
             ChatStateCommand::GetConversation { reply } => {

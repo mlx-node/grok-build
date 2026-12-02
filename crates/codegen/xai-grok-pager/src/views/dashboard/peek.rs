@@ -721,7 +721,6 @@ pub fn extract_last_response_type(agent: &AgentView) -> String {
                     ToolCallBlock::WebSearch(_) => Some("Web search"),
                     ToolCallBlock::IntegrationSearch(_) => Some("Tool search"),
                     ToolCallBlock::UseTool(_) => Some("Tool"),
-                    ToolCallBlock::MemorySearch(_) => Some("Memory"),
                     ToolCallBlock::SentMessage(_) => Some("Message"),
                     ToolCallBlock::Skill(_) => Some("Skill"),
                     ToolCallBlock::Other(_) => Some("Tool"),
@@ -740,7 +739,6 @@ pub fn extract_last_response_type(agent: &AgentView) -> String {
             // Structural blocks carry no response type; keep scanning
             RenderBlock::System(_)
             | RenderBlock::SessionEvent(_)
-            | RenderBlock::MemoryCapture(_)
             | RenderBlock::Stub(_) => {}
         }
     }
@@ -830,7 +828,6 @@ fn block_short_text(block: &crate::scrollback::block::RenderBlock) -> Option<Str
         RenderBlock::Workflow(_) => Some("(workflow)".to_string()),
         RenderBlock::Btw(_) => Some("(btw)".to_string()),
         RenderBlock::ContextInfo(_) => Some("(context info)".to_string()),
-        RenderBlock::MemoryCapture(_) => Some("(memory capture)".to_string()),
         RenderBlock::Stub(_) => None,
     }
 }

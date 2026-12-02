@@ -2,7 +2,7 @@
 //! (SIGABRT under `panic = "abort"`, plus a crash report on the next launch).
 //!
 //! Two deterministic, offline errors pin the tests to the writes in question:
-//! `--memory-flush` without a prompt or session is a pre-TUI `anyhow::bail!` that lands in
+//! `memory` (retired compat subcommand) is a pre-TUI `anyhow::bail!` that lands in
 //! `main()`'s generic `Error:` arm; `-p` with no credentials fails auth inside headless mode,
 //! whose plain-format emitter reports it to stderr before `main()` gets the same error. The
 //! headless run also carries `--include-partial-messages`, whose ignored-flag warning is
@@ -71,8 +71,8 @@ fn assert_exit_error_survives_dead_stderr(args: &[&str], expected_lines: &[&str]
 #[test]
 fn exit_error_report_survives_dead_stderr() {
     assert_exit_error_survives_dead_stderr(
-        &["--memory-flush"],
-        &["Error: --memory-flush without a prompt"],
+        &["memory"],
+        &["Error: Cross-session memory is not supported in mlx-agent."],
     );
 }
 

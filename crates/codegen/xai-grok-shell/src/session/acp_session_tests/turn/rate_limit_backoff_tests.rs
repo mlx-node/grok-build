@@ -142,8 +142,6 @@ pub(super) async fn conversation_request(actor: &Arc<SessionActor>) -> Conversat
         .build_request(
             Vec::new(),
             None,
-            false,
-            None,
             actor.session_id_string(),
             "req-rate-limit-test".to_string(),
         )

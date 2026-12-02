@@ -40,9 +40,7 @@ pub struct SubagentToolNames {
     pub cancel: String,
 }
 
-/// Format state info as system reminder, without memory search.
-///
-/// Use this from sync contexts (e.g., `build_compacted_history`) where memory re-injection is handled separately by the session actor.
+/// Format state info as system reminder.
 pub fn to_system_reminder_sync(
     ctx: &CompactionStateContext,
     discovered_agents_md: &[PathBuf],
@@ -55,7 +53,6 @@ pub fn to_system_reminder_sync(
         ctx,
         discovered_agents_md,
         skills,
-        &[],
         subagent_tool_names,
         mcp_tool_names,
         workflow_listing,
@@ -63,36 +60,18 @@ pub fn to_system_reminder_sync(
 }
 
 /// Format state info as system reminder for injection into chat.
-///
-/// When a `memory_backend` is provided, searches memory for relevant context from past sessions (post-compaction recovery).
 pub async fn to_system_reminder(
     ctx: &CompactionStateContext,
     discovered_agents_md: &[PathBuf],
     skills: &[xai_grok_tools::implementations::skills::types::SkillInfo],
-    memory_backend: Option<&dyn xai_grok_tools::types::memory_backend::MemoryBackend>,
     subagent_tool_names: Option<&SubagentToolNames>,
     mcp_tool_names: Option<&McpToolNames>,
     workflow_listing: Option<&str>,
 ) -> Option<String> {
-    // Fetch memory results first (async), then pass to sync inner method
-    let mut memory_results = Vec::new();
-    if let Some(memory) = memory_backend {
-        let query = ctx.last_user_query.as_deref().unwrap_or("project context");
-        if let Ok(results) = memory.search(query, 3, 0.0).await {
-            tracing::debug!(
-                target: xai_grok_telemetry::memory_log::TARGET,
-                results = results.len(),
-                "recovered memory context after compaction"
-            );
-            memory_results = results;
-        }
-    }
-
     to_system_reminder_inner(
         ctx,
         discovered_agents_md,
         skills,
-        &memory_results,
         subagent_tool_names,
         mcp_tool_names,
         workflow_listing,
@@ -104,7 +83,6 @@ fn to_system_reminder_inner(
     ctx: &CompactionStateContext,
     discovered_agents_md: &[PathBuf],
     skills: &[xai_grok_tools::implementations::skills::types::SkillInfo],
-    memory_results: &[xai_grok_tools::types::memory_backend::MemorySearchResult],
     subagent_tool_names: Option<&SubagentToolNames>,
     mcp_tool_names: Option<&McpToolNames>,
     workflow_listing: Option<&str>,
@@ -254,13 +232,6 @@ fn to_system_reminder_inner(
             servers.trim_end(),
             hint
         ));
-    }
-
-    // Relevant memory from past sessions (post-compaction recovery; shell-only)
-    if !memory_results.is_empty()
-        && let Some(reminder) = super::memory_context::format_memory_reminder(memory_results)
-    {
-        sections.push(reminder);
     }
 
     reminder::wrap_system_reminder(sections)

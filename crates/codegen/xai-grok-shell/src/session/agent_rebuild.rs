@@ -50,7 +50,6 @@ use xai_grok_tools::implementations::grok_build::task::types::{
 use xai_grok_tools::notification::ToolNotificationHandle;
 use xai_grok_tools::types::SharedApiKeyProvider;
 use xai_grok_tools::types::compat::CompatConfig;
-use xai_grok_tools::types::memory_backend::MemoryBackend;
 /// Shell-resolved per-tool `ToolConfig.params` JSON maps.
 /// The struct keeps the spawn functions to a single argument instead of adjacent identically-typed positional arguments a caller could transpose.
 #[derive(Debug, Clone, Default)]
@@ -59,27 +58,6 @@ pub(crate) struct ResolvedToolParamsJson {
     pub bash: Option<serde_json::Map<String, serde_json::Value>>,
     /// `[toolset.ask_user_question]` timeout policy for the ask tool.
     pub ask_user_question: Option<serde_json::Map<String, serde_json::Value>>,
-}
-/// The live memory-v2 file-access policy shared by spawn, the `/memory` toggle, and rebuilds.
-/// The lock never escapes: readers get a clone, writers replace the value.
-pub(crate) struct MemoryV2AccessSlot(
-    parking_lot::Mutex<Option<xai_grok_tools::types::memory_v2::MemoryV2AccessResource>>,
-);
-impl MemoryV2AccessSlot {
-    pub(crate) fn new(
-        access: Option<xai_grok_tools::types::memory_v2::MemoryV2AccessResource>,
-    ) -> Self {
-        Self(parking_lot::Mutex::new(access))
-    }
-    pub(crate) fn get(&self) -> Option<xai_grok_tools::types::memory_v2::MemoryV2AccessResource> {
-        self.0.lock().clone()
-    }
-    pub(crate) fn set(
-        &self,
-        access: Option<xai_grok_tools::types::memory_v2::MemoryV2AccessResource>,
-    ) {
-        *self.0.lock() = access;
-    }
 }
 /// Cached recipe for building a session-scoped [`Agent`].
 /// See module docs for the invariant: this is the only construction site for `Agent` in the shell crate.
@@ -96,14 +74,6 @@ pub(crate) struct AgentRebuildSpec {
     pub task_model_selection: LatchedTaskModelSelection,
     pub compaction_policy: CompactionPolicy,
     pub reminder_policy: ReminderPolicy,
-    pub memory_enabled: bool,
-    pub memory_global_path: Option<String>,
-    pub memory_workspace_path: Option<String>,
-    pub memory_backend: Option<Arc<dyn MemoryBackend>>,
-    /// Live v2 file-access policy. `None` while v2 memory is off; the `/memory` toggle
-    /// replaces it so a later zero-turn rebuild renders the same prompt as a fresh spawn.
-    pub memory_v2_access: MemoryV2AccessSlot,
-    pub memory_v2_exposed: bool,
     pub backend_web_search_enabled: bool,
     /// `[toolset.web_search]` domain policy, resolved once at spawn and applied to the hosted `tool_overrides` merge.
     pub web_search_domains: Option<xai_grok_sampling_types::WebSearchOptions>,
@@ -204,12 +174,6 @@ impl AgentRebuildSpec {
             task_model_selection,
             compaction_policy,
             reminder_policy,
-            memory_enabled,
-            memory_global_path,
-            memory_workspace_path,
-            memory_backend,
-            memory_v2_access,
-            memory_v2_exposed,
             backend_web_search_enabled,
             web_search_domains,
             backend_search,
@@ -289,9 +253,6 @@ impl AgentRebuildSpec {
         .from_definition(definition)
         .with_compaction_policy(compaction_policy.clone())
         .with_reminder_policy(reminder_policy.clone())
-        .with_memory_enabled(*memory_enabled)
-        .with_memory_paths(memory_global_path.clone(), memory_workspace_path.clone())
-        .with_memory_v2_access(memory_v2_access.get(), *memory_v2_exposed)
         .with_is_non_interactive(*is_non_interactive)
         .with_system_prompt_label(system_prompt_label)
         .with_session_env(session_env.clone())
@@ -328,9 +289,6 @@ impl AgentRebuildSpec {
         }
         if let Some(handle) = parent_scheduler_handle.clone() {
             builder = builder.with_parent_scheduler_handle(handle);
-        }
-        if let Some(memory_backend) = memory_backend.clone() {
-            builder = builder.with_memory_backend(memory_backend);
         }
         if let Some(plugin_registry) = plugin_registry.clone() {
             builder = builder.with_plugin_registry(plugin_registry);
@@ -467,12 +425,6 @@ pub(crate) fn test_rebuild_spec_default() -> Arc<AgentRebuildSpec> {
         task_model_selection: LatchedTaskModelSelection::default(),
         compaction_policy: CompactionPolicy::default(),
         reminder_policy: ReminderPolicy::default(),
-        memory_enabled: false,
-        memory_global_path: None,
-        memory_workspace_path: None,
-        memory_backend: None,
-        memory_v2_access: MemoryV2AccessSlot::new(None),
-        memory_v2_exposed: false,
         backend_web_search_enabled: false,
         web_search_domains: None,
         backend_search: false,

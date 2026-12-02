@@ -440,7 +440,7 @@ pub(crate) async fn run_read_file(
     )
     .await
     {
-        Ok(facts) => observed.note_memory(facts.in_memory),
+        Ok(()) => {}
         Err(crate::util::read_policy::ReadPathDenial::Ignored) => {
             observed.note_ignored();
             return Ok(ReadFileOutput::FileReadError(
@@ -520,12 +520,6 @@ pub(crate) async fn run_read_file(
             });
         }
     };
-    if let Err(error) =
-        crate::types::memory_v2::record_memory_v2_read(&resources, &joined_path, &file_bytes).await
-    {
-        observed.note_untyped_failure();
-        return Ok(ReadFileOutput::FileReadError(error));
-    }
     if let Ok(metadata) = bytes_to_metadata(&file_bytes)
         && metadata.is_image()
     {

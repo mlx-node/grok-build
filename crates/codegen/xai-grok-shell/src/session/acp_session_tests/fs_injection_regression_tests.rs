@@ -55,7 +55,6 @@ async fn tool_bridge_routes_writes_through_injected_fs() {
         parent_scheduler_handle: None,
         skills: vec![],
         state_path: std::env::temp_dir().join("grok-test-fs/tool_state.json"),
-        memory_backend: None,
         app_builder_deployer_config: Default::default(),
         api_key_provider: None,
         system_reminder_tag: xai_grok_tools::reminders::DEFAULT_REMINDER_TAG,

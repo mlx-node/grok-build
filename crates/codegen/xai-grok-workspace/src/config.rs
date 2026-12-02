@@ -79,11 +79,6 @@ pub trait SessionContextFactory: Send + Sync {
     }
 }
 
-/// Placeholder for the cross-session memory backend config.
-#[derive(Debug, Clone, Default)]
-#[non_exhaustive]
-pub struct MemoryConfig {}
-
 /// Top-level config required to construct a [`crate::handle::WorkspaceHandle`].
 #[non_exhaustive]
 pub struct WorkspaceConfig {
@@ -93,8 +88,6 @@ pub struct WorkspaceConfig {
     pub default_tool_config: ToolServerConfig,
     /// Whether session-scoped fs operations should respect `.gitignore`.
     pub respect_gitignore: bool,
-    /// Optional cross-session memory config.
-    pub memory_config: Option<MemoryConfig>,
     /// Capacity of the workspace event broadcast channel.
     pub event_buffer_capacity: usize,
     /// Pluggable [`SessionContext`] / [`ToolRegistryBuilder`] producer.

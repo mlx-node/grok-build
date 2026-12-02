@@ -354,29 +354,6 @@ pub(crate) fn compact_error(err: &acp::Error) -> CompactError {
     };
     CompactError { cancelled, message }
 }
-/// Send an `x.ai/memory/{flush,dream}` request and decode its typed response.
-pub(super) async fn memory_command_request<T: serde::de::DeserializeOwned>(
-    method: &'static str,
-    session_id: &acp::SessionId,
-    tx: &AcpAgentTx,
-) -> Result<T, String> {
-    let body = xai_grok_shell::extensions::memory::MemoryFlushRequest {
-        session_id: session_id.0.to_string(),
-    };
-    let req = acp::ExtRequest::new(
-        method,
-        serde_json::value::to_raw_value(&body)
-            .expect("serialize memory command params")
-            .into(),
-    );
-    match acp_send(req, tx).await {
-        Ok(resp) => {
-            serde_json::from_str::<T>(resp.0.get())
-                .map_err(|_| "Couldn't read the shell's reply.".to_string())
-        }
-        Err(e) => Err(sanitize_user_error(&e.to_string())),
-    }
-}
 /// Format a Duration for user-visible restore progress messages.
 pub(super) fn format_restore_elapsed(d: std::time::Duration) -> String {
     let secs = d.as_secs();
@@ -442,18 +419,6 @@ pub(crate) fn parse_session_load_running_prompt_id(
         .and_then(|m| m.get("x.ai/runningPromptId"))
         .and_then(|v| v.as_str())
         .map(String::from)
-}
-/// Parse the persistent-memory implementation pinned by the session actor.
-///
-/// `None` supports older shells that predate the metadata key. Those shells
-/// only support the legacy layout, so save call sites can safely default it.
-pub(crate) fn parse_session_memory_mode(
-    resp_meta: Option<&acp::Meta>,
-) -> Option<xai_grok_shell::config::MemoryMode> {
-    resp_meta
-        .and_then(|meta| meta.get(xai_grok_shell::session::MEMORY_MODE_META_KEY))
-        .cloned()
-        .and_then(|value| serde_json::from_value(value).ok())
 }
 /// Whether `raw` is (or wraps) a disk-full / ENOSPC failure.
 pub(crate) fn is_disk_full_error(raw: &str) -> bool {

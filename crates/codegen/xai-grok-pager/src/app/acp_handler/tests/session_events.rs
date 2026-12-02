@@ -956,7 +956,7 @@
     fn apply_unhandled_event_returns_false() {
         let mut session = make_session(Some("s1"));
         let mut scrollback = ScrollbackState::new();
-        let update = XaiSessionUpdate::MemoryFlushStarted;
+        let update = XaiSessionUpdate::Unknown;
         assert!(!apply_session_event(&update, &mut session, &mut scrollback, false));
     }
 
@@ -1143,7 +1143,7 @@
     #[test]
     fn child_unknown_event_returns_false() {
         let mut agent = make_agent(Some("root-sess"));
-        let update = XaiSessionUpdate::MemoryFlushStarted;
+        let update = XaiSessionUpdate::Unknown;
         let changed = handle_child_session_notification(update, "child-1", &mut agent, false, None);
         assert!(!changed);
     }

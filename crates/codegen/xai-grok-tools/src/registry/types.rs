@@ -48,7 +48,7 @@ pub const LOCK_PATH_SHAPED_PROPERTIES: &[&str] = &[
 ];
 /// Registered tools with a path-shaped property that deliberately declare no
 /// [`ToolMetadata::lock_path_param`]. Every entry needs a reason; the audit skips these ids.
-pub const LOCK_PATH_UNLOCKED_BY_DESIGN: &[&str] = &["Pi:find", "Pi:ls", "GrokBuild:memory_get"];
+pub const LOCK_PATH_UNLOCKED_BY_DESIGN: &[&str] = &["Pi:find", "Pi:ls"];
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ToolConfig {
     pub id: String,
@@ -226,10 +226,6 @@ pub struct SessionContext {
     /// auto-saves after every tool execution. The file stores serialized `State<T>` values (e.g., `TodoState`). Empty means
     /// this registry gives the session a handle that reads and writes nothing.
     pub state_path: PathBuf,
-    /// Optional memory backend for cross-session knowledge retrieval.
-    /// When `Some`, injected into `Resources` so `memory_search` / `memory_get`
-    /// tools can access it. When `None`, the tools return "not enabled".
-    pub memory_backend: Option<Arc<dyn crate::types::memory_backend::MemoryBackend>>,
     /// Optional deploy service configuration. When enabled, the
     /// `deploy_app` tool connects to the service at call time using the shared
     /// API key provider.
@@ -701,8 +697,6 @@ impl ToolRegistryBuilder {
         b.register::<grok_build::SchedulerDeleteTool>();
         b.register::<grok_build::SchedulerListTool>();
         b.register::<opencode::OpenCodeWriteTool>();
-        b.register::<crate::implementations::memory::search_tool::MemorySearchImpl>();
-        b.register::<crate::implementations::memory::get_tool::MemoryGetImpl>();
         b.register::<crate::implementations::search_tool::SearchTool>();
         b.register_with_params::<
                 crate::implementations::use_tool::UseTool,
@@ -1120,9 +1114,6 @@ impl ToolRegistryBuilder {
             mgr.seed(Some(cwd.clone()), None, startup_skills, None, None, None);
             let _ = mgr.take_pending();
             resources.insert(mgr);
-        }
-        if let Some(memory_backend) = ctx.memory_backend {
-            resources.insert(memory_backend);
         }
         resources.register_state::<crate::reminders::task_completion::ReportedTaskCompletions>();
         resources.register_state::<crate::implementations::grok_build::todo::TodoState>();
@@ -2324,7 +2315,6 @@ mod tests {
             parent_scheduler_handle: None,
             skills: vec![],
             state_path: tmp.path().join("state.json"),
-            memory_backend: None,
             app_builder_deployer_config:
                 crate::implementations::grok_build::app_builder::AppBuilderDeployerConfig::default(),
             api_key_provider: None,

@@ -28,8 +28,6 @@ pub enum Tool {
     /// Removes one file.
     /// Only the daemon worker's toolset offers it.
     Delete,
-    MemorySearch,
-    MemoryGet,
     Task,
     Skill,
     SendMessage,
@@ -78,8 +76,6 @@ impl fmt::Display for Tool {
             | Tool::Glob
             | Tool::List
             | Tool::Delete
-            | Tool::MemorySearch
-            | Tool::MemoryGet
             | Tool::Task
             | Tool::Skill
             | Tool::SendMessage
@@ -165,8 +161,6 @@ const NAMED_TOOLS: &[Tool] = &[
     Tool::Glob,
     Tool::List,
     Tool::Delete,
-    Tool::MemorySearch,
-    Tool::MemoryGet,
     Tool::Task,
     Tool::Skill,
     Tool::SendMessage,
@@ -211,8 +205,6 @@ impl Tool {
             Tool::Write => GrokBuildRow::new("write"),
             Tool::Grep => GrokBuildRow::new("grep"),
             Tool::List => GrokBuildRow::new("list_dir"),
-            Tool::MemorySearch => GrokBuildRow::new("memory_search"),
-            Tool::MemoryGet => GrokBuildRow::new("memory_get"),
             Tool::Task => GrokBuildRow::new(GROK_BUILD_SPAWN_TOOL).with_fills(&[FieldFill {
                 field: "description",
                 source: "prompt",

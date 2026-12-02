@@ -6,14 +6,6 @@ use std::num::NonZeroU64;
 use serde::{Deserialize, Serialize};
 use xai_grok_sampling_types::{ConversationItem, SamplingConfig};
 
-/// Canonical marker for an injected memory-context block. Shared by emitter and upsert/detection.
-/// A drift would silently break dedup and let blocks accumulate in the prompt prefix.
-/// Assumes the literal never appears in a system prompt except as an injected block.
-pub const MEMORY_CONTEXT_OPEN_TAG: &str = "<memory-context>";
-
-/// Closing tag paired with [`MEMORY_CONTEXT_OPEN_TAG`].
-pub const MEMORY_CONTEXT_CLOSE_TAG: &str = "</memory-context>";
-
 /// Configuration for the ChatStateActor at spawn time.
 #[derive(Debug, Clone)]
 pub struct ChatStateConfig {

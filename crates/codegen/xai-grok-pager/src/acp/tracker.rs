@@ -13,7 +13,7 @@ use crate::scrollback::blocks::tool::search::{
 };
 use crate::scrollback::blocks::tool::{
     DiscoveredTool, EditHighlightPhase, EditToolCallBlock, ExecuteToolCallBlock,
-    IntegrationSearchToolCallBlock, LineRange, MemorySearchToolCallBlock, OtherToolCallBlock,
+    IntegrationSearchToolCallBlock, LineRange, OtherToolCallBlock,
     ReadMediaKind, ReadToolCallBlock, ToolCallBlock, UseToolCallBlock, WebFetchToolCallBlock,
     WebSearchToolCallBlock,
 };
@@ -2021,9 +2021,6 @@ fn tool_call_to_block(
                 .or_else(|| extract_raw_field(tc, "path"))
                 .unwrap_or_else(|| tc.title.clone());
             let mut block = ReadToolCallBlock::new(&path);
-            if is_memory_v2_activity(tc) {
-                block = block.with_memory_activity();
-            }
             let structured = tc
                 .raw_output
                 .as_ref()
@@ -2116,9 +2113,6 @@ fn tool_call_to_block(
             }
             if is_write {
                 block = block.with_prefix("Creating ");
-            }
-            if is_memory_v2_activity(tc) {
-                block = block.with_memory_activity();
             }
             RenderBlock::ToolCall(ToolCallBlock::Edit(block))
         }
@@ -2267,9 +2261,6 @@ fn tool_call_to_block(
             let meta = extract_search_meta(tc);
             let grep = extract_grep_output(&tc.raw_output).unwrap_or_default();
             let mut block = SearchToolCallBlock::new(pattern);
-            if is_memory_v2_activity(tc) {
-                block = block.with_memory_activity();
-            }
             block.meta = meta;
             block.match_count = grep.match_count;
             block.file_matches = grep.file_matches;
@@ -2304,9 +2295,6 @@ fn tool_call_to_block(
         _ if extract_raw_field(tc, "target_directory").is_some() => {
             let path = extract_raw_field(tc, "target_directory").unwrap();
             let mut block = ListDirToolCallBlock::new(make_relative_path(&path));
-            if is_memory_v2_activity(tc) {
-                block = block.with_memory_activity();
-            }
             if let Some(content) = extract_listdir_content(&tc.raw_output) {
                 block = block.with_output(content);
             }
@@ -2377,23 +2365,6 @@ fn tool_call_to_block(
         ) =>
         {
             media_gen_block(tc, success)
-        }
-        _ if tc.title.starts_with("Memory search:") => {
-            let query = tc
-                .title
-                .strip_prefix("Memory search: ")
-                .map(|q| q.trim_matches('"').to_owned())
-                .unwrap_or_else(|| tc.title.clone());
-            let mut block = MemorySearchToolCallBlock::new(query);
-            let text = content_text(tc);
-            if !text.is_empty() {
-                block.results =
-                    crate::scrollback::blocks::tool::memory_search::parse_memory_results(&text);
-            }
-            if !success {
-                block.error = Some("Memory search failed".into());
-            }
-            RenderBlock::ToolCall(ToolCallBlock::MemorySearch(block))
         }
         _ => {
             if is_execute_tool_function_name(&tc.title) {
@@ -2480,13 +2451,6 @@ fn canonical_tool_name(tc: &acp::ToolCall) -> Option<&str> {
         .get(xai_grok_tools::tool_taxonomy::TOOL_META_KEY)?
         .get("name")?
         .as_str()
-}
-fn is_memory_v2_activity(tc: &acp::ToolCall) -> bool {
-    tc.meta
-        .as_ref()
-        .and_then(|meta| meta.get("memory_v2_activity"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
 }
 /// Display title for a tool call: its title, or the kind name when empty.
 fn tool_call_title(tc: &acp::ToolCall) -> Cow<'_, str> {

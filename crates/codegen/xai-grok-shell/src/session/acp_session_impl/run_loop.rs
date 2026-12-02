@@ -23,22 +23,6 @@ mod yolo_toggle_report_tests {
         assert_eq!(yolo_toggle_report(true, true), None);
     }
 }
-fn spawn_dream_check(session: &Arc<SessionActor>) -> tokio::task::JoinHandle<()> {
-    let session = session.clone();
-    tokio::task::spawn_local(async move {
-        session.memory.await_init_reindex().await;
-        session.maybe_run_dream().await;
-    })
-}
-/// Abort a still-running dream and wait for it to stop, so session-end index work never overlaps it.
-/// A finished dream makes this a no-op; a live one is parked on the model call, so the abort returns
-/// at once without stamping the marker, leaving the gate open for the next launch.
-async fn stop_dream(dream_task: &mut Option<tokio::task::JoinHandle<()>>) {
-    if let Some(handle) = dream_task.take() {
-        handle.abort();
-        let _ = handle.await;
-    }
-}
 /// Best-effort removal of this session's scratch staging on teardown.
 /// A no-op in builds without a scratch producer.
 fn cleanup_session_scratch(_session: &SessionActor) {}
@@ -448,73 +432,12 @@ pub(super) async fn run_session(
         });
     }
     let startup_tasks = StartupTasks::spawn(&session, completion_tx.clone());
-    session.resume_v2_capture().await;
     let mut model_switch_rx = session.models_manager.subscribe_model_switch();
     let _ = *model_switch_rx.borrow_and_update();
-    let idle_flush_sleep = match session.idle_flush_timeout {
-        Some(timeout) => tokio::time::sleep(timeout),
-        None => tokio::time::sleep(std::time::Duration::MAX),
-    };
-    tokio::pin!(idle_flush_sleep);
-    let dream_check_sleep = match session.dream_check_timeout {
-        Some(timeout) => tokio::time::sleep(timeout),
-        None => tokio::time::sleep(std::time::Duration::MAX),
-    };
-    tokio::pin!(dream_check_sleep);
-    let mut dream_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut deferred_start = DeferredStart::new();
-    if !session.startup_hints.is_subagent && session.memory.uses_legacy_pipeline() {
-        dream_task = Some(spawn_dream_check(&session));
-    }
     loop {
         tokio::select! {
                 biased;
-                // Idle flush timer fired: run background flush
-                _ = &mut idle_flush_sleep, if session.idle_flush_timeout.is_some()
-                    && session.memory.uses_legacy_pipeline()
-                    && !session.memory.is_flushing.load(std::sync::atomic::Ordering::Relaxed) => {
-                    // Skip if no new messages since last idle flush
-                    let current_len = session.chat_state_handle.get_conversation_len().await;
-                    let last_len = session.last_idle_flush_conversation_len
-                        .load(std::sync::atomic::Ordering::Relaxed);
-                    if current_len > last_len {
-                        tracing::info!(target: xai_grok_telemetry::memory_log::TARGET,
-                            "MEMORY_IDLE_FLUSH: timer fired (conversation {last_len} → {current_len})");
-                        session.last_idle_flush_conversation_len
-                            .store(current_len, std::sync::atomic::Ordering::Relaxed);
-                        tokio::task::spawn_local({
-                            let session = session.clone();
-                            async move {
-                                if !session.run_memory_flush("interval", None).await {
-                                    tracing::info!(target: xai_grok_telemetry::memory_log::TARGET,
-                                        "MEMORY_IDLE_FLUSH: skipped — another flush already in progress");
-                                }
-                            }
-                        });
-                    } else {
-                        tracing::debug!(target: xai_grok_telemetry::memory_log::TARGET,
-                            "MEMORY_IDLE_FLUSH: skipped, no new messages since last flush (len={current_len})");
-                    }
-                    // Reset for next idle period
-                    if let Some(timeout) = session.idle_flush_timeout {
-                        idle_flush_sleep.as_mut().reset(tokio::time::Instant::now() + timeout);
-                    }
-                }
-                // Dream check timer: periodically run dream consolidation
-                _ = &mut dream_check_sleep, if session.dream_check_timeout.is_some()
-                    && session.memory.uses_legacy_pipeline()
-                    && !session.startup_hints.is_subagent => {
-                    tracing::debug!(target: xai_grok_telemetry::memory_log::TARGET,
-                        "MEMORY_DREAM_CHECK: timer fired");
-                    // Only start a new dream when the previous one has finished; a shorter check
-                    // interval must not abort an in-flight consolidation.
-                    if dream_task.as_ref().is_none_or(|h| h.is_finished()) {
-                        dream_task = Some(spawn_dream_check(&session));
-                    }
-                    if let Some(timeout) = session.dream_check_timeout {
-                        dream_check_sleep.as_mut().reset(tokio::time::Instant::now() + timeout);
-                    }
-                }
                 // Layer-3 LazinessDetector: zero the per-session nudge counter whenever the user switches models
                 // The cap is per-(session, model); switching is a deliberate user action that resets expectations
                 // `.changed()` only resolves on switches AFTER subscription, so there is no stored-permit hazard
@@ -527,14 +450,7 @@ pub(super) async fn run_session(
                 // Events from the ChatStateActor that the session loop must react to
                 event = chat_state_event_rx.recv() => {
                     match event {
-                        Some(xai_chat_state::ChatStateEvent::ConversationReset { new_len }) => {
-                            // Reset idle-flush counter so next idle period flushes the new state.
-                            session.last_idle_flush_conversation_len
-                                .store(new_len, std::sync::atomic::Ordering::Relaxed);
-                            // Reset the first-turn injection check after compaction; it re-searches only if no block persisted
-                            session.memory.context_injected
-                                .store(false, std::sync::atomic::Ordering::Relaxed);
-                        }
+                        Some(xai_chat_state::ChatStateEvent::ConversationReset { .. }) => {}
                         Some(xai_chat_state::ChatStateEvent::ImageBudget {
                             body_bytes,
                             trigger_bytes,
@@ -610,16 +526,6 @@ pub(super) async fn run_session(
                         let end_timer = session_end::SessionEndTimer::new_shared();
                         turn_end_queue.flush().await;
                         fire_session_end_hooks(&session, "channel_closed", &end_timer, &mut deferred_start).await;
-                        session.memory.stop_capture_worker().await;
-                        session.memory.dream_workers.cancel_and_join().await;
-                        // Stop the dream before the end-pipeline reindex so their index writes cannot race.
-                        stop_dream(&mut dream_task).await;
-                        session
-                            .run_session_end_memory_pipeline(
-                                "channel closed, session summary saved",
-                                &end_timer,
-                            )
-                            .await;
                         if let Some(notification) = replay_buffer.flush() {
                             session.emit_buffered(notification).await;
                         }
@@ -1175,38 +1081,6 @@ pub(super) async fn run_session(
                                 if let Some(effects) = bridge.apply_pending_skill_update().await {
                                     s.apply_skill_update_effects(effects).await;
                                 }
-                            });
-                        }
-                        SessionCommand::FlushMemory { respond_to } => {
-                            let s = session.clone();
-                            tokio::task::spawn_local(async move {
-                                let _ = respond_to.send(s.memory_flush_command().await);
-                            });
-                        }
-                        SessionCommand::MemoryDream { respond_to } => {
-                            let s = session.clone();
-                            tokio::task::spawn_local(async move {
-                                let _ = respond_to.send(s.memory_dream_command().await);
-                            });
-                        }
-                        SessionCommand::MemoryList { respond_to } => {
-                            let _ = respond_to.send(session.memory_listing());
-                        }
-                        SessionCommand::MemoryToggle { enabled, respond_to } => {
-                            // Awaited inline so concurrent toggles cannot interleave mid-transition.
-                            let response = session.memory_toggle_and_list(enabled).await;
-                            let _ = respond_to.send(response);
-                        }
-                        SessionCommand::MemoryForget {
-                            path,
-                            expected_content_hash,
-                            respond_to,
-                        } => {
-                            let s = session.clone();
-                            tokio::task::spawn_local(async move {
-                                let response =
-                                    s.memory_forget(&path, &expected_content_hash).await;
-                                let _ = respond_to.send(response);
                             });
                         }
                         SessionCommand::SetYoloMode { enabled } => {
@@ -1937,13 +1811,6 @@ pub(super) async fn run_session(
                                 let _ = respond_to.send(result);
                             });
                         }
-                        SessionCommand::RewriteMemoryNote { raw_text, context_summary, respond_to } => {
-                            let s = session.clone();
-                            tokio::task::spawn_local(async move {
-                                let result = s.handle_rewrite_memory_note(&raw_text, &context_summary).await;
-                                let _ = respond_to.send(result);
-                            });
-                        }
                         SessionCommand::Interject { text, id, images } => {
                             // Broadcast to every attached client so every pane viewing this session renders the interjection block
                             // The originator dedups this echo by `id` against its optimistic local block; viewers render it
@@ -2158,19 +2025,8 @@ pub(super) async fn run_session(
                             session.drop_pending_synthetic_items().await;
 
                             // ── session_end (shutdown path) ────────────
-                            // Hooks fire BEFORE memory auto-save
                             turn_end_queue.flush().await;
                             fire_session_end_hooks(&session, "shutdown", &end_timer, &mut deferred_start).await;
-                            session.memory.stop_capture_worker().await;
-                            session.memory.dream_workers.cancel_and_join().await;
-                            // Stop the dream before the end-pipeline reindex so their index writes cannot race.
-                            stop_dream(&mut dream_task).await;
-                            session
-                                .run_session_end_memory_pipeline(
-                                    "session summary saved",
-                                    &end_timer,
-                                )
-                                .await;
                             turn_end_queue.drain().await;
                             finish_session_exit_feedback(&session, &end_timer).await;
                             return;
@@ -2199,10 +2055,6 @@ pub(super) async fn run_session(
                         // No session-end hooks here, but the flush still precedes `shutdown_workflows`, which makes a queued report's entry durable
                         let end_timer = session_end::SessionEndTimer::new_shared();
                         turn_end_queue.flush().await;
-                        session.memory.stop_capture_worker().await;
-                        session.memory.dream_workers.cancel_and_join().await;
-                        // Stop the dream so it does not outlive the session holding the mutex.
-                        stop_dream(&mut dream_task).await;
                         shutdown_workflows(&session, &end_timer).await;
                         turn_end_queue.drain().await;
                         finish_session_exit_feedback(&session, &end_timer).await;
@@ -2226,16 +2078,6 @@ pub(super) async fn run_session(
                             ..
                         })
                     );
-                    let v2_capture_eligible =
-                        super::memory_capture::is_capturable_turn_result(&result) && {
-                            let state = session.state.lock().await;
-                            SessionActor::is_capturable_front(&state, &prompt_id)
-                        };
-                    let v2_capture_source_prompt_index = if v2_capture_eligible {
-                        Some(*session.tool_context.prompt_index.lock().await)
-                    } else {
-                        None
-                    };
                     let completed_prompt_id = prompt_id.clone();
                     if !session
                         .handle_completion_with_replay(
@@ -2254,12 +2096,6 @@ pub(super) async fn run_session(
                         }
                         continue;
                     }
-                    if let Some(source_prompt_index) = v2_capture_source_prompt_index {
-                        session
-                            .enqueue_v2_turn_capture(source_prompt_index)
-                            .await;
-                    }
-                    session.schedule_v2_dream_check_after_turn();
                     #[cfg(test)]
                     if let Some(processed) = processed {
                         let _ = processed.send(());

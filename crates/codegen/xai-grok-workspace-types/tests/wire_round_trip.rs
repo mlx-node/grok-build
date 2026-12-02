@@ -73,11 +73,6 @@ fn ops_request_round_trips_for_every_variant_including_rich_payloads() {
         WorkspaceOpsRequest::LoadPermissions,
         WorkspaceOpsRequest::LoadEnvrc,
         WorkspaceOpsRequest::ResolveFileRefs(vec!["@x".into(), "@docs/AGENTS.md".into()]),
-        WorkspaceOpsRequest::MemorySearch {
-            query: "auth middleware patterns".into(),
-            limit: 5,
-        },
-        WorkspaceOpsRequest::MemoryWrite("note body".into()),
         WorkspaceOpsRequest::InstallPlugin("https://example".into()),
         WorkspaceOpsRequest::RefreshPlugins,
     ] {
@@ -362,12 +357,6 @@ fn ops_chunk_round_trips_for_every_variant_including_rich_payloads() {
         preview: Some("# Repo".into()),
         error: None,
     };
-    let rich_memory = MemoryChunk {
-        id: "m1".into(),
-        content: "auth uses JWT".into(),
-        source: Some("/memory/auth.md".into()),
-        score: Some(0.95),
-    };
     let rich_fuzzy = FuzzyMatch {
         path: "src/main.rs".into(),
         score: 100,
@@ -398,7 +387,6 @@ fn ops_chunk_round_trips_for_every_variant_including_rich_payloads() {
         OpsChunk::Permissions(rich_perms),
         OpsChunk::Envrc(envrc),
         OpsChunk::ResolvedFiles(vec![rich_resolved]),
-        OpsChunk::MemoryChunks(vec![rich_memory]),
         OpsChunk::Plugin(rich_plugin),
         OpsChunk::Ack,
         OpsChunk::FuzzyMatch(rich_fuzzy),

@@ -63,7 +63,7 @@ use xai_grok_sampler::SamplerConfig as SamplingConfig;
 use crate::session::persistence::PersistenceHandle;
 use crate::session::worktree::BackgroundCopyContext;
 use crate::session::{
-    CancelOptions, CancelTrigger, MEMORY_MODE_META_KEY, ParsedPromptInfo, SessionCommand,
+    CancelOptions, CancelTrigger, ParsedPromptInfo, SessionCommand,
     SessionHandle, SessionLiveState, SessionThread, ShutdownKind,
     info::Info as SessionInfo, spawn_session_on_thread,
 };
@@ -636,9 +636,6 @@ pub struct MvpAgent {
     /// `cfg` is `!Send`; the gates run on the tokio pool.
     /// Kept current by [`Self::sync_collection_config_gate`] on every mid-session `remote_settings` rewrite.
     pub(crate) trace_upload_live: Arc<std::sync::atomic::AtomicBool>,
-    /// Memory system configuration for future session spawns.
-    /// Replaced after runtime config is re-resolved; running sessions retain their cloned snapshot.
-    memory_config: RefCell<Option<crate::config::MemoryConfig>>,
     /// Optional channel to the leader's `ConfigFileWatcher` for dynamic per-cwd registration as new sessions open.
     /// Each successful session insert in `spawn_and_register_session` sends the session's cwd to the watcher task spawned in `agent/app.rs`.
     /// That task calls [`crate::config::watcher::ConfigFileWatcher::watch_path`] (a **non-recursive** watch on `<cwd>/` and `<cwd>/.grok/`). `None` outside leader mode and in tests; the registration is a no-op in that case. That is fine: the existing per-extra-path loop already covers the leader's startup cwd. Plain `Option` (not `RefCell`). It is only read thereafter, so no interior mutability is required.

@@ -1,7 +1,6 @@
 pub mod cursor_rules_on_read;
 pub mod editor_infra;
 pub mod grok_build;
-pub mod memory;
 pub mod opencode;
 pub mod read_file;
 pub mod search_tool;
@@ -14,7 +13,6 @@ pub use grok_build::{
     ListDirTool, ReadFileTool, SearchReplaceTool, SendSubagentMessageDisposition,
     SendSubagentMessageTool, TaskOutputTool, TaskTool, TodoWriteTool, WaitTasksTool,
 };
-pub use memory::{MemoryGetImpl, MemorySearchImpl};
 pub use opencode::OpenCodeWriteTool;
 #[cfg(test)]
 #[path = "lenient_tool_args_tests.rs"]

@@ -27,7 +27,6 @@ use tokio_util::sync::CancellationToken;
 use xai_acp_lib::{AcpAgentTx, AcpClientMessageBox, AcpClientRx, acp_send};
 use xai_grok_shell::agent::auth_method::AuthMethodKind;
 use xai_grok_shell::agent::config::Config as AgentConfig;
-use xai_grok_shell::extensions::memory::MemoryFlushResponse;
 use xai_grok_shell::extensions::task::{CancelSubagentRequest, KillTaskRequest};
 use xai_grok_shell::sampling::error::{
     RATE_LIMITED_ERROR_CODE, error_detail_from_data, format_rate_limited_user_message,
@@ -88,10 +87,6 @@ pub struct HeadlessOptions {
     pub wait_for_background: bool,
     /// Max time to wait for background work to finish after the first turn ends.
     pub background_wait_timeout: Duration,
-    /// After the prompt (or instead of one when resuming), run `x.ai/memory/flush`.
-    pub memory_flush: bool,
-    /// CLI `--experimental-memory` / `--no-memory` override for the headless agent.
-    pub memory_enabled_override: Option<bool>,
 }
 struct HeadlessEmitter {
     format: OutputFormat,
@@ -427,11 +422,10 @@ fn auth_required_message(_interactive: bool) -> String {
 async fn spawn_agent(
     agent_config: AgentConfig,
     cancel: &CancellationToken,
-    memory_config: Option<xai_grok_shell::config::MemoryConfig>,
     options: &HeadlessOptions,
 ) -> Result<SpawnedAgent> {
     let _ = options;
-    spawn_grok_shell(agent_config, cancel, memory_config).await
+    spawn_grok_shell(agent_config, cancel).await
 }
 /// Authenticate via the agent's `defaultAuthMethodId`, failing closed when none is available.
 /// Returns whether the selected method is API-key auth.
@@ -841,7 +835,6 @@ pub async fn run_single_turn(
         cli_subagents: None,
         cli_web_search_model: None,
         cli_session_summary_model: None,
-        memory_enabled_override: options.memory_enabled_override,
         disable_web_search: options.disable_web_search,
         todo_gate: false,
         laziness_debug_log: None,
@@ -878,7 +871,6 @@ pub async fn run_single_turn(
         report_cli_trust_grant(&grant_folder_trust(&cwd));
     }
     let cancel = CancellationToken::new();
-    let memory_config = agent_config.memory_config.clone();
     let mut pending_startup = Some(PendingStartup::new());
     let timer = xai_grok_telemetry::startup::begin(crate::acp::Owner::Client);
     let mut report_startup_failure = |timer: &crate::acp::StartupTimer| {
@@ -890,7 +882,7 @@ pub async fn run_single_turn(
         );
         PendingStartup::finish_held(&mut pending_startup, crate::acp::StartupOutcome::Error);
     };
-    let spawned = match spawn_agent(agent_config, &cancel, memory_config, &options).await {
+    let spawned = match spawn_agent(agent_config, &cancel, &options).await {
         Ok(s) => s,
         Err(e) => {
             report_startup_failure(&timer);
@@ -1428,81 +1420,11 @@ pub async fn run_single_turn(
         }
         None => Ok(()),
     };
-    let flush_error = if options.memory_flush && outcome.is_ok() {
-        run_headless_memory_flush(
-            &acp_tx,
-            &mut acp_rx,
-            &session_id,
-            &mut emitter,
-            options.yolo,
-        )
-        .await
-        .err()
-    } else {
-        None
-    };
     xai_grok_shell::upload::drain_pending_uploads_at_exit().await;
     if let Some(err) = emitter.take_output_error() {
         return Err(anyhow::Error::new(err).context("headless: stdout write failed"));
     }
-    if let Some(e) = flush_error {
-        return Err(e);
-    }
     outcome
-}
-/// Invoke `x.ai/memory/flush` and wait for the flush LLM to finish.
-async fn run_headless_memory_flush(
-    acp_tx: &AcpAgentTx,
-    acp_rx: &mut AcpClientRx,
-    session_id: &acp::SessionId,
-    emitter: &mut HeadlessEmitter,
-    yolo: bool,
-) -> Result<()> {
-    let params = serde_json::json!({ "session_id": session_id.0.to_string() });
-    let raw = serde_json::value::to_raw_value(&params)
-        .map_err(|e| anyhow::anyhow!("serialize memory flush params: {e}"))?;
-    let request = acp::ExtRequest::new("x.ai/memory/flush", raw.into());
-    let mut flush_fut = Box::pin(acp_send(request, acp_tx));
-    let t0 = Instant::now();
-    let mut ttf_logged = true;
-    let mut pending_bg = HashSet::new();
-    let mut background_lifecycle = BackgroundLifecycleState::default();
-    let response = loop {
-        tokio::select! {
-            biased;
-            msg = acp_rx.recv() => {
-                let Some(msg) = msg else {
-                    anyhow::bail!("connection closed while waiting for memory flush");
-                };
-                handle_headless_acp_message(
-                    msg.boxed(),
-                    emitter,
-                    t0,
-                    &mut ttf_logged,
-                    yolo,
-                    &mut pending_bg,
-                    &mut background_lifecycle,
-                );
-            }
-            res = &mut flush_fut => break res,
-        }
-    };
-    drain_pending_acp_messages(
-        acp_rx,
-        emitter,
-        t0,
-        &mut ttf_logged,
-        yolo,
-        &mut pending_bg,
-        &mut background_lifecycle,
-    );
-    let response = response.map_err(|e| anyhow::anyhow!("memory flush failed: {e}"))?;
-    let response = serde_json::from_str::<MemoryFlushResponse>(response.0.get())
-        .map_err(|e| anyhow::anyhow!("memory flush returned an unreadable response: {e}"))?;
-    if !response.flushed {
-        anyhow::bail!("memory flush skipped: {}", response.summary());
-    }
-    Ok(())
 }
 /// Background work tracked for exit: bash/monitor tasks and background subagents, keyed by id.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

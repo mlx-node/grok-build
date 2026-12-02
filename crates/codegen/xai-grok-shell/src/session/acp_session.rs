@@ -14,7 +14,6 @@ use super::commands::{
 use super::handle::SessionHandle;
 use super::notifications::NotificationSender;
 use crate::agent::update_chunk_merge::{BufferingSettings, ReplayBuffer};
-use crate::extensions::memory::{MemoryDreamDisposition, MemoryDreamResponse};
 use crate::extensions::notification::SessionUpdate as XaiSessionUpdate;
 use crate::extensions::notification::{
     HookAnnotationKind, RetryState, SessionNotification as XaiSessionNotification,
@@ -161,7 +160,6 @@ mod slash_exec;
 use super::PromptOrigin;
 use super::chat_persistence;
 use super::compaction_config;
-use super::memory_state;
 use super::telemetry;
 #[path = "acp_session_impl/prompt_build.rs"]
 mod prompt_build;
@@ -208,23 +206,8 @@ use notification_drain::*;
 #[path = "acp_session_impl/extensions.rs"]
 mod extensions;
 use extensions::*;
-#[path = "acp_session_impl/memory_dream.rs"]
-mod memory_dream;
-use memory_dream::*;
-#[path = "acp_session_impl/batch_memory_dream.rs"]
-mod batch_memory_dream;
 #[path = "acp_session_impl/goal_support.rs"]
 mod goal_support;
-#[path = "acp_session_impl/memory_capture.rs"]
-mod memory_capture;
-#[path = "acp_session_impl/memory_carryover.rs"]
-mod memory_carryover;
-#[path = "acp_session_impl/memory_control.rs"]
-mod memory_control;
-#[path = "acp_session_impl/memory_forget.rs"]
-mod memory_forget;
-#[path = "acp_session_impl/v2_memory_dream.rs"]
-mod v2_memory_dream;
 pub(crate) use goal_support::*;
 #[path = "acp_session_impl/hook_dispatch.rs"]
 mod hook_dispatch;
@@ -855,8 +838,6 @@ pub(crate) struct SessionActor {
     /// Per-turn reminder state; owned here so every round of one logical turn shares it.
     pub(crate) long_reasoning_turn_state:
         parking_lot::Mutex<super::long_reasoning_reminder::LongReasoningTurnState>,
-    /// Memory subsystem: storage, flush config, injection state, telemetry.
-    pub(crate) memory: super::memory_state::SessionMemory,
     /// Telemetry counters for session summary.
     pub(crate) session_start: std::time::Instant,
     /// Per-chunk idle timeout for inference streaming; a stall aborts the stream.
@@ -880,12 +861,6 @@ pub(crate) struct SessionActor {
     /// The project agent folders this session's tools could create: one per dir from the cwd up to the git root.
     /// Resolved on the first tool round.
     pub(crate) project_agent_dirs: std::sync::OnceLock<Vec<std::path::PathBuf>>,
-    /// Idle flush timeout: `None` means disabled, `Some(duration)` flushes after that much inactivity.
-    pub(crate) idle_flush_timeout: Option<std::time::Duration>,
-    /// Periodic dream check interval: `None` means disabled.
-    pub(crate) dream_check_timeout: Option<std::time::Duration>,
-    /// Conversation length at last idle flush; skip if unchanged (no new messages).
-    pub(crate) last_idle_flush_conversation_len: std::sync::atomic::AtomicUsize,
     /// Internal event queue for actor-owned replay buffering and flush barriers.
     pub(crate) event_tx: mpsc::UnboundedSender<SessionEvent>,
     /// Buffering settings captured at session creation.
@@ -1280,16 +1255,6 @@ impl SessionActor {
         &self,
         tool_names: &[String],
     ) -> slash_commands::CommandAvailability {
-        use xai_grok_tools::implementations::memory::{
-            MEMORY_GET_TOOL_NAME, MEMORY_SEARCH_TOOL_NAME,
-        };
-        let can_read_memory = self
-            .memory
-            .mode()
-            .is_some_and(crate::config::MemoryMode::is_v2)
-            || tool_names
-                .iter()
-                .any(|n| n == MEMORY_SEARCH_TOOL_NAME || n == MEMORY_GET_TOOL_NAME);
         let goal = if self.goal_runs_on_workflow_engine() {
             self.goal_enabled
         } else {
@@ -1297,10 +1262,8 @@ impl SessionActor {
         };
         slash_commands::CommandAvailability {
             feedback: true,
-            memory: self.memory.is_enabled() && can_read_memory,
-            memory_configured: !self.memory.process_disabled
-                && (self.memory.backend_params.is_some()
-                    || self.memory.configured_storage.is_some()),
+            memory: false,
+            memory_configured: false,
             scheduler: tool_names.iter().any(|n| {
                 n == xai_grok_tools::implementations::grok_build::SCHEDULER_CREATE_TOOL_NAME
             }),
@@ -2012,9 +1975,6 @@ mod mcp_failed_reminder_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/media_gen_auth_retry_tests.rs"]
 mod media_gen_auth_retry_tests;
-#[cfg(test)]
-#[path = "acp_session_tests/memory_config_tests.rs"]
-mod memory_config_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/parallel_dispatch_tests.rs"]
 mod parallel_dispatch_tests;

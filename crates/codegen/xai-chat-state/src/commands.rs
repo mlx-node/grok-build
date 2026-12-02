@@ -273,11 +273,9 @@ pub enum ChatStateCommand {
     PopStrandedContinueReminder,
 
     /// Build a ConversationRequest ready to send to the API.
-    /// Clones, prunes old tool results, repairs dangling calls, injects the memory reminder.
+    /// Clones, prunes old tool results, and repairs dangling calls.
     BuildConversationRequest {
         tool_definitions: Vec<ToolSpec>,
-        memory_reminder: Option<String>,
-        persist_memory_reminder: bool,
         trace: Option<Box<dyn TraceContext>>,
         conv_id: String,
         req_id: String,
@@ -559,8 +557,6 @@ mod tests {
         let (tx, _rx) = oneshot::channel();
         let _ = ChatStateCommand::BuildConversationRequest {
             tool_definitions: vec![],
-            memory_reminder: None,
-            persist_memory_reminder: false,
             trace: None,
             conv_id: String::new(),
             req_id: String::new(),

@@ -49,16 +49,10 @@ pub struct AgentBuilder {
     custom_system_prompt: Option<String>,
     compaction_policy: CompactionPolicy,
     reminder_policy: ReminderPolicy,
-    memory_enabled: bool,
-    memory_v2_enabled: bool,
-    memory_global_path: Option<String>,
-    memory_workspace_path: Option<String>,
-    memory_v2_access: Option<xai_grok_tools::types::memory_v2::MemoryV2AccessResource>,
     is_non_interactive: bool,
     system_prompt_label: String,
     session_env: Option<Arc<HashMap<String, String>>>,
     state_path: Option<PathBuf>,
-    memory_backend: Option<Arc<dyn xai_grok_tools::types::memory_backend::MemoryBackend>>,
     /// When true, server-side `HostedTool::WebSearch` may be attached when `backend_search` is active.
     backend_web_search_enabled: bool,
     /// When true, web search and X search go to the agentic sampler as native server-side tools instead of registering as local Function tools.
@@ -301,16 +295,10 @@ impl AgentBuilder {
             custom_system_prompt: None,
             compaction_policy: CompactionPolicy::default(),
             reminder_policy: ReminderPolicy::default(),
-            memory_enabled: false,
-            memory_v2_enabled: false,
-            memory_global_path: None,
-            memory_workspace_path: None,
-            memory_v2_access: None,
             is_non_interactive: false,
             system_prompt_label: crate::prompt::context::DEFAULT_SYSTEM_PROMPT_LABEL.to_string(),
             session_env: None,
             state_path: None,
-            memory_backend: None,
             backend_web_search_enabled: false,
             backend_search: false,
             app_builder_deployer_config: Default::default(),
@@ -418,33 +406,6 @@ impl AgentBuilder {
         self.compaction_policy = policy;
         self
     }
-    pub fn with_memory_enabled(mut self, enabled: bool) -> Self {
-        self.memory_enabled = enabled;
-        self
-    }
-    pub fn with_memory_paths(
-        mut self,
-        global_path: Option<String>,
-        workspace_path: Option<String>,
-    ) -> Self {
-        self.memory_global_path = global_path;
-        self.memory_workspace_path = workspace_path;
-        self
-    }
-    pub fn with_memory_v2_access(
-        mut self,
-        access: Option<xai_grok_tools::types::memory_v2::MemoryV2AccessResource>,
-        exposed: bool,
-    ) -> Self {
-        if let Some(access) = access.as_ref() {
-            let [global_root, workspace_root] = access.0.scope_roots();
-            self.memory_global_path = Some(global_root.to_string_lossy().into_owned());
-            self.memory_workspace_path = Some(workspace_root.to_string_lossy().into_owned());
-        }
-        self.memory_v2_enabled = exposed && access.is_some();
-        self.memory_v2_access = access;
-        self
-    }
     /// Suppresses prompt sections that assume a human at the TUI prompt, and stamps the ask_user_question params so an
     /// unanswered questionnaire returns no-operator text instead of "user declined".
     pub fn with_is_non_interactive(mut self, value: bool) -> Self {
@@ -469,14 +430,6 @@ impl AgentBuilder {
     }
     pub fn with_state_path(mut self, path: PathBuf) -> Self {
         self.state_path = Some(path);
-        self
-    }
-    /// Without a backend, `memory_search` / `memory_get` return "Memory is not enabled".
-    pub fn with_memory_backend(
-        mut self,
-        backend: Arc<dyn xai_grok_tools::types::memory_backend::MemoryBackend>,
-    ) -> Self {
-        self.memory_backend = Some(backend);
         self
     }
     /// ACP-backed when the client advertises `clientCapabilities.fs.readTextFile`/`writeTextFile`; `LocalFs` default.
@@ -726,15 +679,6 @@ impl AgentBuilder {
             )));
         }
         if definition.inject_default_tools {
-            if self.memory_backend.is_some() {
-                use xai_grok_tools::implementations::memory;
-                tool_config
-                    .tools
-                    .push((&memory::search_tool::MemorySearchImpl).into());
-                tool_config
-                    .tools
-                    .push((&memory::get_tool::MemoryGetImpl).into());
-            }
             let has_write_tool = tool_config
                 .tools
                 .iter()
@@ -774,20 +718,6 @@ impl AgentBuilder {
             tool_config
                 .tools
                 .retain(|tool| !is_active_agent_message(tool));
-        }
-        if self.memory_backend.is_none() {
-            let grok_build_ns = xai_grok_tools::types::tool::ToolNamespace::GrokBuild.to_string();
-            let mem_search_id = format!(
-                "{grok_build_ns}:{}",
-                xai_grok_tools::implementations::memory::MEMORY_SEARCH_TOOL_NAME
-            );
-            let mem_get_id = format!(
-                "{grok_build_ns}:{}",
-                xai_grok_tools::implementations::memory::MEMORY_GET_TOOL_NAME
-            );
-            tool_config
-                .tools
-                .retain(|tc| tc.id != mem_search_id && tc.id != mem_get_id);
         }
         if self.prompt_audience == crate::prompt::context::PromptAudience::Subagent {
             tool_config.tools.retain(|tool| {
@@ -1125,7 +1055,6 @@ impl AgentBuilder {
                 parent_scheduler_handle: self.parent_scheduler_handle.take(),
                 skills: skill_info.clone(),
                 state_path,
-                memory_backend: self.memory_backend,
                 app_builder_deployer_config: self.app_builder_deployer_config,
                 api_key_provider: self.api_key_provider,
                 system_reminder_tag: self.system_reminder_tag,
@@ -1135,9 +1064,6 @@ impl AgentBuilder {
         .await
         .map_err(|e| AgentBuildError::ToolError(e.to_string()))?;
         drop(tool_registry_timer);
-        if let Some(access) = self.memory_v2_access.clone() {
-            tool_bridge.update_resource(access).await;
-        }
         if let Some(bytes) = self.mcp_max_output_bytes {
             tool_bridge.toolset().resources.lock().await.insert(
                 xai_grok_tools::types::resources::TruncationCfg(
@@ -1256,10 +1182,6 @@ impl AgentBuilder {
             agents_md_files,
             persona_summaries: self.persona_summaries,
             build_timestamp_utc: now.to_rfc3339(),
-            memory_enabled: self.memory_enabled,
-            memory_v2_enabled: self.memory_v2_enabled,
-            memory_global_path: self.memory_global_path,
-            memory_workspace_path: self.memory_workspace_path,
             role_instructions: self.role_instructions,
             persona_instructions: self.persona_instructions,
             os_name: Some(std::env::consts::OS.to_string()),
@@ -1373,93 +1295,6 @@ mod tests {
     use super::*;
     use xai_grok_tools::types::definition::ToolDefinition;
     use xai_grok_tools::types::template_renderer::unresolved_template_markers;
-    #[derive(Debug)]
-    struct TestMemoryV2Access {
-        roots: [PathBuf; 2],
-    }
-    impl xai_grok_tools::types::memory_v2::MemoryV2Access for TestMemoryV2Access {
-        fn validate_read(&self, _path: &std::path::Path) -> std::result::Result<bool, String> {
-            Ok(false)
-        }
-        fn record_read(
-            &self,
-            _path: &std::path::Path,
-            _contents: &[u8],
-        ) -> std::result::Result<(), String> {
-            Ok(())
-        }
-        fn preflight_write(
-            &self,
-            _path: &std::path::Path,
-            _contents: &[u8],
-        ) -> std::result::Result<bool, String> {
-            Ok(false)
-        }
-        fn write_file(
-            &self,
-            _path: &std::path::Path,
-            _contents: &[u8],
-        ) -> std::result::Result<xai_grok_tools::types::memory_v2::MemoryV2Write, String> {
-            Ok(xai_grok_tools::types::memory_v2::MemoryV2Write::Outside)
-        }
-        fn scope_roots(&self) -> [PathBuf; 2] {
-            self.roots.clone()
-        }
-    }
-    #[tokio::test]
-    async fn memory_v2_access_sets_prompt_roots_from_policy() {
-        use xai_grok_tools::computer::local::LocalTerminalBackend;
-        let access = xai_grok_tools::types::memory_v2::MemoryV2AccessResource(Arc::new(
-            TestMemoryV2Access {
-                roots: [
-                    PathBuf::from("/memory/global"),
-                    PathBuf::from("/memory/workspace"),
-                ],
-            },
-        ));
-        let builder = AgentBuilder::new(
-            std::env::temp_dir(),
-            Arc::new(LocalTerminalBackend::new()),
-            ToolNotificationHandle::noop(),
-        )
-        .with_memory_paths(Some("/stale/global".to_owned()), None)
-        .with_memory_v2_access(Some(access), true);
-        assert_eq!(
-            builder.memory_global_path.as_deref(),
-            Some("/memory/global")
-        );
-        assert_eq!(
-            builder.memory_workspace_path.as_deref(),
-            Some("/memory/workspace")
-        );
-        assert!(builder.memory_v2_enabled);
-    }
-    #[tokio::test]
-    async fn unexposed_memory_v2_access_installs_policy_without_prompt_block() {
-        use xai_grok_tools::computer::local::LocalTerminalBackend;
-        let access = || {
-            xai_grok_tools::types::memory_v2::MemoryV2AccessResource(Arc::new(TestMemoryV2Access {
-                roots: [
-                    PathBuf::from("/memory/global"),
-                    PathBuf::from("/memory/workspace"),
-                ],
-            }))
-        };
-        let builder = || {
-            AgentBuilder::new(
-                std::env::temp_dir(),
-                Arc::new(LocalTerminalBackend::new()),
-                ToolNotificationHandle::noop(),
-            )
-        };
-        let hidden = builder().with_memory_v2_access(Some(access()), false);
-        assert!(hidden.memory_v2_access.is_some());
-        assert!(!hidden.memory_v2_enabled);
-        assert_eq!(hidden.memory_global_path.as_deref(), Some("/memory/global"));
-        let absent = builder().with_memory_v2_access(None, true);
-        assert!(absent.memory_v2_access.is_none());
-        assert!(!absent.memory_v2_enabled);
-    }
     async fn messaging_tool_count(
         enabled: Option<bool>,
         predeclared: bool,

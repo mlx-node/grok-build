@@ -1187,14 +1187,6 @@ impl acp::Agent for MvpAgent {
             }
             "x.ai/session/repair" => crate::extensions::repair::handle(self, &args).await,
             "x.ai/session/usage" => crate::extensions::usage::handle(self, &args).await,
-            crate::extensions::memory::MEMORY_FLUSH_METHOD
-            | crate::extensions::memory::MEMORY_DREAM_METHOD
-            | crate::extensions::memory::MEMORY_REWRITE_METHOD
-            | crate::extensions::memory::MEMORY_LIST_METHOD
-            | crate::extensions::memory::MEMORY_TOGGLE_METHOD
-            | crate::extensions::memory::MEMORY_FORGET_METHOD => {
-                crate::extensions::memory::handle(self, &args).await
-            }
             "x.ai/skills/refresh-baseline" => {
                 self.refresh_skill_baseline_for_all_sessions();
                 crate::extensions::to_ext_response(
@@ -1221,7 +1213,7 @@ impl acp::Agent for MvpAgent {
                 crate::extensions::git::handle(self, &ops, &args).await
             }
             s if s.starts_with("x.ai/compact_conversation") => {
-                crate::extensions::memory::handle(self, &args).await
+                crate::extensions::compact::handle(self, &args).await
             }
             s if s.starts_with("x.ai/plugins/") => {
                 crate::extensions::plugins::handle(self, &args).await

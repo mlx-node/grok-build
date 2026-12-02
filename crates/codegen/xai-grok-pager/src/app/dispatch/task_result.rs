@@ -6,10 +6,10 @@ use super::cta::{
 };
 use super::ctx::{find_agent_by_session_id, get_active_agent_mut};
 use super::mcp::{handle_mcp_auth_trigger_done, handle_mcp_setup_submit_done};
-use super::notes::{handle_btw_response, handle_memory_note_saved};
+use super::notes::handle_btw_response;
 use super::prompt::{
-    defer_to_open_reload_window, handle_compact_complete, handle_memory_command_complete,
-    handle_prompt_response, handle_suggestion_debounce_expired,
+    defer_to_open_reload_window, handle_compact_complete, handle_prompt_response,
+    handle_suggestion_debounce_expired,
 };
 use super::queue::push_and_page_flip;
 use super::rewind::{
@@ -55,7 +55,6 @@ use crate::app::app_view::{ActiveView, AppView};
 use crate::app::command_catalog::CommandCatalogSource;
 use crate::app::dispatch::settings;
 use crate::scrollback::block::RenderBlock;
-use crate::scrollback::blocks::MemoryCommandKind;
 use agent_client_protocol as acp;
 pub(super) fn unregister_session_effect(session_id: Option<acp::SessionId>) -> Vec<Effect> {
     session_id
@@ -381,19 +380,6 @@ pub(crate) fn deliver_doctor_message(app: &mut AppView, preferred: AgentId, mess
     });
 }
 pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec<Effect> {
-    let result = match result {
-        TaskResult::WithPinnedMemoryMode {
-            agent_id,
-            memory_mode,
-            result,
-        } => {
-            if let Some(agent) = app.agents.get_mut(&agent_id) {
-                agent.memory_mode = memory_mode;
-            }
-            *result
-        }
-        result => result,
-    };
     if result.ends_startup() {
         app.finish_startup(xai_grok_telemetry::startup::StartupOutcome::Ok);
     }
@@ -408,9 +394,6 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
         crate::app::workspace_sync::request(app);
     }
     match result {
-        TaskResult::WithPinnedMemoryMode { .. } => {
-            unreachable!("pinned memory mode wrapper is removed before task-result dispatch")
-        }
         TaskResult::SessionCreated {
             agent_id,
             session_id,
@@ -816,18 +799,6 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
         TaskResult::CompactComplete { agent_id, result } => {
             handle_compact_complete(app, agent_id, result)
         }
-        TaskResult::MemoryFlushComplete { agent_id, result } => handle_memory_command_complete(
-            app,
-            agent_id,
-            MemoryCommandKind::Flush,
-            result.map(|r| (r.summary(), r.succeeded())),
-        ),
-        TaskResult::MemoryDreamComplete { agent_id, result } => handle_memory_command_complete(
-            app,
-            agent_id,
-            MemoryCommandKind::Dream,
-            result.map(|r| (r.summary(), r.succeeded())),
-        ),
         TaskResult::SwitchModelComplete {
             agent_id,
             choice,
@@ -1008,60 +979,6 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
         }
         TaskResult::PluginsListLoaded { agent_id, result } => {
             handle_plugins_list_loaded(app, agent_id, result)
-        }
-        TaskResult::MemoryListLoaded { agent_id, result } => {
-            if let Some(agent) = app.agents.get_mut(&agent_id) {
-                match result {
-                    Ok(_)
-                        if !matches!(
-                            agent.active_modal,
-                            None | Some(crate::views::modal::ActiveModal::MemoryBrowser { .. })
-                        ) => {}
-                    Ok(listing) => {
-                        agent.active_modal =
-                            Some(crate::views::modal::ActiveModal::MemoryBrowser {
-                                state: Box::new(
-                                    crate::views::memory_modal::MemoryModalState::from_listing(
-                                        listing,
-                                    ),
-                                ),
-                            });
-                    }
-                    Err(error) => {
-                        agent.scrollback.push_block(RenderBlock::system(error));
-                    }
-                }
-            }
-            vec![]
-        }
-        TaskResult::MemoryToggleResult { agent_id, result } => {
-            if let Some(agent) = app.agents.get_mut(&agent_id) {
-                if let Some(crate::views::modal::ActiveModal::MemoryBrowser { state }) =
-                    agent.active_modal.as_mut()
-                {
-                    state.apply_toggle_result(result);
-                } else {
-                    let text = match result {
-                        Ok(response) => response.message,
-                        Err(error) => error,
-                    };
-                    agent.scrollback.push_block(RenderBlock::system(text));
-                }
-            }
-            vec![]
-        }
-        TaskResult::MemoryForgetResult {
-            agent_id,
-            path,
-            result,
-        } => {
-            if let Some(agent) = app.agents.get_mut(&agent_id)
-                && let Some(crate::views::modal::ActiveModal::MemoryBrowser { state }) =
-                    agent.active_modal.as_mut()
-            {
-                state.apply_forget_result(&path, result);
-            }
-            vec![]
         }
         TaskResult::HooksActionResult { agent_id, result }
         | TaskResult::PluginsActionResult { agent_id, result }
@@ -1451,29 +1368,6 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             format!("Couldn't load session usage: {error}"),
             nonce,
         ),
-        TaskResult::MemoryNoteSaved { agent_id, result } => {
-            handle_memory_note_saved(app, agent_id, result)
-        }
-        TaskResult::MemoryNoteRewritten {
-            agent_id,
-            result,
-            nonce,
-        } => {
-            if let Some(agent) = app.agents.get_mut(&agent_id)
-                && let Ok(markdown) = result
-                && let Some(crate::views::modal::ActiveModal::RememberNoteReview {
-                    ref mut enhanced_content,
-                    ref mut cached_lines,
-                    rewrite_nonce,
-                    ..
-                }) = agent.active_modal
-                && rewrite_nonce == nonce
-            {
-                *enhanced_content = Some(markdown);
-                *cached_lines = None;
-            }
-            vec![]
-        }
         TaskResult::BtwResponse {
             agent_id,
             result,

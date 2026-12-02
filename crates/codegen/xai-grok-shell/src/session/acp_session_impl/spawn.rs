@@ -40,26 +40,6 @@ macro_rules! spawn_await_step {
         xai_grok_telemetry::startup_step_grouped!("spawn_actor", $step $(, $field = $value)*)
     };
 }
-/// Resolves the embedding credentials for `embed_base_url`, attaching the xAI session credential only to xAI-operated endpoints over `https`.
-fn embedding_session_credentials(
-    embed_base_url: &str,
-    auth_manager: Option<&std::sync::Arc<xai_grok_login::AuthManager>>,
-    api_key_provider: Option<xai_grok_tools::types::SharedApiKeyProvider>,
-) -> xai_grok_memory::EndpointScopedCredentials {
-    let auth_credentials = auth_manager.map(|am| {
-        std::sync::Arc::new(xai_grok_login::credential_provider::ShellAuthCredentialProvider::new(
-            am.clone(),
-            None,
-            None,
-        )) as std::sync::Arc<dyn xai_grok_auth::AuthCredentialProvider>
-    });
-    xai_grok_memory::EndpointScopedCredentials::for_endpoint(
-        embed_base_url,
-        xai_grok_shell_base::util::is_xai_api_bearer_url,
-        auth_credentials,
-        api_key_provider,
-    )
-}
 /// Drop catch-all `--allow` rules (the `--yolo` substitute, see `resolution::is_catchall_allow`) when `policy_block` is set.
 fn drop_cli_catchall_allows(
     rules: Vec<xai_grok_workspace::permission::types::PermissionRule>,
@@ -247,7 +227,7 @@ pub(crate) async fn spawn_session_actor(
     persisted_goal_mode: Option<crate::session::goal_tracker::GoalOrchestration>,
     persisted_workflow_runs: Vec<crate::session::workflow::store::RestoredWorkflowRun>,
     persisted_announcement_state: Option<crate::session::announcement_state::AnnouncementState>,
-    memory_config: Option<crate::config::MemoryConfig>,
+    pruning_config: Option<crate::config::PruningConfig>,
     loc_tracking_enabled: bool,
     managed_mcp_handle: crate::session::managed_mcp::ManagedMcpStateHandle,
     managed_mcp_proxy_base_url: String,
@@ -312,6 +292,12 @@ pub(crate) async fn spawn_session_actor(
         return Err(xai_grok_agent::AgentBuildError::InvalidConfig(
             "max_turns must be greater than 0".to_string(),
         ));
+    }
+    if sanitize_resumed_memory_history(&mut conversation, &mut startup_hints.inherited_prefix_len) {
+        tracing::info!(
+            session_id = %session_info.id.0,
+            "stripped retired cross-session memory blocks from restored conversation history"
+        );
     }
     let wf_sid: String = session_info.id.0.to_string();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -432,7 +418,6 @@ pub(crate) async fn spawn_session_actor(
         .filter(|item| matches!(item, ConversationItem::User(_)))
         .count();
     history_scan.record("history_turns", initial_prompt_index as i64);
-    let initial_conversation_len = conversation.len();
     let title_session_dir = crate::session::persistence::session_dir(&session_info);
     let title_refresh_watermark =
         crate::session::helpers::session_summary::load_title_refresh_watermark(&title_session_dir);
@@ -480,15 +465,12 @@ pub(crate) async fn spawn_session_actor(
     };
     let backend_web_search_enabled = !disable_web_search;
     drop(web_search_config_step);
-    let embed_base_url = sampling_config.base_url.clone();
-    let embed_api_key = sampling_config.api_key.clone();
-    let session_pruning_config: crate::config::PruningConfig = memory_config.as_ref().map_or_else(
-        || crate::config::PruningConfig {
+    let session_pruning_config: crate::config::PruningConfig = pruning_config.unwrap_or_else(|| {
+        crate::config::PruningConfig {
             enabled: false,
             ..Default::default()
-        },
-        |mc| mc.pruning.clone(),
-    );
+        }
+    });
     let context_window_override = std::env::var("GROK_DEBUG_CONTEXT_WINDOW")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -748,9 +730,6 @@ pub(crate) async fn spawn_session_actor(
     let compaction_policy = xai_grok_agent::CompactionPolicy {
         auto_compact_threshold_percent: auto_compact_threshold_percent as u32,
         compact_model: None,
-        memory_flush_enabled: memory_config
-            .as_ref()
-            .is_some_and(|mc| mc.mode.is_legacy() && mc.flush.enabled),
         wall_clock_budget_secs: crate::util::config::resolve_compaction_wall_clock_budget_secs(
             remote_settings
                 .as_ref()
@@ -762,207 +741,6 @@ pub(crate) async fn spawn_session_actor(
     let (user_question_tx, user_question_rx) = tokio::sync::mpsc::unbounded_channel::<
         xai_grok_tools::implementations::grok_build::ask_user_question::types::UserQuestionRequest,
     >();
-    let (memory_init_timer, memory_init_span) = spawn_await_step!(
-        "memory_init",
-        memory_chunks = tracing::field::Empty,
-        memory_files = tracing::field::Empty,
-    );
-    let mut configured_memory_storage = memory_config.as_ref().map(|mc| {
-        if mc.mode.is_legacy()
-            && mc.flat_memory_root
-            && let Some(ref root) = mc.root_dir_override
-        {
-            return crate::session::memory::MemoryStorage::new_flat(
-                tool_context.cwd.as_path(),
-                root,
-            );
-        }
-        crate::session::memory::MemoryStorage::new_for_mode(
-            tool_context.cwd.as_path(),
-            mc.root_dir_override.as_deref(),
-            mc.mode,
-        )
-    });
-    let mut memory_storage_for_session = None;
-    if let Some(config) = memory_config.as_ref() {
-        xai_grok_memory::set_configured_manifest_budget(if config.v2.compact_index_enabled {
-            xai_grok_memory::V2ManifestBudget::compact()
-        } else {
-            xai_grok_memory::V2ManifestBudget::default()
-        });
-    }
-    match select_memory_storage(configured_memory_storage.as_ref(), memory_config.as_ref()) {
-        MemoryStorageSelection::Enabled => {
-            memory_storage_for_session = configured_memory_storage.clone();
-        }
-        MemoryStorageSelection::DisabledByConfig => {}
-        MemoryStorageSelection::UnavailableForEphemeralWorkspace => {
-            tracing::info!(
-                target: xai_grok_telemetry::memory_log::TARGET,
-                cwd = %tool_context.cwd.as_path().display(),
-                "MEMORY_INIT: memory-v2 is disabled for ephemeral (temp-dir) workspaces"
-            );
-            configured_memory_storage = None;
-        }
-    }
-    let memory_initial_injection_config = memory_config
-        .as_ref()
-        .filter(|mc| mc.mode.is_legacy())
-        .map_or_else(
-            || crate::config::MemoryInitialInjectionConfig {
-                enabled: false,
-                ..Default::default()
-            },
-            |mc| mc.initial_injection.clone(),
-        );
-    let mut memory_backend_params_for_session: Option<crate::session::memory::MemoryBackendParams> =
-        None;
-    let mut memory_search_counter: Option<std::sync::Arc<std::sync::atomic::AtomicU64>> = None;
-    let memory_v2_legacy_carryover = memory_config
-        .as_ref()
-        .is_some_and(|mc| mc.root_dir_override.is_none() && mc.v2.can_run_maintenance());
-    let mut memory_v2_access = None;
-    if let Some(storage) = memory_storage_for_session.clone() {
-        if storage.mode().is_v2() {
-            match memory_control::initialize_v2_memory(&storage, memory_v2_legacy_carryover)
-                .instrument(memory_init_span.clone())
-                .await
-            {
-                Ok(access) => memory_v2_access = Some(access),
-                Err(failure) => {
-                    tracing::warn!(
-                        target: xai_grok_telemetry::memory_log::TARGET,
-                        stage = failure.stage,
-                        error = %failure.error,
-                        "MEMORY_INIT: memory-v2 {} failed; memory is disabled for this session. \
-                         Restart to retry, or start with `--no-memory` / `GROK_MEMORY=0` to skip memory.",
-                        failure.stage,
-                    );
-                    memory_storage_for_session = None;
-                    configured_memory_storage = None;
-                }
-            }
-        } else if let Err(error) =
-            crate::session::memory_state::initialize_memory_storage(storage.clone())
-                .instrument(memory_init_span.clone())
-                .await
-        {
-            tracing::warn!(
-                target: xai_grok_telemetry::memory_log::TARGET,
-                error = %error,
-                mode = ?storage.mode(),
-                "MEMORY_INIT: storage initialization failed"
-            );
-        }
-    }
-    let memory_backend_for_spec: Option<
-        std::sync::Arc<dyn xai_grok_tools::types::memory_backend::MemoryBackend>,
-    > = if let Some(storage) = memory_storage_for_session
-        .as_ref()
-        .filter(|storage| storage.mode().is_legacy())
-    {
-        {
-            let gc_storage = storage.clone();
-            let gc_max_age = memory_config.as_ref().map_or(30, |mc| mc.gc.max_age_days);
-            let gc_span = region!(debug, "memory.gc", SpanParent::Root);
-            tokio::task::spawn_blocking(move || {
-                let _gc_span = gc_span;
-                match gc_storage.gc(gc_max_age) {
-                    Ok(removed) if removed > 0 => {
-                        tracing::info!(
-                            target: xai_grok_telemetry::memory_log::TARGET,
-                            removed,
-                            "MEMORY_GC: cleaned orphaned workspace directories"
-                        );
-                    }
-                    Err(e) => {
-                        tracing::debug!(
-                            target: xai_grok_telemetry::memory_log::TARGET,
-                            error = %e,
-                            "MEMORY_GC: failed"
-                        );
-                    }
-                    _ => {}
-                }
-            });
-        }
-        let watcher_config = memory_config
-            .as_ref()
-            .map(|mc| &mc.watcher)
-            .cloned()
-            .unwrap_or_default();
-        let watcher = if watcher_config.enabled {
-            crate::session::memory::watcher::MemoryFileWatcher::start(storage.global_dir())
-                .map(std::sync::Arc::new)
-        } else {
-            None
-        };
-        let embed_credentials = embedding_session_credentials(
-            &embed_base_url,
-            auth_manager.as_ref(),
-            api_key_provider.clone(),
-        );
-        let params = crate::session::memory::MemoryBackendParams {
-            session_id: session_info.id.to_string(),
-            embed_config: memory_config.as_ref().map(|mc| mc.embedding.clone()),
-            embed_base_url: embed_base_url.clone(),
-            embed_api_key: embed_api_key.clone(),
-            search_config: memory_config
-                .as_ref()
-                .map_or_else(Default::default, |mc| mc.search.clone()),
-            watcher,
-            stale_claim_secs: watcher_config.stale_claim_secs,
-            search_source: crate::session::memory::MemorySearchSource::Tool,
-            observation_sink: crate::session::memory::noop_memory_observation_sink(),
-            embedding_credentials: embed_credentials,
-        };
-        let backend = crate::session::memory::MemoryBackendImpl::from_session_params(
-            storage.clone(),
-            &params,
-        );
-        memory_search_counter = Some(backend.search_counter.clone());
-        let watcher_started = params.watcher.is_some();
-        let backend: std::sync::Arc<dyn xai_grok_tools::types::memory_backend::MemoryBackend> =
-            std::sync::Arc::new(backend);
-        memory_backend_params_for_session = Some(params);
-        if watcher_config.enabled && !watcher_started {
-            tracing::warn!(
-                target: xai_grok_telemetry::memory_log::TARGET,
-                "MEMORY_INIT: watcher was configured but failed to start \
-                 (directory may not exist or OS watcher unavailable)"
-            );
-        }
-        tracing::info!(
-            target: xai_grok_telemetry::memory_log::TARGET,
-            workspace = %storage.workspace_dir().display(),
-            global = %storage.global_dir().display(),
-            watcher_config_enabled = watcher_config.enabled,
-            watcher_started,
-            "MEMORY_INIT: storage + backend created"
-        );
-        let total_chunks = storage.total_chunk_count();
-        let total_files = storage.list_memory_files().map_or(0, |f| f.len());
-        memory_init_span.record("memory_chunks", total_chunks as i64);
-        memory_init_span.record("memory_files", total_files as i64);
-        Some(backend)
-    } else {
-        if let Some(storage) = memory_storage_for_session.as_ref() {
-            tracing::info!(
-                target: xai_grok_telemetry::memory_log::TARGET,
-                workspace = %storage.workspace_dir().display(),
-                global = %storage.global_dir().display(),
-                "MEMORY_INIT: isolated v2 storage created"
-            );
-        } else {
-            tracing::debug!(
-                target: xai_grok_telemetry::memory_log::TARGET,
-                "MEMORY_INIT: memory disabled, no storage created"
-            );
-        }
-        None
-    };
-    drop(memory_init_span);
-    drop(memory_init_timer);
     let context_window_tokens = context_window_override
         .map(|c| c.get())
         .unwrap_or(sampling_config.context_window);
@@ -1026,29 +804,6 @@ pub(crate) async fn spawn_session_actor(
         task_model_selection: task_model_selection.clone(),
         compaction_policy,
         reminder_policy,
-        memory_enabled: memory_config
-            .as_ref()
-            .is_some_and(|mc| mc.enabled && mc.mode.is_legacy()),
-        memory_global_path: memory_storage_for_session.as_ref().map(|storage| {
-            if storage.mode().is_v2() {
-                storage.global_dir().to_string_lossy().into_owned()
-            } else {
-                storage.global_memory_file().to_string_lossy().into_owned()
-            }
-        }),
-        memory_workspace_path: memory_storage_for_session.as_ref().map(|storage| {
-            if storage.mode().is_v2() {
-                storage.workspace_dir().to_string_lossy().into_owned()
-            } else {
-                storage
-                    .workspace_memory_file()
-                    .to_string_lossy()
-                    .into_owned()
-            }
-        }),
-        memory_backend: memory_backend_for_spec,
-        memory_v2_access: crate::session::agent_rebuild::MemoryV2AccessSlot::new(memory_v2_access),
-        memory_v2_exposed: memory_v2_exposed(memory_config.as_ref()),
         backend_web_search_enabled,
         web_search_domains,
         backend_search: backend_tools_enabled,
@@ -1192,14 +947,6 @@ pub(crate) async fn spawn_session_actor(
         startup_hints.preserve_inherited_system,
         &system_prompt,
     );
-    if !is_subagent_spawn && reconcile_resumed_memory_section(&mut conversation, &system_prompt) {
-        tracing::info!(
-            target: xai_grok_telemetry::memory_log::TARGET,
-            memory_enabled = memory_storage_for_session.is_some(),
-            "MEMORY_INIT: resumed system prompt's memory section did not match this session's \
-             memory state; replaced with the fresh prompt"
-        );
-    }
     if !startup_hints.preserve_inherited_system
         && !conversation_has_project_instructions(&conversation)
         && let Some(agents_md_reminder) = agent.agents_md_user_reminder()
@@ -1592,77 +1339,6 @@ pub(crate) async fn spawn_session_actor(
         },
         long_reasoning_reminder,
         long_reasoning_turn_state: Default::default(),
-        memory: super::memory_state::SessionMemory {
-            configured_mode: memory_config.as_ref().map(|mc| mc.mode),
-            v2_config: memory_config
-                .as_ref()
-                .map_or_else(Default::default, |mc| mc.v2),
-            configured_storage: configured_memory_storage.filter(|storage| {
-                storage.mode().is_v2()
-                    || memory_config.as_ref().is_some_and(|config| config.enabled)
-            }),
-            process_disabled: memory_config
-                .as_ref()
-                .is_some_and(|config| config.force_disabled),
-            config_opt_out: memory_config
-                .as_ref()
-                .is_some_and(|config| !config.enabled && !config.force_disabled),
-            v2_legacy_carryover: memory_v2_legacy_carryover,
-            prompt_sync_pending: std::sync::atomic::AtomicBool::new(false),
-            flush_config: memory_config.as_ref().map_or_else(
-                || crate::config::MemoryFlushConfig {
-                    enabled: false,
-                    ..Default::default()
-                },
-                |mc| {
-                    if mc.mode.is_legacy() {
-                        mc.flush.clone()
-                    } else {
-                        crate::config::MemoryFlushConfig {
-                            enabled: false,
-                            idle_timeout_secs: None,
-                            ..Default::default()
-                        }
-                    }
-                },
-            ),
-            is_flushing: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            capture_worker: std::cell::RefCell::new(None),
-            dream_workers: crate::session::memory_state::V2DreamWorkers::default(),
-            last_capture_failure: std::cell::RefCell::new(None),
-            last_flush_compaction: std::sync::atomic::AtomicU64::new(0),
-            storage: std::cell::RefCell::new(memory_storage_for_session),
-            save_on_end: memory_config
-                .as_ref()
-                .is_none_or(|mc| mc.mode.is_legacy() && mc.session.save_on_end),
-            backend_params: memory_backend_params_for_session,
-            initial_injection_config: memory_initial_injection_config,
-            context_injected: std::sync::atomic::AtomicBool::new(false),
-            flush_count: std::sync::atomic::AtomicU64::new(0),
-            last_flush_content: std::cell::RefCell::new(None),
-            flush_success_count: std::sync::atomic::AtomicU64::new(0),
-            flush_error_count: std::sync::atomic::AtomicU64::new(0),
-            search_counter: std::cell::RefCell::new(memory_search_counter),
-            injection_count: std::sync::atomic::AtomicU64::new(0),
-            compaction_recovery_count: std::sync::atomic::AtomicU64::new(0),
-            chunks_added: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            init_reindex_handle: std::cell::RefCell::new(None),
-            dream_config: memory_config.as_ref().map_or_else(Default::default, |mc| {
-                if mc.mode.is_legacy() {
-                    mc.dream
-                } else {
-                    crate::config::MemoryDreamConfig {
-                        enabled: false,
-                        check_interval_secs: None,
-                        ..Default::default()
-                    }
-                }
-            }),
-            dream_count: std::sync::atomic::AtomicU64::new(0),
-            dream_success_count: std::sync::atomic::AtomicU64::new(0),
-            dream_error_count: std::sync::atomic::AtomicU64::new(0),
-            token_totals: Default::default(),
-        },
         session_start: std::time::Instant::now(),
         inference_idle_timeout: Duration::from_secs(inference_idle_timeout_secs),
         uncharged_401_park_enabled: crate::util::config::resolve_uncharged_401_park(
@@ -1674,20 +1350,6 @@ pub(crate) async fn spawn_session_actor(
         pending_interjections: InterjectionBuffer::new(),
         pending_skill_reminders: Mutex::new(Vec::new()),
         project_agent_dirs: std::sync::OnceLock::new(),
-        idle_flush_timeout: memory_config
-            .as_ref()
-            .filter(|mc| mc.mode.is_legacy())
-            .and_then(|mc| mc.flush.idle_timeout_secs)
-            .map(std::time::Duration::from_secs),
-        dream_check_timeout: memory_config
-            .as_ref()
-            .filter(|mc| mc.mode.is_legacy() && mc.dream.enabled)
-            .and_then(|mc| mc.dream.check_interval_secs)
-            .filter(|&s| s > 0)
-            .map(std::time::Duration::from_secs),
-        last_idle_flush_conversation_len: std::sync::atomic::AtomicUsize::new(
-            initial_conversation_len,
-        ),
         event_tx,
         buffering_settings,
         client_identifier: session_client_identifier.clone(),
@@ -1933,60 +1595,6 @@ pub(crate) async fn spawn_session_actor(
     .instrument(actor_setup_span)
     .await;
     drop(actor_setup_timer);
-    if let Some(storage) = session
-        .memory
-        .storage()
-        .filter(|storage| storage.mode().is_legacy())
-    {
-        crate::session::memory::init_sqlite_vec();
-        let index_config = memory_config
-            .as_ref()
-            .map_or_else(Default::default, |mc| mc.index.clone());
-        let embed_config = memory_config
-            .as_ref()
-            .map(|mc| mc.embedding.clone())
-            .unwrap_or_default();
-        let embed_dims = embed_config.dimensions;
-        let sampling_base_url = embed_base_url.clone();
-        let sampling_api_key = embed_api_key.clone();
-        let chunks_added_counter = session.memory.chunks_added.clone();
-        let reindex_handle = tokio::task::spawn_local(async move {
-            let db_path = storage.workspace_dir().join("index.sqlite");
-            if let Ok(mut index) = crate::session::memory::MemoryIndex::open_or_create(
-                &db_path,
-                storage.clone(),
-                index_config,
-                embed_dims,
-            ) && let Ok(files) = storage.list_memory_files()
-            {
-                let mut total_added = 0usize;
-                for file in &files {
-                    let source = storage.classify_source(file);
-                    if let Ok(stats) = index.reindex_file(file, source) {
-                        total_added += stats.added;
-                    }
-                }
-                tracing::info!(
-                    target: xai_grok_telemetry::memory_log::TARGET,
-                    files = files.len(),
-                    "MEMORY_REINDEX: background reindex complete"
-                );
-                if let Some(api_key) = sampling_api_key
-                    && let Some(provider) =
-                        crate::session::memory::embedding::ApiEmbeddingProvider::from_session(
-                            &embed_config,
-                            sampling_base_url,
-                            api_key,
-                        )
-                {
-                    let _ = crate::session::memory::embed_missing_chunks(&index, &provider).await;
-                }
-                chunks_added_counter
-                    .fetch_add(total_added as u64, std::sync::atomic::Ordering::Relaxed);
-            }
-        });
-        *session.memory.init_reindex_handle.borrow_mut() = Some(reindex_handle);
-    }
     {
         use agent_client_protocol::Client as _;
         use xai_grok_tools::implementations::grok_build::ask_user_question::{
@@ -2076,7 +1684,6 @@ pub(crate) async fn spawn_session_actor(
     let (session_done_tx, session_done_rx) = tokio::sync::oneshot::channel::<()>();
     let spawn_snapshot = crate::session::SpawnSnapshot {
         applied_tool_overrides: session.effective_tool_overrides(),
-        memory_mode: session.memory.mode(),
     };
     let tool_context_for_handle = session.tool_context.clone();
     let telemetry_ctx = xai_grok_telemetry::session_ctx::TelemetryCtx::new(
@@ -2282,7 +1889,7 @@ pub(crate) async fn spawn_session_on_thread(
     persisted_goal_mode: Option<crate::session::goal_tracker::GoalOrchestration>,
     persisted_workflow_runs: Vec<crate::session::workflow::store::RestoredWorkflowRun>,
     persisted_announcement_state: Option<crate::session::announcement_state::AnnouncementState>,
-    memory_config: Option<crate::config::MemoryConfig>,
+    pruning_config: Option<crate::config::PruningConfig>,
     loc_tracking_enabled: bool,
     managed_mcp_handle: crate::session::managed_mcp::ManagedMcpStateHandle,
     managed_mcp_proxy_base_url: String,
@@ -2477,7 +2084,7 @@ pub(crate) async fn spawn_session_on_thread(
                     persisted_goal_mode,
                     persisted_workflow_runs,
                     persisted_announcement_state,
-                    memory_config,
+                    pruning_config,
                     loc_tracking_enabled,
                     managed_mcp_handle,
                     managed_mcp_proxy_base_url,
@@ -2627,34 +2234,6 @@ impl crate::session::mcp_restart::RestartActions for SessionRestartActions {
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MemoryStorageSelection {
-    Enabled,
-    DisabledByConfig,
-    UnavailableForEphemeralWorkspace,
-}
-fn select_memory_storage(
-    storage: Option<&crate::session::memory::MemoryStorage>,
-    memory_config: Option<&crate::config::MemoryConfig>,
-) -> MemoryStorageSelection {
-    let Some((storage, config)) = storage.zip(memory_config) else {
-        return MemoryStorageSelection::DisabledByConfig;
-    };
-    if storage.mode().is_v2() && storage.is_ephemeral() {
-        return MemoryStorageSelection::UnavailableForEphemeralWorkspace;
-    }
-    let enabled = config.enabled
-        && (storage.mode().is_legacy()
-            || (config.v2.rollout != crate::config::MemoryV2Rollout::Off
-                && config.v2.file_writes_enabled));
-    if !enabled {
-        return MemoryStorageSelection::DisabledByConfig;
-    }
-    MemoryStorageSelection::Enabled
-}
-fn memory_v2_exposed(memory_config: Option<&crate::config::MemoryConfig>) -> bool {
-    memory_config.is_some_and(|config| config.mode.is_v2() && config.v2.can_expose_memory())
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TerminalBackendKind {
     ReuseParent,
     AcpClient,
@@ -2736,63 +2315,6 @@ mod resumed_prefix_fallback_tests {
         ));
         assert!(resumed_prefix_carries_fallback_date(false, &leading_noise));
         assert!(!resumed_prefix_carries_fallback_date(true, &with_date));
-    }
-}
-#[cfg(test)]
-mod memory_storage_select_tests {
-    use super::{MemoryStorageSelection, memory_v2_exposed, select_memory_storage};
-    use crate::config::{MemoryConfig, MemoryMode, MemoryV2Rollout};
-    use crate::session::memory::MemoryStorage;
-    use std::path::Path;
-    fn config(mode: MemoryMode) -> MemoryConfig {
-        MemoryConfig {
-            enabled: true,
-            mode,
-            ..MemoryConfig::default()
-        }
-    }
-    #[test]
-    fn memory_v2_prompt_exposure_follows_rollout_stage() {
-        let with_rollout = |rollout| {
-            let mut config = config(MemoryMode::V2);
-            config.v2.rollout = rollout;
-            config
-        };
-        assert!(!memory_v2_exposed(None));
-        assert!(!memory_v2_exposed(Some(&config(MemoryMode::Legacy))));
-        assert!(!memory_v2_exposed(Some(&with_rollout(
-            MemoryV2Rollout::Shadow
-        ))));
-        assert!(memory_v2_exposed(Some(&with_rollout(
-            MemoryV2Rollout::Active
-        ))));
-    }
-    #[test]
-    fn v2_storage_is_unavailable_only_for_ephemeral_workspaces() {
-        let temp_cwd = std::env::temp_dir().join("qa-scratch");
-        let v2_temp = MemoryStorage::new_for_mode(&temp_cwd, None, MemoryMode::V2);
-        assert!(v2_temp.is_ephemeral());
-        assert_eq!(
-            select_memory_storage(Some(&v2_temp), Some(&config(MemoryMode::V2))),
-            MemoryStorageSelection::UnavailableForEphemeralWorkspace
-        );
-        let mut disabled_v2 = config(MemoryMode::V2);
-        disabled_v2.enabled = false;
-        assert_eq!(
-            select_memory_storage(Some(&v2_temp), Some(&disabled_v2)),
-            MemoryStorageSelection::UnavailableForEphemeralWorkspace
-        );
-        let legacy_temp = MemoryStorage::new_for_mode(&temp_cwd, None, MemoryMode::Legacy);
-        assert_eq!(
-            select_memory_storage(Some(&legacy_temp), Some(&config(MemoryMode::Legacy))),
-            MemoryStorageSelection::Enabled
-        );
-        let v2_project =
-            MemoryStorage::new_for_mode(Path::new("/home/user/project"), None, MemoryMode::V2);
-        assert_eq!(
-            select_memory_storage(Some(&v2_project), Some(&config(MemoryMode::V2))),
-            MemoryStorageSelection::Enabled
-        );
     }
 }
 #[cfg(test)]

@@ -465,12 +465,10 @@ impl ChatStateHandle {
     }
 
     /// Build a ConversationRequest from the current state.
-    /// Prunes, repairs, injects memory, and returns a ready-to-send request.
+    /// Prunes, repairs, and returns a ready-to-send request.
     pub async fn build_request(
         &self,
         tool_definitions: Vec<ToolSpec>,
-        memory_reminder: Option<String>,
-        persist_memory_reminder: bool,
         trace: Option<Box<dyn TraceContext>>,
         conv_id: String,
         req_id: String,
@@ -478,8 +476,6 @@ impl ChatStateHandle {
         self.query("BuildConversationRequest", |reply| {
             ChatStateCommand::BuildConversationRequest {
                 tool_definitions,
-                memory_reminder,
-                persist_memory_reminder,
                 trace,
                 conv_id,
                 req_id,

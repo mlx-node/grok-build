@@ -175,8 +175,7 @@ pub use crate::types::{
     AgentSessionConfig, AgentSessionInfo, CapabilityMode, ContentMatch, FileReference, FsEventKind,
     FuzzyMatch, FuzzySearchArgs, GitBranchInfo, GitDiff, GitDiffArgs, GitMetadata, GitStatus,
     GitStatusOpts, HookInfo, Hunk, HunkAction, IsolationMode, LspServerStatus, McpServerStatus,
-    MemoryChunk, PermissionDecision, PermissionPolicy, PermissionRequest, PlanModeDecision,
-    PlanModeTransition, PluginInfo, ProjectConfig, ResolvedFile, RewindPoint, RewindResult,
+    PermissionDecision, PermissionPolicy, PermissionRequest, PlanModeDecision, PlanModeTransition, PluginInfo, ProjectConfig, ResolvedFile, RewindPoint, RewindResult,
     RipgrepArgs, RipgrepStats, SkillInfo, ToolCallResult, ToolDef, ToolOutputChunk, ToolProgress,
     ToolServerConfig, UserAnswer, UserQuestion, UserQuestionOption, VcsKind,
 };

@@ -305,54 +305,41 @@ pub enum PromptInputMode {
     Normal,
     /// Bash mode (`!` prefix): Enter sends `Action::SendBashCommand`.
     Bash,
-    /// Remember mode (`#` prefix): Enter sends `Action::SendRememberNote`.
-    Remember,
 }
 impl PromptInputMode {
     pub fn accent_color(self, theme: &Theme) -> Option<ratatui::style::Color> {
         match self {
             PromptInputMode::Normal => None,
             PromptInputMode::Bash => Some(theme.command),
-            PromptInputMode::Remember => Some(theme.accent_remember),
         }
     }
     pub fn prefix_override(self, theme: &Theme) -> Option<(&'static str, ratatui::style::Color)> {
         match self {
             PromptInputMode::Normal => None,
             PromptInputMode::Bash => Some(("! ", theme.command)),
-            PromptInputMode::Remember => Some(("# ", theme.accent_remember)),
         }
     }
-    pub fn placeholder_override(self, multiline: bool) -> Option<&'static str> {
+    pub fn placeholder_override(self, _multiline: bool) -> Option<&'static str> {
         match self {
             PromptInputMode::Normal | PromptInputMode::Bash => None,
-            PromptInputMode::Remember => {
-                if multiline {
-                    Some("Save a memory note... (Enter for newline, Shift+Enter to save)")
-                } else {
-                    Some("Save a memory note... (Shift+Enter for multiline)")
-                }
-            }
         }
     }
     pub fn prompt_info_override(self) -> Option<&'static str> {
         match self {
             PromptInputMode::Normal => None,
             PromptInputMode::Bash => Some("Run shell command"),
-            PromptInputMode::Remember => Some("Save memory note"),
         }
     }
     pub fn send_action(self, text: String) -> Action {
         match self {
             PromptInputMode::Normal => Action::SendPrompt(text),
             PromptInputMode::Bash => Action::SendBashCommand(text),
-            PromptInputMode::Remember => Action::SendRememberNote(text),
         }
     }
     pub fn is_exit_key(self, key: &KeyEvent) -> bool {
         match self {
             PromptInputMode::Normal => false,
-            PromptInputMode::Bash | PromptInputMode::Remember => {
+            PromptInputMode::Bash => {
                 let ctrl_w = key!('w', CONTROL).matches(key);
                 let ctrl_u = key!('u', CONTROL).matches(key);
                 let ctrl_c = key!('c', CONTROL).matches(key);
@@ -1319,10 +1306,6 @@ pub struct AgentView {
     /// Whether the `/share` slash command is available (mirrors
     /// `AppView::sharing_enabled`). Used to gate palette entries.
     pub sharing_enabled: bool,
-    /// Persistent-memory implementation pinned when this session's actor
-    /// spawned. Remember-note effects carry this value rather than consulting
-    /// mutable disk configuration mid-session.
-    pub memory_mode: Option<xai_grok_shell::config::MemoryMode>,
     /// Input flight recorder: rolling buffer of recent key events.
     /// Dumped to file via the Esc then d combo for debugging.
     pub(crate) input_log: crate::input_log::InputRingBuffer,
@@ -1746,24 +1729,6 @@ pub(super) fn apply_settings_outcome(
         SettingsKeyOutcome::Changed => InputOutcome::Changed,
         SettingsKeyOutcome::Unchanged => InputOutcome::Unchanged,
     }
-}
-/// Whether this key event represents `#` (hash).
-/// Most terminals report `KeyCode::Char('#')` directly. Under the Kitty keyboard protocol the terminal sends the base key `3` with SHIFT modifier instead of the produced character (crossterm#968).
-fn is_hash_key(key: &KeyEvent) -> bool {
-    key.code == KeyCode::Char('#')
-        || (key.code == KeyCode::Char('3') && key.modifiers.contains(KeyModifiers::SHIFT))
-}
-/// Check `[features] remember_mode` in config.toml. Defaults to `false`.
-fn remember_mode_enabled() -> bool {
-    let path =
-        xai_grok_tools::util::grok_home::grok_home().join(xai_grok_config::USER_CONFIG_FILENAME);
-    let Some(doc) = crate::config_toml_edit::read_config_document_for_edit(&path) else {
-        return false;
-    };
-    doc.get("features")
-        .and_then(|f| f.get("remember_mode"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
 }
 /// Mouse reporting toggle chord (Ctrl+R on scrollback), for unified-log diagnostics.
 fn is_mouse_reporting_toggle_chord(key: &KeyEvent) -> bool {
@@ -3278,10 +3243,6 @@ mod prompt_input_mode_tests {
             PromptInputMode::Bash.accent_color(&theme),
             Some(theme.command)
         );
-        assert_eq!(
-            PromptInputMode::Remember.accent_color(&theme),
-            Some(theme.accent_remember)
-        );
     }
     #[test]
     fn prefix_override_returns_expected_for_each_variant() {
@@ -3291,10 +3252,6 @@ mod prompt_input_mode_tests {
             PromptInputMode::Bash.prefix_override(&theme),
             Some(("! ", theme.command))
         );
-        assert_eq!(
-            PromptInputMode::Remember.prefix_override(&theme),
-            Some(("# ", theme.accent_remember))
-        );
     }
     #[test]
     fn placeholder_override_returns_expected_for_each_variant() {
@@ -3302,14 +3259,6 @@ mod prompt_input_mode_tests {
         assert_eq!(PromptInputMode::Normal.placeholder_override(true), None);
         assert_eq!(PromptInputMode::Bash.placeholder_override(false), None);
         assert_eq!(PromptInputMode::Bash.placeholder_override(true), None);
-        assert_eq!(
-            PromptInputMode::Remember.placeholder_override(false),
-            Some("Save a memory note... (Shift+Enter for multiline)")
-        );
-        assert_eq!(
-            PromptInputMode::Remember.placeholder_override(true),
-            Some("Save a memory note... (Enter for newline, Shift+Enter to save)")
-        );
     }
     #[test]
     fn prompt_info_override_returns_expected_for_each_variant() {
@@ -3317,10 +3266,6 @@ mod prompt_input_mode_tests {
         assert_eq!(
             PromptInputMode::Bash.prompt_info_override(),
             Some("Run shell command")
-        );
-        assert_eq!(
-            PromptInputMode::Remember.prompt_info_override(),
-            Some("Save memory note")
         );
     }
     #[test]
@@ -3335,11 +3280,6 @@ mod prompt_input_mode_tests {
             PromptInputMode::Bash.send_action(t2.clone()),
             Action::SendBashCommand(t) if t == t2
         ));
-        let t4 = "remember this".to_string();
-        assert!(matches!(
-            PromptInputMode::Remember.send_action(t4.clone()),
-            Action::SendRememberNote(t) if t == t4
-        ));
     }
     #[test]
     fn is_exit_key_normal_never_exits() {
@@ -3353,15 +3293,14 @@ mod prompt_input_mode_tests {
         assert!(!PromptInputMode::Normal.is_exit_key(&enter));
     }
     #[test]
-    fn is_exit_key_bash_and_remember_share_full_exit_set() {
-        for mode in [PromptInputMode::Bash, PromptInputMode::Remember] {
-            assert!(mode.is_exit_key(&KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)));
-            assert!(mode.is_exit_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
-            assert!(mode.is_exit_key(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)));
-            assert!(mode.is_exit_key(&KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)));
-            assert!(mode.is_exit_key(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
-            assert!(!mode.is_exit_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
-            assert!(!mode.is_exit_key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)));
-        }
+    fn is_exit_key_bash_uses_full_exit_set() {
+        let mode = PromptInputMode::Bash;
+        assert!(mode.is_exit_key(&KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)));
+        assert!(mode.is_exit_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(mode.is_exit_key(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)));
+        assert!(mode.is_exit_key(&KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)));
+        assert!(mode.is_exit_key(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+        assert!(!mode.is_exit_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(!mode.is_exit_key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)));
     }
 }

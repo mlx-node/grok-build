@@ -23,10 +23,6 @@ pub(crate) enum ReadPathDenial {
     Other(String),
 }
 
-pub(crate) struct ReadPathFacts {
-    pub in_memory: bool,
-}
-
 pub(crate) fn ignored_message(display: &Path) -> String {
     format!(
         "Error: {} is ignored by .gitignore and cannot be read.",
@@ -34,24 +30,13 @@ pub(crate) fn ignored_message(display: &Path) -> String {
     )
 }
 
-/// Same checks as [`validate_read_paths`], plus whether the path is in memory.
+/// Apply opted-in ignored-file policy without recording a model read.
 pub(crate) async fn inspect_read_paths(
     resources: &SharedResources,
     logical: &Path,
     physical: &Path,
     ignored_display: Option<&Path>,
-) -> Result<ReadPathFacts, ReadPathDenial> {
-    let mut in_memory =
-        match crate::types::memory_v2::validate_memory_v2_read(resources, logical).await {
-            Ok(flag) => flag,
-            Err(error) => return Err(ReadPathDenial::Other(error)),
-        };
-    if physical != logical {
-        match crate::types::memory_v2::validate_memory_v2_read(resources, physical).await {
-            Ok(flag) => in_memory |= flag,
-            Err(error) => return Err(ReadPathDenial::Other(error)),
-        }
-    }
+) -> Result<(), ReadPathDenial> {
     if let Some(_display) = ignored_display {
         let filter = {
             let resources = resources.lock().await;
@@ -78,13 +63,13 @@ pub(crate) async fn inspect_read_paths(
             }
         }
     }
-    Ok(ReadPathFacts { in_memory })
+    Ok(())
 }
 
-/// Apply memory and opted-in ignored-file policy without recording a model read.
+/// Apply opted-in ignored-file policy without recording a model read.
 ///
 /// # Errors
-/// Returns the existing memory-policy or ignored-file denial message.
+/// Returns the ignored-file denial message.
 pub async fn validate_read_paths(
     resources: &SharedResources,
     logical: &Path,
@@ -93,7 +78,6 @@ pub async fn validate_read_paths(
 ) -> Result<(), String> {
     inspect_read_paths(resources, logical, physical, ignored_display)
         .await
-        .map(|_| ())
         .map_err(|denial| match denial {
             ReadPathDenial::Ignored => match ignored_display {
                 Some(display) => ignored_message(display),

@@ -324,36 +324,6 @@ MCP servers can also be set per-project in `.grok/config.toml`. Project-scoped c
 
 Priority for `[mcp_servers]` and `[plugins]`: `.grok/config.toml` (current dir) > `<repo-root>/.grok/config.toml` > `~/.grok/config.toml`. `[permission]` rules aren't overridden by priority — they merge across all files with `deny` > `ask` > `allow` (see [22-permissions-and-safety.md](22-permissions-and-safety.md)).
 
-### Memory
-
-Persist knowledge across sessions. Enable it with `[memory] enabled = true` or
-`GROK_MEMORY=1`; an explicit `[memory] enabled = false` turns it off even when a
-managed remote setting enables it. Notes recorded by earlier versions are
-carried over automatically. See [13-memory.md](13-memory.md).
-
-```toml
-[memory]
-enabled = true
-
-[memory.session]
-save_on_end = true                    # write metadata summary on session end
-
-[memory.watcher]
-enabled = true                        # watch memory files for external edits
-
-[memory.search]
-max_results = 6                       # default number of results
-min_score = 0.7                       # minimum relevance score
-
-[memory.initial_injection]
-enabled = true                        # auto-inject memory on first turn
-min_score = 0.9                       # score threshold for first-turn injection
-
-[memory.embedding]
-# model is unset by default, so retrieval uses full-text search only
-dimensions = 1024                     # vector dimensions
-```
-
 ### Subagents
 
 ```toml

@@ -8,7 +8,7 @@ pub(crate) mod swap_policy;
 pub mod tool_config;
 
 use crate::capability::CapabilityMode;
-use crate::config::{MemoryConfig, SessionContextFactory};
+use crate::config::SessionContextFactory;
 use crate::file_system::{AsyncFsWrapper, LocalFs};
 use crate::identity::WorkspaceIdentity;
 use crate::session::file_state::FileStateTracker;
@@ -299,7 +299,6 @@ pub struct WorkspaceShared {
     pub(crate) session_factory: Arc<dyn SessionContextFactory>,
     pub(crate) events: tokio::sync::broadcast::Sender<xai_grok_workspace_types::WorkspaceEvent>,
     pub(crate) respect_gitignore: bool,
-    pub(crate) memory_config: Option<MemoryConfig>,
     pub(crate) hook_registry: Arc<parking_lot::RwLock<xai_grok_hooks::discovery::HookRegistry>>,
     pub(crate) hook_load_errors: Vec<xai_grok_hooks::error::HookError>,
     /// Skill discovery configuration (extra paths, ignore prefixes).
@@ -374,10 +373,6 @@ impl WorkspaceShared {
 
     pub fn respect_gitignore(&self) -> bool {
         self.respect_gitignore
-    }
-
-    pub fn memory_config(&self) -> Option<&MemoryConfig> {
-        self.memory_config.as_ref()
     }
 
     pub fn activity_tracker(&self) -> &std::sync::Arc<crate::activity::ActivityTracker> {

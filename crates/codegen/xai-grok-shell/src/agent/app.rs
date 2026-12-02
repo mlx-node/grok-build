@@ -118,14 +118,13 @@ fn spawn_agent_local(
     auth_manager: Arc<AuthManager>,
     prefetched_models: Option<IndexMap<String, ModelEntry>>,
     boot: Option<crate::agent::init::BootstrapPrefetch>,
-    memory_config: Option<crate::config::MemoryConfig>,
     outgoing: impl futures::AsyncWrite + Unpin + 'static,
     incoming: impl futures::AsyncRead + Unpin + 'static,
     keepalive: &AgentKeepalive,
 ) -> impl std::future::Future<Output = Result<(), acp::Error>> {
     let (gw_tx, gw_rx) = tokio::sync::mpsc::unbounded_channel();
     let gateway = GatewaySender::new(gw_tx);
-    let mut agent = MvpAgent::new(
+    let agent = MvpAgent::new(
         gateway,
         &agent_config,
         auth_manager,
@@ -134,9 +133,6 @@ fn spawn_agent_local(
     )
     .unwrap_or_else(exit_on_config_error);
     agent.models_manager.spawn_background_refresh();
-    if let Some(mc) = memory_config {
-        agent.set_memory_config(mc);
-    }
     let agent = Rc::new(agent);
     *keepalive.borrow_mut() = Some(Rc::clone(&agent));
     let incoming = LineBufferedRead::spawn_local(incoming);
@@ -215,7 +211,6 @@ fn register_fs_watch_runtime() {
 pub async fn run_stdio_agent(
     agent_config: &AgentConfig,
     prefetched_models: Option<IndexMap<String, ModelEntry>>,
-    memory_config: Option<crate::config::MemoryConfig>,
 ) -> anyhow::Result<()> {
     register_fs_watch_runtime();
     if let Err(error) = xai_tty_utils::kill_current_process_on_parent_death() {
@@ -282,7 +277,6 @@ pub async fn run_stdio_agent(
                 auth_manager,
                 prefetched_models,
                 Some(boot),
-                memory_config,
                 outgoing,
                 incoming,
                 &keepalive_for_spawn,
@@ -302,7 +296,6 @@ pub struct LeaderRunOptions {
     /// Keep serving after the last IPC client disconnects (devbox / systemd leaders).
     pub no_exit_on_disconnect: bool,
     pub auto_update_check: Option<LeaderAutoUpdateConfig>,
-    pub memory_config: Option<crate::config::MemoryConfig>,
     /// Start the worker door after readiness; `None` defers to `[cursor_worker] auto_start`.
     /// Inert on a build without worker support.
     pub cursor_worker: Option<CursorWorkerStartArgs>,
@@ -335,7 +328,6 @@ pub async fn run_leader(
     let LeaderRunOptions {
         no_exit_on_disconnect,
         auto_update_check,
-        memory_config,
         cursor_worker: cursor_worker_boot,
     } = options;
     register_fs_watch_runtime();
@@ -552,9 +544,6 @@ pub async fn run_leader(
                     models_manager_for_agent,
                 );
                 agent.set_activity(agent_activity_for_agent);
-                if let Some(mc) = memory_config {
-                    agent.set_memory_config(mc);
-                }
                 if let Some(tx) = agent_config_watcher_path_tx {
                     agent.set_config_watcher_path_tx(tx);
                 }
@@ -717,9 +706,7 @@ pub async fn run_leader(
                     initial_auth_key_hash,
                     initial_config,
                     auth_scope,
-                    None,
                     config_update_tx,
-                    agent_config.memory_enabled_override,
                 );
                 tokio::spawn(reloader.run(events_rx, cancel_clone.clone()));
                 Some(watcher)
@@ -840,12 +827,6 @@ pub async fn run_leader(
                                     "failed to inject models-cache reload into ACP stream"
                                 );
                             }
-                        }
-                        ConfigUpdate::Memory(mem) => {
-                            info!(
-                                enabled = mem.enabled,
-                                "Memory config change detected by watcher"
-                            );
                         }
                         ConfigUpdate::Skills(skills) => {
                             info!(

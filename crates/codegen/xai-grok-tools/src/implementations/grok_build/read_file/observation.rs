@@ -53,15 +53,6 @@ impl ReadObservation {
         self.apply_classification(path, has_manager, scope, max_lines, max_bytes);
     }
 
-    pub(super) fn note_memory(&mut self, in_memory: bool) {
-        let Some(detail) = self.detail_mut() else {
-            return;
-        };
-        if in_memory && matches!(detail.role, ReadRole::Ordinary | ReadRole::Unknown) {
-            detail.role = ReadRole::Memory;
-        }
-    }
-
     pub(super) fn fail(&mut self, reason: Option<ReadReason>) {
         self.summary.result = ToolSourceResult::Failed(reason);
         self.finish();

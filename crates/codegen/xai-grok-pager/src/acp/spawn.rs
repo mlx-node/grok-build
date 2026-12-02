@@ -268,7 +268,6 @@ pub(crate) fn boot_auth_manager(
 pub async fn spawn_grok_shell(
     agent_config: AgentConfig,
     cancel: &CancellationToken,
-    memory_config: Option<xai_grok_shell::config::MemoryConfig>,
 ) -> Result<SpawnedAgent> {
     let auth_manager = boot_auth_manager(&grok_home(), &agent_config);
     // Pause token refreshes across system sleep so an OIDC refresh can't
@@ -330,12 +329,9 @@ pub async fn spawn_grok_shell(
             let gateway = AcpGatewaySender::new(client_tx);
 
             let _t = xai_grok_telemetry::instrumentation::timer("startup.worker_spawn.agent_build");
-            let mut agent =
+            let agent =
                 MvpAgent::with_models(gateway, &agent_config, auth_manager, models_manager);
             drop(_t);
-            if let Some(mc) = memory_config {
-                agent.set_memory_config(mc);
-            }
             Ok(Rc::new(agent))
         })
     };

@@ -523,15 +523,6 @@ pub async fn run(mut args: PagerArgs) -> anyhow::Result<bool> {
     seed_remote_ui_caches(remote_settings.as_ref());
     let raw_config = xai_grok_shell::config::load_effective_config()
         .map_err(|e| anyhow::anyhow!("Failed to load config: {e}"))?;
-    xai_grok_shell::config::cache_standalone_memory_mode(
-        xai_grok_shell::config::MemoryConfig::resolve(
-            args.experimental_memory,
-            args.no_memory,
-            &raw_config,
-            remote_settings.as_ref(),
-        )
-        .mode,
-    );
     let prefetch_elapsed = startup_start.elapsed();
     let requested_confinement = xai_grok_sandbox::requested_confinement_profile();
     let LeaderMode {
@@ -672,8 +663,6 @@ pub async fn run(mut args: PagerArgs) -> anyhow::Result<bool> {
     );
     let mut connect_flags = crate::acp::ConnectFlags {
         no_subagents: args.no_subagents,
-        memory_enabled_override: args.memory_enabled_override(),
-        memory_override_flag: args.memory_override_flag(),
         disable_web_search: args.disable_web_search,
         todo_gate: args.todo_gate,
         laziness_debug_log: None,
@@ -1651,31 +1640,6 @@ mod tests {
         let args = try_parse_pager(&["grok-pager", "--no-leader"]).unwrap();
         assert!(!args.leader);
         assert!(args.no_leader);
-    }
-    #[test]
-    fn cli_hidden_memory_compat_flags_parse_and_collapse() {
-        let enabled = try_parse_pager(&["grok-pager", "--experimental-memory"]).unwrap();
-        assert_eq!(enabled.memory_enabled_override(), Some(true));
-        assert_eq!(
-            enabled.memory_override_flag(),
-            Some("--experimental-memory")
-        );
-        let disabled = try_parse_pager(&["grok-pager", "--no-memory"]).unwrap();
-        assert_eq!(disabled.memory_enabled_override(), Some(false));
-        assert_eq!(disabled.memory_override_flag(), Some("--no-memory"));
-        let deferred = try_parse_pager(&["grok-pager"]).unwrap();
-        assert_eq!(deferred.memory_enabled_override(), None);
-        assert_eq!(deferred.memory_override_flag(), None);
-    }
-    #[test]
-    fn cli_hidden_memory_compat_flags_conflict() {
-        assert!(try_parse_pager(&["grok-pager", "--experimental-memory", "--no-memory"]).is_err());
-    }
-    #[test]
-    fn cli_memory_flush_flag_parses() {
-        let args = try_parse_pager(&["grok-pager", "--memory-flush"]).unwrap();
-        assert!(args.memory_flush);
-        assert!(!try_parse_pager(&["grok-pager"]).unwrap().memory_flush);
     }
     #[test]
     fn cli_neither_leader_flag_defaults_false() {

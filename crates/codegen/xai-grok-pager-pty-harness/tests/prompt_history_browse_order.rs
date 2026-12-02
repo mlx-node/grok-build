@@ -1,7 +1,6 @@
 //! E2E: the Up browse is one reverse-chronological list holding every kind of thing typed at the composer, interleaved in send order.
 //!
 //! The panel paints oldest at the top, so a newest-first list lands on strictly descending rows.
-//! `#` notes need `[features] remember_mode = true`, which the run seeds into the sandbox `$GROK_HOME/config.toml`.
 
 use std::time::Duration;
 
@@ -17,16 +16,14 @@ const SECOND_ACK: &str = "ACKSENTINELTWO";
 const FIRST_PROMPT: &str = "hello";
 const FIRST_COMMAND: &str = "! echo one";
 const SLASH_COMMAND: &str = "/session-info";
-const NOTE_TEXT: &str = "deploys need the staging flag";
 const SECOND_PROMPT: &str = "second prompt";
 const SECOND_COMMAND: &str = "! echo two";
 
 /// What the browse must hold, newest first.
 /// The `! ` prefix is part of the entry: recall reads it back into shell mode.
-const EXPECTED_NEWEST_FIRST: [&str; 6] = [
+const EXPECTED_NEWEST_FIRST: [&str; 5] = [
     SECOND_COMMAND,
     SECOND_PROMPT,
-    NOTE_TEXT,
     SLASH_COMMAND,
     FIRST_COMMAND,
     FIRST_PROMPT,
@@ -46,15 +43,6 @@ async fn run() -> Result<()> {
         .await
         .context("start mock server")?;
     content.set_response(format!("{FIRST_ACK} acknowledged."));
-
-    // `#` notes are gated off by default, so the sixth entry needs the flag before the pager boots.
-    let grok_home = content.home().join(".grok");
-    std::fs::create_dir_all(&grok_home).context("create sandbox .grok")?;
-    std::fs::write(
-        grok_home.join("config.toml"),
-        "[features]\nremember_mode = true\n",
-    )
-    .context("seed remember_mode config")?;
 
     let project = tempfile::tempdir().context("project dir")?;
     std::fs::create_dir_all(project.path().join(".git")).context("create .git")?;
@@ -99,19 +87,7 @@ async fn run() -> Result<()> {
         .wait_for_text_absent("Session info", Duration::from_secs(10))
         .context("session-info modal closed")?;
 
-    // 4. Memory note. `#` on the empty composer enters remember mode.
-    pager
-        .inject_keys(format!("#{NOTE_TEXT}\r").as_bytes())
-        .context("submit memory note")?;
-    pager
-        .wait_for_text("Memory Note", Duration::from_secs(20))
-        .context("memory-note review modal")?;
-    pager.inject_keys(keys::ESC).context("close note modal")?;
-    pager
-        .wait_for_text_absent("Memory Note", Duration::from_secs(10))
-        .context("memory-note modal closed")?;
-
-    // 5. Second plain prompt.
+    // 4. Second plain prompt.
     content.set_response(format!("{SECOND_ACK} acknowledged."));
     pager
         .inject_keys(format!("{SECOND_PROMPT}\r").as_bytes())
@@ -123,7 +99,7 @@ async fn run() -> Result<()> {
         .wait_for_turn_idle(Duration::from_secs(20))
         .context("second turn idle")?;
 
-    // 6. Second shell command.
+    // 5. Second shell command.
     send_shell_command(&mut pager, SECOND_COMMAND)?;
 
     // Up on the empty composer opens the browse.

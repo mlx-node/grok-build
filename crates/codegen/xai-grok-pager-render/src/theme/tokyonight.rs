@@ -88,9 +88,6 @@ pub struct Theme {
     // Context-window overhead category (context info block)
     pub accent_verify: Color, // Violet accent, distinct from plan gold
 
-    // Remember mode
-    pub accent_remember: Color, // Green accent for # remember mode
-
     // Selection
     pub selection_border: Color,
     pub hover_border: Color,
@@ -181,8 +178,6 @@ impl Theme {
             accent_plan: rgb(230, 180, 50), // #E6B432, golden
 
             accent_verify: MAGENTA, // #bb9af7: violet (distinct from plan)
-
-            accent_remember: Color::Rgb(139, 195, 74), // #8BC34A, Material Design light green
 
             selection_border: rgb(58, 72, 115), // #3A4873, muted tokyonight blue
             prompt_border: rgb(60, 75, 120),    // #323E64, dimmer prompt chrome

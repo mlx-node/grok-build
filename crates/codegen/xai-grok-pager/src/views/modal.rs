@@ -288,10 +288,6 @@ pub enum ActiveModal {
         /// Browse list vs in-modal detail page.
         mode: crate::views::shortcuts_help::ShortcutsHelpMode,
     },
-    /// Memory browser modal (/memory).
-    MemoryBrowser {
-        state: Box<crate::views::memory_modal::MemoryModalState>,
-    },
     /// Settings modal (F2, /settings, palette). Boxed because the state is large.
     Settings {
         state: Box<crate::views::settings_modal::SettingsModalState>,
@@ -310,21 +306,6 @@ pub enum ActiveModal {
         key: crate::settings::SettingKey,
         /// Preserved settings state, restored by both choice branches.
         settings_state: Box<crate::views::settings_modal::SettingsModalState>,
-    },
-    /// Modal preview for a `#` remember note.
-    /// Shows the raw text immediately; the LLM-enhanced version arrives asynchronously and can be toggled with Tab.
-    RememberNoteReview {
-        raw_content: String,
-        enhanced_content: Option<String>,
-        showing_enhanced: bool,
-        scroll: u16,
-        window: ModalWindowState,
-        cached_lines: Option<(u16, Vec<ratatui::text::Line<'static>>)>,
-        cwd: std::path::PathBuf,
-        agent_id: crate::app::agent::AgentId,
-        /// Monotonic nonce correlating async rewrite results with the modal that requested them.
-        /// It keeps stale results from populating a different note's review modal.
-        rewrite_nonce: u64,
     },
 }
 /// Snapshot of the command palette state, saved when opening an arg picker and restored on Esc.
@@ -360,8 +341,6 @@ pub enum PaletteCommand {
     HowTo,
     /// Open the keyboard shortcuts cheatsheet (Ctrl+.).
     KeyboardShortcuts,
-    /// Open the memory browser modal.
-    Memory,
     /// Open the Extensions modal on a specific tab.
     /// Used by palette entries with no corresponding slash command (e.g. "Marketplace", "Skills") and to keep direct entries consistent.
     OpenExtensionsTab(crate::views::extensions_modal::ExtensionsTab),
@@ -441,11 +420,6 @@ pub(crate) fn default_palette_entries(
             label: "View Plan".into(),
             shortcut: "/view-plan".into(),
             command: PaletteCommand::SlashCommand("/view-plan".into()),
-        },
-        PaletteEntry {
-            label: "Memory".into(),
-            shortcut: "/memory".into(),
-            command: PaletteCommand::Memory,
         },
         PaletteEntry {
             label: "Model & Input".into(),
@@ -647,10 +621,8 @@ impl ActiveModal {
             | ActiveModal::DocPicker { .. }
             | ActiveModal::DocViewer { .. }
             | ActiveModal::ShortcutsHelp { .. }
-            | ActiveModal::MemoryBrowser { .. }
             | ActiveModal::Settings { .. }
-            | ActiveModal::UsageInfo { .. }
-            | ActiveModal::RememberNoteReview { .. } => vec![],
+            | ActiveModal::UsageInfo { .. } => vec![],
         }
     }
     pub fn message(&self, drain_blocked: bool) -> &str {
@@ -677,10 +649,8 @@ impl ActiveModal {
             ActiveModal::DocPicker { .. } => "How-to Guides",
             ActiveModal::DocViewer { title, .. } => title.as_str(),
             ActiveModal::ShortcutsHelp { .. } => "Keyboard Shortcuts",
-            ActiveModal::MemoryBrowser { .. } => "Memory",
             ActiveModal::Settings { .. } => crate::views::settings_modal::MODAL_TITLE,
             ActiveModal::ResetSettingsConfirm { .. } => "Reset setting?",
-            ActiveModal::RememberNoteReview { .. } => "Memory Note",
             ActiveModal::UsageInfo { .. } => "Usage",
         }
     }

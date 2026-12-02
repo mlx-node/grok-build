@@ -82,21 +82,6 @@ mod tests {
         );
     }
 
-    /// The memory injector treats any `<memory-context>` substring in the system prompt as an
-    /// already-injected block, so a prompt that mentions the tag disables memory injection.
-    #[test]
-    fn templates_never_mention_the_memory_context_tag() {
-        for (name, template) in [
-            ("prompt.md", base_template()),
-            ("subagent_prompt.md", subagent_template()),
-        ] {
-            assert!(
-                !template.contains("memory-context"),
-                "{name} mentions the memory-context tag; describe the injected index in prose instead"
-            );
-        }
-    }
-
     /// Build a TemplateRenderer with the standard grok-build tool kinds.
     fn default_renderer() -> TemplateRenderer {
         let tools: HashMap<ToolKind, String> = [
@@ -126,10 +111,6 @@ mod tests {
             "shell_path": "/bin/zsh",
             "working_directory": "/tmp/test",
             "current_date": "2025-01-15",
-            "memory_enabled": false,
-            "memory_v2_enabled": false,
-            "memory_global_path": "",
-            "memory_workspace_path": "",
             "is_non_interactive": false,
             "system_prompt_label": crate::prompt::context::DEFAULT_SYSTEM_PROMPT_LABEL,
         })
@@ -232,7 +213,8 @@ mod tests {
         let tools: HashMap<ToolKind, String> = [
             (ToolKind::Read, "view_file".to_string()),
             (ToolKind::Edit, "edit".to_string()),
-            (ToolKind::Execute, "run_terminal_cmd".to_string()),
+            (ToolKind::Execute, "shell_exec".to_string()),
+            (ToolKind::Task, "spawn_worker".to_string()),
             (ToolKind::Search, "grep".to_string()),
             (ToolKind::Plan, "todo_write".to_string()),
             (
@@ -242,21 +224,18 @@ mod tests {
         ]
         .into();
         let r = TemplateRenderer::new(tools, HashMap::new());
-        let mut placeholders = default_placeholders();
-        jset(
-            &mut placeholders,
-            "memory_v2_enabled",
-            serde_json::json!(true),
-        );
-        let prompt = render_base(&r, &placeholders);
+        let prompt = render_base(&r, &default_placeholders());
         assert!(
-            prompt.contains("`view_file`"),
-            "Should use overridden 'view_file'"
+            prompt.contains("`shell_exec`"),
+            "Should use overridden 'shell_exec'"
         );
-        assert!(prompt.contains("`edit`"), "Should use overridden 'edit'");
         assert!(
-            !prompt.contains("`read_file`"),
-            "Should NOT contain canonical 'read_file'"
+            prompt.contains("`spawn_worker`"),
+            "Should use overridden 'spawn_worker'"
+        );
+        assert!(
+            !prompt.contains("`run_terminal_cmd`"),
+            "Should NOT contain canonical 'run_terminal_cmd'"
         );
     }
 
@@ -356,74 +335,13 @@ mod tests {
         );
     }
 
-    // ── Memory section ──────────────────────────────────────────────
-
     #[test]
-    fn test_memory_enabled_does_not_render_memory_section() {
-        // The <memory> section was removed from the minimal base prompt.
-        // Even when the memory tools are registered AND memory_enabled=true, the trimmed template must not render a memory section
-        // (Complements test_memory_disabled_omits_memory_section, which covers the default.)
-        let tools: HashMap<ToolKind, String> = [
-            (ToolKind::Read, "read_file".to_string()),
-            (ToolKind::MemorySearch, "memory_search".to_string()),
-            (ToolKind::MemoryGet, "memory_get".to_string()),
-        ]
-        .into();
-        let r = TemplateRenderer::new(tools, HashMap::new());
-        let mut p = default_placeholders();
-        jset(&mut p, "memory_enabled", serde_json::json!(true));
-        let prompt = render_base(&r, &p);
-        assert!(
-            !prompt.contains("<memory>"),
-            "Memory section was removed from the minimal prompt"
-        );
-        assert!(
-            !prompt.contains("memory_search"),
-            "memory tool names must not appear once the memory section is gone"
-        );
-        assert!(
-            !prompt.contains("memory_get"),
-            "memory tool names must not appear once the memory section is gone"
-        );
-    }
-
-    #[test]
-    fn test_memory_disabled_omits_memory_section() {
+    fn test_base_template_omits_memory_section() {
         let prompt = render_base(&default_renderer(), &default_placeholders());
         assert!(
             !prompt.contains("<memory>"),
             "Memory section must be omitted"
         );
-    }
-
-    #[test]
-    fn test_memory_v2_renders_filesystem_instructions_and_roots() {
-        let mut placeholders = default_placeholders();
-        jset(
-            &mut placeholders,
-            "memory_v2_enabled",
-            serde_json::json!(true),
-        );
-        jset(
-            &mut placeholders,
-            "memory_global_path",
-            serde_json::json!("/home/test/.grok/memory-v2/global"),
-        );
-        jset(
-            &mut placeholders,
-            "memory_workspace_path",
-            serde_json::json!("/home/test/.grok/memory-v2/workspaces/project"),
-        );
-
-        let prompt = render_base(&default_renderer(), &placeholders);
-        assert!(prompt.contains("<memory>"));
-        assert!(prompt.contains("/home/test/.grok/memory-v2/global"));
-        assert!(prompt.contains("/home/test/.grok/memory-v2/workspaces/project"));
-        assert!(prompt.contains("topics/"));
-        assert!(prompt.contains("observations/_inbox/"));
-        assert!(prompt.contains("NEVER edit it directly"));
-        assert!(prompt.contains("read the topic files whose titles cover it"));
-        assert!(!prompt.contains("memory_save"));
     }
 
     #[test]
@@ -624,8 +542,6 @@ mod tests {
             ToolKind::ExitPlan,
             ToolKind::BackgroundTaskAction,
             ToolKind::Monitor,
-            ToolKind::MemorySearch,
-            ToolKind::MemoryGet,
         ];
         let mut subsets: Vec<Vec<ToolKind>> = vec![vec![], optional.to_vec()];
         for i in 0..optional.len() {
@@ -640,25 +556,20 @@ mod tests {
             }
         }
 
-        for memory_enabled in [false, true] {
-            for subset in &subsets {
-                let tools: HashMap<ToolKind, String> = subset
-                    .iter()
-                    .map(|k| (*k, format!("{k:?}").to_lowercase()))
-                    .collect();
-                let r = TemplateRenderer::new(tools, HashMap::new());
-                let mut p = default_placeholders();
-                jset(&mut p, "memory_enabled", serde_json::json!(memory_enabled));
-                let rendered = r
-                    .render_with_extra(&base_template(), &p)
-                    .unwrap_or_else(|e| {
-                        panic!("render failed: {subset:?} mem={memory_enabled}: {e:?}")
-                    });
-                assert!(
-                    !rendered.contains("${{") && !rendered.contains("${%"),
-                    "unresolved token in render: {subset:?} mem={memory_enabled}",
-                );
-            }
+        let p = default_placeholders();
+        for subset in &subsets {
+            let tools: HashMap<ToolKind, String> = subset
+                .iter()
+                .map(|k| (*k, format!("{k:?}").to_lowercase()))
+                .collect();
+            let r = TemplateRenderer::new(tools, HashMap::new());
+            let rendered = r
+                .render_with_extra(&base_template(), &p)
+                .unwrap_or_else(|e| panic!("render failed: {subset:?}: {e:?}"));
+            assert!(
+                !rendered.contains("${{") && !rendered.contains("${%"),
+                "unresolved token in render: {subset:?}",
+            );
         }
     }
 }

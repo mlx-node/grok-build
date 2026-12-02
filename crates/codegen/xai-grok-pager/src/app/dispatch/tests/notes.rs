@@ -1,4 +1,4 @@
-//! Tests for feedback / remember / btw / recap dispatchers.
+//! Tests for feedback / btw / recap dispatchers.
 use super::*;
 use crate::app::dispatch::ctx::NO_SESSION_NOTICE;
 use crate::app::dispatch::{recap_unavailable_toast, scrollback_has_user_messages};
@@ -32,61 +32,6 @@ fn esc() -> crossterm::event::Event {
         crossterm::event::KeyCode::Esc,
         crossterm::event::KeyModifiers::NONE,
     ))
-}
-#[test]
-fn remember_save_carries_the_session_pinned_mode() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    dispatch(
-        Action::TaskComplete(TaskResult::WithPinnedMemoryMode {
-            agent_id: id,
-            memory_mode: Some(xai_grok_shell::config::MemoryMode::V2),
-            result: Box::new(TaskResult::SessionCreated {
-                agent_id: id,
-                session_id: acp::SessionId::new("pinned-v2"),
-                models: None,
-                modes: None,
-            }),
-        }),
-        &mut app,
-    );
-    let rewrite = dispatch(
-        Action::SendRememberNote("keep this in v2".to_owned()),
-        &mut app,
-    );
-    assert!(matches!(
-        rewrite.as_slice(),
-        [Effect::RewriteMemoryNote { .. }]
-    ));
-    let save = dispatch(Action::SaveRememberNoteFromModal, &mut app);
-    assert!(matches!(
-        save.as_slice(),
-        [Effect::SaveMemoryNote {
-            pinned_mode: Some(xai_grok_shell::config::MemoryMode::V2),
-            ..
-        }]
-    ));
-}
-#[test]
-fn remember_save_without_session_defers_to_disk_mode() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    app.agents.get_mut(&id).unwrap().session.session_id = None;
-    assert!(
-        dispatch(
-            Action::SendRememberNote("pre-session note".to_owned()),
-            &mut app,
-        )
-        .is_empty()
-    );
-    let save = dispatch(Action::SaveRememberNoteFromModal, &mut app);
-    assert!(matches!(
-        save.as_slice(),
-        [Effect::SaveMemoryNote {
-            pinned_mode: None,
-            ..
-        }]
-    ));
 }
 #[test]
 fn recap_unavailable_toast_empty_vs_with_messages() {

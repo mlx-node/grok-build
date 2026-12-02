@@ -3720,13 +3720,35 @@ mod tests {
 
     #[test]
     fn from_str_known_xai_variant_still_works() {
+        let line = xai_envelope(
+            r#"{"sessionUpdate":"auto_compact_started","tokens_used":100,"context_window":1000,"percentage":10,"reason":"test"}"#,
+        );
+        let update = SessionUpdateEnvelope::from_str(&line).unwrap();
+        match update {
+            SessionUpdate::Xai(notif) => {
+                assert_eq!(
+                    notif.update,
+                    crate::extensions::notification::SessionUpdate::AutoCompactStarted {
+                        tokens_used: 100,
+                        context_window: 1000,
+                        percentage: 10,
+                        reason: "test".to_string(),
+                    }
+                );
+            }
+            SessionUpdate::Acp(_) => panic!("expected Xai variant"),
+        }
+    }
+
+    #[test]
+    fn from_str_retired_memory_xai_variant_maps_to_unknown() {
         let line = xai_envelope(r#"{"sessionUpdate":"memory_flush_started"}"#);
         let update = SessionUpdateEnvelope::from_str(&line).unwrap();
         match update {
             SessionUpdate::Xai(notif) => {
                 assert_eq!(
                     notif.update,
-                    crate::extensions::notification::SessionUpdate::MemoryFlushStarted
+                    crate::extensions::notification::SessionUpdate::Unknown
                 );
             }
             SessionUpdate::Acp(_) => panic!("expected Xai variant"),

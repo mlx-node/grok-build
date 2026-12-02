@@ -508,44 +508,6 @@ impl MvpAgent {
         );
         (admitted, merged)
     }
-    /// Set the memory configuration (called from TUI after config resolution).
-    pub fn set_memory_config(&mut self, config: crate::config::MemoryConfig) {
-        *self.memory_config.get_mut() = Some(config);
-    }
-    /// Clone the memory configuration pinned by the next session or subagent spawn.
-    pub(super) fn memory_config_snapshot(&self) -> Option<crate::config::MemoryConfig> {
-        self.memory_config.borrow().clone()
-    }
-    fn publish_memory_config(&self, mut config: crate::config::MemoryConfig) {
-        if let Some(current) = self.memory_config.borrow().as_ref() {
-            config.root_dir_override = current.root_dir_override.clone();
-            config.flat_memory_root = current.flat_memory_root;
-        }
-        self.memory_config.replace(Some(config));
-    }
-    /// Apply the current remote settings to memory for sessions spawned after
-    /// this point without changing any running session's pinned snapshot.
-    fn sync_memory_config_from_agent_config(&self) {
-        let memory_config = {
-            let cfg = self.cfg.borrow();
-            cfg.resolve_memory(cfg.memory_enabled_override, cfg.remote_settings.as_ref())
-        };
-        self.publish_memory_config(memory_config);
-    }
-    /// Re-resolve runtime config and publish its memory result to future spawns.
-    pub(super) fn re_resolve_runtime_fields_and_sync_memory(
-        &self,
-        raw_config: &toml::Value,
-    ) {
-        let memory_config = {
-            let mut cfg = self.cfg.borrow_mut();
-            cfg.re_resolve_runtime_fields(raw_config);
-            cfg.memory_config.clone()
-        };
-        if let Some(memory_config) = memory_config {
-            self.publish_memory_config(memory_config);
-        }
-    }
     /// Adopt the leader's [`AgentActivity`].
     /// The auto-update checker then sees the agent's live view of running turns/subagents and can flush sessions at shutdown.
     /// Must be called right after construction: entries registered on the constructor-created default instance are NOT migrated.
@@ -1438,7 +1400,6 @@ impl MvpAgent {
     /// Apply settings side effects and push `x.ai/settings/update` to clients.
     /// Shared tail for every settings-arrival site.
     pub(super) fn on_remote_settings_changed(&self) {
-        self.sync_memory_config_from_agent_config();
         {
             let cfg = self.cfg.borrow();
             crate::agent::config::apply_remote_settings_side_effects(
@@ -1791,7 +1752,6 @@ impl MvpAgent {
             trace_upload_live: Arc::new(
                 std::sync::atomic::AtomicBool::new(cfg.is_trace_upload_enabled()),
             ),
-            memory_config: RefCell::new(None),
             config_watcher_path_tx: None,
             buffering_settings: RefCell::new(None),
             background_copy_context: BackgroundCopyContext::new(),
@@ -2561,15 +2521,6 @@ impl MvpAgent {
             serde_json::json!({ "options": config_options }),
         );
         meta.insert("x.ai/sessionDetail".to_string(), serde_json::json!(detail));
-        if let Some(memory_mode) = self
-            .resident_handle(session_id)
-            .and_then(|handle| handle.spawn_snapshot.memory_mode)
-        {
-            meta.insert(
-                MEMORY_MODE_META_KEY.to_string(),
-                serde_json::json!(memory_mode),
-            );
-        }
     }
     /// Seed the global sampling config with login auth when available. Only sets the `api_key` if missing. Does NOT resolve `base_url` from `current_model_id`. That is deferred to session creation time.
     /// It avoids cross-client contamination in leader mode, where `current_model_id` is shared mutable state.
@@ -3665,6 +3616,7 @@ impl MvpAgent {
             tool_ctx.live_orphan_heal_lock = self
                 .session_registry
                 .live_orphan_heal_lock(&session_info.id);
+            let pruning_config = Some(self.cfg.borrow().pruning_config.clone());
             let _spawn_on_thread_timer = crate::instrumentation_timer!("session.spawn_on_thread");
             spawn_session_on_thread(
                     session_info.clone(),
@@ -3718,7 +3670,7 @@ impl MvpAgent {
                     persisted_goal_mode,
                     persisted_workflow_runs,
                     persisted_announcement_state,
-                    self.memory_config_snapshot(),
+                    pruning_config,
                     loc_tracking_enabled,
                     self.managed_mcp_cache.clone(),
                     managed_mcp_proxy_url,

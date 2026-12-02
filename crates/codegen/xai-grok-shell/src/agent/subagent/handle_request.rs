@@ -27,11 +27,193 @@ pub(super) const PARENT_ACK_TIMEOUT: std::time::Duration = std::time::Duration::
 /// `PARENT_ACK_TIMEOUT`-bounded acks in the completion path: usage fold,
 /// not-applied mark, list_tasks snapshot, notification reparent.
 const PARENT_ACK_SITES: u128 = 4;
-pub(super) fn agent_memory_scope_for_mode(
-    scope: Option<xai_grok_agent::config::MemoryScope>,
-    mode: crate::config::MemoryMode,
-) -> Option<xai_grok_agent::config::MemoryScope> {
-    scope.filter(|_| !mode.is_v2())
+/// Check whether a candidate file tool survives the definition's capability ceiling and
+/// allowlist/denylist tool policies (mirroring `AgentBuilder::build`).
+fn memory_tool_survives_definition_policy(
+    definition: &xai_grok_agent::config::AgentDefinition,
+    candidate_pool: &[xai_grok_tools::registry::types::ToolConfig],
+    tool_id: &str,
+    tool_kind: ToolKind,
+) -> bool {
+    if !definition
+        .capability_mode
+        .is_none_or(|mode| mode.allows_tool_kind(tool_kind))
+    {
+        return false;
+    }
+    let mut surviving: Vec<xai_grok_tools::registry::types::ToolConfig> = candidate_pool.to_vec();
+    if !definition.disallowed_tools.is_empty() {
+        let listed = xai_grok_agent::tool_list::listed_tools(
+            xai_grok_agent::tool_list::ToolList::Denylist,
+            &definition.disallowed_tools,
+            &surviving,
+        );
+        surviving = listed.tools.into_iter().cloned().collect();
+    }
+    if !definition.tools.is_empty() {
+        static KNOWN_TOOL_IDS: std::sync::LazyLock<std::collections::HashSet<String>> =
+            std::sync::LazyLock::new(|| {
+                xai_grok_tools::registry::types::ToolRegistryBuilder::new().known_tool_ids()
+            });
+        let listed = xai_grok_agent::tool_list::listed_tools(
+            xai_grok_agent::tool_list::ToolList::Allowlist {
+                known_tool_ids: &KNOWN_TOOL_IDS,
+            },
+            &definition.tools,
+            &surviving,
+        );
+        surviving = listed.tools.into_iter().cloned().collect();
+    }
+    if let Some(denylist) = definition.session_tools_denylist.as_deref()
+        && !denylist.is_empty()
+    {
+        let listed = xai_grok_agent::tool_list::listed_tools(
+            xai_grok_agent::tool_list::ToolList::Denylist,
+            denylist,
+            &surviving,
+        );
+        surviving = listed.tools.into_iter().cloned().collect();
+    }
+    if let Some(allowlist) = definition.session_tools_allowlist.as_deref() {
+        surviving.retain(|tc| {
+            let short = xai_grok_agent::config::short_tool_name(&tc.id);
+            allowlist.iter().any(|entry| entry == &tc.id || entry == short)
+        });
+    }
+    surviving.iter().any(|tc| tc.id == tool_id)
+}
+
+/// Prepare a scoped subagent's `agent-memory/<name>/` directory, ensure permitted file tools are
+/// present without violating capability/tool policies, and append the `<agent-memory>` prompt block
+/// with the resolved path (and existing `MEMORY.md` contents when present and non-empty).
+pub(super) fn configure_scoped_agent_memory(
+    definition: &mut xai_grok_agent::config::AgentDefinition,
+    scope: xai_grok_agent::config::MemoryScope,
+    parent_cwd: &std::path::Path,
+) -> std::path::PathBuf {
+    let read_tool: xai_grok_tools::registry::types::ToolConfig = (&grok_build::ReadFileTool).into();
+    let edit_tool: xai_grok_tools::registry::types::ToolConfig =
+        (&grok_build::SearchReplaceTool).into();
+    let write_tool: xai_grok_tools::registry::types::ToolConfig =
+        (&opencode::OpenCodeWriteTool).into();
+
+    let toolset_has_write_capability = definition.permission_mode
+        != xai_grok_agent::config::PermissionMode::Plan
+        && definition
+            .tool_config
+            .tools
+            .iter()
+            .any(|t| matches!(t.kind, Some(ToolKind::Edit | ToolKind::Write)));
+
+    let mut candidate_pool = definition.tool_config.tools.clone();
+    for tc in [&read_tool, &edit_tool, &write_tool] {
+        if !candidate_pool.iter().any(|t| t.id == tc.id) {
+            candidate_pool.push(tc.clone());
+        }
+    }
+
+    let read_allowed = memory_tool_survives_definition_policy(
+        definition,
+        &candidate_pool,
+        &read_tool.id,
+        ToolKind::Read,
+    );
+    let edit_allowed = toolset_has_write_capability
+        && memory_tool_survives_definition_policy(
+            definition,
+            &candidate_pool,
+            &edit_tool.id,
+            ToolKind::Edit,
+        );
+    let write_allowed = toolset_has_write_capability
+        && memory_tool_survives_definition_policy(
+            definition,
+            &candidate_pool,
+            &write_tool.id,
+            ToolKind::Write,
+        );
+
+    let mut allowed_memory_tools = Vec::new();
+    if read_allowed {
+        allowed_memory_tools.push(read_tool);
+    }
+    if edit_allowed {
+        allowed_memory_tools.push(edit_tool);
+    }
+    if write_allowed {
+        allowed_memory_tools.push(write_tool);
+    }
+    for tc in allowed_memory_tools {
+        if !definition.tool_config.tools.iter().any(|t| t.id == tc.id) {
+            definition.tool_config.tools.push(tc);
+        }
+    }
+
+    let can_write = edit_allowed || write_allowed;
+    let resolved_mem = if can_write {
+        scope.prepare_dir(&definition.name, parent_cwd)
+    } else {
+        scope.resolve_dir(&definition.name, parent_cwd)
+    };
+    let memory_dir = resolved_mem.path;
+    if !read_allowed && !can_write {
+        return memory_dir;
+    }
+    if can_write && let Err(error) = std::fs::create_dir_all(&memory_dir) {
+        tracing::warn!(
+            agent = %definition.name,
+            dir = %memory_dir.display(),
+            %error,
+            "failed to create subagent memory directory"
+        );
+    }
+    let memory_md = memory_dir.join("MEMORY.md");
+    let truncated_existing = if read_allowed
+        && memory_md.is_file()
+        && let Ok(content) = std::fs::read_to_string(&memory_md)
+    {
+        const MAX_LINES: usize = 200;
+        const MAX_BYTES: usize = 25 * 1024;
+        let truncated: String = content
+            .lines()
+            .take(MAX_LINES)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let truncated =
+            xai_grok_tools::util::truncate::truncate_str(&truncated, MAX_BYTES).to_string();
+        (!truncated.trim().is_empty()).then_some(truncated)
+    } else {
+        None
+    };
+    let block = match (can_write, truncated_existing) {
+        (true, Some(existing)) => format!(
+            "<agent-memory>\nMemory directory: {}\nMemory file: {}\n\n{existing}\n</agent-memory>",
+            memory_dir.display(),
+            memory_md.display(),
+        ),
+        (true, None) => format!(
+            "<agent-memory>\nMemory directory: {}\nMemory file: {}\n\nNo MEMORY.md exists yet. Create or update `{}` to persist durable notes for future runs.\n</agent-memory>",
+            memory_dir.display(),
+            memory_md.display(),
+            memory_md.display(),
+        ),
+        (false, Some(existing)) => format!(
+            "<agent-memory>\nMemory directory: {}\nMemory file: {}\nAccess: read-only (you may read memory files here, but cannot create or modify them).\n\n{existing}\n</agent-memory>",
+            memory_dir.display(),
+            memory_md.display(),
+        ),
+        (false, None) => format!(
+            "<agent-memory>\nMemory directory: {}\nMemory file: {}\nAccess: read-only (you may read memory files here, but cannot create or modify them).\n\nNo MEMORY.md exists yet at `{}`.\n</agent-memory>",
+            memory_dir.display(),
+            memory_md.display(),
+            memory_md.display(),
+        ),
+    };
+    definition.prompt_body = Some(match definition.prompt_body.take() {
+        Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{block}"),
+        _ => block,
+    });
+    memory_dir
 }
 const _: () = assert!(
     PARENT_ACK_SITES * PARENT_ACK_TIMEOUT.as_millis()
@@ -1158,8 +1340,7 @@ pub(crate) async fn run_shell_child(
     );
     let attribution_callback: Option<xai_grok_sampler::SharedAttributionCallback> =
         effective_sampling_config.attribution_callback.clone();
-    let agent_memory_scope = agent_memory_scope_for_mode(definition.memory, ctx.memory_mode);
-    let agent_name_for_memory = definition.name.clone();
+    let agent_memory_scope = definition.memory;
     let is_plugin_agent = definition.plugin_name.is_some();
     let yolo_policy_block = xai_grok_workspace::permission::resolution::yolo_disabled_by_policy();
     let agent_permission_mode = resolve_subagent_permission_mode(
@@ -1181,41 +1362,10 @@ pub(crate) async fn run_shell_child(
             );
         }
     }
-    if let Some(scope) = agent_memory_scope {
-        let memory_tools: Vec<xai_grok_tools::registry::types::ToolConfig> = vec![
-            (&grok_build::ReadFileTool).into(),
-            (&grok_build::SearchReplaceTool).into(),
-            (&opencode::OpenCodeWriteTool).into(),
-        ];
-        for tc in memory_tools {
-            if !definition.tool_config.tools.iter().any(|t| t.id == tc.id) {
-                definition.tool_config.tools.push(tc);
-            }
-        }
-        let resolved_mem = scope.resolve_dir(&agent_name_for_memory, &ctx.parent_cwd);
-        let memory_dir = &resolved_mem.path;
-        let memory_md = memory_dir.join("MEMORY.md");
-        if memory_md.is_file()
-            && let Ok(content) = std::fs::read_to_string(&memory_md)
-        {
-            const MAX_LINES: usize = 200;
-            const MAX_BYTES: usize = 25 * 1024;
-            let truncated: String = content
-                .lines()
-                .take(MAX_LINES)
-                .collect::<Vec<_>>()
-                .join("\n");
-            let truncated =
-                xai_grok_tools::util::truncate::truncate_str(&truncated, MAX_BYTES).to_string();
-            if !truncated.is_empty() {
-                let injection = format!(
-                    "\n\n<agent-memory>\nMemory directory: {}\n\n{truncated}\n</agent-memory>",
-                    memory_dir.display()
-                );
-                definition.prompt_body =
-                    Some(definition.prompt_body.unwrap_or_default() + injection.as_str());
-            }
-        }
+    if !verbatim_mirror_fork
+        && let Some(scope) = agent_memory_scope
+    {
+        let _ = configure_scoped_agent_memory(&mut definition, scope, &ctx.parent_cwd);
     }
     let is_plugin_agent = definition.plugin_name.is_some();
     if let Some(ref hooks_config) = definition.hooks {
@@ -1405,17 +1555,8 @@ pub(crate) async fn run_shell_child(
         None,
         if verbatim_mirror_fork {
             None
-        } else if let Some(scope) = agent_memory_scope {
-            ctx.memory_config.as_ref().map(|mc| {
-                let mut c = mc.clone();
-                let resolved = scope.prepare_dir(&agent_name_for_memory, &ctx.parent_cwd);
-                c.enabled = true;
-                c.root_dir_override = Some(resolved.path);
-                c.flat_memory_root = resolved.is_project_scoped;
-                c
-            })
         } else {
-            ctx.memory_config.clone()
+            ctx.pruning_config.clone()
         },
         false,
         ctx.managed_mcp_state.clone(),

@@ -113,11 +113,6 @@ pub static USER_GUIDE: &[Doc] = &[
         "Per-directory instructions and precedence rules"
     ),
     guide!(
-        "13-memory.md",
-        "Memory",
-        "Cross-session knowledge persistence and search"
-    ),
-    guide!(
         "14-headless-mode.md",
         "Headless Mode and Scripting",
         "Non-interactive CLI for automation and CI/CD"

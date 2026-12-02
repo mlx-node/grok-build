@@ -1,4 +1,4 @@
-//! ConversationRequest assembly — image compaction, pruning, repair, memory injection.
+//! ConversationRequest assembly — image compaction, pruning, repair.
 
 use xai_grok_sampling_types::{ConversationItem, ConversationRequest, ToolSpec, TraceContext};
 
@@ -17,32 +17,16 @@ pub(super) const HARD_CLEAR_PLACEHOLDER: &str = "[Tool result omitted — too ol
 const SOFT_TRIM_SEPARATOR: &str = "\n\n[…trimmed…]\n\n";
 
 impl ChatStateActor {
-    /// Build a `ConversationRequest` from current actor state (image eviction, prune, memory reminder).
+    /// Build a `ConversationRequest` from current actor state (image eviction, prune).
     /// The command handler already ran integrity repair on the actor conversation before this clone.
     /// Do not re-run dangling/dedup repair on the clone — those would be O(n) no-ops.
     pub(super) fn build_conversation_request(
         &mut self,
         tool_definitions: Vec<ToolSpec>,
-        memory_reminder: Option<String>,
-        persist_memory_reminder: bool,
         trace: Option<Box<dyn TraceContext>>,
         conv_id: String,
         req_id: String,
     ) -> ConversationRequest {
-        let mut memory_reminder = memory_reminder;
-        if let Some(reminder) = memory_reminder.as_deref()
-            && persist_memory_reminder
-        {
-            // A live in-place inject can prepend a `System` item, shifting indices
-            // under an active capture; snapshot + rebase like the other mutators.
-            self.snapshot_turn_slice();
-            let injected = inject_memory_reminder(&mut self.state.conversation, reminder);
-            if injected {
-                self.persistence.replace_history(&self.state.conversation);
-                memory_reminder = None;
-            }
-            self.rebase_turn_capture_offset();
-        }
         let (trigger_bytes, reclaim_target_bytes) =
             image_budget_limits(self.state.sampling_config.max_request_bytes);
         let budgeted = apply_image_budget_with_limits(
@@ -70,9 +54,6 @@ impl ChatStateActor {
             });
         }
         items = self.prune_items_for_turn_request(items);
-        if let Some(reminder) = memory_reminder {
-            inject_memory_reminder(&mut items, &reminder);
-        }
         items = crate::compaction_utils::ModelRequestHistory::from_raw(items).into_items();
 
         // Step 4: Assemble request
@@ -178,64 +159,6 @@ pub(crate) fn prune_conversation(conversation: &mut [ConversationItem], config: 
 }
 
 // ============================================================================
-// Memory reminder injection
-// ============================================================================
-
-use crate::types::MEMORY_CONTEXT_OPEN_TAG;
-
-/// Upsert a memory reminder into the conversation's system message.
-/// Replaces a prior reminder section in-place, or prepends a `System` item if none exists.
-/// Returns `true` when the conversation was changed.
-pub(super) fn inject_memory_reminder(items: &mut Vec<ConversationItem>, reminder: &str) -> bool {
-    let reminder = reminder.trim();
-    if reminder.is_empty() {
-        return false;
-    }
-
-    if let Some(ConversationItem::System(sys)) = items.first_mut() {
-        upsert_memory_reminder_text(&mut sys.content, reminder)
-    } else {
-        items.insert(0, ConversationItem::system(reminder));
-        true
-    }
-}
-
-fn upsert_memory_reminder_text(system_prompt: &mut std::sync::Arc<str>, reminder: &str) -> bool {
-    let existing_start = system_prompt.find(MEMORY_CONTEXT_OPEN_TAG).map(|idx| {
-        system_prompt
-            .get(..idx)
-            .unwrap_or("")
-            .trim_end_matches('\n')
-            .len()
-    });
-
-    let updated: String = if let Some(prefix_len) = existing_start {
-        let prefix = system_prompt
-            .get(..prefix_len)
-            .unwrap_or("")
-            .trim_end_matches('\n');
-        if prefix.is_empty() {
-            reminder.to_string()
-        } else {
-            format!("{prefix}\n\n{reminder}")
-        }
-    } else if system_prompt.trim_end() == reminder {
-        system_prompt.as_ref().to_owned()
-    } else if system_prompt.is_empty() {
-        reminder.to_string()
-    } else {
-        format!("{}\n\n{reminder}", system_prompt.trim_end_matches('\n'))
-    };
-
-    if system_prompt.as_ref() == updated.as_str() {
-        false
-    } else {
-        *system_prompt = std::sync::Arc::<str>::from(updated);
-        true
-    }
-}
-
-// ============================================================================
 // String helpers
 // ============================================================================
 
@@ -276,27 +199,5 @@ mod tests {
             panic!("expected one tool result: {conv:?}")
         };
         assert_eq!(tr.content.len(), 10_000);
-    }
-
-    #[test]
-    fn inject_memory_into_existing_system() {
-        let mut items = vec![
-            ConversationItem::system("You are helpful."),
-            ConversationItem::user("hi"),
-        ];
-        inject_memory_reminder(&mut items, "Remember: user likes rust");
-        if let Some(ConversationItem::System(sys)) = items.first() {
-            assert!(sys.content.contains("Remember: user likes rust"));
-            assert!(sys.content.starts_with("You are helpful."));
-        }
-        assert_eq!(items.len(), 2); // no new item added
-    }
-
-    #[test]
-    fn inject_memory_prepends_when_no_system() {
-        let mut items = vec![ConversationItem::user("hi")];
-        inject_memory_reminder(&mut items, "Remember: user likes rust");
-        assert_eq!(items.len(), 2);
-        assert!(matches!(items.first(), Some(ConversationItem::System(_))));
     }
 }

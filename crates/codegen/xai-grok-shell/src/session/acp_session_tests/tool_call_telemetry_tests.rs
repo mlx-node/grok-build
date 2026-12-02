@@ -119,7 +119,7 @@ async fn renamed_grep_keeps_its_output_after_a_later_model_request() {
             assert_eq!(stored, direct.prompt_text);
             let request = actor
                 .chat_state_handle
-                .build_request(Vec::new(), None, false, None, "conv".into(), "req".into())
+                .build_request(Vec::new(), None, "conv".into(), "req".into())
                 .await
                 .expect("later request");
             assert_eq!(request.model.as_deref(), Some("grok-4.5"));

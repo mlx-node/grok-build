@@ -110,12 +110,6 @@ pub struct CliRequirements {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-pub struct MemoryRequirements {
-    #[serde(default, deserialize_with = "de_memory_enabled")]
-    pub enabled: Option<bool>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct SubagentsRequirements {
     #[serde(default, deserialize_with = "de_subagents_enabled")]
     pub enabled: Option<bool>,
@@ -172,8 +166,6 @@ pub struct RequirementsToml {
     #[serde(default, deserialize_with = "de_section")]
     pub cli: CliRequirements,
     #[serde(default, deserialize_with = "de_section")]
-    pub memory: MemoryRequirements,
-    #[serde(default, deserialize_with = "de_section")]
     pub subagents: SubagentsRequirements,
     #[serde(default, deserialize_with = "de_section")]
     pub managed_mcps: ManagedMcpsRequirements,
@@ -210,12 +202,6 @@ impl RequirementsToml {
         pins: &mut ServiceTogglePins<'_>,
         push: &mut impl FnMut(&'static str, String),
     ) {
-        write_opt(
-            pins.memory_enabled,
-            self.memory.enabled,
-            "memory.enabled",
-            push,
-        );
         write_flag(
             pins.subagents_enabled,
             self.subagents.enabled,
@@ -413,10 +399,8 @@ pub struct CliStringPins<'a> {
     pub required_maximum_version: &'a mut Option<String>,
 }
 
-/// Destinations for the memory, subagent, and managed-MCP requirement pins.
+/// Destinations for the subagent and managed-MCP requirement pins.
 pub struct ServiceTogglePins<'a> {
-    /// Receives `memory.enabled`.
-    pub memory_enabled: &'a mut Option<bool>,
     /// Receives `subagents.enabled`.
     pub subagents_enabled: &'a mut bool,
     /// Receives `managed_mcps.enabled`.
@@ -614,12 +598,6 @@ de_bool!(
     de_show_tips,
     "cli",
     "show_tips",
-    "requirements value is not a boolean; the constraint is not applied"
-);
-de_bool!(
-    de_memory_enabled,
-    "memory",
-    "enabled",
     "requirements value is not a boolean; the constraint is not applied"
 );
 de_bool!(

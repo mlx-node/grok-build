@@ -1781,156 +1781,6 @@ impl SessionActor {
             }
         }
     }
-    pub(super) fn is_first_turn_memory_score_visible(score: f64) -> bool {
-        format!("{score:.2}") != "0.00"
-    }
-    /// Compute the first-turn memory reminder, if one should be injected.
-    /// A block persisted by an earlier session segment (a prior `--resume` process, or a turn before a compaction) is reused verbatim.
-    /// [`conversation_has_memory_context`]: crate::session::helpers::memory_context::conversation_has_memory_context.
-    pub(crate) async fn first_turn_memory_reminder(&self) -> Option<String> {
-        if self
-            .memory
-            .context_injected
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return None;
-        }
-        let is_v2_mode =
-            self.memory.is_enabled() && self.memory.mode() == Some(crate::config::MemoryMode::V2);
-        let is_v2 = self.memory.can_expose_v2();
-        self.memory
-            .context_injected
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        if is_v2_mode && !is_v2 {
-            return None;
-        }
-        if is_v2 {
-            let compact_index = self.memory.v2_config.compact_index_enabled;
-            let conversation = self.chat_state_handle.get_conversation().await;
-            if crate::session::helpers::memory_context::conversation_has_memory_context(
-                &conversation,
-            ) {
-                tracing::info!(
-                    target: xai_grok_telemetry::memory_log::TARGET,
-                    "MEMORY_INJECT: persisted v2 manifests reused to preserve prompt cache"
-                );
-                let block = conversation.first().and_then(|item| match item {
-                    xai_grok_sampling_types::ConversationItem::System(sys) => sys
-                        .content
-                        .find(xai_chat_state::MEMORY_CONTEXT_OPEN_TAG)
-                        .and_then(|start| sys.content.get(start..)),
-                    _ => None,
-                });
-                let injected_bytes = block.map(|text| text.len() as u64).unwrap_or(0);
-                if injected_bytes > 0 {
-                    self.memory.record_injected_bytes(injected_bytes);
-                }
-                return None;
-            }
-            let storage = self.memory.storage()?;
-            let context = tokio::task::spawn_blocking(move || {
-                crate::session::helpers::memory_context::format_v2_memory_context(
-                    &storage,
-                    compact_index,
-                )
-            })
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(std::convert::identity);
-            return match context {
-                Ok(context) => {
-                    let injected_bytes = context.content.len() as u64;
-                    self.memory.record_injected_bytes(injected_bytes);
-                    self.memory
-                        .injection_count
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    Some(context.content)
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        target: xai_grok_telemetry::memory_log::TARGET,
-                        %error,
-                        "MEMORY_INJECT: failed to generate v2 manifest context"
-                    );
-                    None
-                }
-            };
-        }
-        if !self.memory.initial_injection_config.enabled {
-            tracing::info!(
-                target: xai_grok_telemetry::memory_log::TARGET,
-                "MEMORY_INJECT: first-turn injection disabled by config"
-            );
-            return None;
-        }
-        let (Some(storage), Some(params)) =
-            (self.memory.storage(), self.memory.backend_params.as_ref())
-        else {
-            return None;
-        };
-        let conversation = self.chat_state_handle.get_conversation().await;
-        if crate::session::helpers::memory_context::conversation_has_memory_context(&conversation) {
-            tracing::info!(
-                target: xai_grok_telemetry::memory_log::TARGET,
-                "MEMORY_INJECT: existing memory-context block present in system message -- skipping re-injection to preserve prompt cache"
-            );
-            return None;
-        }
-        use xai_grok_tools::types::memory_backend::MemoryBackend as _;
-        let (injection_params, configured_min_score) =
-            build_initial_injection_backend_params(params, &self.memory.initial_injection_config);
-        let backend = crate::session::memory::MemoryBackendImpl::from_session_params(
-            storage,
-            &injection_params,
-        );
-        let raw_query =
-            crate::session::helpers::session_compact::extract_last_real_user_query(&conversation)
-                .unwrap_or_default();
-        let was_greeting = raw_query.is_empty()
-            || raw_query.len() < 20
-            || crate::session::helpers::memory_context::is_greeting(&raw_query);
-        let query = if was_greeting {
-            "project conventions preferences architecture".to_string()
-        } else {
-            raw_query
-        };
-        let inject_start = std::time::Instant::now();
-        let inject_search_span =
-            xai_grok_telemetry::region::Region::from_span(tracing::info_span!(
-                "memory.inject_search",
-                result_count = tracing::field::Empty,
-                elapsed_ms = tracing::field::Empty,
-            ));
-        let search_result = backend.search(&query, 6, configured_min_score).await;
-        inject_search_span
-            .span()
-            .record("elapsed_ms", inject_start.elapsed().as_millis() as i64);
-        inject_search_span.span().record(
-            "result_count",
-            search_result.as_ref().map(|r| r.len()).unwrap_or(0) as i64,
-        );
-        inject_search_span.close();
-        let mut inject_results = match search_result {
-            Ok(results) => results,
-            Err(error) => {
-                tracing::warn!(
-                    target: xai_grok_telemetry::memory_log::TARGET,
-                    %error,
-                    "MEMORY_INJECT_SEARCH: search failed"
-                );
-                Vec::new()
-            }
-        };
-        inject_results.retain(|result| Self::is_first_turn_memory_score_visible(result.score));
-        let result_count = inject_results.len();
-        tracing::info!(
-            target: xai_grok_telemetry::memory_log::TARGET,
-            configured_min_score,
-            result_count,
-            "MEMORY_INJECT_SEARCH: completed"
-        );
-        crate::session::helpers::memory_context::format_memory_reminder(&inject_results)
-    }
     /// Inspect `tool_calls` for a `StructuredOutput` call and decide the turn's next step, pushing the call's `tool_result` as a side effect.
     /// The pushed result is a correction, a retry error, or the terminal answer.
     /// Validates the args against `validator` and bumps `retries` on a non-conforming retry.
@@ -2300,16 +2150,6 @@ impl SessionActor {
                 self.flush_pending_skill_reminders().await;
                 self.inject_pending_monitor_events().await;
             }
-            let memory_reminder = self.first_turn_memory_reminder().await;
-            if memory_reminder.is_some() {
-                self.memory
-                    .injection_count
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                tracing::info!(
-                    target: xai_grok_telemetry::memory_log::TARGET,
-                    "MEMORY_INJECT: first-turn memory context injected"
-                );
-            }
             if !salvage.awaiting_continuation() {
                 self.maybe_inject_mcp_reminder().await;
             }
@@ -2436,8 +2276,6 @@ impl SessionActor {
                 .chat_state_handle
                 .build_request(
                     effective_tools,
-                    memory_reminder,
-                    self.memory.is_enabled(),
                     None,
                     self.session_info.id.to_string(),
                     req_id.to_owned(),

@@ -203,7 +203,6 @@ impl MvpAgent {
         let inherited_tool_overrides = parent_handle
             .as_ref()
             .and_then(|ps| ps.resolved_tool_overrides.load_full().map(|o| (*o).clone()));
-        let memory_config = self.memory_config_snapshot();
         let mut ctx = crate::agent::subagent::SubagentSpawnContext {
             process_scope: parent_process_scope,
             client_hooks: Default::default(),
@@ -247,17 +246,7 @@ impl MvpAgent {
             fs,
             terminal,
             session_env,
-            memory_config: memory_config.clone(),
-            memory_mode: memory_config
-                .as_ref()
-                .map(|config| config.mode)
-                .unwrap_or_else(|| {
-                    if self.cfg.borrow().memory_v2.enabled == Some(true) {
-                        crate::config::MemoryMode::V2
-                    } else {
-                        crate::config::MemoryMode::Legacy
-                    }
-                }),
+            pruning_config: Some(self.cfg.borrow().pruning_config.clone()),
             app_builder_deployer_config: self.prepare_app_builder_deployer_config(),
             write_file_enabled: self
                 .cfg

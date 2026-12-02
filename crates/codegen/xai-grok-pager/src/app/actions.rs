@@ -627,13 +627,6 @@ pub enum Action {
     /// Set plan mode on/off. Per-session, ACP-mediated (not persisted to config.toml).
     /// `/plan <desc>` uses `EnterPlanMode` instead because it also starts a turn.
     SetPlanMode(PlanModeKind),
-    /// Enter remember mode (visual prompt change, not a send).
-    EnterRememberMode,
-    /// Send a remember note from # mode.
-    /// Routes through LLM rewrite when a session is active; falls back to direct save otherwise.
-    SendRememberNote(String),
-    /// Save the currently displayed remember note from the review modal.
-    SaveRememberNoteFromModal,
     /// Send a /btw side question (bypasses queue, works while agent is busy).
     /// `images` are composer attachments drained at submit; empty keeps the text-only wire.
     SendBtw {
@@ -698,21 +691,6 @@ pub enum Action {
         plan: Box<crate::diagnostics::FixPlan>,
     },
     DoctorFixCancelled(DoctorFixTarget),
-    /// Persist the memory modal fullscreen preference to config.toml.
-    PersistMemoryFullscreen(bool),
-    /// Turn memory on or off for the active session (`t` in the `/memory` modal).
-    MemoryToggle {
-        enabled: bool,
-    },
-    /// Copy text from the `/memory` modal; the outcome is shown in the modal's status line.
-    MemoryCopy {
-        text: String,
-    },
-    /// Delete one note from the `/memory` modal; the shell verifies the hash before removing.
-    MemoryForget {
-        path: String,
-        expected_content_hash: String,
-    },
     /// Open the Agent Dashboard view (`/dashboard`, `Ctrl+\`, `grok dashboard`).
     OpenDashboard,
     /// Close the dashboard, returning to the previous `ActiveView`.
@@ -847,8 +825,6 @@ pub enum Action {
         text: String,
         attach: bool,
     },
-    /// Open the memory browser modal.
-    OpenMemoryModal,
     /// Suspend the TUI and open a configuration file in `$EDITOR`.
     SuspendForEditor {
         path: std::path::PathBuf,
@@ -1497,8 +1473,6 @@ pub enum Effect {
     /// Persist a plugin CTA dismissal to `[plugin_cta].dismissed`; the locked write sleep-polls the config-init flock, so it must run off the render path.
     /// config-init flock, so it must run off the render path.
     PersistPluginCtaDismissed { plugin_id: String },
-    /// Persist memory modal fullscreen preference to `[hints]` in config.toml.
-    PersistMemoryFullscreen { fullscreen: bool },
     /// Persist the dashboard's `[dashboard]` configuration to `~/.grok/config.toml`.
     /// Multi-pager safe via `config_toml_edit::read_config_document_for_edit`, which loads, modifies, then writes the whole document.
     /// Concurrent pagers may produce last-writer-wins behaviour but never corrupt the file.
@@ -1658,34 +1632,6 @@ pub enum Effect {
         agent_id: AgentId,
         session_id: acp::SessionId,
     },
-    /// Fetch the `/memory` modal contents (x.ai/memory/list).
-    FetchMemoryList {
-        agent_id: AgentId,
-        session_id: acp::SessionId,
-    },
-    /// Turn memory on or off (x.ai/memory/toggle).
-    MemoryToggle {
-        agent_id: AgentId,
-        session_id: acp::SessionId,
-        enabled: bool,
-    },
-    /// Delete one memory note from the `/memory` modal (x.ai/memory/forget).
-    MemoryForget {
-        agent_id: AgentId,
-        session_id: acp::SessionId,
-        path: String,
-        expected_content_hash: String,
-    },
-    /// Run `/flush` (x.ai/memory/flush) as a tracked agent command.
-    MemoryFlush {
-        agent_id: AgentId,
-        session_id: acp::SessionId,
-    },
-    /// Run `/dream` (x.ai/memory/dream) as a tracked agent command.
-    MemoryDream {
-        agent_id: AgentId,
-        session_id: acp::SessionId,
-    },
     /// Execute a hooks management action via ACP.
     HooksAction {
         agent_id: AgentId,
@@ -1814,25 +1760,6 @@ pub enum Effect {
         agent_id: AgentId,
         session_id: acp::SessionId,
         /// Usage-modal fetch generation; echoed back on the task result.
-        nonce: u64,
-    },
-    /// Save a remember note to the active mode's global memory storage.
-    SaveMemoryNote {
-        agent_id: AgentId,
-        text: String,
-        cwd: std::path::PathBuf,
-        /// `Some` for an active session; `None` only for the pre-session fallback.
-        pinned_mode: Option<xai_grok_shell::config::MemoryMode>,
-    },
-    /// Send raw note to x.ai/memory/rewrite for LLM-powered reformatting.
-    /// On success, the rewritten text populates the prompt for inline review.
-    /// On failure, falls back to showing the raw text for review.
-    RewriteMemoryNote {
-        agent_id: AgentId,
-        session_id: acp::SessionId,
-        raw_text: String,
-        context_summary: String,
-        /// Monotonic nonce correlating this request with the modal that opened it, so stale results don't populate a different review.
         nonce: u64,
     },
     /// Re-fetch available commands (including skills) from the shell.
@@ -2088,7 +2015,6 @@ impl TaskResult {
             | TaskResult::SessionLoaded { .. }
             | TaskResult::WorktreeSessionCreated { .. }
             | TaskResult::WorktreeForked { .. } => true,
-            TaskResult::WithPinnedMemoryMode { result, .. } => result.ends_startup(),
             _ => false,
         }
     }
@@ -2125,14 +2051,6 @@ pub enum WorkspaceWriteCompletion {
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum TaskResult {
-    /// Session lifecycle result paired with the memory mode pinned by the
-    /// actor that produced it. The wrapper lets all lifecycle variants share
-    /// one typed metadata path.
-    WithPinnedMemoryMode {
-        agent_id: AgentId,
-        memory_mode: Option<xai_grok_shell::config::MemoryMode>,
-        result: Box<TaskResult>,
-    },
     /// A `command` status line finished.
     StatusLineCommandFinished {
         id: crate::app::status_line::RunId,
@@ -2454,32 +2372,6 @@ pub enum TaskResult {
         agent_id: AgentId,
         result: Result<xai_hooks_plugins_types::PluginsListResponse, String>,
     },
-    /// Memory listing fetched for the `/memory` modal.
-    MemoryListLoaded {
-        agent_id: AgentId,
-        result: Result<xai_grok_shell::extensions::memory::MemoryListing, String>,
-    },
-    /// Shell answered a memory on/off request.
-    MemoryToggleResult {
-        agent_id: AgentId,
-        result: Result<xai_grok_shell::extensions::memory::MemoryToggleResponse, String>,
-    },
-    /// Shell answered a `/memory` modal delete request.
-    MemoryForgetResult {
-        agent_id: AgentId,
-        path: String,
-        result: Result<xai_grok_shell::extensions::memory::MemoryForgetResponse, String>,
-    },
-    /// `/flush` finished.
-    MemoryFlushComplete {
-        agent_id: AgentId,
-        result: Result<xai_grok_shell::extensions::memory::MemoryFlushResponse, String>,
-    },
-    /// `/dream` finished.
-    MemoryDreamComplete {
-        agent_id: AgentId,
-        result: Result<xai_grok_shell::extensions::memory::MemoryDreamResponse, String>,
-    },
     /// Hooks action completed.
     HooksActionResult {
         agent_id: AgentId,
@@ -2632,19 +2524,6 @@ pub enum TaskResult {
         agent_id: AgentId,
         session_id: acp::SessionId,
         error: String,
-        nonce: u64,
-    },
-    /// Memory note save completed.
-    MemoryNoteSaved {
-        agent_id: AgentId,
-        result: Result<(), String>,
-    },
-    /// LLM-rewritten memory note ready for inline review.
-    /// `Ok(text)` carries the rewritten markdown; `Err(error)` means the rewrite failed.
-    MemoryNoteRewritten {
-        agent_id: AgentId,
-        result: Result<String, String>,
-        /// Nonce from the originating RewriteMemoryNote effect; must match the modal's `rewrite_nonce` before populating enhanced_content.
         nonce: u64,
     },
     /// Side question (/btw) response received.

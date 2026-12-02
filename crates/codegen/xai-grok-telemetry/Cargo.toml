@@ -9,7 +9,6 @@ authors = ["xAI"]
 [features]
 default = []
 default-bazel = []
-memory-log = []
 
 [dependencies]
 anyhow = { workspace = true }

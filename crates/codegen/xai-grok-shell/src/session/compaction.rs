@@ -546,48 +546,11 @@ impl SessionActor {
             None
         }
     }
-    /// Increment the compaction counter and launch a pre-compaction memory flush.
-    ///
-    /// The counter is incremented before the flush check so the once-per-cycle guard does not suppress the first eligible flush.
-    async fn maybe_pre_compaction_flush(
-        self: &Arc<Self>,
-        total_tokens: u64,
-        context_window: u64,
-        trigger: &'static str,
-    ) {
-        let compaction_count = self
-            .compaction
+    /// Increment the compaction counter.
+    fn record_compaction_attempt(&self) {
+        self.compaction
             .count
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            + 1;
-        if !self.agent.borrow().compaction_policy().memory_flush_enabled {
-            return;
-        }
-        let last_flush = self
-            .memory
-            .last_flush_compaction
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if xai_grok_memory::flush::should_flush(
-            total_tokens,
-            context_window,
-            self.compaction.threshold_percent.get(),
-            &self.memory.flush_config,
-            last_flush,
-            compaction_count,
-        ) {
-            let snapshot = self.snapshot_memory_flush_state().await;
-            tokio::task::spawn_local({
-                let session = self.clone();
-                async move {
-                    if session.run_memory_flush(trigger, Some(snapshot)).await {
-                        session
-                            .memory
-                            .last_flush_compaction
-                            .store(compaction_count, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-            });
-        }
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     /// Tag the current `session.compact` span with `mode` (and `detail`, for `segments`), the A/B variant key for grouping outcomes in telemetry.
     fn record_compaction_variant(&self) {
@@ -618,13 +581,7 @@ impl SessionActor {
         self.record_compaction_variant();
         let total_tokens = self.chat_state_handle.get_total_tokens().await;
         tracing::Span::current().record("pre_tokens", total_tokens as i64);
-        let sampling_config = self.chat_state_handle.get_sampling_config().await;
-        let context_window = sampling_config
-            .as_ref()
-            .map(|c| c.context_window.get())
-            .unwrap_or(DEFAULT_CONTEXT_WINDOW);
-        self.maybe_pre_compaction_flush(total_tokens, context_window, "pre_compaction")
-            .await;
+        self.record_compaction_attempt();
         if let Err(e) = self
             .run_compact_inner(None, CompactionTrigger::Manual, false)
             .await
@@ -1643,30 +1600,6 @@ impl SessionActor {
                     _ => None,
                 }
             };
-        let memory_backend_impl = {
-            let g = self.memory.storage.borrow();
-            g.as_ref()
-                .zip(self.memory.backend_params.as_ref())
-                .map(|(storage, params)| {
-                    crate::session::memory::MemoryBackendImpl::from_session_params(
-                        storage.clone(),
-                        &crate::session::memory::MemoryBackendParams {
-                            search_source:
-                                crate::session::memory::MemorySearchSource::CompactionRecovery,
-                            ..params.clone()
-                        },
-                    )
-                })
-        };
-        let memory_opt_out = false;
-        let memory_ref: Option<&dyn xai_grok_tools::types::memory_backend::MemoryBackend> =
-            if memory_opt_out {
-                None
-            } else {
-                memory_backend_impl
-                    .as_ref()
-                    .map(|b| b as &dyn xai_grok_tools::types::memory_backend::MemoryBackend)
-            };
         let suppress_state_reminder = false;
         let workflow_listing = self.workflow_listing_for_prompt();
         let system_reminder = if suppress_state_reminder {
@@ -1679,60 +1612,11 @@ impl SessionActor {
                 &state_context,
                 &discovered_agents_md,
                 &all_skills_for_compaction,
-                memory_ref,
                 subagent_tool_names.as_ref(),
                 mcp_tool_names.as_ref(),
                 workflow_listing.as_deref(),
             )
             .await
-        };
-        let v2_memory_context = if self.memory.can_expose_v2() {
-            if let Some(storage) = self.memory.storage() {
-                let compact_index = self.memory.v2_config.compact_index_enabled;
-                match tokio::task::spawn_blocking(move || {
-                    crate::session::helpers::memory_context::format_v2_memory_context(
-                        &storage,
-                        compact_index,
-                    )
-                })
-                .await
-                {
-                    Ok(Ok(context)) => {
-                        let injected_bytes = context.content.len() as u64;
-                        self.memory.record_injected_bytes(injected_bytes);
-                        Some(context.content)
-                    }
-                    Ok(Err(error)) => {
-                        tracing::warn!(
-                            target: xai_grok_telemetry::memory_log::TARGET,
-                            %error,
-                            "MEMORY_COMPACTION_RECOVERY: failed to refresh v2 manifests"
-                        );
-                        None
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            target: xai_grok_telemetry::memory_log::TARGET,
-                            %error,
-                            "MEMORY_COMPACTION_RECOVERY: v2 manifest task failed"
-                        );
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let system_reminder = match (system_reminder, v2_memory_context) {
-            (Some(mut reminder), Some(context)) => {
-                reminder.push_str("\n\n");
-                reminder.push_str(&context);
-                Some(reminder)
-            }
-            (None, Some(context)) => Some(context),
-            (reminder, None) => reminder,
         };
         let system_reminder = {
             let plan_path = {
@@ -1788,22 +1672,6 @@ impl SessionActor {
         } else {
             system_reminder
         };
-        if let Some(ref recovery_backend) = memory_backend_impl {
-            let n = recovery_backend
-                .search_counter
-                .load(std::sync::atomic::Ordering::Relaxed);
-            if n > 0 {
-                self.memory
-                    .compaction_recovery_count
-                    .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-                tracing::debug!(
-                    target: xai_grok_telemetry::memory_log::TARGET,
-                    count = n,
-                    "MEMORY_COMPACTION_RECOVERY: {} search(es) performed",
-                    n,
-                );
-            }
-        }
         let agents_md_reminder = self.agent.borrow().agents_md_user_reminder();
         let compaction_context = state_context.for_compaction();
         let compaction_state_context: &CompactionStateContext = &compaction_context;
@@ -2034,14 +1902,6 @@ impl SessionActor {
                 .auto_compact_suppressed
                 .store(SUPPRESS_NONE, std::sync::atomic::Ordering::Relaxed);
         }
-        self.last_idle_flush_conversation_len
-            .store(new_len, std::sync::atomic::Ordering::Relaxed);
-        self.memory
-            .context_injected
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        if self.memory.is_enabled() {
-            tracing::info!(target: xai_grok_telemetry::memory_log::TARGET, "MEMORY_COMPACT: post-compaction reset, next turn re-checks injection (search only if no block persisted)");
-        }
         let _ = self
             .notifications
             .persistence_tx
@@ -2179,15 +2039,7 @@ impl SessionActor {
     }
     /// Pre-sampling compaction check.
     /// Uses `get_estimated_total_tokens()` (exact prior count plus a byte-estimate of items since last response) so tool results are accounted for.
-    /// Returns `None` when `is_flushing`.
     pub(crate) async fn check_auto_compact_needed(&self) -> Option<AutoCompactTriggerInfo> {
-        if self
-            .memory
-            .is_flushing
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return None;
-        }
         let sampling_cfg = self.chat_state_handle.get_sampling_config().await;
         let context_window = sampling_cfg.as_ref().map(|c| c.context_window)?;
         let cw = context_window.get();
@@ -2362,12 +2214,7 @@ impl SessionActor {
             reason,
         })
         .await;
-        self.maybe_pre_compaction_flush(
-            trigger_info.tokens_used,
-            trigger_info.context_window,
-            "pre_compact_on_error",
-        )
-        .await;
+        self.record_compaction_attempt();
         let compact_start = std::time::Instant::now();
         let result = self
             .run_compact_inner(None, CompactionTrigger::Auto, lossy_input)

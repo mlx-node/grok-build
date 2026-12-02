@@ -2235,29 +2235,6 @@ impl SessionActor {
                 vec![],
                 vec![],
             ),
-            ToolInput::MemorySearch(ms) => {
-                let end = ms
-                    .query
-                    .char_indices()
-                    .nth(60)
-                    .map_or(ms.query.len(), |(i, _)| i);
-                let display = match ms.query.get(..end) {
-                    Some(s) => s,
-                    None => ms.query.as_str(),
-                };
-                (
-                    format!("Memory search: \"{display}\""),
-                    acp::ToolKind::Other,
-                    vec![],
-                    vec![],
-                )
-            }
-            ToolInput::MemoryGet(mg) => (
-                format!("Memory read: {}", mg.path),
-                acp::ToolKind::Read,
-                vec![],
-                vec![],
-            ),
             ToolInput::Task(task) => (
                 task.description.clone(),
                 acp::ToolKind::Other,
@@ -2400,38 +2377,6 @@ impl SessionActor {
                 vec![],
             ),
         };
-        if let Some(access) = self
-            .agent
-            .borrow()
-            .tool_bridge()
-            .read_resource::<xai_grok_tools::types::memory_v2::MemoryV2AccessResource>()
-            .await
-        {
-            let roots = access.0.scope_roots();
-            let path_is_memory = |path: &Path| {
-                let resolved = if path.is_absolute() {
-                    path.to_path_buf()
-                } else {
-                    self.tool_context
-                        .cwd
-                        .join(path.to_string_lossy())
-                        .to_path_buf()
-                };
-                roots.iter().any(|root| resolved.starts_with(root))
-            };
-            let is_memory_activity = locations
-                .iter()
-                .any(|location| path_is_memory(&location.path))
-                || ["path", "file_path", "target_directory"]
-                    .iter()
-                    .filter_map(|key| raw_input.get(key).and_then(|value| value.as_str()))
-                    .any(|path| path_is_memory(Path::new(path)));
-            if is_memory_activity {
-                canonical_meta
-                    .get_or_insert_with(Default::default)
-                    .insert("memory_v2_activity".to_owned(), true.into());
-            }
-        }
         let tool_call_update = acp::ToolCallUpdate::new(
             tool_call_id.clone(),
             acp::ToolCallUpdateFields::new()

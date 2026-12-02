@@ -821,7 +821,7 @@ pub(super) fn xai_unhandled_notif(
 ) -> acp::ExtNotification {
     let payload = SessionNotification {
         session_id: acp_fixtures::session_id(session_id),
-        update: XaiSessionUpdate::MemoryFlushStarted,
+        update: XaiSessionUpdate::Unknown,
         meta: Some(serde_json::json!({ "eventId": event_id })),
     };
     acp_fixtures::ext_notification("x.ai/session/update", &payload)

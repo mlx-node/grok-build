@@ -423,7 +423,7 @@ fn every_scalar_tool_argument_accepts_its_string_form() {
         ask_user_question, enter_plan_mode, exit_plan_mode, grep, list_dir, monitor, read_file,
         scheduler, search_replace, send_subagent_message, todo, update_goal, workflow,
     };
-    use crate::implementations::{memory, opencode};
+    use crate::implementations::opencode;
 
     let checks = builtin_inputs! {
         ReadFile => read_file::ReadFileInput,
@@ -438,8 +438,6 @@ fn every_scalar_tool_argument_accepts_its_string_form() {
         KillTask => xai_tool_types::KillTaskToolInput,
         Task => xai_tool_types::TaskToolInput,
         Write => opencode::write::WriteInput,
-        MemorySearch => memory::types::MemorySearchInput,
-        MemoryGet => memory::types::MemoryGetInput,
         SearchTool => crate::implementations::search_tool::SearchToolInput,
         UseTool => crate::implementations::UseToolInput,
         EnterPlanMode => enter_plan_mode::EnterPlanModeInput,

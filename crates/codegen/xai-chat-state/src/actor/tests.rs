@@ -1719,7 +1719,7 @@ async fn build_request_includes_all_messages() {
 
     let request = h
         .handle
-        .build_request(vec![], None, false, None, "conv-1".into(), "req-1".into())
+        .build_request(vec![], None, "conv-1".into(), "req-1".into())
         .await
         .unwrap();
     assert_eq!(request.items.len(), 2);
@@ -1739,7 +1739,7 @@ async fn build_request_projects_agent_message_for_model_without_mutating_history
 
     let request = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .build_request(vec![], None, "c".into(), "r".into())
         .await
         .unwrap();
     assert_eq!(
@@ -1763,7 +1763,7 @@ async fn build_request_with_empty_conversation() {
     let h = TestHarness::new();
     let request = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .build_request(vec![], None, "c".into(), "r".into())
         .await
         .unwrap();
     assert!(request.items.is_empty());
@@ -1777,7 +1777,7 @@ async fn build_request_preserves_system_message() {
     ]);
     let request = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .build_request(vec![], None, "c".into(), "r".into())
         .await
         .unwrap();
     assert_eq!(request.items.len(), 2);
@@ -1786,56 +1786,6 @@ async fn build_request_preserves_system_message() {
     } else {
         panic!("expected System item");
     }
-}
-
-#[tokio::test]
-async fn build_request_injects_memory_reminder() {
-    let h = TestHarness::with_conversation(vec![
-        ConversationItem::system("You are helpful."),
-        ConversationItem::user("hi"),
-    ]);
-    let request = h
-        .handle
-        .build_request(
-            vec![],
-            Some("Remember: user prefers Rust".to_string()),
-            false,
-            None,
-            "c".into(),
-            "r".into(),
-        )
-        .await
-        .unwrap();
-
-    if let Some(ConversationItem::System(sys)) = request.items.first() {
-        assert!(sys.content.contains("Remember: user prefers Rust"));
-        assert!(sys.content.starts_with("You are helpful."));
-    } else {
-        panic!("expected System item");
-    }
-}
-
-#[tokio::test]
-async fn build_request_injects_memory_when_no_system() {
-    let h = TestHarness::with_conversation(vec![ConversationItem::user("hi")]);
-    let request = h
-        .handle
-        .build_request(
-            vec![],
-            Some("Remember this".to_string()),
-            false,
-            None,
-            "c".into(),
-            "r".into(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(request.items.len(), 2); // new System + original User
-    assert!(matches!(
-        request.items.first(),
-        Some(ConversationItem::System(_))
-    ));
 }
 
 #[tokio::test]
@@ -1857,7 +1807,7 @@ async fn build_request_repairs_dangling_tool_calls() {
 
     let request = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .build_request(vec![], None, "c".into(), "r".into())
         .await
         .unwrap();
 
@@ -1886,7 +1836,7 @@ async fn build_request_with_tool_definitions() {
 
     let request = h
         .handle
-        .build_request(tools, None, false, None, "c".into(), "r".into())
+        .build_request(tools, None, "c".into(), "r".into())
         .await
         .unwrap();
 
@@ -1912,7 +1862,7 @@ async fn build_request_uses_sampling_config() {
 
     let request = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .build_request(vec![], None, "c".into(), "r".into())
         .await
         .unwrap();
 
@@ -1932,14 +1882,7 @@ async fn build_request_does_not_mutate_actor_state() {
     // Build request (which clones + potentially mutates the clone)
     let _ = h
         .handle
-        .build_request(
-            vec![],
-            Some("injected memory".to_string()),
-            false,
-            None,
-            "c".into(),
-            "r".into(),
-        )
+        .build_request(vec![], None, "c".into(), "r".into())
         .await
         .unwrap();
 
@@ -1947,49 +1890,8 @@ async fn build_request_does_not_mutate_actor_state() {
     let conv = h.handle.get_conversation().await;
     assert_eq!(conv.len(), 2);
     if let Some(ConversationItem::System(sys)) = conv.first() {
-        assert_eq!(sys.content.as_ref(), "sys"); // no memory injected into original
+        assert_eq!(sys.content.as_ref(), "sys");
     }
-}
-
-#[tokio::test]
-async fn build_request_can_persist_memory_into_actor_state() {
-    let mut h = TestHarness::with_conversation(vec![
-        ConversationItem::system("sys"),
-        ConversationItem::user("hi"),
-    ]);
-
-    let request = h
-        .handle
-        .build_request(
-            vec![],
-            Some("<memory-context>\nRemember this\n</memory-context>".to_string()),
-            true,
-            None,
-            "c".into(),
-            "r".into(),
-        )
-        .await
-        .unwrap();
-
-    if let Some(ConversationItem::System(sys)) = request.items.first() {
-        assert!(sys.content.contains("Remember this"));
-    } else {
-        panic!("expected System item in request");
-    }
-
-    let conv = h.handle.get_conversation().await;
-    if let Some(ConversationItem::System(sys)) = conv.first() {
-        assert!(sys.content.contains("Remember this"));
-    } else {
-        panic!("expected persisted System item");
-    }
-
-    let records = h.drain_persistence();
-    assert!(
-        records
-            .iter()
-            .any(|r| matches!(r, PersistenceRecord::ReplaceHistory(items) if matches!(items.first(), Some(ConversationItem::System(sys)) if sys.content.contains("Remember this"))))
-    );
 }
 
 #[tokio::test]
@@ -2018,7 +1920,7 @@ async fn build_request_with_multiple_tool_calls_and_results() {
 
     let request = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .build_request(vec![], None, "c".into(), "r".into())
         .await
         .unwrap();
 
@@ -2232,7 +2134,7 @@ async fn parallel_tool_calls_with_rejection_has_no_dangling_calls() {
     // Build request — should NOT add any synthetic ToolResults
     let request = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .build_request(vec![], None, "c".into(), "r".into())
         .await
         .unwrap();
 
@@ -2431,7 +2333,7 @@ async fn dangling_tool_calls_after_crash_are_repaired_on_load() {
     // build_request should also see 6 items (no double-repair)
     let request = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .build_request(vec![], None, "c".into(), "r".into())
         .await
         .unwrap();
     assert_eq!(
@@ -2479,7 +2381,7 @@ async fn dangling_tool_calls_repair_is_consistent_between_state_and_request() {
     // build_request should match (no extra synthetic results)
     let request = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .build_request(vec![], None, "c".into(), "r".into())
         .await
         .unwrap();
     assert_eq!(
@@ -2556,7 +2458,7 @@ async fn all_tool_calls_dangling_after_crash() {
     // build_request should also see 6 items — no double-repair
     let request = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .build_request(vec![], None, "c".into(), "r".into())
         .await
         .unwrap();
     assert_eq!(request.items.len(), 6);
@@ -2665,7 +2567,7 @@ async fn live_cancel_before_any_tool_execution_repairs_on_next_user_message() {
     // build_request should work cleanly — no dangling calls, no double-repair
     let request = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .build_request(vec![], None, "c".into(), "r".into())
         .await
         .unwrap();
     assert_eq!(request.items.len(), 9);
@@ -3198,55 +3100,6 @@ async fn integrity_repair_does_not_flag_compaction() {
 
     assert!(!capture.compaction_occurred);
     assert_eq!(capture.messages.len(), 2);
-}
-
-#[tokio::test]
-async fn turn_capture_survives_persisted_memory_reminder_prepend() {
-    // No leading System item, so the persisted memory inject prepends one via
-    // `items.insert(0, ..)`, shifting every index by one under an active capture.
-    let h = TestHarness::with_conversation(vec![ConversationItem::user("hi")]);
-
-    h.handle.begin_turn_capture();
-    h.handle.push_user_message(ConversationItem::user("turn-q"));
-    h.handle
-        .push_assistant_response(ConversationItem::assistant("turn-a"));
-
-    // Persist path injects into the LIVE conversation; without the snapshot +
-    // rebase the prepend shifts every index but not the offset, so the off-by-one
-    // tail over-reads past the turn boundary (the len check below catches it).
-    let request = h
-        .handle
-        .build_request(
-            vec![],
-            Some("Remember this".to_string()),
-            true,
-            None,
-            "c".into(),
-            "r".into(),
-        )
-        .await
-        .unwrap();
-    assert!(matches!(
-        request.items.first(),
-        Some(ConversationItem::System(_))
-    ));
-
-    let capture = h
-        .handle
-        .take_turn_messages()
-        .await
-        .expect("capture was active");
-
-    // Exactly the two turn items, in order.
-    assert_eq!(capture.messages.len(), 2);
-    assert!(matches!(
-        capture.messages.first(),
-        Some(ConversationItem::User(_))
-    ));
-    assert!(matches!(
-        capture.messages.get(1),
-        Some(ConversationItem::Assistant(a)) if a.content.as_ref() == "turn-a"
-    ));
 }
 
 // ============================================================================
@@ -4878,7 +4731,7 @@ async fn prefix_stable_across_user_assistant_turns() {
 
     let req1 = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r1".into())
+        .build_request(vec![], None, "c".into(), "r1".into())
         .await
         .unwrap();
 
@@ -4889,7 +4742,7 @@ async fn prefix_stable_across_user_assistant_turns() {
 
     let req2 = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r2".into())
+        .build_request(vec![], None, "c".into(), "r2".into())
         .await
         .unwrap();
 
@@ -4901,55 +4754,11 @@ async fn prefix_stable_across_user_assistant_turns() {
 
     let req3 = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r3".into())
+        .build_request(vec![], None, "c".into(), "r3".into())
         .await
         .unwrap();
 
     assert_prefix_stable_pair(&req2, &req3, "turn 2 -> turn 3");
-}
-
-/// Prefix stability when memory reminders are injected.
-/// Once a memory reminder is established, subsequent requests with the
-/// SAME reminder must produce stable prefixes.
-#[tokio::test]
-async fn prefix_stable_with_consistent_memory_injection() {
-    let h = TestHarness::with_conversation(vec![
-        ConversationItem::system("You are helpful."),
-        ConversationItem::user("Hello"),
-    ]);
-
-    let req1 = h
-        .handle
-        .build_request(
-            vec![],
-            Some("Remember: user likes Rust".to_string()),
-            false,
-            None,
-            "c".into(),
-            "r1".into(),
-        )
-        .await
-        .unwrap();
-
-    h.handle
-        .push_assistant_response(ConversationItem::assistant("Hi!"));
-    h.handle
-        .push_user_message(ConversationItem::user("Tell me more"));
-
-    let req2 = h
-        .handle
-        .build_request(
-            vec![],
-            Some("Remember: user likes Rust".to_string()),
-            false,
-            None,
-            "c".into(),
-            "r2".into(),
-        )
-        .await
-        .unwrap();
-
-    assert_prefix_stable_pair(&req1, &req2, "memory-injected turn 1 -> turn 2");
 }
 
 /// Prefix stability with Reasoning siblings through the full build_request pipeline.
@@ -4963,7 +4772,7 @@ async fn prefix_stable_with_reasoning_siblings_through_build_request() {
 
     let req1 = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r1".into())
+        .build_request(vec![], None, "c".into(), "r1".into())
         .await
         .unwrap();
 
@@ -4977,7 +4786,7 @@ async fn prefix_stable_with_reasoning_siblings_through_build_request() {
 
     let req2 = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r2".into())
+        .build_request(vec![], None, "c".into(), "r2".into())
         .await
         .unwrap();
 
@@ -4992,7 +4801,7 @@ async fn prefix_stable_with_reasoning_siblings_through_build_request() {
 
     let req3 = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r3".into())
+        .build_request(vec![], None, "c".into(), "r3".into())
         .await
         .unwrap();
 
@@ -5022,7 +4831,7 @@ async fn prefix_stable_after_tool_schema_change() {
 
     let req1 = h
         .handle
-        .build_request(tools_v1, None, false, None, "c".into(), "r1".into())
+        .build_request(tools_v1, None, "c".into(), "r1".into())
         .await
         .unwrap();
 
@@ -5046,7 +4855,7 @@ async fn prefix_stable_after_tool_schema_change() {
 
     let req2 = h
         .handle
-        .build_request(tools_v2, None, false, None, "c".into(), "r2".into())
+        .build_request(tools_v2, None, "c".into(), "r2".into())
         .await
         .unwrap();
 
@@ -5064,7 +4873,7 @@ async fn prefix_stable_after_model_switch() {
 
     let req1 = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r1".into())
+        .build_request(vec![], None, "c".into(), "r1".into())
         .await
         .unwrap();
 
@@ -5081,7 +4890,7 @@ async fn prefix_stable_after_model_switch() {
 
     let req2 = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r2".into())
+        .build_request(vec![], None, "c".into(), "r2".into())
         .await
         .unwrap();
 
@@ -5100,7 +4909,7 @@ async fn prefix_stable_with_synthetic_user_messages() {
 
     let req1 = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r1".into())
+        .build_request(vec![], None, "c".into(), "r1".into())
         .await
         .unwrap();
 
@@ -5116,7 +4925,7 @@ async fn prefix_stable_with_synthetic_user_messages() {
 
     let req2 = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r2".into())
+        .build_request(vec![], None, "c".into(), "r2".into())
         .await
         .unwrap();
 
@@ -5155,7 +4964,7 @@ async fn prefix_stable_after_image_pruning() {
 
     let req1 = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r1".into())
+        .build_request(vec![], None, "c".into(), "r1".into())
         .await
         .unwrap();
 
@@ -5177,7 +4986,7 @@ async fn prefix_stable_after_image_pruning() {
 
     let req2 = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r2".into())
+        .build_request(vec![], None, "c".into(), "r2".into())
         .await
         .unwrap();
 
@@ -5250,7 +5059,7 @@ async fn build_request_preserves_small_old_images() {
 
     let req = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .build_request(vec![], None, "c".into(), "r".into())
         .await
         .unwrap();
 
@@ -5292,7 +5101,7 @@ async fn build_request_budgets_tool_images_on_request_copy_only() {
     let mut h = TestHarness::with_conversation(source);
     let request = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .build_request(vec![], None, "c".into(), "r".into())
         .await
         .unwrap();
     let event = h.next_event().await;
@@ -5351,7 +5160,7 @@ async fn prefix_stable_after_tool_result_pruning() {
 
     let req1 = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r1".into())
+        .build_request(vec![], None, "c".into(), "r1".into())
         .await
         .unwrap();
 
@@ -5364,7 +5173,7 @@ async fn prefix_stable_after_tool_result_pruning() {
 
     let req2 = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r2".into())
+        .build_request(vec![], None, "c".into(), "r2".into())
         .await
         .unwrap();
 
@@ -5424,7 +5233,7 @@ async fn prefix_stable_with_backend_tool_calls() {
 
     let req1 = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r1".into())
+        .build_request(vec![], None, "c".into(), "r1".into())
         .await
         .unwrap();
 
@@ -5446,7 +5255,7 @@ async fn prefix_stable_with_backend_tool_calls() {
 
     let req2 = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r2".into())
+        .build_request(vec![], None, "c".into(), "r2".into())
         .await
         .unwrap();
 
@@ -5458,7 +5267,7 @@ async fn prefix_stable_with_backend_tool_calls() {
 
     let req3 = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r3".into())
+        .build_request(vec![], None, "c".into(), "r3".into())
         .await
         .unwrap();
 
@@ -5477,7 +5286,7 @@ async fn prefix_stable_after_session_resume() {
 
     let req1 = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r1".into())
+        .build_request(vec![], None, "c".into(), "r1".into())
         .await
         .unwrap();
 
@@ -5487,7 +5296,7 @@ async fn prefix_stable_after_session_resume() {
 
     let req2 = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r2".into())
+        .build_request(vec![], None, "c".into(), "r2".into())
         .await
         .unwrap();
 
@@ -5500,7 +5309,7 @@ async fn prefix_stable_after_session_resume() {
 
     let req3 = h
         .handle
-        .build_request(vec![], None, false, None, "c".into(), "r3".into())
+        .build_request(vec![], None, "c".into(), "r3".into())
         .await
         .unwrap();
 

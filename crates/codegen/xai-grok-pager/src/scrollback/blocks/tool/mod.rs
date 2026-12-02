@@ -1,7 +1,6 @@
 mod edit;
 mod execute;
 pub mod list_dir;
-pub(crate) mod memory_search;
 mod other;
 mod read;
 pub mod search;
@@ -18,7 +17,6 @@ pub use edit::{
 };
 pub use execute::ExecuteToolCallBlock;
 pub use list_dir::ListDirToolCallBlock;
-pub use memory_search::MemorySearchToolCallBlock;
 pub use other::OtherToolCallBlock;
 pub use read::{ReadMediaKind, ReadToolCallBlock};
 pub use search::{
@@ -85,8 +83,6 @@ pub enum VerbGroupKind {
     WebFetch,
     /// Web searches, including X search.
     WebSearch,
-    /// Memory searches.
-    MemorySearch,
     /// MCP tool discovery (`search_tool`).
     IntegrationSearch,
     /// Subagent lifecycle rows (`RenderBlock::Subagent`).
@@ -111,7 +107,6 @@ impl VerbGroupKind {
             VerbGroupKind::File | VerbGroupKind::Skill => ("Read", "Reading"),
             VerbGroupKind::Search
             | VerbGroupKind::WebSearch
-            | VerbGroupKind::MemorySearch
             | VerbGroupKind::IntegrationSearch => ("Searched", "Searching"),
             VerbGroupKind::Dir => ("Listed", "Listing"),
             VerbGroupKind::WebFetch => ("Fetched", "Fetching"),
@@ -133,7 +128,6 @@ impl VerbGroupKind {
             VerbGroupKind::Search => ("pattern", "patterns"),
             VerbGroupKind::Dir => ("dir", "dirs"),
             VerbGroupKind::WebFetch | VerbGroupKind::WebSearch => ("website", "websites"),
-            VerbGroupKind::MemorySearch => ("memory", "memories"),
             VerbGroupKind::IntegrationSearch | VerbGroupKind::McpCall => ("MCP tool", "MCP tools"),
             VerbGroupKind::Subagent => ("subagent", "subagents"),
             VerbGroupKind::Command => ("command", "commands"),
@@ -160,7 +154,6 @@ pub enum ToolCallBlock {
     IntegrationSearch(IntegrationSearchToolCallBlock),
     /// MCP integration tool dispatch (use_tool).
     UseTool(UseToolCallBlock),
-    MemorySearch(MemorySearchToolCallBlock),
     SentMessage(SentMessageToolCallBlock),
     /// Skill invocation (user skills / slash commands via the Skill tool).
     Skill(OtherToolCallBlock),
@@ -180,7 +173,6 @@ macro_rules! delegate_tool {
             ToolCallBlock::WebSearch(b) => b.$method($($arg),*),
             ToolCallBlock::IntegrationSearch(b) => b.$method($($arg),*),
             ToolCallBlock::UseTool(b) => b.$method($($arg),*),
-            ToolCallBlock::MemorySearch(b) => b.$method($($arg),*),
             ToolCallBlock::SentMessage(b) => b.$method($($arg),*),
             ToolCallBlock::Skill(b) => b.$method($($arg),*),
             ToolCallBlock::Other(b) => b.$method($($arg),*),
@@ -329,7 +321,6 @@ impl ToolCallBlock {
                 | ToolCallBlock::WebSearch(_)
                 | ToolCallBlock::IntegrationSearch(_)
                 | ToolCallBlock::UseTool(_)
-                | ToolCallBlock::MemorySearch(_)
                 | ToolCallBlock::SentMessage(_)
                 | ToolCallBlock::Skill(_)
                 | ToolCallBlock::Other(_),
@@ -350,7 +341,6 @@ impl ToolCallBlock {
             ToolCallBlock::WebSearch(b) => b.is_success(),
             ToolCallBlock::IntegrationSearch(b) => b.is_success(),
             ToolCallBlock::UseTool(b) => b.is_success(),
-            ToolCallBlock::MemorySearch(b) => b.is_success(),
             ToolCallBlock::SentMessage(b) => b.is_success(),
             ToolCallBlock::Skill(b) => b.is_success(),
             ToolCallBlock::Other(b) => b.is_success(),
@@ -371,7 +361,6 @@ impl ToolCallBlock {
             ToolCallBlock::WebSearch(b) => b.started_at = Some(instant),
             ToolCallBlock::IntegrationSearch(b) => b.started_at = Some(instant),
             ToolCallBlock::UseTool(b) => b.started_at = Some(instant),
-            ToolCallBlock::MemorySearch(b) => b.started_at = Some(instant),
             ToolCallBlock::SentMessage(b) => b.started_at = Some(instant),
             ToolCallBlock::Skill(b) => b.started_at = Some(instant),
             ToolCallBlock::Other(b) => b.started_at = Some(instant),
@@ -423,11 +412,6 @@ impl ToolCallBlock {
                 }
             }
             ToolCallBlock::UseTool(b) => {
-                if b.started_at.is_none() {
-                    b.started_at = Some(std::time::Instant::now());
-                }
-            }
-            ToolCallBlock::MemorySearch(b) => {
                 if b.started_at.is_none() {
                     b.started_at = Some(std::time::Instant::now());
                 }
@@ -532,17 +516,6 @@ impl ToolCallBlock {
                 join_searchable([Some(b.copy_text()), b.content.clone(), b.error.clone()])
             }
             ToolCallBlock::UseTool(b) => join_searchable([Some(b.copy_text()), b.error.clone()]),
-            ToolCallBlock::MemorySearch(b) => {
-                // Flatten each result's source, path, and snippet.
-                let results = join_searchable(b.results.iter().flat_map(|r| {
-                    [
-                        Some(r.source.clone()),
-                        Some(r.path.clone()),
-                        Some(r.snippet.clone()),
-                    ]
-                }));
-                join_searchable([Some(b.query.clone()), results, b.error.clone()])
-            }
             ToolCallBlock::SentMessage(b) => b.searchable_text(),
             ToolCallBlock::Skill(b) | ToolCallBlock::Other(b) => join_searchable([
                 Some(b.name.clone()),
@@ -556,28 +529,17 @@ impl ToolCallBlock {
     /// Verb-group kind; `None` renders standalone and splits verb-group runs (still dense-packs via `is_groupable`).
     pub fn verb_group_kind(&self) -> Option<VerbGroupKind> {
         match self {
-            ToolCallBlock::Read(b) if b.is_memory_activity => Some(VerbGroupKind::MemorySearch),
             ToolCallBlock::Read(b) => Some(if b.is_skill_read() {
                 VerbGroupKind::Skill
             } else {
                 VerbGroupKind::File
             }),
-            ToolCallBlock::ListDir(b) => Some(if b.is_memory_activity {
-                VerbGroupKind::MemorySearch
-            } else {
-                VerbGroupKind::Dir
-            }),
-            ToolCallBlock::Search(b) => Some(if b.is_memory_activity {
-                VerbGroupKind::MemorySearch
-            } else {
-                VerbGroupKind::Search
-            }),
+            ToolCallBlock::ListDir(_) => Some(VerbGroupKind::Dir),
+            ToolCallBlock::Search(_) => Some(VerbGroupKind::Search),
             ToolCallBlock::WebFetch(_) => Some(VerbGroupKind::WebFetch),
             ToolCallBlock::WebSearch(_) => Some(VerbGroupKind::WebSearch),
             ToolCallBlock::IntegrationSearch(_) => Some(VerbGroupKind::IntegrationSearch),
-            ToolCallBlock::MemorySearch(_) => Some(VerbGroupKind::MemorySearch),
             ToolCallBlock::Skill(_) => Some(VerbGroupKind::Skill),
-            ToolCallBlock::Edit(b) if b.is_memory_activity => Some(VerbGroupKind::MemorySearch),
             ToolCallBlock::Execute(_)
             | ToolCallBlock::Edit(_)
             | ToolCallBlock::UseTool(_)
@@ -591,7 +553,6 @@ impl ToolCallBlock {
     pub fn label_kind(&self) -> Option<VerbGroupKind> {
         match self {
             ToolCallBlock::Execute(_) => Some(VerbGroupKind::Command),
-            ToolCallBlock::Edit(b) if b.is_memory_activity => Some(VerbGroupKind::MemorySearch),
             ToolCallBlock::Edit(_) => Some(VerbGroupKind::EditFile),
             ToolCallBlock::UseTool(_) => Some(VerbGroupKind::McpCall),
             ToolCallBlock::SentMessage(_) => Some(VerbGroupKind::Message),
@@ -602,7 +563,6 @@ impl ToolCallBlock {
             | ToolCallBlock::WebFetch(_)
             | ToolCallBlock::WebSearch(_)
             | ToolCallBlock::IntegrationSearch(_)
-            | ToolCallBlock::MemorySearch(_)
             | ToolCallBlock::Skill(_) => self.verb_group_kind(),
         }
     }
@@ -624,7 +584,6 @@ mod tests {
         assert_eq!(VerbGroupKind::WebFetch.verb(false), "Fetched");
         assert_eq!(VerbGroupKind::WebFetch.verb(true), "Fetching");
         assert_eq!(VerbGroupKind::WebSearch.verb(false), "Searched");
-        assert_eq!(VerbGroupKind::MemorySearch.verb(false), "Searched");
         assert_eq!(VerbGroupKind::IntegrationSearch.verb(true), "Searching");
         assert_eq!(VerbGroupKind::Subagent.verb(false), "Ran");
         assert_eq!(VerbGroupKind::Subagent.verb(true), "Running");
@@ -648,9 +607,6 @@ mod tests {
         assert_eq!(VerbGroupKind::Dir.noun(2), "dirs");
         assert_eq!(VerbGroupKind::WebFetch.noun(1), "website");
         assert_eq!(VerbGroupKind::WebSearch.noun(2), "websites");
-        // Irregular plural.
-        assert_eq!(VerbGroupKind::MemorySearch.noun(1), "memory");
-        assert_eq!(VerbGroupKind::MemorySearch.noun(2), "memories");
         assert_eq!(VerbGroupKind::IntegrationSearch.noun(1), "MCP tool");
         assert_eq!(VerbGroupKind::IntegrationSearch.noun(2), "MCP tools");
         assert_eq!(VerbGroupKind::Subagent.noun(1), "subagent");
@@ -678,7 +634,6 @@ mod tests {
             ToolCallBlock::WebSearch(WebSearchToolCallBlock::new("grok")),
             ToolCallBlock::IntegrationSearch(IntegrationSearchToolCallBlock::new("linear")),
             ToolCallBlock::UseTool(UseToolCallBlock::new("linear__save_issue")),
-            ToolCallBlock::MemorySearch(MemorySearchToolCallBlock::new("auth")),
             ToolCallBlock::SentMessage(SentMessageToolCallBlock::new(
                 SentMessagePresentation::Sent,
                 Some(SentMessageInput {
@@ -702,7 +657,6 @@ mod tests {
                 ToolCallBlock::WebFetch(_) => Some(VerbGroupKind::WebFetch),
                 ToolCallBlock::WebSearch(_) => Some(VerbGroupKind::WebSearch),
                 ToolCallBlock::IntegrationSearch(_) => Some(VerbGroupKind::IntegrationSearch),
-                ToolCallBlock::MemorySearch(_) => Some(VerbGroupKind::MemorySearch),
                 ToolCallBlock::Skill(_) => Some(VerbGroupKind::Skill),
                 ToolCallBlock::Execute(_)
                 | ToolCallBlock::Edit(_)

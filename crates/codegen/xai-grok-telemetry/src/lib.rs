@@ -1,5 +1,5 @@
 //! Local observability for Grok Build sessions:
-//! debug/hooks/memory/sampling/unified logs, span profiling, startup phases, and session tracing context.
+//! debug/hooks/sampling/unified logs, span profiling, startup phases, and session tracing context.
 #![deny(clippy::indexing_slicing)]
 
 pub mod config;
@@ -10,7 +10,7 @@ mod session;
 mod spans;
 
 pub(crate) use logs::appender;
-pub use logs::{debug_log, hooks_log, memory_log, sampling_log, unified_log};
+pub use logs::{debug_log, hooks_log, sampling_log, unified_log};
 pub use session::session_ctx::{
     TelemetryCtx, spawn_local_in_session_ctx, with_session_ctx,
 };

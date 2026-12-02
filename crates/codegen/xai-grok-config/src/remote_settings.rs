@@ -1,6 +1,6 @@
 //! Remote settings fetched from cli-chat-proxy `GET /v1/settings`, and the value types its fields
 //! share with local config tables.
-use crate::{DisplayRefreshSettings, MemoryV2Settings};
+use crate::DisplayRefreshSettings;
 use serde::{Deserialize, Serialize};
 /// A remote `campaigns[]` entry: an `id` gate plus a flattened patch that can set any config key.
 /// It is the JSON sibling of a `[[campaigns]]` TOML override.
@@ -306,57 +306,12 @@ pub struct RemoteSettings {
     /// When `Some(true)`, enable LOC attribution tracking for this session.
     #[serde(default)]
     pub loc_tracking: Option<bool>,
-    /// Legacy remote memory toggle, used only when memory v2 is not enabled.
-    #[serde(default)]
-    pub memory_enabled: Option<bool>,
-    /// Dedicated memory-v2 settings object. This is isolated from the legacy
-    /// memory fields and populated from `grok_build_memory_v2_*` features.
-    #[serde(default)]
-    pub memory_v2: Option<MemoryV2Settings>,
-    #[serde(default)]
-    pub memory_search_max_results: Option<u32>,
-    #[serde(default)]
-    pub memory_search_min_score: Option<f32>,
-    #[serde(default)]
-    pub memory_initial_injection_enabled: Option<bool>,
-    #[serde(default)]
-    pub memory_initial_injection_min_score: Option<f32>,
-    #[serde(default)]
-    pub memory_embedding_model: Option<String>,
-    #[serde(default)]
-    pub memory_embedding_dimensions: Option<u32>,
     #[serde(default)]
     pub pruning_enabled: Option<bool>,
     #[serde(default)]
     pub pruning_keep_last_n_turns: Option<u32>,
     #[serde(default)]
     pub pruning_soft_trim_threshold: Option<u32>,
-    #[serde(default)]
-    pub flush_enabled: Option<bool>,
-    #[serde(default)]
-    pub flush_soft_threshold_tokens: Option<u64>,
-    #[serde(default)]
-    pub flush_idle_timeout_secs: Option<u64>,
-    #[serde(default)]
-    pub flush_semantic_dedup_threshold: Option<f64>,
-    #[serde(default)]
-    pub memory_temporal_decay_enabled: Option<bool>,
-    #[serde(default)]
-    pub memory_temporal_decay_half_life_days: Option<f64>,
-    #[serde(default)]
-    pub memory_mmr_enabled: Option<bool>,
-    #[serde(default)]
-    pub memory_mmr_lambda: Option<f64>,
-    #[serde(default)]
-    pub memory_watcher_enabled: Option<bool>,
-    #[serde(default)]
-    pub dream_enabled: Option<bool>,
-    #[serde(default)]
-    pub dream_min_hours: Option<u64>,
-    #[serde(default)]
-    pub dream_min_sessions: Option<u64>,
-    #[serde(default)]
-    pub dream_check_interval_secs: Option<u64>,
     /// Cadence (seconds) of the pager's watch for a free account becoming paid.
     /// `0` disables it; the pager clamps and defaults (see its `app::subscription` module).
     /// It arrives from the `grok_build_settings` remote settings flag via the cli-chat-proxy `/settings` flatten catch-all.

@@ -40,7 +40,6 @@ pub enum ReadRole {
     SkillEntry,
     SkillSupport,
     Instruction,
-    Memory,
     Ordinary,
     Unknown,
 }

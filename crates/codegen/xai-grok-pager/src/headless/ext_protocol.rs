@@ -245,20 +245,6 @@ fn decode_session_notification(method: &str, params: &str) -> ExtEvent {
         ImageCompressed {
             message: String,
         },
-        MemoryFlushStarted {},
-        MemoryFlushCompleted {
-            result: String,
-            #[serde(default)]
-            path: Option<String>,
-        },
-        MemoryCaptureActivity {
-            activity: String,
-            from_turn: u32,
-            through_turn: u32,
-            attempt: u32,
-            #[serde(default)]
-            detail: Option<String>,
-        },
         SubagentSpawned {
             subagent_id: String,
             #[serde(default)]
@@ -360,23 +346,6 @@ fn decode_session_notification(method: &str, params: &str) -> ExtEvent {
             lifecycle(Lifecycle::AutoContinue { total_tokens })
         }
         XaiUpdate::ImageCompressed { message } => lifecycle(Lifecycle::ImageCompressed { message }),
-        XaiUpdate::MemoryFlushStarted {} => lifecycle(Lifecycle::MemoryFlushStarted),
-        XaiUpdate::MemoryFlushCompleted { result, path } => {
-            lifecycle(Lifecycle::MemoryFlushCompleted { result, path })
-        }
-        XaiUpdate::MemoryCaptureActivity {
-            activity,
-            from_turn,
-            through_turn,
-            attempt,
-            detail,
-        } => lifecycle(Lifecycle::MemoryCaptureActivity {
-            activity,
-            from_turn,
-            through_turn,
-            attempt,
-            detail,
-        }),
         XaiUpdate::SubagentSpawned {
             subagent_id,
             attempt_id,

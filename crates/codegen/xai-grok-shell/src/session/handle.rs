@@ -27,14 +27,10 @@ pub(crate) enum SessionLiveState {
     /// A load or resume is building the actor.
     Attaching,
 }
-/// `_meta` key carrying the persistent-memory implementation pinned at session spawn.
-pub const MEMORY_MODE_META_KEY: &str = "x.ai/memoryMode";
 /// Everything the `session/new` reply reads from session state; built before the actor task starts so the reply cannot wait on it.
 #[derive(Clone)]
 pub struct SpawnSnapshot {
     pub applied_tool_overrides: Option<xai_grok_sampling_types::ToolOverrides>,
-    /// Persistent-memory implementation pinned when the session was spawned.
-    pub memory_mode: Option<crate::config::MemoryMode>,
 }
 pub(crate) struct WorkGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 impl WorkGuard {

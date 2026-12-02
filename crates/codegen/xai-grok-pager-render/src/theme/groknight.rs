@@ -89,8 +89,6 @@ impl Theme {
 
             accent_verify: rgb(187, 154, 247), // #bb9af7, violet
 
-            accent_remember: Color::Rgb(139, 195, 74), // #8BC34A, Material Design light green
-
             selection_border: rgb(60, 60, 65),
             prompt_border: rgb(50, 50, 55), // #323237, dimmer prompt chrome
             prompt_border_active: rgb(80, 80, 88), // #505058, brighter when focused

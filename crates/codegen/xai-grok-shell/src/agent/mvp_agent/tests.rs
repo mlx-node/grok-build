@@ -1830,7 +1830,6 @@ pub(super) fn make_test_handle(
         resolved_tool_overrides: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
         spawn_snapshot: crate::session::SpawnSnapshot {
             applied_tool_overrides: None,
-            memory_mode: None,
         },
         hunk_tracker_handle,
         chat_state_handle: xai_chat_state::ChatStateHandle::noop(),
@@ -2857,24 +2856,6 @@ async fn session_usage_dead_chat_state_actor_fails_closed() {
             .await
             .expect_err("dead chat-state actor");
     assert_eq!(err.code, acp::Error::internal_error().code);
-}
-/// Session responses publish the values this session's spawn pinned.
-#[tokio::test(flavor = "current_thread")]
-async fn session_meta_publishes_the_sessions_spawn_pins() {
-    let agent = build_minimal_agent_for_tests();
-    let sid = acp::SessionId::new("memory-mode-sess");
-    let mut handle = make_test_handle("test-model", false, None);
-    handle.info.id = sid.clone();
-    handle.spawn_snapshot.memory_mode = Some(crate::config::MemoryMode::V2);
-    agent.insert_resident(&sid, handle);
-    let model_state = agent.model_state(Some(&sid));
-    let mut meta = serde_json::Map::new();
-    agent.insert_session_config_meta(&mut meta, &sid, "/tmp".to_string(), None, &model_state);
-    assert_eq!(
-        meta.get(crate::session::MEMORY_MODE_META_KEY),
-        Some(&serde_json::json!("v2")),
-        "session meta must carry the handle's pinned memory mode"
-    );
 }
 fn build_agent_with_auth(auth: xai_grok_login::GrokAuth) -> MvpAgent {
     use crate::agent::config::Config as AgentConfig;
@@ -7581,4 +7562,352 @@ fn user_message_echo_session_meta_outranks_the_client_that_started_the_process()
     assert!(!wanted(None, init_advertising_user_message_echo(false)));
     assert!(!wanted(Some(acp::Meta::new()), says_nothing()));
     assert!(!wanted(None, says_nothing()));
+}
+
+/// Regression test for RefCell borrow across `.await` in `spawn_and_register_session`:
+/// while `spawn_session_on_thread(...).await` is pending, concurrent ACP requests (e.g. model
+/// reload calling `self.cfg.borrow_mut()`) must succeed without panicking.
+#[tokio::test(flavor = "current_thread")]
+async fn spawn_and_register_session_releases_cfg_borrow_before_await() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let agent = build_minimal_agent_for_tests();
+            agent.set_auth_method(acp::AuthMethodId::new("cached_token"));
+            let temp_dir = tempfile::tempdir().expect("temp session cwd");
+            let cwd = xai_grok_paths::AbsPathBuf::new(temp_dir.path().to_path_buf())
+                .expect("absolute temp session cwd");
+            let session_id = acp::SessionId::new("cfg-borrow-across-await-session");
+            let session_info = SessionInfo {
+                id: session_id.clone(),
+                cwd: cwd.as_str().to_owned(),
+            };
+            let model_id = agent.models_manager.current_model_id();
+            let mut options =
+                chat_session_spawn_options(session_info, cwd.clone(), None, None, model_id, false);
+            options.is_chat_kind = false;
+            // Pre-completed envrc so the only pending `.await` inside spawn_and_register_session
+            // is `spawn_session_on_thread(...).await`.
+            options.envrc = Some(xai_grok_workspace::envrc::spawn_envrc_load(
+                cwd.as_path().to_path_buf(),
+                false,
+            ));
+            let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+                acp::ClientCapabilities::new()
+                    .fs(acp::FileSystemCapabilities::new())
+                    .terminal(false),
+            );
+
+            let spawn_fut = agent.spawn_and_register_session(&init, options, None);
+            tokio::pin!(spawn_fut);
+            let mut pending_polls = 0usize;
+            let result = std::future::poll_fn(|cx| {
+                let poll = std::future::Future::poll(spawn_fut.as_mut(), cx);
+                if poll.is_pending() {
+                    pending_polls += 1;
+                    let guard = agent.cfg.try_borrow_mut().expect(
+                        "spawn_and_register_session must not hold a self.cfg borrow across .await",
+                    );
+                    drop(guard);
+                }
+                poll
+            })
+            .await;
+
+            assert!(
+                pending_polls > 0,
+                "spawn_session_on_thread should yield Pending at least once"
+            );
+            result.expect("session spawns cleanly");
+            agent.remove_session(&session_id);
+        })
+        .await;
+}
+
+/// End-to-end regression test for resuming legacy (`<memory-context>`) and v2 (`<memory>` +
+/// `<memory-context>`) sessions: retired cross-session memory blocks must be stripped before
+/// persistence, first sampled request, and subsequent compaction, while strictly preserving
+/// custom system instructions and `<agent-memory>...</agent-memory>`.
+#[tokio::test(flavor = "current_thread")]
+async fn resumed_legacy_and_v2_memory_blocks_are_stripped_from_requests_and_compaction() {
+    use axum::Router;
+    use axum::body::Bytes;
+    use axum::response::IntoResponse;
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use axum::routing::post;
+    use serde_json::{Value, json};
+    use xai_grok_sampling_types::conversation::ConversationItem;
+
+    fn summary_sse_events() -> Vec<Event> {
+        [
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_compact", "type": "message", "role": "assistant",
+                    "content": [], "model": "mock-resume-model", "stop_reason": null,
+                    "usage": {"input_tokens": 10, "output_tokens": 0}
+                }
+            }),
+            json!({ "type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""} }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "<summary>\n## Overview\nThe user resumed a prior coding session and asked a follow-up question after an initial investigation turn.\n\n## Key Details\n- Completed the initial investigation into the session persistence and prompt assembly flow and recorded the agreed approach.\n- Verified that custom system instructions and subagent frontmatter memory remain intact across session resume and compaction.\n- Confirmed that all retired cross-session memory sections and manifests were omitted before request building and summarization.\n- Ready to continue the follow-up implementation and verification work cleanly without repeating any completed steps.\n</summary>"} }),
+            json!({ "type": "content_block_stop", "index": 0 }),
+            json!({ "type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5} }),
+            json!({ "type": "message_stop" }),
+        ]
+        .into_iter()
+        .map(|ev| Event::default().data(ev.to_string()))
+        .collect()
+    }
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let captured_bodies: std::sync::Arc<std::sync::Mutex<Vec<Value>>> =
+                std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = captured_bodies.clone();
+            let app = Router::new().route(
+                "/v1/messages",
+                post(move |body: Bytes| {
+                    let sink = sink.clone();
+                    async move {
+                        let parsed: Value = serde_json::from_slice(&body).expect("json body");
+                        sink.lock().unwrap().push(parsed);
+                        let events = summary_sse_events()
+                            .into_iter()
+                            .map(Ok::<_, std::convert::Infallible>);
+                        Sse::new(futures_util::stream::iter(events))
+                            .keep_alive(KeepAlive::default())
+                            .into_response()
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock server");
+            let addr = listener.local_addr().expect("mock addr");
+            let server_task = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let mock_base_url = format!("http://{addr}/v1");
+
+            let agent_memory_block = "<agent-memory>\nMemory directory: /repo/.mlx-agent/agent-memory/reviewer\n\nKeep reviewer convention.\n</agent-memory>";
+            let custom_instruction = "CUSTOM_ORG_RULE: always preserve this instruction.";
+
+            let cases: Vec<(&str, Vec<ConversationItem>, Vec<&str>)> = vec![
+                (
+                    "legacy",
+                    vec![
+                        ConversationItem::system(format!(
+                            "Base system prompt.\n\n{custom_instruction}\n\n{agent_memory_block}\n\n<memory-context>\n## Relevant Memory from Past Sessions\n\n### Result 1 (score: 0.90, source: daily)\n**File:** memory/2026-01-01.md (lines 1-3)\n```\nLEGACY_RETIRED_SNIPPET\n```\n\n</memory-context>"
+                        )),
+                        ConversationItem::session_prefix("<user_info>OS: macos</user_info>"),
+                        ConversationItem::user("<user_query>\nfirst question\n</user_query>"),
+                        ConversationItem::assistant("first answer"),
+                        ConversationItem::system_reminder(
+                            "<system-reminder>\n## Active TODOs\n- keep-me\n\n<memory-context>\n## Relevant Memory from Past Sessions\n\nLEGACY_USER_REMINDER_SNIPPET\n</memory-context>\n</system-reminder>",
+                        ),
+                        ConversationItem::system_reminder(
+                            "<system-reminder>\n<memory-context>\n## Relevant Memory from Past Sessions\n\nLEGACY_ONLY_MEMORY_REMINDER\n</memory-context>\n</system-reminder>",
+                        ),
+                        ConversationItem::user("<user_query>\nfollow-up question\n</user_query>"),
+                        ConversationItem::assistant("follow-up answer"),
+                    ],
+                    vec![
+                        "<memory-context>",
+                        "</memory-context>",
+                        "LEGACY_RETIRED_SNIPPET",
+                        "LEGACY_USER_REMINDER_SNIPPET",
+                        "LEGACY_ONLY_MEMORY_REMINDER",
+                    ],
+                ),
+                (
+                    "v2",
+                    vec![
+                        ConversationItem::system(format!(
+                            "<work_policy>\nFollow user instructions.\n</work_policy>\n\n<memory>\nMemory is a user-controlled filesystem knowledge base of what earlier sessions learned.\nV2_RETIRED_INSTRUCTIONS\n</memory>\n\n{custom_instruction}\n\n{agent_memory_block}\n\n<memory-context>\n## Global memory manifest\n**Scope root:** `/tmp/global`\n\nV2_RETIRED_MANIFEST\n</memory-context>"
+                        )),
+                        ConversationItem::session_prefix("<user_info>OS: macos</user_info>"),
+                        ConversationItem::user("<user_query>\nfirst question\n</user_query>"),
+                        ConversationItem::assistant("first answer"),
+                        ConversationItem::system_reminder(
+                            "<system-reminder>\n## Files You Edited\n- src/main.rs\n</system-reminder>\n\n<memory-context>\n## Global memory manifest\n**Scope root:** `/tmp/global`\n\nV2_USER_COMPACT_MANIFEST\n</memory-context>",
+                        ),
+                        ConversationItem::user("<user_query>\nfollow-up question\n</user_query>"),
+                        ConversationItem::assistant("follow-up answer"),
+                    ],
+                    vec![
+                        "<memory>",
+                        "</memory>",
+                        "<memory-context>",
+                        "</memory-context>",
+                        "V2_RETIRED_INSTRUCTIONS",
+                        "V2_RETIRED_MANIFEST",
+                        "V2_USER_COMPACT_MANIFEST",
+                    ],
+                ),
+            ];
+
+            for (label, fixture_history, forbidden) in cases {
+                captured_bodies.lock().unwrap().clear();
+                let agent = build_minimal_agent_for_tests();
+                agent.start_subagent_coordinator();
+                agent.set_auth_method(acp::AuthMethodId::new("api_key"));
+                {
+                    let mut sc = agent.sampling_config.borrow_mut();
+                    sc.base_url = mock_base_url.clone();
+                    sc.api_key = Some("test-api-key".into());
+                    sc.model = "mock-resume-model".into();
+                    sc.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+                    sc.context_window = 256_000;
+                }
+                let temp_dir = tempfile::tempdir().expect("temp session cwd");
+                let cwd = xai_grok_paths::AbsPathBuf::new(temp_dir.path().to_path_buf())
+                    .expect("absolute temp session cwd");
+                let session_id = acp::SessionId::new(format!(
+                    "resume-sanitize-{label}-{}",
+                    uuid::Uuid::new_v4()
+                ));
+                let session_info = SessionInfo {
+                    id: session_id.clone(),
+                    cwd: cwd.as_str().to_owned(),
+                };
+                let mut options = chat_session_spawn_options(
+                    session_info.clone(),
+                    cwd,
+                    None,
+                    None,
+                    acp::ModelId::new("mock-resume-model"),
+                    false,
+                );
+                options.is_chat_kind = false;
+                options.chat_history = fixture_history;
+                let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1)
+                    .client_capabilities(
+                        acp::ClientCapabilities::new()
+                            .fs(acp::FileSystemCapabilities::new())
+                            .terminal(false),
+                    );
+
+                agent
+                    .spawn_and_register_session(&init, options, None)
+                    .await
+                    .unwrap_or_else(|e| panic!("{label}: resume spawn failed: {e:?}"));
+                let handle = agent
+                    .resident_handle(&session_id)
+                    .expect("resumed session registered");
+
+                // 1. Verify persisted history & system prompt on disk omit retired memory.
+                let session_dir = crate::session::persistence::session_dir(&session_info);
+                let persisted_jsonl = std::fs::read_to_string(session_dir.join("chat_history.jsonl"))
+                    .expect("persisted chat_history.jsonl");
+                for needle in &forbidden {
+                    assert!(
+                        !persisted_jsonl.contains(needle),
+                        "{label}: persisted chat_history.jsonl still contains {needle}"
+                    );
+                }
+                assert!(
+                    persisted_jsonl.contains(custom_instruction),
+                    "{label}: persisted history lost custom instruction"
+                );
+                assert!(
+                    persisted_jsonl.contains("Keep reviewer convention."),
+                    "{label}: persisted history lost <agent-memory>"
+                );
+
+                // 2. Verify first sampled request omits retired memory and preserves custom + <agent-memory>.
+                let first_req = handle
+                    .chat_state_handle
+                    .build_request(vec![], None, "conv".into(), "req1".into())
+                    .await
+                    .expect("first sampled request");
+                let first_req_text: String = first_req
+                    .items
+                    .iter()
+                    .map(|item| item.text_content())
+                    .collect::<Vec<_>>()
+                    .join("\n---\n");
+                for needle in &forbidden {
+                    assert!(
+                        !first_req_text.contains(needle),
+                        "{label}: first sampled request still contains {needle}"
+                    );
+                }
+                assert!(
+                    first_req_text.contains(custom_instruction),
+                    "{label}: first sampled request lost custom instruction"
+                );
+                assert!(
+                    first_req_text.contains(agent_memory_block),
+                    "{label}: first sampled request lost <agent-memory>"
+                );
+
+                // 3. Trigger real compaction and verify both compaction request and post-compaction history.
+                let (compact_tx, compact_rx) = tokio::sync::oneshot::channel();
+                handle
+                    .cmd_tx
+                    .send(crate::session::SessionCommand::CompactSession {
+                        respond_to: compact_tx,
+                    })
+                    .expect("send CompactSession");
+                tokio::time::timeout(std::time::Duration::from_secs(15), compact_rx)
+                    .await
+                    .expect("compaction completes in time")
+                    .expect("compaction ack received")
+                    .unwrap_or_else(|e| panic!("{label}: compaction failed: {e:?}"));
+
+                let bodies = captured_bodies.lock().unwrap().clone();
+                assert!(
+                    !bodies.is_empty(),
+                    "{label}: compaction should send summarization request"
+                );
+                let compact_req_serialized = serde_json::to_string(&bodies).unwrap();
+                for needle in &forbidden {
+                    assert!(
+                        !compact_req_serialized.contains(needle),
+                        "{label}: compaction request still contains {needle}"
+                    );
+                }
+                assert!(
+                    compact_req_serialized.contains(custom_instruction),
+                    "{label}: compaction request lost custom instruction"
+                );
+                assert!(
+                    compact_req_serialized.contains("Keep reviewer convention."),
+                    "{label}: compaction request lost <agent-memory>"
+                );
+
+                let post_compact_req = handle
+                    .chat_state_handle
+                    .build_request(vec![], None, "conv".into(), "req2".into())
+                    .await
+                    .expect("post-compaction request");
+                let post_compact_text: String = post_compact_req
+                    .items
+                    .iter()
+                    .map(|item| item.text_content())
+                    .collect::<Vec<_>>()
+                    .join("\n---\n");
+                for needle in &forbidden {
+                    assert!(
+                        !post_compact_text.contains(needle),
+                        "{label}: post-compaction request still contains {needle}"
+                    );
+                }
+                assert!(
+                    post_compact_text.contains(custom_instruction),
+                    "{label}: post-compaction history lost custom instruction"
+                );
+                assert!(
+                    post_compact_text.contains(agent_memory_block),
+                    "{label}: post-compaction history lost <agent-memory>"
+                );
+
+                agent.remove_session(&session_id);
+                let _ = std::fs::remove_dir_all(&session_dir);
+            }
+
+            server_task.abort();
+        })
+        .await;
 }

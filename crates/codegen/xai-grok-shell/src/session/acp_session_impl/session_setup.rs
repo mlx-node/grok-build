@@ -764,7 +764,7 @@ mod session_prefix_tests {
             a.chat_state_handle.replace_conversation(items);
         }
         a.chat_state_handle
-            .build_request(vec![], None, false, None, "conv".into(), "req".into())
+            .build_request(vec![], None, "conv".into(), "req".into())
             .await
             .expect("request")
     }

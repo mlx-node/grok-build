@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use strum::{AsRefStr, Display, EnumIter, EnumString, IntoStaticStr};
 use xai_grok_tools::implementations::grok_build;
-use xai_grok_tools::implementations::memory;
 use xai_grok_tools::implementations::opencode;
 use xai_grok_tools::implementations::search_tool;
 use xai_grok_tools::implementations::use_tool;
@@ -145,8 +144,6 @@ pub fn workspace_grok_build_toolset() -> ToolServerConfig {
     tools.push((&grok_build::EnterPlanModeTool).into());
     tools.push((&grok_build::ExitPlanModeTool).into());
     tools.push((&grok_build::AskUserQuestionTool).into());
-    tools.push((&memory::search_tool::MemorySearchImpl).into());
-    tools.push((&memory::get_tool::MemoryGetImpl).into());
     ToolServerConfig {
         tools,
         behavior_preset: None,
@@ -351,9 +348,6 @@ fn orchestrator_toolset() -> ToolServerConfig {
             (&grok_build::SchedulerDeleteTool).into(),
             (&grok_build::SchedulerListTool).into(),
             (&grok_build::MonitorTool).into(),
-            // Memory
-            (&memory::MemorySearchImpl).into(),
-            (&memory::MemoryGetImpl).into(),
             // Intentionally excluded:
             // - SearchReplaceTool (no file editing; delegate to subagents)
             // - OpenCodeWriteTool (no file writing; delegate to subagents)

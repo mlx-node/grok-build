@@ -66,8 +66,6 @@ impl Theme {
 
             accent_verify: PINE,
 
-            accent_remember: PINE,
-
             selection_border: HIGHLIGHT_HIGH,
             hover_border: HIGHLIGHT_MED,
             prompt_border: HIGHLIGHT_MED,

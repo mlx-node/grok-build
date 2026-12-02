@@ -47,7 +47,7 @@ pub const TELEMETRY_OTEL_KEYS: &[&str] = &[
 ];
 
 /// Keys that the pager and `load_from_disk()` read from the user `config.toml` only.
-const USER_ONLY_KEYS: &[&str] = &["features.remember_mode", "privacy.privacy_banner_acked"];
+const USER_ONLY_KEYS: &[&str] = &["privacy.privacy_banner_acked"];
 
 /// The nested GrokComConfig, OAuth2, and OIDC leaf keys that enterprise deployments write today.
 /// Keep in sync with `src/auth/config.rs`.
@@ -232,7 +232,6 @@ fn unmirrored_requirements(key: &str) -> &'static str {
     match key {
         "remote_fetch" | "zdr_access_enabled" => "pin",
         "campaigns" => "yes",
-        "remember_mode" => "—",
         other => {
             panic!("UNMIRRORED_BOOLEAN_FEATURES key `{other}` has no Requirements expectation")
         }

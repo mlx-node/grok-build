@@ -234,10 +234,8 @@ pub(crate) struct SubagentSpawnContext {
         Option<xai_grok_tools::implementations::grok_build::scheduler::types::SchedulerHandle>,
     /// Parent's session environment variables (.envrc and color settings), shared so the child inherits the same env without re-loading.
     pub session_env: Arc<HashMap<String, String>>,
-    /// Parent's memory config, shared so the child can access the same cross-session memory store.
-    pub memory_config: Option<crate::config::MemoryConfig>,
-    /// Parent's selected memory implementation, retained even when memory is disabled.
-    pub memory_mode: crate::config::MemoryMode,
+    /// Parent's tool-result pruning config, inherited by non-mirror child sessions.
+    pub pruning_config: Option<crate::config::PruningConfig>,
     pub app_builder_deployer_config:
         xai_grok_tools::implementations::grok_build::app_builder::AppBuilderDeployerConfig,
     pub write_file_enabled: bool,

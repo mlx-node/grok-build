@@ -8,7 +8,6 @@ impl From<&crate::types::ToolInput> for AccessKind {
         match input {
             ToolInput::ReadFile(r) => AccessKind::Read(Some(r.path.clone())),
             ToolInput::ListDir(l) => AccessKind::Read(Some(l.target_directory.clone())),
-            ToolInput::MemoryGet(m) => AccessKind::Read(Some(m.path.clone())),
             ToolInput::Grep(g) => AccessKind::Grep {
                 path: g.path.clone(),
                 glob: g.glob.clone(),
@@ -18,7 +17,6 @@ impl From<&crate::types::ToolInput> for AccessKind {
             | ToolInput::WaitTasks(_)
             | ToolInput::KillTask(_)
             | ToolInput::Skill(_)
-            | ToolInput::MemorySearch(_)
             | ToolInput::SearchTool(_)
             | ToolInput::SchedulerList(_)
             | ToolInput::EnterPlanMode(_)

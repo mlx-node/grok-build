@@ -393,7 +393,6 @@ impl AgentView {
             role: AgentRole::Root,
             hit_subagent_frame_close: Default::default(),
             sharing_enabled: false,
-            memory_mode: None,
             input_log: crate::input_log::InputRingBuffer::new(),
             esc_pressed_at: None,
             rewind_suppress_deadline: None,

@@ -75,8 +75,6 @@ pub enum ChunkKind {
     Envrc,
     /// `OpsChunk::ResolvedFiles`
     ResolvedFiles,
-    /// `OpsChunk::MemoryChunks`
-    MemoryChunks,
     /// `OpsChunk::Plugin`
     Plugin,
     /// `OpsChunk::Ack`
@@ -123,7 +121,6 @@ impl ChunkKind {
             Self::Permissions,
             Self::Envrc,
             Self::ResolvedFiles,
-            Self::MemoryChunks,
             Self::Plugin,
             Self::Ack,
             Self::FuzzyMatch,
@@ -172,7 +169,6 @@ mod tests {
                 | ChunkKind::Permissions
                 | ChunkKind::Envrc
                 | ChunkKind::ResolvedFiles
-                | ChunkKind::MemoryChunks
                 | ChunkKind::Plugin
                 | ChunkKind::Ack
                 | ChunkKind::FuzzyMatch

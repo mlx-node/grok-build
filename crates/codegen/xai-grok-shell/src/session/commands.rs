@@ -520,29 +520,6 @@ pub enum SessionCommand {
     ReloadHooks,
     /// Re-discover skills from disk and update the session's skill baseline.
     RefreshSkillBaseline,
-    /// Capture every finished or stopped turn now for `x.ai/memory/flush`.
-    FlushMemory {
-        respond_to: oneshot::Sender<crate::extensions::memory::MemoryFlushResponse>,
-    },
-    /// Consolidate memory now for `x.ai/memory/dream`, bypassing the automatic gates.
-    MemoryDream {
-        respond_to: oneshot::Sender<crate::extensions::memory::MemoryDreamResponse>,
-    },
-    /// List memory files and state for `x.ai/memory/list`.
-    MemoryList {
-        respond_to: oneshot::Sender<Result<crate::extensions::memory::MemoryListing, String>>,
-    },
-    /// Turn memory on or off for `x.ai/memory/toggle`.
-    MemoryToggle {
-        enabled: bool,
-        respond_to: oneshot::Sender<crate::extensions::memory::MemoryToggleResponse>,
-    },
-    /// Delete one memory note for `x.ai/memory/forget`.
-    MemoryForget {
-        path: String,
-        expected_content_hash: String,
-        respond_to: oneshot::Sender<crate::extensions::memory::MemoryForgetResponse>,
-    },
     /// Auto-approve all permission prompts when `enabled`.
     SetYoloMode {
         enabled: bool,
@@ -922,13 +899,6 @@ pub enum SessionCommand {
     SuggestPrompt {
         model_override: Option<String>,
         respond_to: oneshot::Sender<Option<String>>,
-    },
-    /// Rewrite a raw memory note into well-structured markdown via a one-shot LLM call.
-    /// The session uses `prepare_chat_completion()` with the `grok-4.6` model, low temperature, and capped output tokens.
-    RewriteMemoryNote {
-        raw_text: String,
-        context_summary: String,
-        respond_to: oneshot::Sender<Result<String, String>>,
     },
     /// Inject a user message into the active turn without canceling it.
     /// The text is queued in `pending_interjections` and drained at the next safe point in `process_conversation_turn`.

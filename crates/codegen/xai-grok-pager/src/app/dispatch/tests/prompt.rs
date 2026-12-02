@@ -5603,28 +5603,6 @@ mod prompt_history_recording_tests {
         );
     }
 
-    /// Storing the `#` would recall a prompt opening `# Context` as a note.
-    #[test]
-    fn a_remember_note_is_recorded_as_plain_text() {
-        let mut app = test_app_with_agent();
-
-        dispatch(
-            Action::SendRememberNote("deploys need the staging flag".into()),
-            &mut app,
-        );
-
-        assert_eq!(history(&app), ["deploys need the staging flag"]);
-    }
-
-    #[test]
-    fn a_refused_remember_note_records_nothing() {
-        let mut app = test_app_with_agent();
-
-        dispatch(Action::SendRememberNote("   ".into()), &mut app);
-
-        assert!(history(&app).is_empty());
-    }
-
     /// A stashed draft is not history. Only the send that follows puts a row in the recall list.
     #[test]
     fn stashing_a_draft_adds_no_history_row() {
@@ -5642,19 +5620,6 @@ mod prompt_history_recording_tests {
         dispatch(Action::SendPrompt("a real send".into()), &mut app);
 
         assert_eq!(history(&app), ["a real send"]);
-    }
-
-    /// `/remember foo` runs the command recorder and then `SendRememberNote(foo)`.
-    #[test]
-    fn a_slash_remember_records_only_the_typed_command() {
-        let mut app = test_app_with_agent();
-
-        dispatch(
-            Action::SendPrompt("/remember deploys need the staging flag".into()),
-            &mut app,
-        );
-
-        assert_eq!(history(&app), ["/remember deploys need the staging flag"]);
     }
 }
 
@@ -5772,25 +5737,6 @@ mod prompt_stash_dispatch_tests {
 
         let agent = app.agents.get(&id).unwrap();
         assert_eq!(agent.prompt.text(), "", "the composer was never the source");
-        assert!(agent.prompt_stash.is_some(), "the stash must stay put");
-    }
-
-    /// A `#` note with no text is refused, so it never consumed a draft and must not hand the stash back.
-    /// The marker has to sit after the guard, not before it.
-    #[test]
-    fn a_rejected_remember_note_does_not_restore_the_stash() {
-        let mut app = test_app_with_agent();
-        let id = AgentId(0);
-        {
-            let agent = app.agents.get_mut(&id).unwrap();
-            agent.prompt.set_text("stashed thought");
-            agent.stash_prompt_draft(StashCause::Chord);
-        }
-
-        dispatch(Action::SendRememberNote("   ".into()), &mut app);
-
-        let agent = app.agents.get(&id).unwrap();
-        assert_eq!(agent.prompt.text(), "", "the refused note restores nothing");
         assert!(agent.prompt_stash.is_some(), "the stash must stay put");
     }
 
@@ -6255,33 +6201,6 @@ fn unloadable_image_toasts_on_drain() {
         toast_text(&app, id),
         Some("Image #2 couldn't be read — not sent")
     );
-}
-
-/// `/remember` clears the composer through its own path; attached images are still reported.
-#[test]
-fn remember_note_with_images_toasts() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    {
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent.prompt.set_text("/remember keep this ");
-        agent.prompt.set_cursor(agent.prompt.text().len());
-        agent
-            .prompt
-            .insert_image(crate::app::agent_view::test_fixtures::test_pasted_image())
-            .unwrap();
-    }
-    let text = agent_ref(&app, id).prompt.text().to_string();
-
-    dispatch(Action::SendPrompt(text), &mut app);
-
-    assert_eq!(
-        toast_text(&app, id),
-        Some("Images not sent with /remember — paste them again")
-    );
-    let agent = agent_ref(&app, id);
-    assert!(agent.prompt.images.is_empty());
-    assert!(agent.prompt.text().is_empty());
 }
 
 /// A command that toasts on its own (`/multiline`) must not bury the image notice.
