@@ -166,17 +166,17 @@ const RENDER_MERMAID_CHOICES: &[EnumChoice] = &[
     EnumChoice {
         canonical: "auto",
         display: "Auto",
-        description: "Show diagrams with a clickable row to open/copy the rendered image.",
+        description: "Show inline Unicode diagrams with a clickable [Copy Source] row.",
     },
     EnumChoice {
         canonical: "on",
         display: "On",
-        description: "Same as auto: always show the clickable affordance row.",
+        description: "Same as auto: always show the clickable [Copy Source] row.",
     },
     EnumChoice {
         canonical: "off",
         display: "Off",
-        description: "Always show the raw Mermaid source as a code block.",
+        description: "Show inline Unicode diagrams alone without the [Copy Source] row.",
     },
 ];
 
@@ -580,8 +580,8 @@ pub fn default_settings() -> Vec<SettingMeta> {
             category: SettingCategory::Appearance,
             owner: SettingOwner::Shell,
             label: "Render Mermaid diagrams",
-            description: "How ```mermaid code blocks are shown: auto/on add a clickable row to \
-                          open the rendered diagram; off shows the raw source.",
+            description: "How ```mermaid code blocks are shown: auto/on render inline Unicode \
+                          diagrams with a clickable [Copy Source] row; off shows the inline diagram alone.",
             keywords: &[
                 "mermaid",
                 "diagram",

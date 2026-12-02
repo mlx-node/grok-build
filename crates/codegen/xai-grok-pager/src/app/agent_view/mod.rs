@@ -79,7 +79,7 @@ pub(crate) struct InlineMediaHitAreas {
     /// Filepath line rects: clicking copies the path to the clipboard.
     pub filepath_areas: Vec<(ratatui::layout::Rect, std::path::PathBuf)>,
     /// Mermaid affordance-row button rects: `(rect, kind, source_idx)` where
-    /// `source_idx` indexes [`mermaid_sources`](Self::mermaid_sources). `[Open]`/ `[Copy path]` render the source lazily on click; `[Copy source]` copies it. Indexing keeps each diagram's source cloned once per frame, not per button.
+    /// `source_idx` indexes [`mermaid_sources`](Self::mermaid_sources). Clicking `[Copy Source]` copies the diagram source.
     pub mermaid_buttons: Vec<(
         ratatui::layout::Rect,
         crate::scrollback::blocks::mermaid_content::AffordanceKind,
@@ -1086,10 +1086,6 @@ pub struct AgentView {
     pub(crate) inline_video: Option<InlineVideoState>,
     /// Receiver for background video frame extraction.
     pub(crate) video_load_rx: Option<std::sync::mpsc::Receiver<Option<InlineVideoState>>>,
-    /// Off-thread Mermaid render runtime (worker channels + the on-click renders
-    /// awaiting their result). Lazily created on the first *cache-missing*
-    /// `[Open]`/`[Copy path]` click; `None` until then.
-    pub(crate) mermaid: Option<crate::app::mermaid_worker::MermaidRuntime>,
     /// Off-thread edit-diff full-file syntax highlight upgrade. Lazily created
     /// on the first successful Edit tool completion that has hunks.
     pub(crate) edit_hl: Option<crate::app::edit_highlight_worker::EditHlRuntime>,
@@ -3155,7 +3151,7 @@ pub(crate) mod test_fixtures {
         })
     }
 }
-/// Build a minimal [`AgentView`] for tests with an explicit session identity, so the lazy Mermaid glue (which needs a session dir) can be exercised from the `mermaid_worker` test module without duplicating the large `AgentSession`
+/// Build a minimal [`AgentView`] for tests with an explicit session identity, without duplicating the large `AgentSession` literal across test modules.
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) fn test_agent_view(session_id: Option<&str>, cwd: std::path::PathBuf) -> AgentView {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();

@@ -3547,7 +3547,7 @@ fn overlay_pretty_two_wrapping_links_distinct_ids() {
 }
 
 /// A detected diagram exposes one affordance-row placement, anchored on a real screen row at the content-area x and carrying the diagram source.
-/// It never registers an inline image (no `inline_media` placement). Rendering is lazy, so the placement holds no path/state.
+/// It never registers an inline image (no `inline_media` placement).
 #[test]
 fn diagram_emits_affordance_placement_not_inline_image() {
     crate::appearance::cache::set_render_mermaid(crate::appearance::RenderMermaid::On);

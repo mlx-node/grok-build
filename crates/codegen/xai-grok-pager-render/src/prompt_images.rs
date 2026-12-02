@@ -1222,19 +1222,6 @@ pub fn session_images_dir(
     Some(xai_grok_shared::session::session_dir(&info).join("images"))
 }
 
-/// Session-owned, torn down with the session. `None` until session identity is known.
-pub fn session_mermaid_dir(
-    session_id: Option<&agent_client_protocol::SessionId>,
-    cwd: &std::path::Path,
-) -> Option<PathBuf> {
-    let sid = session_id?;
-    let info = xai_grok_shared::session::info::Info {
-        id: sid.clone(),
-        cwd: cwd.to_string_lossy().into_owned(),
-    };
-    Some(xai_grok_shared::session::session_dir(&info).join("mermaid"))
-}
-
 // -------------------------------------------------------------------------
 // Image loading for send
 // -------------------------------------------------------------------------

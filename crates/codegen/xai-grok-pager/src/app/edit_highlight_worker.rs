@@ -1,6 +1,6 @@
 //! Full-file syntax highlight for edit diffs, off the draw thread.
 //!
-//! Mirrors [`super::mermaid_worker`]: one `std::thread` and mpsc, coalesced by `entry_id` (latest job wins), polled each tick via `try_recv`.
+//! Uses one `std::thread` and mpsc, coalesced by `entry_id` (latest job wins), polled each tick via `try_recv`.
 //! First paint stays hunk-only on the UI thread; this worker upgrades to file-scoped styles when the post-edit file is readable and within the caps.
 //! The caps are [`crate::scrollback::blocks::tool::EDIT_HL_MAX_BYTES`] and [`crate::scrollback::blocks::tool::EDIT_HL_MAX_LINES`].
 //!
@@ -334,7 +334,7 @@ impl AgentView {
             }
         }
         if disconnected {
-            // Near-unreachable in shipped builds: panic=abort kills the whole pager with the worker, as mermaid_worker documents
+            // Near-unreachable in shipped builds: panic=abort kills the whole pager with the worker.
             // In unwind builds this stops a dead worker from stranding `pending` and pinning `TickDemand::Fast` forever
             self.abandon_edit_hl_worker("result channel disconnected");
         }

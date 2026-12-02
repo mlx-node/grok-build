@@ -404,8 +404,7 @@ fn first_threshold_from_env() -> u64 {
 }
 
 /// Start memory tracing: install the process-global sink under `dir` and spawn the detached sampler thread. Call
-/// once from the composition-root binary, AFTER the intercepts for short-lived children (the mermaid render
-/// worker), so helpers don't trace.
+/// once from the composition-root binary after early CLI dispatch returns, so short-lived helpers don't trace.
 pub fn start(dir: PathBuf) {
     if !enabled_by_env() {
         return;

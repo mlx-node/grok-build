@@ -220,7 +220,7 @@ impl MarkdownContent {
 
     /// Build the Mermaid detection skeleton from the current rendered output.
     /// Call at construction/finish (never per streaming chunk) to capture the detected diagrams.
-    /// Detection only; rendering is lazy, driven by the affordance row on click.
+    /// Exposes each diagram's source for the `[Copy Source]` affordance row.
     pub fn mermaid_content(&self) -> super::mermaid_content::MermaidContent {
         let state = self.state.borrow();
         super::mermaid_content::MermaidContent::from_view(&state.renderer.view())

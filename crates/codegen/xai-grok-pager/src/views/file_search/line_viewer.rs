@@ -420,7 +420,7 @@ impl ListItem for CommentLine {
 /// draw loop (same pattern as scrollback).
 pub struct MermaidAffordanceLine {
     item_id: u64,
-    /// Fence body: data for Open / Copy path / Copy source.
+    /// Fence body copied when `[Copy Source]` is clicked.
     pub source: String,
     prefix: Line<'static>,
 }

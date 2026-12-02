@@ -2,11 +2,9 @@ name: mermaid-affordances
 description: >
   A ```mermaid fence renders inline as Unicode box-drawing art (drawn by the
   markdown renderer), with a clickable affordance row beneath it led by a dim
-  "◇ mermaid" label ([Open Image] [Copy Image Path] [Copy Source]). Rendering of
-  the full-fidelity PNG is lazy (on click), so no diagram PNG is produced just by
-  detection. The PNG is NEVER transmitted as an inline image, so the treatment is
-  identical in every terminal and no Kitty graphics escape is emitted — asserted
-  against the raw PTY output.
+  "◇ mermaid" label ([Copy Source]). The treatment is plain text plus a mouse
+  hit-rect, identical in every terminal with no Kitty graphics escape emitted —
+  asserted against the raw PTY output.
 terminal:
   rows: 40
   cols: 100
@@ -30,7 +28,7 @@ steps:
   - action: keys
     keys: "<Enter>"
   # Mermaid detection runs when the turn finishes, so the affordance row appears
-  # only after the response is complete. Poll for one of its buttons rather than
+  # only after the response is complete. Poll for its button rather than
   # asserting mid-stream.
   - action: wait_for_text
     text: "[Copy Source]"
@@ -41,22 +39,16 @@ steps:
   # the source keyword) confirms the inline diagram replaced the raw source.
   - action: assert_contains
     text: "▼"
-  # The full affordance row is plain text: [Open Image] [Copy Image Path] [Copy Source].
-  - action: assert_contains
-    text: "[Open Image]"
   # The affordance row is led by the dim "◇ mermaid" label.
   - action: assert_contains
     text: "◇ mermaid"
-  # Rendering is LAZY: detection alone never dispatches a PNG render, so the row's
-  # transient "rendering diagram…" hint is absent until an [Open Image]/[Copy
-  # Image Path] click. This distinguishes lazy from eager without depending on the
-  # OS clipboard/viewer.
+  # The affordance row has only [Copy Source] (no PNG rasterizer / [Open Image]).
   - action: assert_not_contains
-    text: "rendering diagram"
-  # The full-fidelity PNG is text + mouse hit-rects only, never an inline image.
+    text: "[Open Image]"
+  # Inline Unicode art + text affordance row never emit Kitty graphics escapes.
   - action: assert_no_kitty_graphics
   - action: assert_not_contains
     text: panicked
   - action: screenshot
     name: mermaid-affordances
-    note: Mermaid fence rendered inline as Unicode art with a clickable affordance row.
+    note: Mermaid fence rendered inline as Unicode art with a clickable [Copy Source] affordance row.

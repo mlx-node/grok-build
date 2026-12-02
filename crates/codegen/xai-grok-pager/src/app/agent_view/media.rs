@@ -223,9 +223,8 @@ impl AgentView {
         Some(format!("{transmit_esc}{place_esc}"))
     }
 
-    /// Paint each visible Mermaid affordance row (`◇ mermaid [Open Image] [Copy Image Path] [Copy Source]`) and register its click hit-rects.
-    /// Every button is always clickable (`[Open]`/`[Copy path]` render lazily on click).
-    /// The painted labels and the hit-rects therefore can't drift.
+    /// Paint each visible Mermaid affordance row (`◇ mermaid   [Copy Source]`) and register its click hit-rect.
+    /// The painted label and hit-rect share one layout source of truth and can't drift.
     pub(super) fn paint_diagram_affordances(
         &mut self,
         buf: &mut Buffer,
@@ -237,14 +236,12 @@ impl AgentView {
         use unicode_width::UnicodeWidthStr;
 
         let (hover_col, hover_row) = self.last_mouse_pos;
+        let row = affordance_row();
         for aff in placements {
             let crate::scrollback::render::DiagramAffordancePlacement {
                 screen_rect: rect,
                 source,
             } = aff;
-            // The transient `rendering…` hint shows only while an on-click render for this diagram is in flight
-            let rendering = self.diagram_is_rendering(&source);
-            let row = affordance_row(rendering);
             // A segment is drawn only if it fits wholly within the row width (which already excludes the timestamp reserve)
             // Labels never spill past the content area and hit-rects stay inside the row
             let fits =
@@ -298,24 +295,7 @@ impl AgentView {
                         .push((hit, btn.kind, idx));
                 }
             }
-
-            // Trailing dim `rendering…` hint after the buttons (not clickable).
-            if let Some((col, status)) = row.status
-                && fits(col, status)
-            {
-                buf.set_string_safe(
-                    rect.x.saturating_add(col),
-                    rect.y,
-                    status,
-                    Style::default().fg(theme.gray_dim),
-                );
-            }
         }
-    }
-
-    /// Whether the diagram with `source` has an on-click render in flight (drives the affordance row's transient `rendering…` hint).
-    fn diagram_is_rendering(&self, source: &str) -> bool {
-        self.mermaid_is_rendering(source)
     }
 
     /// Get or allocate a Kitty image ID for the given media path.
@@ -538,7 +518,7 @@ impl AgentView {
             return Some(InputOutcome::Changed);
         }
 
-        // Mermaid affordance row: render-on-click (Open/Copy path) or copy source
+        // Mermaid affordance row: copy source.
         // Resolve the kind and source index first so the `mermaid_buttons` borrow ends before the `&mut self` dispatch below
         let mermaid_hit = self
             .inline_media_hits
@@ -561,8 +541,7 @@ impl AgentView {
     }
 
     /// Route a Mermaid affordance-row click.
-    /// `[Copy source]` copies the diagram source (no render).
-    /// `source` is moved into the renderer, never cloned. `copy_to_clipboard` owns the copy toast.
+    /// `[Copy Source]` copies the diagram source to the clipboard (`copy_to_clipboard` owns the toast).
     fn on_mermaid_affordance_click(
         &mut self,
         kind: crate::scrollback::blocks::mermaid_content::AffordanceKind,
@@ -578,14 +557,6 @@ impl AgentView {
                         Some(serde_json::json!({ "source_len": source.len() })),
                     );
                 }
-            }
-            AffordanceKind::Open | AffordanceKind::CopyPath => {
-                let action = if matches!(kind, AffordanceKind::Open) {
-                    crate::app::mermaid_worker::MermaidClickAction::Open
-                } else {
-                    crate::app::mermaid_worker::MermaidClickAction::CopyPath
-                };
-                self.request_mermaid_render(source, action);
             }
         }
     }

@@ -3789,7 +3789,6 @@ impl AppView {
                 needs_redraw |= child_view.tick_drag_autoscroll();
                 needs_redraw |= child_view.poll_link_modifier();
                 needs_redraw |= child_view.poll_scrollback_search();
-                needs_redraw |= child_view.mermaid_tick();
                 needs_redraw |= Self::tick_agent_image_load(child_view);
                 needs_redraw |= Self::tick_agent_block_viewer(child_view);
             }
@@ -3901,7 +3900,6 @@ impl AppView {
                 }
                 needs_redraw = true;
             }
-            needs_redraw |= agent.mermaid_tick();
             if let Some(ref mut video) = agent.inline_video
                 && !video.finished
                 && !video.frames.is_empty()
@@ -4111,7 +4109,6 @@ impl AppView {
                     || agent.video_viewer.as_ref().is_some_and(|v| v.playing)
                     || agent.inline_video.as_ref().is_some_and(|v| !v.finished)
                     || agent.video_load_rx.is_some()
-                    || agent.mermaid_needs_tick()
                     || !agent.permission_queue.is_empty()
                     || matches!(
                         agent.active_modal.as_ref(),
@@ -4141,7 +4138,6 @@ impl AppView {
                             || child.block_viewer.is_some()
                             || child.image_viewer.as_ref().is_some_and(|v| v.loading)
                             || child.image_load_rx.is_some()
-                            || child.mermaid_needs_tick()
                     });
                 if fast {
                     return TickDemand::Fast;

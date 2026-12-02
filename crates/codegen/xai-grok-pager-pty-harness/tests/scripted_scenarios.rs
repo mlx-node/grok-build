@@ -170,8 +170,8 @@ async fn scripted_image_normalize_persist_atomic() {
     run_scenario("image_normalize_persist_atomic.yaml").await;
 }
 
-/// A Mermaid fence (the engine is always compiled in) renders as an inline Unicode-art diagram, not an inline image.
-/// A clickable affordance row follows: [Open Image] [Copy Image Path] [Copy Source].
+/// A Mermaid fence renders as an inline Unicode-art diagram, not an inline image.
+/// A clickable affordance row follows: `◇ mermaid   [Copy Source]`.
 /// The run never panics.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "scripted scenario; run with cargo test -- --ignored"]

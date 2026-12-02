@@ -1,10 +1,9 @@
 //! The `render_mermaid` user setting (`auto | on | off`).
 //!
 //! Fenced ` ```mermaid ` blocks are rendered inline as Unicode box-drawing art by the markdown renderer.
-//! This setting controls the full-fidelity affordance row layered beneath that art.
-//! `auto`/`on` add the clickable row (`◇ mermaid [Open Image] [Copy Image Path] [Copy Source]`); `off` shows the inline art alone.
-//! The PNG render engine is always compiled in, and the PNG is never drawn as an inline image (it opens in the OS viewer).
-//! So the treatment is identical in every terminal.
+//! This setting controls the clickable affordance row layered beneath that art.
+//! `auto`/`on` add the clickable row (`◇ mermaid   [Copy Source]`); `off` shows the inline art alone.
+//! The affordance row is plain text plus a mouse hit-rect, so the treatment is identical in every terminal.
 
 /// User preference for rendering Mermaid diagrams.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]

@@ -1508,18 +1508,17 @@ pub(super) mod paste_key_tests {
         assert!(agent.inline_media_ids.is_empty());
         assert!(!agent.terminal_size_stale, "draw re-measure ends staleness");
     }
-    /// `[Copy source]` copies the diagram source with NO render dispatched (it needs no PNG), in every build.
+    /// `[Copy Source]` copies the diagram source to the clipboard and emits a copy toast.
     /// A click outside every hit-rect falls through.
-    /// Lazy `[Open]`/`[Copy path]` routing is covered (engine-gated) by `mermaid_open_click_routes_to_lazy_render`.
     #[test]
-    fn mermaid_copy_source_click_copies_without_render() {
+    fn mermaid_copy_source_click_copies_source() {
         use crate::scrollback::blocks::mermaid_content::AffordanceKind;
         use ratatui::layout::Rect;
         let mut agent = make_agent();
         agent.inline_media_hits.mermaid_sources = vec!["flowchart TD\nA-->B\n".to_string()];
         agent.inline_media_hits.mermaid_buttons =
-            vec![(Rect::new(35, 0, 13, 1), AffordanceKind::CopySource, 0)];
-        let out = agent.handle_inline_media_click(36, 0);
+            vec![(Rect::new(12, 0, 13, 1), AffordanceKind::CopySource, 0)];
+        let out = agent.handle_inline_media_click(13, 0);
         assert!(matches!(out, Some(InputOutcome::Changed)));
         let toast = agent
             .toast
@@ -1533,49 +1532,21 @@ pub(super) mod paste_key_tests {
                 || toast.starts_with("Copy failed"),
             "copy-source emits a clipboard toast, got {toast:?}",
         );
-        assert!(
-            !agent.mermaid_needs_tick(),
-            "copy source dispatches no render"
-        );
         agent.toast = None;
         assert!(agent.handle_inline_media_click(60, 5).is_none());
     }
-    /// `[Open]`/`[Copy path]` route to the lazy render path.
-    /// With no session dir there is nowhere to cache a PNG, so the request reports "not ready".
-    /// That proves the click reached `request_mermaid_render` rather than an eager/open path.
-    #[test]
-    fn mermaid_open_click_routes_to_lazy_render() {
-        use crate::scrollback::blocks::mermaid_content::AffordanceKind;
-        use ratatui::layout::Rect;
-        for kind in [AffordanceKind::Open, AffordanceKind::CopyPath] {
-            let mut agent = make_agent();
-            agent.inline_media_hits.mermaid_sources = vec!["flowchart TD\nA-->B\n".to_string()];
-            agent.inline_media_hits.mermaid_buttons = vec![(Rect::new(12, 0, 6, 1), kind, 0)];
-            let out = agent.handle_inline_media_click(13, 0);
-            assert!(matches!(out, Some(InputOutcome::Changed)));
-            let toast = agent
-                .toast
-                .as_ref()
-                .map(|(m, _)| m.clone())
-                .unwrap_or_default();
-            assert!(
-                toast.contains("not ready"),
-                "{kind:?} routes to the lazy render path (no session dir): {toast:?}",
-            );
-        }
-    }
     /// The real painter (`paint_diagram_affordances`) lays the row from the single layout source of truth.
-    /// A leading dim `◇ mermaid` label comes first, then the three always-clickable buttons shifted right past the label.
-    /// Each button registers a hit-rect carrying the source.
+    /// A leading dim `◇ mermaid` label comes first, then the clickable `[Copy Source]` button shifted right past the label.
+    /// The button registers a hit-rect carrying the source.
     #[test]
-    fn paints_affordance_row_with_label_and_registers_all_buttons() {
+    fn paints_affordance_row_with_label_and_registers_copy_source_button() {
         use crate::scrollback::blocks::mermaid_content::{AffordanceKind, affordance_row};
         use crate::scrollback::render::DiagramAffordancePlacement;
         use ratatui::buffer::Buffer;
         use ratatui::layout::Rect;
         let theme = Theme::current();
         let source = "flowchart TD\nA-->B\n".to_string();
-        let layout = affordance_row(false);
+        let layout = affordance_row();
         let cols = layout.buttons.map(|b| b.col);
         let mut agent = make_agent();
         let rect = Rect::new(0, 0, 80, 1);
@@ -1599,18 +1570,12 @@ pub(super) mod paste_key_tests {
             theme.gray_dim,
             "the ◇ mermaid label is dim",
         );
-        assert_eq!(span(cols[0], 12), "[Open Image]");
-        assert_eq!(span(cols[1], 17), "[Copy Image Path]");
-        assert_eq!(span(cols[2], 13), "[Copy Source]");
+        assert_eq!(span(cols[0], 13), "[Copy Source]");
         let buttons = &agent.inline_media_hits.mermaid_buttons;
-        assert_eq!(buttons.len(), 3);
+        assert_eq!(buttons.len(), 1);
         assert_eq!(
             buttons.iter().map(|&(_, k, _)| k).collect::<Vec<_>>(),
-            vec![
-                AffordanceKind::Open,
-                AffordanceKind::CopyPath,
-                AffordanceKind::CopySource
-            ],
+            vec![AffordanceKind::CopySource],
         );
         for (i, &(r, _, idx)) in buttons.iter().enumerate() {
             assert_eq!(
@@ -1620,13 +1585,12 @@ pub(super) mod paste_key_tests {
                     .unwrap_or_else(|| panic!("missing index")),
                 "hit-rect aligns with painted column"
             );
-            assert_eq!(idx, 0, "all buttons index the one source");
+            assert_eq!(idx, 0, "button indexes the source");
         }
         assert_eq!(agent.inline_media_hits.mermaid_sources, vec![source]);
     }
-    /// The hovered button is highlighted (BOLD|UNDERLINED, `text_primary`).
-    /// Every other button stays at the idle `gray` with no bold/underline, brighter than the dim `gray_dim` label so it stays discoverable.
-    /// With the cursor off the row, all buttons are idle.
+    /// The hovered `[Copy Source]` button is highlighted (BOLD|UNDERLINED, `text_primary`).
+    /// With the cursor off the row, the button stays at the idle `gray` with no bold/underline, brighter than the dim `gray_dim` label so it stays discoverable.
     #[test]
     fn paints_affordance_row_highlights_only_the_hovered_button() {
         use crate::scrollback::blocks::mermaid_content::affordance_row;
@@ -1635,7 +1599,7 @@ pub(super) mod paste_key_tests {
         use ratatui::layout::Rect;
         use ratatui::style::Modifier;
         let theme = Theme::current();
-        let cols = affordance_row(false).buttons.map(|b| b.col);
+        let cols = affordance_row().buttons.map(|b| b.col);
         let placement = |rect: Rect| DiagramAffordancePlacement {
             screen_rect: rect,
             source: "A-->B\n".to_string(),
@@ -1651,20 +1615,12 @@ pub(super) mod paste_key_tests {
                 && buf.cell((x, 0)).unwrap().fg == theme.gray
         };
         let mut agent = make_agent();
-        agent.last_mouse_pos = (cols[1] + 1, 0);
+        agent.last_mouse_pos = (cols[0] + 1, 0);
         let mut buf = Buffer::empty(rect);
         agent.paint_diagram_affordances(&mut buf, vec![placement(rect)], &theme);
         assert!(
-            highlighted(&buf, cols[1]),
-            "hovered [Copy Image Path] is BOLD|UNDERLINED + text_primary",
-        );
-        assert!(
-            idle(&buf, cols[0]),
-            "non-hovered [Open Image] stays idle gray"
-        );
-        assert!(
-            idle(&buf, cols[2]),
-            "non-hovered [Copy Source] stays idle gray",
+            highlighted(&buf, cols[0]),
+            "hovered [Copy Source] is BOLD|UNDERLINED + text_primary",
         );
         assert_eq!(buf.cell((0, 0)).unwrap().fg, theme.gray_dim);
         assert!(
@@ -1675,12 +1631,11 @@ pub(super) mod paste_key_tests {
         agent.last_mouse_pos = (79, 0);
         let mut buf = Buffer::empty(rect);
         agent.paint_diagram_affordances(&mut buf, vec![placement(rect)], &theme);
-        for col in cols {
-            assert!(idle(&buf, col), "no hover ⇒ all buttons idle gray");
-        }
+        assert!(idle(&buf, cols[0]), "no hover ⇒ button stays idle gray");
     }
     /// Narrow rows clip whole segments rather than spilling past the row width.
-    /// A row wide enough for the label and `[Open]` paints just those and registers only `[Open]`'s hit-rect; the clipped buttons register none.
+    /// A row wide enough for `◇ mermaid` (width 9) but too narrow for `[Copy Source]` (cols 12..25) paints only the label and registers no hit-rect.
+    /// Widening to 25 columns paints `[Copy Source]` and registers its hit-rect.
     #[test]
     fn paints_affordance_row_clips_segments_to_row_width() {
         use crate::scrollback::render::DiagramAffordancePlacement;
@@ -1688,12 +1643,12 @@ pub(super) mod paste_key_tests {
         use ratatui::layout::Rect;
         let theme = Theme::current();
         let mut agent = make_agent();
-        let rect = Rect::new(0, 0, 24, 1);
+        let narrow = Rect::new(0, 0, 24, 1);
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 1));
         agent.paint_diagram_affordances(
             &mut buf,
             vec![DiagramAffordancePlacement {
-                screen_rect: rect,
+                screen_rect: narrow,
                 source: "A-->B\n".to_string(),
             }],
             &theme,
@@ -1702,17 +1657,43 @@ pub(super) mod paste_key_tests {
             .filter_map(|x| buf.cell((x, 0)).map(|c| c.symbol()))
             .collect();
         assert!(
-            row.contains("[Open Image]"),
-            "[Open Image] fits and is painted: {row:?}"
+            row.contains("\u{25c7} mermaid"),
+            "label fits and is painted: {row:?}"
         );
         assert!(
             !row.contains("[Copy"),
-            "clipped segments are not painted: {row:?}"
+            "clipped button is not painted: {row:?}"
+        );
+        assert!(
+            agent.inline_media_hits.mermaid_buttons.is_empty(),
+            "clipped button registers no hit-rect",
+        );
+        assert!(
+            agent.inline_media_hits.mermaid_sources.is_empty(),
+            "clipped button does not retain source",
+        );
+
+        let exact = Rect::new(0, 0, 25, 1);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 1));
+        agent.paint_diagram_affordances(
+            &mut buf,
+            vec![DiagramAffordancePlacement {
+                screen_rect: exact,
+                source: "A-->B\n".to_string(),
+            }],
+            &theme,
+        );
+        let row: String = (0..80)
+            .filter_map(|x| buf.cell((x, 0)).map(|c| c.symbol()))
+            .collect();
+        assert!(
+            row.contains("[Copy Source]"),
+            "[Copy Source] fits at 25 cols and is painted: {row:?}"
         );
         assert_eq!(
             agent.inline_media_hits.mermaid_buttons.len(),
             1,
-            "only the [Open Image] hit-rect is registered",
+            "[Copy Source] hit-rect is registered when it fits",
         );
     }
     /// `render_dropdown_chrome` anchors the items band above the prompt by default (full TUI) and below it when `below = true` (minimal mode).

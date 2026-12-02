@@ -37,7 +37,6 @@ members = [
     "crates/codegen/xai-grok-markdown-core",
     "crates/codegen/xai-grok-mcp",
     "crates/codegen/xai-grok-memory",
-    "crates/codegen/xai-grok-mermaid",
     "crates/codegen/xai-grok-models",
     "crates/codegen/xai-grok-pager",
     "crates/codegen/xai-grok-pager-bin",
@@ -84,10 +83,6 @@ members = [
     "crates/common/xai-tool-protocol",
     "crates/common/xai-tool-runtime",
     "crates/common/xai-tool-types",
-    "third_party/dagre_rust",
-    "third_party/graphlib_rust",
-    "third_party/mermaid-to-svg",
-    "third_party/ordered_hashmap",
 ]
 
 [workspace.package]
@@ -143,7 +138,6 @@ eventsource-stream = "0.2"
 fastrand = "2"
 filetime = "0.2.25"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-fontdb = "0.23"
 fs2 = "0.4"
 futures = "0.3"
 futures-util = "0.3"
@@ -172,7 +166,6 @@ linkify = "0.10"
 lipsum = "0.9"
 log = { version = "0.4", features = ["kv", "kv_unstable"] }
 md5 = "0.8"
-mermaid-to-svg = { path = "third_party/mermaid-to-svg" }
 minijinja = "2.9"
 mockito = "1"
 moka = "0.12"
@@ -198,7 +191,6 @@ reflink-copy = "0.1"
 regex = "1"
 reqwest = { version = "0.12", features = ["rustls-tls", "stream", "json", "multipart", "http2", "blocking", "socks"], default-features = false }
 reqwest-middleware = { version = "0.4.1", features = ["json", "multipart"] }
-resvg = { version = "0.47", default-features = false, features = ["text"] }
 rhai = { version = "1.25", features = ["serde"] }
 ring = "0.17"
 rstest = "0.25"
@@ -235,7 +227,6 @@ tikv-jemalloc-ctl = "0.7"
 tikv-jemalloc-sys = "0.7"
 tikv-jemallocator = { version = "0.7", features = ["unprefixed_malloc_on_supported_platforms"] }
 time = "0.3"
-tiny-skia = "0.12"
 tokio = { version = "1", features = ["full"] }
 tokio-retry = "0.3"
 tokio-stream = { version = "0.1", features = ["net"] }
@@ -292,7 +283,6 @@ xai-grok-markdown = { path = "crates/codegen/xai-grok-markdown" }
 xai-grok-markdown-core = { path = "crates/codegen/xai-grok-markdown-core" }
 xai-grok-mcp = { path = "crates/codegen/xai-grok-mcp" }
 xai-grok-memory = { path = "crates/codegen/xai-grok-memory" }
-xai-grok-mermaid = { path = "crates/codegen/xai-grok-mermaid" }
 xai-grok-models = { path = "crates/codegen/xai-grok-models" }
 xai-grok-permission-rules = { path = "crates/codegen/xai-grok-permission-rules" }
 xai-grok-sampler = { path = "crates/codegen/xai-grok-sampler" }

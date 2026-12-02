@@ -33,8 +33,6 @@ const GAP_Y: usize = 2;
 const WRAP_WIDTH: usize = 24;
 const MAX_LINES: usize = 4;
 /// Identifier-boundary characters preferred as break points when a single word is too wide to fit, so it is not sliced mid-segment.
-/// Mirrors `TOKEN_BREAK_CHARS` in `third_party/mermaid-to-svg/src/text_wrap.rs`.
-/// The two renderers are deliberately independent, so keep these two in sync.
 const LABEL_BREAK_CHARS: [char; 4] = ['_', '-', '.', '/'];
 /// Sentinel marking the trailing column of a wide glyph (never emitted).
 const CONT: char = '\u{0}';
@@ -3920,7 +3918,7 @@ fn draw_seq_text(canvas: &mut Canvas, text: &str, x: usize, y: usize, cls: Cls) 
 }
 
 const TOO_WIDE_HINT: &str =
-    "This diagram is too wide to display here \u{2014} open the image to view it in full.";
+    "This diagram is too wide to display here \u{2014} widen the terminal or copy the source.";
 
 fn fallback(
     src: &str,
@@ -4620,8 +4618,8 @@ mod tests {
             .expect("note row");
         assert!(note > bottom, "note must be below the box:\n{joined}");
         assert!(
-            joined.contains("open the image"),
-            "note points at the image:\n{joined}"
+            joined.contains("copy the source"),
+            "note suggests widening or copying source:\n{joined}"
         );
 
         assert!(

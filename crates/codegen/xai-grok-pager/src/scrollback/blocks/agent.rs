@@ -282,7 +282,7 @@ mod tests {
         assert_eq!(non_selectable(&off), 0, "off mode must not add a row");
 
         // auto: exactly one extra non-selectable row beneath the diagram (the affordance row)
-        // The row is blank in `output()`; the draw loop paints its `◇ mermaid [Open Image] [Copy Image Path] [Copy Source]` buttons
+        // The row is blank in `output()`; the draw loop paints its `◇ mermaid   [Copy Source]` row
         crate::appearance::cache::set_render_mermaid(RenderMermaid::Auto);
         let auto = AgentMessageBlock::new(MERMAID_MD).output(&ctx(40, false));
         assert_eq!(
@@ -359,7 +359,7 @@ mod tests {
         }
 
         /// A detected diagram keeps its source code block on screen and exposes a single affordance row.
-        /// The row carries the diagram source, the data every lazy `[Open]`/`[Copy path]`/`[Copy source]` button acts on.
+        /// The row carries the diagram source copied when `[Copy Source]` is clicked.
         /// Rendering is lazy, so no path/state is tracked on the row.
         #[test]
         fn diagram_exposes_affordance_carrying_source_and_keeps_source_block() {
