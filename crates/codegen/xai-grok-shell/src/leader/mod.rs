@@ -818,14 +818,6 @@ pub enum ConnectionError {
     Timeout,
     #[error("Reconnection cancelled")]
     Cancelled,
-    #[error(
-        "leader mode is unavailable under sandbox profile '{0}': the leader is a \
-         separate, shared process this client cannot prove is confined by that \
-         profile, so tools are not guaranteed to stay inside it. Disable the \
-         profile at the source that selected it (CLI, env, config, or a managed \
-         requirement)"
-    )]
-    SandboxConfinement(&'static str),
 }
 /// Handle for a connection to the leader process.
 /// Provides send/receive methods for ACP message payloads.
@@ -1029,13 +1021,6 @@ impl LeaderReconnector {
                 Ok(conn) => {
                     info!(attempt, "Reconnected to leader");
                     return Ok(conn.into_channels_with_disconnect());
-                }
-                Err(e) if is_terminal_refusal(&e) => {
-                    warn!(attempt, error = %e, "Reconnection refused (terminal)");
-                    let _ = self.status_tx.send(ConnectionStatus::Failed {
-                        error: e.to_string(),
-                    });
-                    return Err(e);
                 }
                 Err(e) => {
                     warn!(attempt, error = %e, "Reconnection attempt failed");
@@ -1328,10 +1313,6 @@ fn is_connect_level_failure(error: &ConnectionError) -> bool {
         ConnectionError::Timeout | ConnectionError::Client(ClientError::Connect(_, _))
     )
 }
-/// Policy refusals that can never succeed on reconnect retry (not zombie-evictable).
-fn is_terminal_refusal(error: &ConnectionError) -> bool {
-    matches!(error, ConnectionError::SandboxConfinement(_))
-}
 /// Evict a suspected zombie leader (holds the flock but is not connectable).
 /// SIGTERM, wait, then escalate to SIGKILL if it overran the grace window.
 async fn evict_zombie_leader(pid: u32, sock_path: &Path, waited: Duration) {
@@ -1379,9 +1360,6 @@ pub async fn connect_or_spawn(
     env_urls: &LeaderEnvUrls,
     capabilities: ClientCapabilities,
 ) -> Result<LeaderConnection, ConnectionError> {
-    if let Some(profile) = xai_grok_sandbox::requested_confinement_profile() {
-        return Err(ConnectionError::SandboxConfinement(profile));
-    }
     let start = std::time::Instant::now();
     let mut lock = LeaderLock::new(&env_urls.grok_ws_url);
     let sock_path = lock.socket_path().clone();
@@ -1623,8 +1601,10 @@ fn open_leader_log(log_path: &Path) -> std::io::Result<std::fs::File> {
 /// Fallback leader RUST_LOG when neither GROK_LEADER_LOG nor RUST_LOG is set.
 /// Crates that took code out of `xai_grok_shell` are listed so their events keep reaching the leader log.
 const LEADER_DEFAULT_LOG_DIRECTIVES: &str = "xai_grok_shell=info,xai_grok_gateway=info,xai_grok_config=info,xai_grok_agent_config=info,xai_grok_external_agent_migration=info,xai_grok_login=info,xai_acp_lib=warn,xai_grok_mcp=warn";
-fn spawn_leader_subprocess(env_urls: &LeaderEnvUrls) -> Result<u32, ConnectionError> {
-    let exe = resolve_exe_for_spawn()?;
+fn build_leader_subprocess_command(
+    exe: std::path::PathBuf,
+    env_urls: &LeaderEnvUrls,
+) -> Command {
     let mut cmd = Command::new(exe);
     cmd.arg("agent").arg("leader");
     cmd.arg("--no-exit-on-disconnect");
@@ -1639,11 +1619,17 @@ fn spawn_leader_subprocess(env_urls: &LeaderEnvUrls) -> Result<u32, ConnectionEr
         "GROK_HOOKS_LOG",
         "GROK_LOG_SAMPLING",
         "GROK_INSTRUMENTATION",
+        "GROK_SANDBOX",
     ] {
         if let Some(v) = std::env::var_os(key) {
             cmd.env(key, v);
         }
     }
+    cmd
+}
+fn spawn_leader_subprocess(env_urls: &LeaderEnvUrls) -> Result<u32, ConnectionError> {
+    let exe = resolve_exe_for_spawn()?;
+    let mut cmd = build_leader_subprocess_command(exe, env_urls);
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null());
     let log_path = crate::util::grok_home::grok_home().join("leader.log");
@@ -1870,26 +1856,6 @@ mod tests {
         )));
         assert!(!is_connect_level_failure(&ConnectionError::Client(
             ClientError::ConnectionClosed
-        )));
-        assert!(!is_connect_level_failure(
-            &ConnectionError::SandboxConfinement("strict")
-        ));
-    }
-    #[test]
-    fn terminal_refusal_classification() {
-        assert!(is_terminal_refusal(&ConnectionError::SandboxConfinement(
-            "strict"
-        )));
-        assert!(!is_terminal_refusal(&ConnectionError::Timeout));
-        assert!(!is_terminal_refusal(&ConnectionError::SpawnFailed(
-            "boom".into()
-        )));
-        assert!(!is_terminal_refusal(&ConnectionError::Cancelled));
-        assert!(!is_terminal_refusal(&ConnectionError::Lock(
-            LockError::AcquireInProgress {
-                path: PathBuf::from("/x/leader.lock"),
-                holder_pid: Some(1),
-            }
         )));
     }
     /// Per-PID eviction budget: allows `max` attempts, then denies; a PID change resets the counter so a fresh zombie gets its own budget.
@@ -2633,5 +2599,41 @@ mod tests {
                 .is_ok()
         );
         handle.cancel.cancel();
+    }
+    #[serial_test::serial(GROK_SANDBOX)]
+    #[test]
+    fn leader_subprocess_command_forwards_grok_sandbox_env() {
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => unsafe { std::env::set_var("GROK_SANDBOX", v) },
+                    None => unsafe { std::env::remove_var("GROK_SANDBOX") },
+                }
+            }
+        }
+        let _guard = EnvGuard(std::env::var_os("GROK_SANDBOX"));
+        let env_urls = LeaderEnvUrls {
+            grok_ws_url: "wss://example.invalid".into(),
+            grok_ws_origin: "https://example.invalid".into(),
+        };
+
+        // Propagated opt-out (e.g. set by parent `configure_process_env`) reaches the child.
+        unsafe { std::env::set_var("GROK_SANDBOX", "off") };
+        let cmd = build_leader_subprocess_command(PathBuf::from("mlx-agent"), &env_urls);
+        let sandbox_env = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "GROK_SANDBOX")
+            .and_then(|(_, v)| v.and_then(|s| s.to_str()));
+        assert_eq!(sandbox_env, Some("off"));
+
+        // Direct callers with an enforcing value are NOT silently stripped.
+        unsafe { std::env::set_var("GROK_SANDBOX", "strict") };
+        let cmd = build_leader_subprocess_command(PathBuf::from("mlx-agent"), &env_urls);
+        let sandbox_env = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "GROK_SANDBOX")
+            .and_then(|(_, v)| v.and_then(|s| s.to_str()));
+        assert_eq!(sandbox_env, Some("strict"));
     }
 }

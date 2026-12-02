@@ -158,6 +158,12 @@ pub struct TelemetryRequirements {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct SandboxRequirements {
+    #[serde(default, deserialize_with = "de_string")]
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct RequirementsToml {
     #[serde(default, deserialize_with = "de_section")]
     pub models: ModelRequirements,
@@ -173,12 +179,26 @@ pub struct RequirementsToml {
     pub endpoints: EndpointRequirements,
     #[serde(default, deserialize_with = "de_section")]
     pub telemetry: TelemetryRequirements,
+    #[serde(default, deserialize_with = "de_section")]
+    pub sandbox: SandboxRequirements,
 }
 
 impl RequirementsToml {
     #[must_use]
     pub fn from_value(layer: &toml::Value) -> Self {
         Self::deserialize(layer.clone()).unwrap_or_default()
+    }
+
+    /// Returns the requested sandbox profile if `[sandbox].profile` is set to a non-empty value
+    /// other than exact lowercase `"off"` or `"none"` (trimmed).
+    #[must_use]
+    pub fn unsupported_sandbox_profile(&self) -> Option<&str> {
+        let trimmed = self.sandbox.profile.as_deref()?.trim();
+        if trimmed.is_empty() || matches!(trimmed, "off" | "none") {
+            None
+        } else {
+            Some(trimmed)
+        }
     }
 
     pub fn tool_pins(&self) -> impl Iterator<Item = (ToolFeature, bool)> + '_ {

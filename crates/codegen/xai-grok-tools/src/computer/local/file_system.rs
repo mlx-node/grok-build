@@ -21,12 +21,6 @@ const WINDOWS_ERROR_SHARING_VIOLATION: i32 = 32;
 #[cfg(any(windows, test))]
 const WINDOWS_ERROR_LOCK_VIOLATION: i32 = 33;
 
-/// Check if an IO error is a permission denial (EACCES or EPERM),
-/// which indicates a sandbox violation.
-fn is_permission_error(e: &io::Error) -> bool {
-    matches!(e.kind(), io::ErrorKind::PermissionDenied)
-}
-
 #[cfg(any(windows, test))]
 fn is_windows_transient_write_lock_raw_os_error(raw_os_error: Option<i32>) -> bool {
     matches!(
@@ -136,20 +130,12 @@ where
 impl AsyncFileSystem for LocalFs {
     #[tracing::instrument(name = "fs.read_file", skip_all)]
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>, ComputerError> {
-        match crate::util::file_reader::read_file(
+        crate::util::file_reader::read_file(
             path,
             crate::util::file_reader::FileReadOptions::default(),
         )
         .await
-        {
-            Ok(data) => Ok(data),
-            Err(e) => {
-                if is_permission_error(&e) {
-                    xai_grok_sandbox::log_violation(&path.display().to_string(), "read");
-                }
-                Err(e.into())
-            }
-        }
+        .map_err(Into::into)
     }
 
     fn supports_bounded_read(&self) -> bool {
@@ -172,31 +158,16 @@ impl AsyncFileSystem for LocalFs {
             },
         )
         .await
-        .map_err(|error| {
-            if is_permission_error(&error) {
-                xai_grok_sandbox::log_violation(&path.display().to_string(), "read");
-            }
-            ComputerError::from(error)
-        })
+        .map_err(ComputerError::from)
     }
 
     #[tracing::instrument(name = "fs.write_file", skip_all)]
     async fn write_file(&self, path: &Path, data: &[u8]) -> Result<(), ComputerError> {
         // implicitly creates the missing directories if any
-        if let Some(dir) = path.parent()
-            && let Err(e) = fs::create_dir_all(dir).await
-        {
-            if is_permission_error(&e) {
-                xai_grok_sandbox::log_violation(&dir.display().to_string(), "mkdir");
-            }
-            return Err(e.into());
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).await?;
         }
-        if let Err(e) = write_file_with_transient_lock_retries(path, data).await {
-            if is_permission_error(&e) {
-                xai_grok_sandbox::log_violation(&path.display().to_string(), "write");
-            }
-            return Err(e.into());
-        }
+        write_file_with_transient_lock_retries(path, data).await?;
         Ok(())
     }
 
@@ -211,12 +182,7 @@ impl AsyncFileSystem for LocalFs {
 
     #[tracing::instrument(name = "fs.delete_file", skip_all)]
     async fn delete_file(&self, path: &Path) -> Result<(), ComputerError> {
-        if let Err(e) = fs::remove_file(path).await {
-            if is_permission_error(&e) {
-                xai_grok_sandbox::log_violation(&path.display().to_string(), "delete");
-            }
-            return Err(e.into());
-        }
+        fs::remove_file(path).await?;
         Ok(())
     }
 }

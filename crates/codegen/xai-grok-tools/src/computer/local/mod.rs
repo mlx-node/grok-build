@@ -37,8 +37,8 @@ impl Default for SearchShadowConfig {
 }
 
 /// Standard child wiring shared by every local shell spawn site: closed stdin, piped stdout,
-/// caller-chosen `stderr`, `kill_on_drop`, detach hook, then the child-network filter. Any
-/// `fd_mappings` go on before this so they map first in the child.
+/// caller-chosen `stderr`, `kill_on_drop`, and the detach hook. Any `fd_mappings` go on before
+/// this so they map first in the child.
 pub(super) fn wire_child_command(cmd: &mut tokio::process::Command, stderr: std::process::Stdio) {
     // No `process_group(0)`: std runs setpgid() before the pre_exec hooks, so the detach hook's
     // setsid() would fail with EPERM.
@@ -47,7 +47,6 @@ pub(super) fn wire_child_command(cmd: &mut tokio::process::Command, stderr: std:
         .stderr(stderr)
         .kill_on_drop(true);
     xai_tty_utils::detach_command(cmd);
-    xai_grok_sandbox::child_net::restrict_child_network(cmd);
 }
 
 #[cfg(all(test, target_os = "linux"))]

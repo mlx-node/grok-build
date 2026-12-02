@@ -1383,12 +1383,6 @@ impl AgentView {
         if show_worktree_label {
             location.push(crate::views::location::worktree_badge(&theme).patch_style(bg));
         }
-        if let Some(profile) = xai_grok_sandbox::profile_name() {
-            location.push(Span::styled(
-                format!("sandbox:{profile} "),
-                bg.fg(theme.warning),
-            ));
-        }
         let prefix_width: u16 = location.iter().map(|s| s.width() as u16).sum();
         let path_width = short.width() as u16;
         let title = overlay_header.title.and_then(|title| {

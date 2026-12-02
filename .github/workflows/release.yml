@@ -94,7 +94,7 @@ jobs:
         run: |
           if [ "${{ matrix.musl }}" = "true" ]; then
             cargo build --release --locked -p xai-grok-pager-bin \
-              --no-default-features --features "stock,sandbox-enforce" \
+              --no-default-features --features "stock" \
               --target ${{ matrix.target }}
           else
             cargo build --release --locked -p xai-grok-pager-bin \

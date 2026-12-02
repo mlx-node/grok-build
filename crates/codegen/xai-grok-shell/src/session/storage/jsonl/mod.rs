@@ -1207,8 +1207,7 @@ impl StorageAdapter for JsonlStorageAdapter {
             Ok(summary)
         } else {
             tracing::info!("Creating new session in JSONL");
-            let mut summary = Summary::new(info, model_id)?;
-            summary.sandbox_profile = xai_grok_sandbox::configured_profile_name().map(String::from);
+            let summary = Summary::new(info, model_id)?;
             self.write_summary_sync(info, &summary)?;
             Ok(summary)
         }

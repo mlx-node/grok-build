@@ -23,7 +23,7 @@ Grok Build also reads these layers, later rows winning except where a requiremen
 5. `GROK_CONFIG` (inline JSON) or `GROK_CONFIG_PATH` (JSON or TOML file). Allowlisted keys only.
 6. `$GROK_HOME/requirements.toml`, then `/etc/grok/requirements.toml`, then macOS MDM `ai.x.grok`. Admin layer. Keys marked `pin` in the table cannot be overridden; keys marked `yes` are also valid in this file.
 7. `GROK_*` environment variables.
-8. CLI flags such as `--model`, `--sandbox`, `--yolo`.
+8. CLI flags such as `--model`, `--yolo`.
 
 Run `grok inspect` or `grok inspect --json` to see which files and values won.
 
@@ -475,13 +475,6 @@ User-level configuration lives in `$GROK_HOME/config.toml` (default `~/.grok/con
 | Key | Type / Values | Requirements | Managed | Details |
 | --- | --- | --- | --- | --- |
 | `relay.enabled` | `boolean` | `yes` | `user` | Enable session relay sync. |
-
-### `sandbox`
-
-| Key | Type / Values | Requirements | Managed | Details |
-| --- | --- | --- | --- | --- |
-| `sandbox.auto_allow_bash` | `boolean` | `pin` | `user` | Skip bash permission prompts when a sandbox profile is active. Also GROK_SANDBOX_AUTO_ALLOW_BASH. |
-| `sandbox.profile` | `off / workspace / read-only / strict / string` | `pin` | `user` | Filesystem sandbox profile. Also `--sandbox` and GROK_SANDBOX. |
 
 ### `session`
 

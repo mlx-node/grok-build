@@ -272,7 +272,7 @@ allow = [
 ]
 ```
 
-`deny` always wins over `allow` (evaluation is `deny` > `ask` > `allow`), regardless of order or source. To block reads of paths outside your project at the OS level as well, combine deny rules with the `strict` sandbox profile (see [18-sandbox.md](18-sandbox.md)).
+`deny` always wins over `allow` (evaluation is `deny` > `ask` > `allow`), regardless of order or source.
 
 ### 3. Claude Code Compatibility (`.claude/settings.json`)
 
@@ -359,7 +359,7 @@ Path patterns are globs matched against the tool path after lexical normalizatio
 - Native Read/Edit/Grep checks follow in-path symlinks for deny and ask on the resolved target. An allow that matches only the resolved target does not grant allow for the tool argument.
 - An in-path symlink that cannot be resolved prompts when any deny or ask file rule applies to that tool.
 
-`Read` and `Edit` deny rules additionally apply to file paths that shell commands touch (for example `cat` or `sed` on a denied path), including literal inline scripts passed to `bash`, `sh`, `dash`, `zsh`, or `ksh` with `-c`. The shell-level check uses the same working-directory-aware normalization and symlink follow for deny/ask as the direct Read/Edit/Grep tools described above (an absolute operand under the working directory also matches rooted rules like `Read(src/**)`). For OS-level enforcement that covers every process, combine deny rules with the sandbox ([18-sandbox.md](18-sandbox.md)).
+`Read` and `Edit` deny rules additionally apply to file paths that shell commands touch (for example `cat` or `sed` on a denied path), including literal inline scripts passed to `bash`, `sh`, `dash`, `zsh`, or `ksh` with `-c`. The shell-level check uses the same working-directory-aware normalization and symlink follow for deny/ask as the direct Read/Edit/Grep tools described above (an absolute operand under the working directory also matches rooted rules like `Read(src/**)`).
 
 ### MCP Rules
 
@@ -531,18 +531,6 @@ Use `default` mode plus narrow `Bash(...)` allow rules for the commands you run 
 
 ---
 
-## Combining with the Sandbox
-
-Permissions control what the model is allowed to request. The OS-level sandbox (see [18-sandbox.md](18-sandbox.md)) controls what the process can do even after a command is approved.
-
-Recommended combination for untrusted code:
-
-1. `dontAsk` plus narrow allow rules, or a restrictive hook
-2. `--sandbox strict` or a custom profile
-3. Project trust plus review of any `SessionStart` hooks
-
----
-
 ## Managing Permissions in the TUI
 
 - Permission decisions appear in the transcript.
@@ -567,6 +555,5 @@ Recommended combination for untrusted code:
 - [Hooks](10-hooks.md) — PreToolUse and other lifecycle scripts
 - [Headless mode](14-headless-mode.md) — One-shot CLI and automation flags
 - [Agent mode](15-agent-mode.md) — ACP, stdio, and agent servers
-- [Sandbox](18-sandbox.md) — OS-level isolation profiles
 - [Configuration](05-configuration.md) — Native `config.toml` structure
 

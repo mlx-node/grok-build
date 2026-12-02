@@ -4,59 +4,40 @@ use xai_grok_tools::computer::local::MockFs;
 use super::*;
 use crate::util::config::RemoteSettings;
 
-const ALLOWED: GateInputs<'static> = GateInputs {
-    is_feature_enabled: true,
-    configured_profile: Some("off"),
-    requested_confinement: None,
-    is_inside_bwrap: false,
-};
-
 #[test]
-fn gate_opens_only_with_the_feature_a_recorded_unconfined_profile_and_no_bwrap() {
-    let cases = [
-        (ALLOWED, GateDecision::Enabled),
-        (
-            GateInputs {
-                is_feature_enabled: false,
-                ..ALLOWED
+fn gate_opens_directly_when_feature_is_enabled() {
+    assert_eq!(
+        GateDecision::Enabled,
+        decide_gate(GateInputs {
+            is_feature_enabled: true,
+        })
+    );
+    assert_eq!(
+        GateDecision::FeatureOff,
+        decide_gate(GateInputs {
+            is_feature_enabled: false,
+        })
+    );
+    assert!(matches!(
+        gate(
+            FileAccelerationSettings {
+                is_enabled: true,
+                routes: Some(Arc::from("test-route")),
             },
-            GateDecision::FeatureOff,
+            "session-1"
         ),
-        (
-            GateInputs {
-                configured_profile: None,
-                ..ALLOWED
+        FileAccelerationGate::Enabled(ctx) if ctx.routes.as_deref() == Some("test-route")
+    ));
+    assert!(matches!(
+        gate(
+            FileAccelerationSettings {
+                is_enabled: false,
+                routes: None,
             },
-            GateDecision::SandboxUnknown,
+            "session-1"
         ),
-        (
-            GateInputs {
-                configured_profile: Some("workspace"),
-                requested_confinement: Some("workspace"),
-                ..ALLOWED
-            },
-            GateDecision::SandboxRequested,
-        ),
-        (
-            GateInputs {
-                is_inside_bwrap: true,
-                ..ALLOWED
-            },
-            GateDecision::InsideBwrap,
-        ),
-        (
-            GateInputs {
-                is_feature_enabled: false,
-                configured_profile: None,
-                is_inside_bwrap: true,
-                ..ALLOWED
-            },
-            GateDecision::FeatureOff,
-        ),
-    ];
-    for (inputs, expected) in cases {
-        assert_eq!(expected, decide_gate(inputs), "{inputs:?}");
-    }
+        FileAccelerationGate::Disabled
+    ));
 }
 
 #[test]

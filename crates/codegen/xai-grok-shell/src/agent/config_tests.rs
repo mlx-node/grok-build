@@ -5854,6 +5854,19 @@ fn config_warns_on_section_typo() {
     assert!(unused.iter().any(|k| k == "endpoint"), "got: {unused:?}");
 }
 #[test]
+fn legacy_sandbox_table_deserializes_without_unrecognized_warnings() {
+    let toml_str = r#"
+        [sandbox]
+        profile = "workspace"
+        auto_allow_bash = true
+    "#;
+    let raw: toml::Value = toml::from_str(toml_str).unwrap();
+    let config = Config::new_from_toml_cfg(&raw).expect("legacy [sandbox] must parse");
+    assert!(config.sandbox.is_some());
+    let unused = unused_keys_from_toml(toml_str);
+    assert!(unused.is_empty(), "expected no unused keys, got: {unused:?}");
+}
+#[test]
 fn known_non_serde_config_paths_are_not_reported_unused() {
     let unused = unused_keys_from_toml(
         r#"

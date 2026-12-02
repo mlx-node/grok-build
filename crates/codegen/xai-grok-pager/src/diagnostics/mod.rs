@@ -33,7 +33,7 @@ pub(crate) use model::probe_requires_live_tui;
 pub(crate) use model::{
     CLIPBOARD_DELIVERY_UNAVAILABLE_ID, CLIPBOARD_DELIVERY_UNVERIFIED_ID,
     FOCUS_TRACKING_UNAVAILABLE_ID, ITERM2_CLIPBOARD_PERMISSION_ID, NEWLINE_FALLBACK_ID,
-    NOTIFICATION_PROTOCOL_FALLBACK_ID, SANDBOX_PROFILE_CONFLICT_ID, VSCODE_SSH_NON_ASCII_ID,
+    NOTIFICATION_PROTOCOL_FALLBACK_ID, VSCODE_SSH_NON_ASCII_ID,
 };
 pub use model::{
     ClipboardFacts, ColorFacts, DataControlFact, DiagnosticFacts, DiagnosticFinding, DiagnosticId,
@@ -73,7 +73,6 @@ pub enum WarningCategory {
     LimitedColorSupport,
     /// tmux is attached to a client it believes cannot render 24-bit color, so it rewrites every truecolor cell to the client terminfo's palette.
     TmuxColorReduced,
-    SandboxProfileConflict,
     /// The session runs over SSH without `grok wrap` on the local end.
     /// Clipboard forwarding and terminal-mode restore on dropped connections are then not guaranteed.
     /// An informational recommendation, not a breakage.
@@ -329,35 +328,6 @@ pub(crate) fn wezterm_kitty_keyboard_warning_from(
     Some(warning)
 }
 
-pub fn sandbox_profile_conflict_warning(workspace: &Path) -> Option<TerminalWarning> {
-    sandbox_profile_conflict_warning_from(xai_grok_sandbox::sandbox_profile_conflicts(workspace))
-}
-
-fn sandbox_profile_conflict_warning_from(conflicts: Vec<String>) -> Option<TerminalWarning> {
-    if conflicts.is_empty() {
-        return None;
-    }
-    let profiles = conflicts
-        .iter()
-        .map(|name| format!("'{name}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    Some(TerminalWarning {
-        category: WarningCategory::SandboxProfileConflict,
-        message: format!(
-            "Project and user sandbox settings define these profiles differently: {profiles}"
-        ),
-        fix: None,
-        config_path: None,
-        note: Some(format!(
-            "Grok is using the user profile. Compare `.mlx-agent/sandbox.toml` with {}, then rename \
-             or remove the conflicting project profile. Project settings can add profile names \
-             but can't redefine a user profile.",
-            crate::util::display_user_grok_path(xai_grok_config::SANDBOX_CONFIG_FILENAME)
-        )),
-    })
-}
-
 /// Pure SSH `grok wrap` recommendation: suggests launching the session through `grok wrap ssh <host>` on the user's
 /// local machine. Gates (all must hold). This detector only describes the environment. All inputs are injected so
 /// tests never touch ambient env (pattern: [`diagnose_wayland_data_control`]).
@@ -389,16 +359,8 @@ pub fn ssh_wrap_hint(
 fn actionable_assembled_warnings(
     wezterm_warning: Option<&TerminalWarning>,
     wayland_clipboard_warning: Option<&TerminalWarning>,
-    sandbox_profile_warning: Option<&TerminalWarning>,
 ) -> Vec<crate::startup::ActionableStartupWarning> {
     let mut warnings = Vec::new();
-    if sandbox_profile_warning.is_some() {
-        warnings.push(crate::startup::ActionableStartupWarning::new(
-            crate::startup::WarningSeverity::Warning,
-            "Project sandbox settings conflict with your settings.",
-            [SANDBOX_PROFILE_CONFLICT_ID],
-        ));
-    }
     if wayland_clipboard_warning.is_some() {
         warnings.insert(
             0,
@@ -425,14 +387,9 @@ fn actionable_assembled_warnings(
 pub fn assemble_startup_warnings(
     wezterm_warning: Option<&TerminalWarning>,
     wayland_clipboard_warning: Option<&TerminalWarning>,
-    sandbox_profile_warning: Option<&TerminalWarning>,
     mut summarized: Vec<crate::startup::StartupWarning>,
 ) -> Vec<crate::startup::StartupWarning> {
-    let actionable = actionable_assembled_warnings(
-        wezterm_warning,
-        wayland_clipboard_warning,
-        sandbox_profile_warning,
-    );
+    let actionable = actionable_assembled_warnings(wezterm_warning, wayland_clipboard_warning);
     for warning in actionable.into_iter().rev() {
         summarized.insert(0, warning.into_warning());
     }
@@ -543,18 +500,17 @@ pub(crate) struct TuiRuntimeRequest<'a> {
     pub notification_condition: NotificationCondition,
 }
 
-/// Interpret current TUI-only notification and sandbox evidence as findings.
+/// Interpret current TUI-only notification evidence as findings.
 pub(crate) fn collect_tui_runtime_findings(
     snapshot: &probes::ProbeSnapshot<'_>,
     method: NotificationMethod,
     protocol: NotificationProtocol,
     condition: NotificationCondition,
-    workspace: &Path,
+    _workspace: &Path,
 ) -> Vec<DiagnosticFinding> {
     collect_notification_warnings_with_method(snapshot, method, protocol, condition)
         .into_iter()
         .filter_map(view::finding_from_warning)
-        .chain(sandbox_profile_conflict_warning(workspace).and_then(view::finding_from_warning))
         .collect()
 }
 
@@ -1864,7 +1820,7 @@ mod tests {
     fn wezterm_banner_goes_first() {
         // The welcome screen renders only the first warning; the WezTerm banner (broken local input) must displace clipboard advisories
         let w = wezterm_kitty_keyboard_warning(&wezterm_ctx(), false, None).unwrap();
-        let out = assemble_startup_warnings(Some(&w), None, None, vec![clipboard_banner()]);
+        let out = assemble_startup_warnings(Some(&w), None, vec![clipboard_banner()]);
         assert_eq!(out.len(), 2);
         assert!(
             nth(&out, 0).message.contains("WezTerm"),
@@ -1876,7 +1832,7 @@ mod tests {
 
     #[test]
     fn no_wezterm_warning_leaves_summarized_untouched() {
-        let out = assemble_startup_warnings(None, None, None, vec![clipboard_banner()]);
+        let out = assemble_startup_warnings(None, None, vec![clipboard_banner()]);
         assert_eq!(out.len(), 1);
         assert!(nth(&out, 0).message.contains("Clipboard"));
     }
@@ -1885,7 +1841,7 @@ mod tests {
     fn wayland_banner_surfaces_without_ssh_gate() {
         // `summarize_warnings` is SSH-gated, so the Wayland warning reaches the welcome banner through the assemble bypass instead
         let w = diagnose_wayland_data_control(true, false, true).unwrap();
-        let out = assemble_startup_warnings(None, Some(&w), None, vec![clipboard_banner()]);
+        let out = assemble_startup_warnings(None, Some(&w), vec![clipboard_banner()]);
         assert_eq!(out.len(), 2);
         assert!(
             nth(&out, 0).message.contains("focused"),
@@ -1899,7 +1855,7 @@ mod tests {
     fn wezterm_banner_outranks_wayland_banner() {
         let wez = wezterm_kitty_keyboard_warning(&wezterm_ctx(), false, None).unwrap();
         let way = diagnose_wayland_data_control(true, false, true).unwrap();
-        let out = assemble_startup_warnings(Some(&wez), Some(&way), None, vec![clipboard_banner()]);
+        let out = assemble_startup_warnings(Some(&wez), Some(&way), vec![clipboard_banner()]);
         assert_eq!(out.len(), 3);
         assert!(nth(&out, 0).message.contains("WezTerm"));
         assert!(nth(&out, 1).message.contains("focused"));
@@ -1907,36 +1863,12 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_profile_conflict_warning_reports_conflicts() {
-        assert!(sandbox_profile_conflict_warning_from(vec![]).is_none());
-
-        let w = sandbox_profile_conflict_warning_from(vec!["dev".to_string()]).unwrap();
-        assert_eq!(w.category, WarningCategory::SandboxProfileConflict);
-        assert_eq!(
-            w.message,
-            "Project and user sandbox settings define these profiles differently: 'dev'"
-        );
-        assert!(w.fix.is_none());
-        assert!(w.config_path.is_none());
-        assert!(w.note.as_deref().is_some_and(|note| {
-            note.contains("rename or remove")
-                && note.contains("Compare `.mlx-agent/sandbox.toml` with")
-                && note.contains(&crate::util::display_user_grok_path(
-                    xai_grok_config::SANDBOX_CONFIG_FILENAME,
-                ))
-                && note.contains("can't redefine")
-        }));
-    }
-
-    #[test]
     fn actionable_startup_banners_keep_severity_order_and_share_doctor_cta() {
         let wezterm = wezterm_kitty_keyboard_warning(&wezterm_ctx(), false, None).unwrap();
         let wayland = diagnose_wayland_data_control(true, false, true).unwrap();
-        let sandbox = sandbox_profile_conflict_warning_from(vec!["dev".to_string()]).unwrap();
         let out = assemble_startup_warnings(
             Some(&wezterm),
             Some(&wayland),
-            Some(&sandbox),
             vec![clipboard_banner()],
         );
 
@@ -1947,7 +1879,6 @@ mod tests {
             [
                 "Shift+Enter can't insert newlines in WezTerm.",
                 "Copies need this terminal to stay focused.",
-                "Project sandbox settings conflict with your settings.",
                 "Clipboard may be unreachable.",
             ]
         );
@@ -1971,10 +1902,9 @@ mod tests {
                 Some("~/.tmux.conf"),
             ),
         ];
-        let mut actionable =
-            actionable_assembled_warnings(Some(&wezterm), Some(&wayland), Some(&sandbox));
+        let mut actionable = actionable_assembled_warnings(Some(&wezterm), Some(&wayland));
         actionable.push(actionable_warning_summary(&tmux, true).unwrap());
-        let report_findings = [wezterm, wayland, sandbox]
+        let report_findings = [wezterm, wayland]
             .into_iter()
             .chain(tmux)
             .filter_map(view::finding_from_warning)
@@ -1993,21 +1923,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn sandbox_banner_sits_below_terminal_banners() {
-        let sandbox = sandbox_profile_conflict_warning_from(vec!["dev".to_string()]).unwrap();
-
-        let out = assemble_startup_warnings(None, None, Some(&sandbox), vec![]);
-        assert_eq!(out.len(), 1);
-        assert!(nth(&out, 0).message.contains("sandbox settings"));
-
-        let wez = wezterm_kitty_keyboard_warning(&wezterm_ctx(), false, None).unwrap();
-        let out = assemble_startup_warnings(Some(&wez), None, Some(&sandbox), vec![]);
-        assert_eq!(out.len(), 2);
-        assert!(nth(&out, 0).message.contains("WezTerm"));
-        assert!(nth(&out, 1).message.contains("sandbox settings"));
     }
 
     #[test]
@@ -2351,7 +2266,6 @@ mod tests {
             NotificationProtocol::Bel,
             NotificationCondition::Unfocused,
         ));
-        warnings.push(sandbox_profile_conflict_warning_from(vec!["dev".to_owned()]).unwrap());
         warnings.push(ssh_wrap_hint(true, false, false).unwrap());
 
         for warning in warnings {

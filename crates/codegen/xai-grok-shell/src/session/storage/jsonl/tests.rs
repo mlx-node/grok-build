@@ -1189,21 +1189,6 @@ async fn summary_provenance_defaults_to_none() {
     assert!(loaded.summary.fork_context_source.is_none());
     assert!(loaded.summary.fork_parent_prompt_id.is_none());
 }
-#[tokio::test]
-async fn init_session_stamps_configured_profile_on_new_session() {
-    let tmp = TempDir::new().unwrap();
-    let adapter = JsonlStorageAdapter::with_root(tmp.path().to_path_buf());
-    xai_grok_sandbox::set_configured_profile("workspace");
-    let expected = xai_grok_sandbox::configured_profile_name().map(String::from);
-    let info = Info {
-        id: acp::SessionId::new("new-sb"),
-        cwd: "/new".to_string(),
-    };
-    let summary = adapter.init_session(&info, default_model_id()).await.unwrap();
-    assert_eq!(summary.sandbox_profile, expected);
-    let on_disk = adapter.read_summary_sync(&info).unwrap();
-    assert_eq!(on_disk.sandbox_profile, expected);
-}
 /// Create a minimal on-disk session directory with a summary.json.
 /// Returns the path to the session directory.
 fn write_test_summary(

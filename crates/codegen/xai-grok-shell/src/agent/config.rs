@@ -244,8 +244,6 @@ pub struct Requirements {
     pub image_gen: Constrained<bool>,
     pub image_edit: Constrained<bool>,
     pub video_gen: Constrained<bool>,
-    pub sandbox_auto_allow_bash: Constrained<bool>,
-    pub sandbox_profile: Constrained<String>,
     pub respect_gitignore: Constrained<bool>,
     pub remote_fetch: Constrained<bool>,
     pub title_refresh: Constrained<bool>,
@@ -555,44 +553,6 @@ pub struct WorktreeConfigSection {
     #[serde(default)]
     pub auto_gc: crate::util::config::WorktreeAutoGcSettings,
 }
-/// `[sandbox]` section from config.toml.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SandboxSettingsConfig {
-    /// "off", "workspace", "devbox", "read-only", "strict", or custom name.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile: Option<String>,
-    /// Skip bash permission prompts when sandbox is active.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub auto_allow_bash: Option<bool>,
-}
-impl SandboxSettingsConfig {
-    pub(crate) fn from_effective_config() -> Self {
-        crate::config::load_effective_config()
-            .ok()
-            .and_then(|v| v.get("sandbox")?.clone().try_into().ok())
-            .unwrap_or_default()
-    }
-    /// Resolve sandbox profile: requirement > CLI > env > config > "off".
-    pub fn resolve_profile(
-        &self,
-        cli_arg: Option<&str>,
-        requirement: Option<&str>,
-    ) -> Resolved<String> {
-        if let Some(val) = requirement {
-            return Resolved::new(val.to_owned(), ConfigSource::Requirement);
-        }
-        resolve_string_flag(cli_arg, "GROK_SANDBOX", self.profile.as_deref(), None)
-            .unwrap_or_else(|| Resolved::new("off".to_owned(), ConfigSource::Default))
-    }
-    /// Resolve auto_allow_bash: requirement > env > config > default (false).
-    pub(crate) fn resolve_auto_allow_bash(&self, requirement: Option<bool>) -> Resolved<bool> {
-        BoolFlag::env("GROK_SANDBOX_AUTO_ALLOW_BASH")
-            .requirement(requirement)
-            .config(self.auto_allow_bash)
-            .resolve()
-    }
-}
 /// `[marketplace]` section from config.toml (plugin marketplace sources).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -748,8 +708,9 @@ pub struct Config {
     pub cursor_worker: CursorWorkerConfig,
     #[serde(default, skip_serializing)]
     pub worktree_pool: WorktreePoolConfig,
+    /// Legacy `[sandbox]` table tolerated on disk for backward compatibility.
     #[serde(default, skip_serializing)]
-    pub sandbox: SandboxSettingsConfig,
+    pub sandbox: Option<toml::Value>,
     #[serde(default, skip_serializing)]
     pub mcp_servers: std::collections::HashMap<String, crate::util::config::McpServerConfig>,
     #[serde(default, skip_serializing)]
@@ -1090,7 +1051,7 @@ impl Default for Config {
             hub: HubConfig::default(),
             cursor_worker: CursorWorkerConfig::default(),
             worktree_pool: WorktreePoolConfig::default(),
-            sandbox: SandboxSettingsConfig::default(),
+            sandbox: None,
             mcp_servers: std::collections::HashMap::new(),
             disabled_mcp_servers: Vec::new(),
             disabled_mcp_tools: std::collections::HashMap::new(),

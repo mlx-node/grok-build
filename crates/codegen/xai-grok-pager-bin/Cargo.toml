@@ -50,7 +50,6 @@ dunce = { workspace = true }
 semver = { workspace = true }
 xai-tty-utils = { workspace = true }
 xai-grok-config = { workspace = true }
-xai-grok-sandbox = { path = "../xai-grok-sandbox", default-features = false }
 xai-grok-extra-ca = { workspace = true }
 
 # Single-binary builds: the embedded runtime, its unpacker, and the site setup command.
@@ -93,12 +92,10 @@ clap = { workspace = true, features = ["derive"] }
 default = [
     "stock",
     "jemalloc",
-    "sandbox-enforce",
     ]
 default-bazel = [
     "stock",
     "jemalloc",
-    "sandbox-enforce",
     "local-workspace",
     ]
 # The defaults of the crates this binary builds on. `default` and `release-dist` turn them on; a
@@ -109,8 +106,6 @@ stock = [
     "xai-grok-shell/default",
 ]
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-sys", "dep:tikv-jemalloc-ctl"]
-# xai-grok-workspace no longer enables sandbox-enforce by default, so enable it here.
-sandbox-enforce = ["xai-grok-pager/sandbox-enforce", "xai-grok-workspace/sandbox-enforce"]
 local-workspace = ["xai-grok-pager/local-workspace"]
 release-dist = [
     "stock",

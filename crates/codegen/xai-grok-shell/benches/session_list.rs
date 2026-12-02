@@ -500,7 +500,6 @@ fn write_summary(
         "generated_title": format!("Benchmark session {ordinal}"),
         "worktree_label": worktree_label,
         "agent_name": "benchmark-agent",
-        "sandbox_profile": "workspace",
     }))
     .expect("summary fixture");
     let summary_path = session_dir.join("summary.json");

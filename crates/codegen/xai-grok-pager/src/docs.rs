@@ -133,11 +133,6 @@ pub static USER_GUIDE: &[Doc] = &[
         "Save, load, resume, rewind, and compact sessions"
     ),
     guide!(
-        "18-sandbox.md",
-        "Sandbox Mode",
-        "OS-level filesystem and network isolation"
-    ),
-    guide!(
         "19-plan-mode.md",
         "Plan Mode",
         "Structured planning with approval dialogs"

@@ -71,8 +71,8 @@ pub use global_hook_sources::{
 };
 
 pub use config_requirements::{
-    AllowlistPin, CliStringPins, RequirementsToml, ServiceTogglePins, Sourced, ToolFeature,
-    UploadTelemetryPins,
+    AllowlistPin, CliStringPins, RequirementsToml, SandboxRequirements, ServiceTogglePins, Sourced,
+    ToolFeature, UploadTelemetryPins,
 };
 pub use loader::{
     HookConfigLayer, HookProvenance, MANAGED_CONFIG_FILENAME, ManagedConfigLayer,

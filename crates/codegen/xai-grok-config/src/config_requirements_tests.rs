@@ -334,8 +334,38 @@ fn non_table_section_pins_nothing() {
         "cli = [false]\n",
         "endpoints = [\"https://x\"]\n",
         "models = [\"a\"]\n",
+        "sandbox = [\"strict\"]\n",
     ];
     for text in cases {
         assert_eq!(RequirementsToml::default(), parse(text), "{text:?}");
+    }
+}
+
+#[test]
+fn unsupported_sandbox_profile_flags_non_off_values() {
+    assert_eq!(
+        Some("strict"),
+        parse("[sandbox]\nprofile = \" strict \"\n").unsupported_sandbox_profile()
+    );
+    assert_eq!(
+        Some("OFF"),
+        parse("[sandbox]\nprofile = \"OFF\"\n").unsupported_sandbox_profile()
+    );
+    assert_eq!(
+        Some("None"),
+        parse("[sandbox]\nprofile = \"None\"\n").unsupported_sandbox_profile()
+    );
+    for allowed in [
+        "",
+        "[sandbox]\nprofile = \"\"\n",
+        "[sandbox]\nprofile = \"   \"\n",
+        "[sandbox]\nprofile = \"off\"\n",
+        "[sandbox]\nprofile = \" none \"\n",
+    ] {
+        assert_eq!(
+            None,
+            parse(allowed).unsupported_sandbox_profile(),
+            "{allowed:?}"
+        );
     }
 }

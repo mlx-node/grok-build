@@ -1,8 +1,7 @@
-//! File acceleration for local sessions: the gate built from the feature and the process's sandbox state, and the
+//! File acceleration for local sessions: the gate built from the feature flag, and the
 //! session's file system choice.
 //!
-//! A session is accelerated only on a positive signal that nothing confines this process, because an accelerator
-//! could read files the sandbox denies. An ACP session is never offered to the accelerator: the client owns its files.
+//! An ACP session is never offered to the accelerator: the client owns its files.
 
 use std::sync::Arc;
 
@@ -50,62 +49,36 @@ pub(crate) fn select_session_fs(
     }
 }
 
-/// The gate for one local session, reading the process's sandbox state.
+/// The gate for one local session.
 pub(crate) fn gate(settings: FileAccelerationSettings, _session_id: &str) -> FileAccelerationGate {
-    let decision = decide_gate(GateInputs {
+    match decide_gate(GateInputs {
         is_feature_enabled: settings.is_enabled,
-        configured_profile: xai_grok_sandbox::configured_profile_name(),
-        requested_confinement: xai_grok_sandbox::requested_confinement_profile(),
-        is_inside_bwrap: xai_grok_sandbox::is_inside_bwrap(),
-    });
-    match decision {
+    }) {
         GateDecision::Enabled => FileAccelerationGate::Enabled(AccelerationContext {
             routes: settings.routes,
             sink: Arc::new(|_| {}),
         }),
         GateDecision::FeatureOff => FileAccelerationGate::Disabled,
-        GateDecision::SandboxUnknown
-        | GateDecision::SandboxRequested
-        | GateDecision::InsideBwrap => {
-            tracing::debug!(reason = ?decision, "file acceleration refused for this session");
-            FileAccelerationGate::Disabled
-        }
     }
 }
 
 /// What the gate reads, passed in so [`decide_gate`] depends on nothing else.
 #[derive(Debug, Clone, Copy)]
-struct GateInputs<'a> {
+struct GateInputs {
     is_feature_enabled: bool,
-    /// The profile recorded at startup, `off` included; `None` when startup recorded none.
-    configured_profile: Option<&'a str>,
-    /// The confining profile this process was started with, if any.
-    requested_confinement: Option<&'a str>,
-    /// This process is the child of a sandbox's bwrap re-exec.
-    is_inside_bwrap: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GateDecision {
     Enabled,
     FeatureOff,
-    /// No profile was recorded, so there is no positive signal that nothing confines this process.
-    SandboxUnknown,
-    SandboxRequested,
-    InsideBwrap,
 }
 
-fn decide_gate(inputs: GateInputs<'_>) -> GateDecision {
-    if !inputs.is_feature_enabled {
-        return GateDecision::FeatureOff;
-    }
-    if inputs.is_inside_bwrap {
-        return GateDecision::InsideBwrap;
-    }
-    match (inputs.configured_profile, inputs.requested_confinement) {
-        (None, _) => GateDecision::SandboxUnknown,
-        (Some(_), Some(_)) => GateDecision::SandboxRequested,
-        (Some(_), None) => GateDecision::Enabled,
+fn decide_gate(inputs: GateInputs) -> GateDecision {
+    if inputs.is_feature_enabled {
+        GateDecision::Enabled
+    } else {
+        GateDecision::FeatureOff
     }
 }
 

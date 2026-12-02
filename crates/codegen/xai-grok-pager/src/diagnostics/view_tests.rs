@@ -134,7 +134,6 @@ fn warning_category_ids_are_stable() {
         WarningCategory::SshWithoutWrap,
         WarningCategory::NotificationProtocolFallback,
         WarningCategory::FocusTrackingUnavailable,
-        WarningCategory::SandboxProfileConflict,
     ]
     .map(|category| id_for(category).expect("diagnostic category must have an ID"))
     .map(|id| id.to_string());
@@ -154,7 +153,6 @@ fn warning_category_ids_are_stable() {
             "terminal.ssh-wrap",
             "notifications.protocol-fallback",
             "notifications.focus-tracking-unavailable",
-            "sandbox.profile-conflict",
         ]
     );
 }

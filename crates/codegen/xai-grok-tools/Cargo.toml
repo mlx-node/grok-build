@@ -81,7 +81,6 @@ which = { workspace = true }
 chrono = { workspace = true }
 futures-util = { workspace = true }
 sha2 = { workspace = true }
-xai-grok-sandbox = { path = "../xai-grok-sandbox", default-features = false }
 dhat = { workspace = true, optional = true }
 zstd = { workspace = true }
 

@@ -25,7 +25,6 @@ fn execute_hook(
     }
 
     xai_tty_utils::detach_std_command(&mut cmd);
-    xai_grok_sandbox::child_net::restrict_child_network_std(&mut cmd);
 
     #[allow(clippy::disallowed_methods)] // Enrolled below, once the child exists
     let mut child = match cmd.spawn() {

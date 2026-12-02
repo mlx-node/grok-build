@@ -355,10 +355,6 @@ fn classifier_assessment(
     assessment
 }
 
-fn sandbox_may_auto_allow_bash(evaluation: Option<&BashEvaluation>, sandbox_active: bool) -> bool {
-    sandbox_active && !bash_request_floor_requires_prompt(evaluation)
-}
-
 /// Spawns the permission manager actor, returning a handle and the telemetry event receiver.
 pub fn spawn_permission_manager(
     session_id: acp::SessionId,
@@ -1044,28 +1040,6 @@ pub fn spawn_permission_manager_with_pin(
                                 }
                             }
                         }
-                    }
-
-                    if matches!(&access, AccessKind::Bash(_))
-                        && !recovered_classification
-                        && sandbox_may_auto_allow_bash(
-                            bash_evaluation.as_ref(),
-                            xai_grok_sandbox::should_auto_allow_bash(),
-                        )
-                        && !policy_forced_prompt
-                        && !auto_forced_prompt
-                        && !hook_forced_prompt
-                        && protected_edit.is_none()
-                    {
-                        tracing::debug!("sandbox: auto-approving bash");
-                        let decision = Decision::Allow;
-                        let event =
-                            emit_event(&decision, true, false, None, Some(reasons::SANDBOX_AUTO));
-                        let _ = respond_to.send(PermissionResolution {
-                            decision,
-                            event: Some(event),
-                        });
-                        continue;
                     }
 
                     match policy_decision {
@@ -5068,27 +5042,6 @@ mod tests {
             .await;
     }
 
-    #[test]
-    fn sandbox_auto_allow_respects_real_file_write_floor() {
-        let state = PermissionState::default();
-        for cmd in ["cat payload > out", UNSAFE_GIT_STATUS] {
-            assert!(!sandbox_may_auto_allow_bash(
-                Some(&evaluate_bash(cmd, &state, true)),
-                true,
-            ));
-        }
-        for cmd in [
-            "cargo build > /dev/null",
-            "cargo build 2>&1",
-            "RUST_LOG=debug git status",
-        ] {
-            assert!(
-                sandbox_may_auto_allow_bash(Some(&evaluate_bash(cmd, &state, true)), true),
-                "sandbox control: {cmd}"
-            );
-        }
-    }
-
     #[tokio::test]
     async fn bash_safe_command_without_policy_auto_allows_without_prompt() {
         let local = tokio::task::LocalSet::new();
@@ -5684,10 +5637,6 @@ mod tests {
             );
             assert!(
                 bash_request_floor_requires_prompt(Some(&evaluation)),
-                "{cmd}"
-            );
-            assert!(
-                !sandbox_may_auto_allow_bash(Some(&evaluation), true),
                 "{cmd}"
             );
         }

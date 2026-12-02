@@ -83,26 +83,22 @@ pub(crate) enum PinnedResumeTarget {
     Unresolved,
     /// Resolved as a local id (possibly the restored child of a remote id).
     Id(String),
-    /// Resolved by title to this session. The selected summary's persisted sandbox profile rides along.
-    /// Re-deriving the profile from the id is ambiguous when a legacy id is duplicated across cwd dirs.
-    Title {
-        id: String,
-        sandbox_profile: Option<String>,
-    },
+    /// Resolved by title to this session.
+    Title { id: String },
 }
 
 impl PinnedResumeTarget {
     pub(crate) fn id(self) -> Option<String> {
         match self {
             Self::Unresolved => None,
-            Self::Id(id) | Self::Title { id, .. } => Some(id),
+            Self::Id(id) | Self::Title { id } => Some(id),
         }
     }
 }
 
-/// The saved-profile peek and materialization must consume one immutable target, not re-run title selection against mutable summaries.
-/// That preserves the restored-child id so the peek cannot drift to a same-id session in another cwd.
-/// Errs on a listing failure (fail closed instead of guessing) and on ambiguity, which must be reported before the sandbox rather than after it.
+/// Startup resolution pins a non-id resume target once so materialization consumes one immutable target
+/// rather than re-running title selection against mutable summaries.
+/// Errs on a listing failure (fail closed instead of guessing) and on ambiguity.
 pub(crate) fn presandbox_resume_target(
     arg: &str,
     cwd: Option<&str>,
@@ -130,7 +126,6 @@ pub(crate) fn presandbox_resume_target(
     Ok(select_by_title(arg, &summaries)?
         .map(|s| PinnedResumeTarget::Title {
             id: s.info.id.to_string(),
-            sandbox_profile: s.sandbox_profile.clone(),
         })
         .unwrap_or(PinnedResumeTarget::Unresolved))
 }

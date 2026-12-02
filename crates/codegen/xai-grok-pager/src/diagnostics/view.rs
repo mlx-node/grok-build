@@ -540,9 +540,6 @@ pub(crate) const fn id_for(category: WarningCategory) -> Option<DiagnosticId> {
         WarningCategory::FocusTrackingUnavailable => {
             return Some(crate::diagnostics::FOCUS_TRACKING_UNAVAILABLE_ID);
         }
-        WarningCategory::SandboxProfileConflict => {
-            return Some(crate::diagnostics::SANDBOX_PROFILE_CONFLICT_ID);
-        }
     };
     Some(DiagnosticId::new("terminal", item))
 }

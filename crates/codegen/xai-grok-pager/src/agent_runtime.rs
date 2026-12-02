@@ -4,7 +4,7 @@ use anyhow::Result;
 use xai_grok_shell::agent::config::Config;
 pub struct AgentRuntime {
     backend: Backend,
-    leader_mode: LeaderMode<'static>,
+    leader_mode: LeaderMode,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backend {
@@ -14,7 +14,7 @@ impl AgentRuntime {
     pub fn from_args(args: &AgentArgs, config: &Config, raw_config: &toml::Value) -> AgentRuntime {
         Backend::configured().resolve(args, config, raw_config)
     }
-    pub fn leader_mode(&self) -> LeaderMode<'static> {
+    pub fn leader_mode(&self) -> LeaderMode {
         self.leader_mode
     }
     pub async fn run_stdio(&self, config: &Config) -> Result<()> {
@@ -38,7 +38,6 @@ impl Backend {
                 raw_config,
                 config.remote_settings.as_ref(),
                 matches!(&args.mode, AgentCmd::Stdio),
-                xai_grok_sandbox::requested_confinement_profile(),
             ),
         };
         AgentRuntime {

@@ -30,7 +30,6 @@ uuid = { workspace = true, features = ["v7"] }
 xai-acp-lib = { workspace = true }
 xai-grok-config = { workspace = true }
 xai-grok-paths = { path = "../xai-grok-paths" }
-xai-grok-sandbox = { path = "../xai-grok-sandbox", default-features = false }
 xai-grok-tools = { workspace = true }
 xai-grok-workspace = { workspace = true }
 xai-tty-utils = { workspace = true }

@@ -135,11 +135,10 @@ fn worktree_failure_message_hint_follows_threaded_provenance() {
     );
 }
 
-/// Regression, through the production wiring: pinning rewrites the `-r` title to the canonical id and the profile peek sees the saved profile.
-/// A conflicting explicit profile is refused exactly as it is for id resume.
+/// Regression, through the production wiring: pinning rewrites the `-r` title to the canonical id.
 #[serial_test::serial(GROK_HOME)]
 #[test]
-fn pin_title_resume_finds_saved_profile_and_conflicts() {
+fn pin_title_resume_rewrites_title_to_canonical_id() {
     let mut fx = GrokHomeFixture::new();
     let cwd_str = fx.cwd_str();
     let id = "abcdabcd-1111-2222-3333-444444444444";
@@ -149,30 +148,13 @@ fn pin_title_resume_finds_saved_profile_and_conflicts() {
         serde_json::json!({
             "generated_title": "Locked Down",
             "title_is_manual": true,
-            "sandbox_profile": "strict",
         }),
     );
-    let mut args = crate::app::cli::PagerArgs::try_parse_from([
-        "grok",
-        "-r",
-        "locked down",
-        "--sandbox",
-        "off",
-    ])
-    .unwrap();
+    let mut args =
+        crate::app::cli::PagerArgs::try_parse_from(["grok", "-r", "locked down"]).unwrap();
     args.pin_local_resume_target_for_cwd(Some(&cwd_str))
         .unwrap();
     assert_eq!(args.session_to_resume(), Some(id));
-
-    let saved = args.saved_resume_profile_for_cwd(Some(&cwd_str));
-    assert_eq!(saved.as_deref(), Some("strict"));
-    match args.startup_sandbox_profile(saved.as_deref()) {
-        crate::app::cli::SandboxStartup::Conflict { requested, saved } => {
-            assert_eq!(requested, "off");
-            assert_eq!(saved, "strict");
-        }
-        other => panic!("expected Conflict, got {other:?}"),
-    }
 }
 
 #[serial_test::serial(GROK_HOME)]
@@ -206,8 +188,8 @@ fn headless_title_pin_is_caller_aware() {
     assert_eq!(headless.session_to_resume(), Some(id));
 }
 
-/// Regression: a non-UUID remote id with a restored local child pins to the child.
-/// The peek then reads the child's profile instead of an exact same-id session in another cwd.
+/// Regression: a non-UUID remote id with a restored local child pins to the child
+/// instead of an exact same-id session in another cwd.
 #[serial_test::serial(GROK_HOME)]
 #[test]
 fn pin_prefers_restored_child_over_same_id_in_other_cwd() {
@@ -219,26 +201,17 @@ fn pin_prefers_restored_child_over_same_id_in_other_cwd() {
         child,
         serde_json::json!({
             "parent_session_id": "legacy-remote-7",
-            "sandbox_profile": "strict",
         }),
     );
     let other_cwd = tempfile::tempdir().expect("other cwd tempdir");
     let other_str = other_cwd.path().to_string_lossy().to_string();
-    fx.write_summary(
-        &other_str,
-        "legacy-remote-7",
-        serde_json::json!({ "sandbox_profile": "off" }),
-    );
+    fx.write_summary(&other_str, "legacy-remote-7", serde_json::json!({}));
 
     let mut args =
         crate::app::cli::PagerArgs::try_parse_from(["grok", "-r", "legacy-remote-7"]).unwrap();
     args.pin_local_resume_target_for_cwd(Some(&cwd_str))
         .unwrap();
     assert_eq!(args.session_to_resume(), Some(child));
-    assert_eq!(
-        args.saved_resume_profile_for_cwd(Some(&cwd_str)).as_deref(),
-        Some("strict")
-    );
 }
 
 /// Regression: materialization consumes the pinned id via the ordinary id path.
@@ -423,16 +396,11 @@ async fn duplicate_legacy_id_is_not_title_addressable() {
         serde_json::json!({
             "generated_title": "Locked Down",
             "title_is_manual": true,
-            "sandbox_profile": "strict",
         }),
     );
     let other_cwd = tempfile::tempdir().expect("other cwd tempdir");
     let other_str = other_cwd.path().to_string_lossy().to_string();
-    fx.write_summary(
-        &other_str,
-        "legacy-twin",
-        serde_json::json!({ "sandbox_profile": "off" }),
-    );
+    fx.write_summary(&other_str, "legacy-twin", serde_json::json!({}));
 
     let mut args =
         crate::app::cli::PagerArgs::try_parse_from(["grok", "-r", "locked down"]).unwrap();
@@ -440,7 +408,6 @@ async fn duplicate_legacy_id_is_not_title_addressable() {
         .unwrap();
     assert!(args.resume_target_pinned);
     assert_eq!(args.session_to_resume(), Some("locked down"));
-    assert!(args.saved_resume_profile_for_cwd(Some(&cwd_str)).is_none());
 
     use crate::app::session_startup::{
         MaterializeCtx, TitleResolution, materialize_startup_for_cwd,

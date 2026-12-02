@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use xai_grok_pager::agent_runtime::AgentRuntime;
 use xai_grok_pager::app::{
     AgentCmd, Command, HeadlessArgs, LeaderMgmtArgs, LeaderMgmtCommand, LeaderMode,
-    LeaderTargetArgs, PagerArgs, warn_leader_disabled_by_sandbox,
+    LeaderTargetArgs, PagerArgs,
 };
 use xai_grok_pager::client_identity::PAGER_CLIENT_VERSION;
 use xai_grok_shell::agent::app::run_leader;
@@ -752,22 +752,15 @@ async fn run_agent_command(
         storage_mode: None,
     });
     let runtime = AgentRuntime::from_args(&agent_args, &agent_config, &raw_config);
-    let requested_confinement = xai_grok_sandbox::requested_confinement_profile();
     let LeaderMode {
         use_leader,
         policy_disable_reason,
-        disabled_by_confinement,
     } = runtime.leader_mode();
     tracing::info!(
         use_leader,
         ?policy_disable_reason,
-        sandbox_profile = ?requested_confinement,
-        leader_disabled_by_sandbox = disabled_by_confinement.is_some(),
         "leader mode resolved"
     );
-    if let Some(profile) = disabled_by_confinement {
-        warn_leader_disabled_by_sandbox(profile);
-    }
     if use_leader {
         if !agent_args.plugin_dirs.is_empty() {
             eprintln!("{PLUGIN_DIR_LEADER_WARNING}");
@@ -1001,9 +994,17 @@ fn schedule_startup_prewarm() {
     xai_grok_shell::agent::mvp_agent::warm_async_http_client();
 }
 fn configure_process_env(mut args: PagerArgs) -> Result<PagerArgs> {
+    args.validate_sandbox_flag()?;
     flag_dashboard_at_startup_if_requested(&mut args)?;
     let args = args.apply_cwd()?;
     unsafe {
+        // Propagate an accepted explicit `--sandbox off`/`none` opt-out into the process env so
+        // auto-spawned leader subprocesses do not inherit a stale enforcing `GROK_SANDBOX` value.
+        if let Some(opt_out) = args.explicit_sandbox_opt_out()
+            && std::env::var_os("GROK_SANDBOX").is_some()
+        {
+            std::env::set_var("GROK_SANDBOX", opt_out);
+        }
         if let Some(mode) = args.compaction_mode.as_deref() {
             std::env::set_var("GROK_COMPACTION_MODE", mode);
         }
@@ -1246,6 +1247,10 @@ fn main() {
     xai_grok_version::set_full_version(env!("VERSION_WITH_COMMIT"));
     xai_grok_telemetry::startup::mark_process_start();
     let args = PagerArgs::parse_cli();
+    if let Err(err) = args.validate_sandbox_flag() {
+        eprintln!("grok: {err:#}");
+        std::process::exit(1);
+    }
     if dispatch_version_if_requested(&args) || dispatch_doctor_if_requested(&args) {
         return;
     }
@@ -1266,10 +1271,20 @@ fn main() {
     if let Err(e) = xai_grok_config::validate_requirements() {
         eprintln!("Couldn't start Grok: {e}");
         eprintln!();
-        eprintln!(
-            "Update Grok to a version the policy allows, or ask your administrator \
-             to fix the managed requirements."
-        );
+        match e {
+            xai_grok_config::RequirementsError::UnsupportedSandboxProfile { .. } => {
+                eprintln!(
+                    "Remove [sandbox].profile (or set it to \"off\") in requirements.toml, \
+                     or ask your administrator to update the managed requirements."
+                );
+            }
+            xai_grok_config::RequirementsError::InvalidVersionOverrides { .. } => {
+                eprintln!(
+                    "Update Grok to a version the policy allows, or ask your administrator \
+                     to fix the managed requirements."
+                );
+            }
+        }
         std::process::exit(2);
     }
     xai_grok_pager::docs::extract_user_guide_docs(&xai_grok_shell::util::grok_home::grok_home());
@@ -1336,18 +1351,6 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
     });
     schedule_startup_prewarm();
     args.pin_local_resume_target()?;
-    let saved_profile = args.saved_resume_profile();
-    let sandbox_profile_arg = match args.startup_sandbox_profile(saved_profile.as_deref()) {
-        xai_grok_pager::app::cli::SandboxStartup::Apply(profile) => profile,
-        xai_grok_pager::app::cli::SandboxStartup::Conflict { requested, saved } => {
-            eprintln!(
-                "error: cannot resume this session under sandbox profile '{requested}' — \
-                 it was created with '{saved}'. Omit --sandbox to resume with '{saved}', \
-                 or start a new session to use '{requested}'."
-            );
-            std::process::exit(1);
-        }
-    };
     if args.trust {
         use xai_grok_workspace::folder_trust::{grant_folder_trust, report_cli_trust_grant};
         match std::env::current_dir() {
@@ -1361,11 +1364,6 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
             }
         }
     }
-    xai_grok_shell::config::apply_sandbox(
-        None,
-        sandbox_profile_arg.as_deref(),
-        args.cwd.as_deref(),
-    );
     if let Some(command) = args.command.take() {
         match command {
             Command::Version { json } => {
@@ -1550,7 +1548,6 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
         .await;
     }
     let result = xai_grok_pager::app::run(args).await;
-    xai_grok_sandbox::flush();
     result.map(|_| ())
 }
 #[cfg(test)]
@@ -1581,6 +1578,117 @@ mod tests {
             let parsed = PagerArgs::try_parse_from(args).unwrap();
             assert!(matches!(parsed.command, Some(Command::Memory { .. })));
             assert!(parsed.prompt.is_none());
+        }
+    }
+    #[serial_test::serial(GROK_SANDBOX)]
+    #[test]
+    fn configure_process_env_rejects_unsupported_sandbox_requests() {
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => unsafe { std::env::set_var("GROK_SANDBOX", v) },
+                    None => unsafe { std::env::remove_var("GROK_SANDBOX") },
+                }
+            }
+        }
+        let _guard = EnvGuard(std::env::var_os("GROK_SANDBOX"));
+        unsafe { std::env::remove_var("GROK_SANDBOX") };
+
+        let strict = PagerArgs::try_parse_from(["grok", "--sandbox", "strict"]).unwrap();
+        let strict_err = configure_process_env(strict)
+            .expect_err("--sandbox strict must fail closed")
+            .to_string();
+        assert_eq!(
+            strict_err,
+            "OS sandboxing (--sandbox / GROK_SANDBOX) is not supported in mlx-agent."
+        );
+
+        for ok_argv in [
+            vec!["grok"],
+            vec!["grok", "--sandbox", "off"],
+            vec!["grok", "--sandbox", "none"],
+        ] {
+            let parsed = PagerArgs::try_parse_from(ok_argv).unwrap();
+            configure_process_env(parsed).expect("unset/off/none --sandbox must succeed");
+            assert!(
+                std::env::var_os("GROK_SANDBOX").is_none(),
+                "unset GROK_SANDBOX must remain unset"
+            );
+        }
+
+        unsafe { std::env::set_var("GROK_SANDBOX", "workspace") };
+        let env_args = PagerArgs::try_parse_from(["grok"]).unwrap();
+        let env_result = configure_process_env(env_args);
+        assert_eq!(
+            env_result
+                .expect_err("GROK_SANDBOX=workspace must fail closed")
+                .to_string(),
+            "OS sandboxing (--sandbox / GROK_SANDBOX) is not supported in mlx-agent."
+        );
+
+        // Blank CLI `--sandbox ""` must not mask an enforcing GROK_SANDBOX env var.
+        unsafe { std::env::set_var("GROK_SANDBOX", "strict") };
+        for blank in ["", "   "] {
+            let blank_args = PagerArgs::try_parse_from(["grok", "--sandbox", blank]).unwrap();
+            let err = configure_process_env(blank_args)
+                .expect_err("blank --sandbox must not mask GROK_SANDBOX=strict")
+                .to_string();
+            assert_eq!(
+                err,
+                "OS sandboxing (--sandbox / GROK_SANDBOX) is not supported in mlx-agent."
+            );
+            assert_eq!(
+                std::env::var("GROK_SANDBOX").as_deref(),
+                Ok("strict"),
+                "failed validation must leave GROK_SANDBOX untouched"
+            );
+        }
+    }
+    #[serial_test::serial(GROK_SANDBOX)]
+    #[test]
+    fn configure_process_env_propagates_sandbox_opt_out_to_spawned_leader() {
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => unsafe { std::env::set_var("GROK_SANDBOX", v) },
+                    None => unsafe { std::env::remove_var("GROK_SANDBOX") },
+                }
+            }
+        }
+        let _guard = EnvGuard(std::env::var_os("GROK_SANDBOX"));
+
+        for (flag_val, expected_env) in [("off", "off"), ("none", "none"), (" none ", "none")] {
+            unsafe { std::env::set_var("GROK_SANDBOX", "strict") };
+            let parent = PagerArgs::try_parse_from(["grok", "--sandbox", flag_val]).unwrap();
+            configure_process_env(parent)
+                .expect("explicit --sandbox opt-out must override GROK_SANDBOX=strict");
+            assert_eq!(
+                std::env::var("GROK_SANDBOX").as_deref(),
+                Ok(expected_env),
+                "accepted opt-out must replace inherited GROK_SANDBOX=strict"
+            );
+
+            // Simulate the cold-started leader child spawned by `spawn_leader_subprocess`
+            // (which does not pass `--sandbox` on argv and inherits process env).
+            let leader = PagerArgs::try_parse_from([
+                "grok",
+                "agent",
+                "leader",
+                "--no-exit-on-disconnect",
+                "--relay-on-demand",
+                "--grok-ws-url",
+                "wss://example.invalid",
+                "--grok-ws-origin",
+                "https://example.invalid",
+            ])
+            .unwrap();
+            leader
+                .validate_sandbox_flag()
+                .expect("spawned leader must accept propagated opt-out");
+            configure_process_env(leader)
+                .expect("spawned leader startup env configuration must succeed");
         }
     }
     #[test]

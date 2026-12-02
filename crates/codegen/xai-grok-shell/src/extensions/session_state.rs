@@ -132,6 +132,7 @@ fn sanitize_summary_for_host(summary: &mut serde_json::Map<String, Value>, id: &
         "head_branch",
         "worktree_label",
         "request_id",
+        "sandbox_profile",
     ] {
         summary.remove(field);
     }
@@ -139,11 +140,6 @@ fn sanitize_summary_for_host(summary: &mut serde_json::Map<String, Value>, id: &
         summary,
         "grok_home",
         crate::session::persistence::grok_home_string(),
-    );
-    set_or_remove(
-        summary,
-        "sandbox_profile",
-        xai_grok_sandbox::configured_profile_name().map(String::from),
     );
 }
 
@@ -337,10 +333,9 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = tmp.path();
         let mut state = std::collections::HashMap::new();
-        state.insert(
-            "summary".to_string(),
-            json!({ "info": { "id": "imported-id", "cwd": "/work" } }),
-        );
+        let mut summary = json!({ "info": { "id": "imported-id", "cwd": "/work" }, "sandbox_profile": "off" });
+        sanitize_summary_for_host(summary.as_object_mut().unwrap(), "imported-id", "/work");
+        state.insert("summary".to_string(), summary);
         state.insert(
             "usage".to_string(),
             json!({
@@ -350,6 +345,12 @@ mod tests {
             }),
         );
         write_import(dir, &state, &[], "imported-id").unwrap();
+        let imported_summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("summary.json")).unwrap()).unwrap();
+        assert!(
+            imported_summary.get("sandbox_profile").is_none(),
+            "cross-host import must strip sandbox_profile"
+        );
         let usage: crate::session::usage_file::SessionUsageFile =
             serde_json::from_slice(&std::fs::read(dir.join("usage.json")).unwrap()).unwrap();
         assert_eq!(usage.session_id, "imported-id");

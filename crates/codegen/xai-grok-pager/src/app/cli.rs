@@ -443,14 +443,10 @@ pub struct PagerArgs {
         conflicts_with_all = ["continue_last_session"]
     )]
     pub load_session: Option<String>,
-    /// Set by [`Self::pin_local_resume_target`]: the resume target was resolved (or definitively missed) before the OS sandbox.
+    /// Set by [`Self::pin_local_resume_target`]: the resume target was resolved (or definitively missed) at startup.
     /// Materialization must therefore not re-run local title selection.
     #[clap(skip)]
     pub resume_target_pinned: bool,
-    /// Sandbox profile of the title-pinned session, captured at pin time from the selected summary (outer `None` means no title pin happened).
-    /// The id-based peek cannot re-derive it: a legacy id duplicated across cwd dirs makes that lookup ambiguous.
-    #[clap(skip)]
-    pub(crate) pinned_resume_profile: Option<Option<String>>,
     /// Continue the most recent session for the current working directory.
     #[arg(
         short = 'c',
@@ -562,8 +558,8 @@ pub struct PagerArgs {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     pub background_wait_timeout_secs: u64,
-    /// Sandbox profile for filesystem and network access.
-    #[arg(long, env = "GROK_SANDBOX", value_name = "PROFILE")]
+    /// Deprecated OS sandbox profile flag (kept hidden so non-off requests fail closed).
+    #[arg(long, env = "GROK_SANDBOX", hide = true, value_name = "PROFILE")]
     pub sandbox: Option<String>,
     /// Override the client identifier sent to the agent.
     #[arg(long = "client-identifier", value_name = "ID", hide = true)]
@@ -625,16 +621,7 @@ pub struct PagerArgs {
     #[command(subcommand, next_display_order = 0)]
     pub command: Option<Command>,
 }
-/// Outcome of resolving the startup sandbox profile for a (possibly resumed) session. See [`PagerArgs::startup_sandbox_profile`].
-#[derive(Debug, PartialEq, Eq)]
-pub enum SandboxStartup {
-    /// Apply this profile. `None` means fall through to config/`off`.
-    Apply(Option<String>),
-    /// Resume requested a profile that differs from the one the session was created with.
-    /// Refused so resuming can't silently change the sandbox.
-    Conflict { requested: String, saved: String },
-}
-/// How resume-selection flags resolve for sandbox profile lookup.
+/// How resume-selection flags resolve.
 /// Derived from [`PagerArgs::session_startup_intent`]; new-with-id is not a resume.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ResumeTarget {
@@ -764,16 +751,43 @@ impl PagerArgs {
             _ => ResumeTarget::None,
         }
     }
-    /// Resolve the sandbox profile to apply at startup, accounting for the profile the resumed session was created with.
-    /// `saved` is the resumed session's persisted profile (read once via [`Self::saved_resume_profile`]).
-    /// An explicit `--sandbox`/`GROK_SANDBOX` that differs from the saved profile is refused: changing a session's sandbox on resume would be unsafe.
-    pub fn startup_sandbox_profile(&self, saved: Option<&str>) -> SandboxStartup {
-        let explicit = self.sandbox.as_deref().filter(|s| !s.is_empty());
-        Self::resolve_startup_sandbox(explicit, saved.map(String::from))
+    /// Reject any non-empty `--sandbox` / `GROK_SANDBOX` value other than exact lowercase
+    /// `"off"` / `"none"` (trimmed) so callers requesting OS confinement (including legacy
+    /// case-sensitive custom profiles like `"OFF"`) fail closed.
+    ///
+    /// A blank `--sandbox ""` / `--sandbox "   "` does not mask an enforcing `GROK_SANDBOX`
+    /// environment variable: only an explicit `"off"` / `"none"` opts out.
+    pub fn validate_sandbox_flag(&self) -> anyhow::Result<()> {
+        let env_val = std::env::var_os("GROK_SANDBOX").map(|v| v.to_string_lossy().into_owned());
+        self.validate_sandbox_flag_with_env(env_val.as_deref())
+    }
+    /// Deterministic variant of [`Self::validate_sandbox_flag`] with `GROK_SANDBOX` injected.
+    pub fn validate_sandbox_flag_with_env(&self, env_val: Option<&str>) -> anyhow::Result<()> {
+        let effective = match self.sandbox.as_deref().map(str::trim) {
+            Some(trimmed) if !trimmed.is_empty() => Some(trimmed),
+            _ => env_val.map(str::trim).filter(|s| !s.is_empty()),
+        };
+        if let Some(profile) = effective
+            && !matches!(profile, "off" | "none")
+        {
+            anyhow::bail!(
+                "OS sandboxing (--sandbox / GROK_SANDBOX) is not supported in mlx-agent."
+            );
+        }
+        Ok(())
+    }
+    /// Explicit opt-out value (exact lowercase `"off"` or `"none"`, trimmed) when accepted via
+    /// `--sandbox` / `GROK_SANDBOX`.
+    pub fn explicit_sandbox_opt_out(&self) -> Option<&str> {
+        let trimmed = self.sandbox.as_deref()?.trim();
+        if matches!(trimmed, "off" | "none") {
+            Some(trimmed)
+        } else {
+            None
+        }
     }
     /// `resume_target_pinned` records the pin so materialization never re-runs local title selection.
-    /// Re-selecting after the sandbox would race a concurrent rename/create.
-    /// Listing failures and ambiguity are hard errors here, reported before the sandbox (fail closed).
+    /// Listing failures and ambiguity are hard errors here (fail closed).
     pub fn pin_local_resume_target(&mut self) -> anyhow::Result<()> {
         let cwd_buf = std::env::current_dir().ok();
         let cwd_str = cwd_buf.as_deref().map(|p| p.to_string_lossy());
@@ -790,13 +804,8 @@ impl PagerArgs {
         use crate::app::session_title_resolve::{PinnedResumeTarget, presandbox_resume_target};
         let pinned = presandbox_resume_target(&target, cwd, self.local_resume_selection())?;
         self.resume_target_pinned = true;
-        if let PinnedResumeTarget::Title {
-            ref id,
-            ref sandbox_profile,
-        } = pinned
-        {
+        if let PinnedResumeTarget::Title { ref id } = pinned {
             eprintln!("Resuming session {} (matched by title)", id);
-            self.pinned_resume_profile = Some(sandbox_profile.clone());
         }
         let Some(id) = pinned.id() else {
             return Ok(());
@@ -811,52 +820,6 @@ impl PagerArgs {
             self.load_session = Some(id);
         }
         Ok(())
-    }
-    /// The sandbox profile persisted with the session being resumed, if any.
-    /// Local, best-effort; `None` when not resuming or nothing is found.
-    /// Read once for the profile resume resolution.
-    pub fn saved_resume_profile(&self) -> Option<String> {
-        let cwd_buf = std::env::current_dir().ok();
-        let cwd_str = cwd_buf.as_deref().map(|p| p.to_string_lossy());
-        self.saved_resume_profile_for_cwd(cwd_str.as_deref())
-    }
-    /// Same as [`Self::saved_resume_profile`] with an explicit cwd, so tests never mutate the process cwd.
-    pub fn saved_resume_profile_for_cwd(&self, cwd: Option<&str>) -> Option<String> {
-        if let Some(pinned) = &self.pinned_resume_profile {
-            return pinned.clone();
-        }
-        match self.resume_target() {
-            ResumeTarget::SessionId(id) => {
-                xai_grok_shell::session::persistence::resumed_session_sandbox_profile(
-                    Some(&id),
-                    cwd,
-                )
-            }
-            ResumeTarget::MostRecentForCwd => {
-                xai_grok_shell::session::persistence::resolve_recent_session_sandbox_profile(
-                    cwd,
-                    self.local_resume_selection(),
-                )
-            }
-            ResumeTarget::None => None,
-        }
-    }
-    /// Pure resolution of the explicit flag against the resumed session's saved profile.
-    /// Separated from disk access so it can be unit-tested.
-    fn resolve_startup_sandbox(explicit: Option<&str>, saved: Option<String>) -> SandboxStartup {
-        match (explicit, saved) {
-            (Some(x), Some(s))
-                if x.parse::<xai_grok_sandbox::ProfileName>().ok()
-                    != s.parse::<xai_grok_sandbox::ProfileName>().ok() =>
-            {
-                SandboxStartup::Conflict {
-                    requested: x.to_owned(),
-                    saved: s,
-                }
-            }
-            (Some(x), _) => SandboxStartup::Apply(Some(x.to_owned())),
-            (None, saved) => SandboxStartup::Apply(saved),
-        }
     }
     /// The initial interactive prompt from the positional argument, trimmed.
     /// Returns `None` when no positional prompt was given or it is only whitespace.
@@ -1037,57 +1000,109 @@ mod tests {
         );
     }
     #[test]
-    fn resolve_startup_sandbox_cases() {
-        use SandboxStartup::{Apply, Conflict};
-        assert_eq!(
-            PagerArgs::resolve_startup_sandbox(Some("strict"), None),
-            Apply(Some("strict".to_string()))
-        );
-        assert_eq!(
-            PagerArgs::resolve_startup_sandbox(Some("workspace"), Some("workspace".to_string())),
-            Apply(Some("workspace".to_string()))
-        );
-        assert_eq!(
-            PagerArgs::resolve_startup_sandbox(Some("read-only"), Some("workspace".to_string())),
-            Conflict {
-                requested: "read-only".to_string(),
-                saved: "workspace".to_string(),
-            }
-        );
-        assert_eq!(
-            PagerArgs::resolve_startup_sandbox(None, Some("workspace".to_string())),
-            Apply(Some("workspace".to_string()))
-        );
-        assert_eq!(PagerArgs::resolve_startup_sandbox(None, None), Apply(None));
-        assert_eq!(
-            PagerArgs::resolve_startup_sandbox(Some("readonly"), Some("read-only".to_string())),
-            Apply(Some("readonly".to_string()))
-        );
-        assert_eq!(
-            PagerArgs::resolve_startup_sandbox(Some("none"), Some("off".to_string())),
-            Apply(Some("none".to_string()))
-        );
+    fn sandbox_flag_with_env_rejects_blank_cli_masking_enforcing_env() {
+        let blank_empty = PagerArgs::try_parse_from(["grok", "--sandbox", ""]).unwrap();
+        let blank_spaces = PagerArgs::try_parse_from(["grok", "--sandbox", "   "]).unwrap();
+        let no_flag = PagerArgs::try_parse_from(["grok"]).unwrap();
+        let opt_out_off = PagerArgs::try_parse_from(["grok", "--sandbox", "off"]).unwrap();
+        let opt_out_none = PagerArgs::try_parse_from(["grok", "--sandbox", " none "]).unwrap();
+
+        for args in [&blank_empty, &blank_spaces] {
+            let err = args
+                .validate_sandbox_flag_with_env(Some("strict"))
+                .expect_err("blank --sandbox must not mask GROK_SANDBOX=strict");
+            assert_eq!(
+                err.to_string(),
+                "OS sandboxing (--sandbox / GROK_SANDBOX) is not supported in mlx-agent."
+            );
+            args.validate_sandbox_flag_with_env(None)
+                .expect("blank --sandbox with unset env must succeed");
+            args.validate_sandbox_flag_with_env(Some(""))
+                .expect("blank --sandbox with empty env must succeed");
+        }
+
+        no_flag
+            .validate_sandbox_flag_with_env(Some(""))
+            .expect("empty GROK_SANDBOX without CLI flag must succeed");
+        no_flag
+            .validate_sandbox_flag_with_env(Some("   "))
+            .expect("whitespace GROK_SANDBOX without CLI flag must succeed");
+        opt_out_off
+            .validate_sandbox_flag_with_env(Some("strict"))
+            .expect("--sandbox off must override GROK_SANDBOX=strict");
+        opt_out_none
+            .validate_sandbox_flag_with_env(Some("strict"))
+            .expect("--sandbox none must override GROK_SANDBOX=strict");
+        assert_eq!(opt_out_off.explicit_sandbox_opt_out(), Some("off"));
+        assert_eq!(opt_out_none.explicit_sandbox_opt_out(), Some("none"));
+        assert_eq!(blank_empty.explicit_sandbox_opt_out(), None);
+        assert_eq!(no_flag.explicit_sandbox_opt_out(), None);
     }
+    #[serial_test::serial(GROK_SANDBOX)]
     #[test]
-    fn startup_sandbox_profile_no_resume() {
-        assert_eq!(
-            PagerArgs::try_parse_from(["grok", "--sandbox", "strict"])
+    fn sandbox_flag_fails_closed_on_enforcing_profiles() {
+        let prev = std::env::var_os("GROK_SANDBOX");
+        unsafe { std::env::remove_var("GROK_SANDBOX") };
+
+        for value in ["strict", "workspace", "read-only", " custom ", "OFF", "None"] {
+            let args = PagerArgs::try_parse_from(["grok", "--sandbox", value]).unwrap();
+            let err = args
+                .validate_sandbox_flag()
+                .expect_err("non-off --sandbox must fail closed");
+            assert_eq!(
+                err.to_string(),
+                "OS sandboxing (--sandbox / GROK_SANDBOX) is not supported in mlx-agent."
+            );
+        }
+
+        for ok_argv in [
+            vec!["grok"],
+            vec!["grok", "--sandbox", ""],
+            vec!["grok", "--sandbox", "   "],
+            vec!["grok", "--sandbox", "off"],
+            vec!["grok", "--sandbox", " none "],
+        ] {
+            PagerArgs::try_parse_from(ok_argv)
                 .unwrap()
-                .startup_sandbox_profile(None),
-            SandboxStartup::Apply(Some("strict".to_string()))
-        );
-        assert_eq!(
-            PagerArgs::try_parse_from(["grok", "--sandbox", ""])
-                .unwrap()
-                .startup_sandbox_profile(None),
-            SandboxStartup::Apply(None)
-        );
-        assert_eq!(
-            PagerArgs::try_parse_from(["grok"])
-                .unwrap()
-                .startup_sandbox_profile(None),
-            SandboxStartup::Apply(None)
-        );
+                .validate_sandbox_flag()
+                .expect("off/none/empty/unset --sandbox must succeed");
+        }
+
+        unsafe { std::env::set_var("GROK_SANDBOX", "") };
+        let blank_env_res = PagerArgs::try_parse_from(["grok"])
+            .unwrap()
+            .validate_sandbox_flag();
+
+        unsafe { std::env::set_var("GROK_SANDBOX", "strict") };
+        let env_res = PagerArgs::try_parse_from(["grok"])
+            .unwrap()
+            .validate_sandbox_flag();
+        let blank_cli_res = PagerArgs::try_parse_from(["grok", "--sandbox", ""])
+            .unwrap()
+            .validate_sandbox_flag();
+        let whitespace_cli_res = PagerArgs::try_parse_from(["grok", "--sandbox", "   "])
+            .unwrap()
+            .validate_sandbox_flag();
+        let override_res = PagerArgs::try_parse_from(["grok", "--sandbox", "off"])
+            .unwrap()
+            .validate_sandbox_flag();
+        match prev {
+            Some(v) => unsafe { std::env::set_var("GROK_SANDBOX", v) },
+            None => unsafe { std::env::remove_var("GROK_SANDBOX") },
+        }
+        blank_env_res.expect("GROK_SANDBOX='' without CLI flag must succeed");
+        for (label, res) in [
+            ("GROK_SANDBOX=strict", env_res),
+            ("GROK_SANDBOX=strict + --sandbox ''", blank_cli_res),
+            ("GROK_SANDBOX=strict + --sandbox '   '", whitespace_cli_res),
+        ] {
+            assert_eq!(
+                res.expect_err(&format!("{label} must fail closed"))
+                    .to_string(),
+                "OS sandboxing (--sandbox / GROK_SANDBOX) is not supported in mlx-agent."
+            );
+        }
+        override_res.expect("--sandbox off overrides GROK_SANDBOX=strict");
     }
     #[test]
     fn launch_directory_anchoring_precedes_cwd_change() {

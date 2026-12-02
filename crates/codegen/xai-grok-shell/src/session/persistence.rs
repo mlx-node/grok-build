@@ -353,7 +353,6 @@ pub enum PersistenceMsg {
 pub use xai_grok_shared::session::session_dir;
 
 type RelocationResult<T> = crate::session::storage::relocation::Result<T>;
-type SummaryReader = fn(&Path) -> RelocationResult<Summary>;
 
 fn storage_view(sessions_root: &Path) -> RelocationResult<RelocationView> {
     RelocationView::load_for_sessions_root(sessions_root)
@@ -761,53 +760,8 @@ impl RecentSessionSelection {
     }
 }
 
-/// The most recently updated interactive local session summary for `cwd`.
-fn most_recent_local_summary_for_cwd_in_root(cwd: &str, sessions_root: &Path) -> Option<Summary> {
-    most_recent_local_summary_for_cwd_in_view(
-        cwd,
-        &storage_view(sessions_root).ok()?,
-        read_summary_from_dir,
-        RecentSessionSelection::Interactive,
-    )
-    .ok()
-    .flatten()
-}
-
-fn most_recent_local_summary_for_cwd_in_view(
-    cwd: &str,
-    view: &RelocationView,
-    read_summary: SummaryReader,
-    selection: RecentSessionSelection,
-) -> RelocationResult<Option<Summary>> {
-    let mut best: Option<Summary> = None;
-    for session_dir in view.session_dirs(Some(cwd))? {
-        let summary = match read_summary(&session_dir) {
-            Ok(summary) => summary,
-            Err(RelocationError::Json { .. }) => continue,
-            Err(RelocationError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        if summary.is_hidden() || summary.is_unused_optimistic_husk() || !selection.admits(&summary)
-        {
-            continue;
-        }
-        if best.as_ref().is_none_or(|current| {
-            let time = summary.last_active_at.unwrap_or(summary.updated_at);
-            let current_time = current.last_active_at.unwrap_or(current.updated_at);
-            time > current_time
-                || (time == current_time && summary.info.id.0.as_ref() < current.info.id.0.as_ref())
-        }) {
-            best = Some(summary);
-        }
-    }
-    Ok(best)
-}
-
 /// Sync, local-only summaries for `cwd` under the caller's title-selection policy.
-/// For startup paths that must resolve a resume target before the irreversible OS sandbox is applied; async callers use [`list_summaries`].
-/// Listing failures propagate so pre-sandbox callers can fail closed.
+/// For startup paths that resolve a resume target synchronously; async callers use [`list_summaries`].
 pub fn local_summaries_for_cwd_sync(
     cwd: &str,
     selection: RecentSessionSelection,
@@ -827,59 +781,6 @@ fn local_summaries_for_cwd_sync_in_root(
         .filter_map(|dir| read_summary_from_dir(dir).ok())
         .filter(|summary| !summary.is_hidden() && selection.admits(summary))
         .collect())
-}
-
-/// Used at startup to restore the session's profile before the (irreversible) OS sandbox is applied.
-/// `session_id`: the explicit id from `--resume <id>` / `--load <id>` / `-s <id>`.
-/// Returns `None` when not resuming, the session isn't found locally, or it has no persisted profile (sessions created before this was tracked).
-pub fn resumed_session_sandbox_profile(
-    session_id: Option<&str>,
-    cwd: Option<&str>,
-) -> Option<String> {
-    resumed_session_sandbox_profile_in_root(session_id, cwd, &grok_home().join("sessions"))
-}
-
-/// Resolve the saved profile for the same typed most-recent view used at startup.
-pub fn resolve_recent_session_sandbox_profile(
-    cwd: Option<&str>,
-    selection: RecentSessionSelection,
-) -> Option<String> {
-    most_recent_local_summary_for_cwd_in_view(
-        cwd?,
-        &storage_view(&grok_home().join("sessions")).ok()?,
-        read_summary_from_dir,
-        selection,
-    )
-    .ok()
-    .flatten()
-    .and_then(|summary| summary.sandbox_profile)
-}
-
-fn resumed_session_sandbox_profile_in_root(
-    session_id: Option<&str>,
-    cwd: Option<&str>,
-    sessions_root: &Path,
-) -> Option<String> {
-    if let Some(id) = session_id.filter(|s| !s.is_empty()) {
-        // Direct match by id (across all cwds).
-        if let Some(summary) = find_summary_by_session_id_in_root(id, sessions_root) {
-            return summary.sandbox_profile;
-        }
-        // A remote id resumes into a local child (fresh id, `parent_session_id` set to the remote id)
-        // Mirror the canonical resume path so the peek doesn't miss the restored session's saved profile
-        if let Some(cwd) = cwd
-            && let Some(child) = find_local_child_for_remote_in_root(id, cwd, sessions_root)
-        {
-            return find_summary_by_session_id_in_root(&child, sessions_root)
-                .and_then(|s| s.sandbox_profile);
-        }
-        return None;
-    }
-    if let Some(cwd) = cwd {
-        return most_recent_local_summary_for_cwd_in_root(cwd, sessions_root)
-            .and_then(|s| s.sandbox_profile);
-    }
-    None
 }
 
 /// Owner-only and durable session dir for writers that bypass `init_session` (chat-kind, pre-init fork stamp).
@@ -1209,9 +1110,8 @@ pub struct Summary {
     /// The agent active when the session was last saved, persisted so resume doesn't re-derive it from the mutable model catalog.
     #[serde(flatten)]
     pub(crate) agent: PersistedAgentSelection,
-    /// Persisted so a resumed session is restored to the same profile instead of silently falling back to the config default.
-    /// A fallback would break commands that worked before (a stricter profile denies filesystem/network the session relied on).
-    /// `None` for sessions created before this field existed.
+    /// Legacy OS sandbox profile preserved across `summary.json` round-trips for downgrade
+    /// compatibility. Always `None` for new sessions; never stamped by mlx-agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3498,10 +3398,6 @@ mod session_exists_tests;
 #[cfg(test)]
 #[path = "persistence_find_summary_by_session_id_tests.rs"]
 mod find_summary_by_session_id_tests;
-
-#[cfg(test)]
-#[path = "persistence_resumed_sandbox_profile_tests.rs"]
-mod resumed_sandbox_profile_tests;
 
 #[cfg(test)]
 #[path = "persistence_session_exists_for_cwd_tests.rs"]

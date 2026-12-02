@@ -48,7 +48,6 @@ members = [
     "crates/codegen/xai-grok-plugin-marketplace",
     "crates/codegen/xai-grok-sampler",
     "crates/codegen/xai-grok-sampling-types",
-    "crates/codegen/xai-grok-sandbox",
     "crates/codegen/xai-grok-session-events",
     "crates/codegen/xai-grok-session-search",
     "crates/codegen/xai-grok-shared",

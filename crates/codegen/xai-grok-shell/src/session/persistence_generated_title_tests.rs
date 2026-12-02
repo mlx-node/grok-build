@@ -232,3 +232,52 @@ fn manual_title_opt_ignores_stale_flag_over_blank_generated_title() {
         Some("auto first-prompt summary")
     );
 }
+
+#[tokio::test]
+async fn legacy_sandbox_profile_survives_summary_rename_round_trip() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let session_dir = tmp.path().join("legacy-session");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let info = Info {
+        id: acp::SessionId::new("legacy-session"),
+        cwd: "/tmp".into(),
+    };
+    let legacy_json = serde_json::json!({
+        "info": { "id": "legacy-session", "cwd": "/tmp" },
+        "session_summary": "initial summary",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "num_messages": 2,
+        "num_chat_messages": 2,
+        "current_model_id": "test-model",
+        "sandbox_profile": "strict"
+    });
+    let summary_path = session_dir.join("summary.json");
+    std::fs::write(
+        &summary_path,
+        serde_json::to_vec_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+
+    let adapter = JsonlStorageAdapter::with_explicit_session_dir(session_dir);
+    adapter
+        .update_session_title(&info, "Renamed Legacy Session".into())
+        .await
+        .unwrap();
+
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
+    assert_eq!(
+        raw.get("sandbox_profile").and_then(serde_json::Value::as_str),
+        Some("strict")
+    );
+    assert_eq!(
+        raw.get("generated_title").and_then(serde_json::Value::as_str),
+        Some("Renamed Legacy Session")
+    );
+
+    let fresh = Summary::new(&info, default_model_id()).unwrap();
+    assert!(fresh.sandbox_profile.is_none());
+    let fresh_json = serde_json::to_string(&fresh).unwrap();
+    assert!(!fresh_json.contains("sandbox_profile"));
+}

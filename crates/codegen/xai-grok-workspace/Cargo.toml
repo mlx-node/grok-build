@@ -58,7 +58,6 @@ smallvec = { workspace = true }
 chrono = { workspace = true }
 tree-sitter = { workspace = true }
 url = { workspace = true }
-xai-grok-sandbox = { path = "../xai-grok-sandbox", default-features = false }
 xai-grok-hooks = { path = "../xai-grok-hooks" }
 xai-hunk-tracker = { path = "../xai-hunk-tracker" }
 xai-grok-mcp = { path = "../xai-grok-mcp" }
@@ -82,14 +81,11 @@ libc = { workspace = true }
 nix = { workspace = true, features = ["signal", "process"] }
 
 [features]
-default = ["sandbox-enforce"]
+default = []
 compression = []
 test-support = []
 test-util = []
-sandbox-enforce = ["xai-grok-sandbox/enforce"]
-default-bazel = [
-    "sandbox-enforce",
-]
+default-bazel = []
 
 [dev-dependencies]
 futures = { workspace = true }

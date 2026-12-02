@@ -124,7 +124,6 @@ xai-hunk-tracker = { path = "../xai-hunk-tracker" }
 xai-agent-lifecycle = { workspace = true }
 xai-interjection-core = { workspace = true }
 xai-message-delivery-core = { workspace = true }
-xai-grok-sandbox = { path = "../xai-grok-sandbox", default-features = false }
 xai-chat-state = { path = "../xai-chat-state" }
 # Segment markdown rendering + the `compaction/` store path convention.
 xai-compaction-transcript = { workspace = true }
@@ -196,8 +195,7 @@ filetime = { workspace = true }
 pretty_assertions = { workspace = true }
 rstest = { workspace = true }
 tempfile = { workspace = true }
-# sandbox-enforce: keep tests running against the enforcing sandbox build.
-xai-grok-workspace = { workspace = true, features = ["test-support", "sandbox-enforce"] }
+xai-grok-workspace = { workspace = true, features = ["test-support"] }
 xai-grok-config = { workspace = true, features = [] }
 tar = { workspace = true }
 flate2 = { workspace = true }

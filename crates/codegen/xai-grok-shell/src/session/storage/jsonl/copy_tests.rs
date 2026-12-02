@@ -1187,7 +1187,7 @@ async fn copy_session_data_inherits_source_summary_fields() {
         )
         .await
         .unwrap();
-    // Set the profile on disk so the assertion is independent of the process-global configured profile
+    // Preserve legacy sandbox_profile across forks for downgrade compatibility.
     let mut src_summary = adapter.read_summary_sync(&source_info).unwrap();
     src_summary.sandbox_profile = Some("workspace".to_string());
     adapter
