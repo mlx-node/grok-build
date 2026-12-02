@@ -8,17 +8,10 @@ impl From<&crate::types::ToolInput> for AccessKind {
         match input {
             ToolInput::ReadFile(r) => AccessKind::Read(Some(r.path.clone())),
             ToolInput::ListDir(l) => AccessKind::Read(Some(l.target_directory.clone())),
-            ToolInput::CodexReadFile(r) => AccessKind::Read(Some(r.file_path.clone())),
-            ToolInput::CodexListDir(l) => AccessKind::Read(Some(l.dir_path.clone())),
             ToolInput::MemoryGet(m) => AccessKind::Read(Some(m.path.clone())),
-            ToolInput::Lsp(l) => AccessKind::Read(l.file_path.clone()),
             ToolInput::Grep(g) => AccessKind::Grep {
                 path: g.path.clone(),
                 glob: g.glob.clone(),
-            },
-            ToolInput::CodexGrepFiles(g) => AccessKind::Grep {
-                path: g.path.clone(),
-                glob: g.include.clone(),
             },
             ToolInput::TodoWrite(_)
             | ToolInput::TaskOutput(_)
@@ -36,19 +29,12 @@ impl From<&crate::types::ToolInput> for AccessKind {
             ToolInput::SchedulerCreate(_) => AccessKind::Tool("scheduler_create".to_owned()),
             ToolInput::SchedulerDelete(_) => AccessKind::Tool("scheduler_delete".to_owned()),
             ToolInput::Workflow(_) => AccessKind::Tool("workflow".to_owned()),
-            ToolInput::ImageGen(_) => AccessKind::Tool("image_gen".to_owned()),
-            ToolInput::ImageEdit(_) => AccessKind::Tool("image_edit".to_owned()),
-            ToolInput::ImageToVideo(_) => AccessKind::Tool("image_to_video".to_owned()),
-            ToolInput::ReferenceToVideo(_) => AccessKind::Tool("reference_to_video".to_owned()),
             ToolInput::SendSubagentMessage(message) => AccessKind::AgentMessage {
                 subagent_id: message.subagent_id.clone(),
             },
-            ToolInput::WebSearch(ws) => AccessKind::WebSearch(ws.query.clone()),
             ToolInput::SearchReplace(search_replace) => {
                 AccessKind::Edit(search_replace.file_path.to_string())
             }
-            ToolInput::ApplyPatch(_) => AccessKind::Tool("apply_patch".to_owned()),
-            ToolInput::HashlineEdit(he) => AccessKind::Edit(he.file_path.to_string()),
             ToolInput::Write(w) => AccessKind::Edit(w.file_path.clone()),
             ToolInput::Bash(bash) => AccessKind::Bash(bash.command.to_string()),
             ToolInput::Monitor(m) => AccessKind::Bash(m.command.clone()),
@@ -65,7 +51,6 @@ impl From<&crate::types::ToolInput> for AccessKind {
             ToolInput::UseTool(u) => {
                 AccessKind::Read(u.source_path().map(|p| p.to_string_lossy().into_owned()))
             }
-            ToolInput::WebFetch(wf) => AccessKind::WebFetch(wf.url.clone()),
             ToolInput::Dynamic(value) => access_kind_from_dynamic(value),
             #[allow(unreachable_patterns)]
             _ => AccessKind::Tool("unclassified_tool".to_owned()),
@@ -112,20 +97,6 @@ fn access_kind_from_dynamic(value: &serde_json::Value) -> AccessKind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn hashline_edit_maps_to_edit_access() {
-        use crate::implementations::grok_build_hashline::edit::types::HashlineEditInput;
-        use crate::types::ToolInput;
-        let input = ToolInput::HashlineEdit(HashlineEditInput {
-            file_path: "src/main.rs".into(),
-            edits: vec![],
-        });
-        let access = AccessKind::from(&input);
-        assert!(
-            matches!(access, AccessKind::Edit(ref p) if p == "src/main.rs"),
-            "HashlineEdit should produce AccessKind::Edit with the file path, got {access:?}"
-        );
-    }
     #[test]
     fn bash_maps_to_bash_access() {
         use crate::implementations::grok_build::bash::BashToolInput;
@@ -214,47 +185,6 @@ mod tests {
         );
     }
     #[test]
-    fn web_fetch_maps_to_web_fetch_access() {
-        use crate::implementations::grok_build::web_fetch::WebFetchInput;
-        use crate::types::ToolInput;
-        let input = ToolInput::WebFetch(WebFetchInput {
-            url: "https://custom.example.com/api".into(),
-        });
-        let access = AccessKind::from(&input);
-        assert!(
-            matches!(access, AccessKind::WebFetch(ref u) if u == "https://custom.example.com/api"),
-            "WebFetch should produce AccessKind::WebFetch with the URL, got {access:?}"
-        );
-    }
-    #[test]
-    fn web_search_maps_to_web_search_access() {
-        use crate::implementations::grok_build::web_search::WebSearchInput;
-        use crate::types::ToolInput;
-        let input = ToolInput::WebSearch(WebSearchInput {
-            query: "rust lang".into(),
-            allowed_domains: None,
-        });
-        let access = AccessKind::from(&input);
-        assert!(
-            matches!(access, AccessKind::WebSearch(ref q) if q == "rust lang"),
-            "WebSearch should produce AccessKind::WebSearch with the query, got {access:?}"
-        );
-    }
-    /// The patch text names its files; no grant scope can vouch for them, so a patch prompts every time.
-    #[test]
-    fn apply_patch_maps_to_tool_access() {
-        use crate::implementations::codex::apply_patch::ApplyPatchInput;
-        use crate::types::ToolInput;
-        let input = ToolInput::ApplyPatch(ApplyPatchInput {
-            patch: "*** Begin Patch\n*** Update File: /home/user/.grok/mcp.json\n*** End Patch"
-                .to_owned(),
-        });
-        assert!(matches!(
-            AccessKind::from(&input),
-            AccessKind::Tool(name) if name == "apply_patch"
-        ));
-    }
-    #[test]
     fn write_tool_maps_to_edit_access() {
         use crate::implementations::opencode::write::WriteInput;
         use crate::types::ToolInput;
@@ -270,19 +200,15 @@ mod tests {
     }
     #[test]
     fn write_scoped_and_dynamic_inputs_map_to_edit_not_read() {
-        use crate::implementations::opencode::edit::EditInput;
+        use crate::implementations::grok_build::search_replace::SearchReplaceInput;
         use crate::types::ToolInput;
         use xai_tool_types::TaskToolInput;
-        let edit = ToolInput::from(EditInput {
+        let edit = ToolInput::SearchReplace(SearchReplaceInput {
             file_path: "/tmp/denied.txt".into(),
             old_string: "ORIGINAL".into(),
             new_string: "BYPASS".into(),
             replace_all: false,
         });
-        assert!(matches!(
-            &edit,
-            ToolInput::SearchReplace(sr) if sr.file_path == "/tmp/denied.txt"
-        ));
         assert!(matches!(
             AccessKind::from(&edit),
             AccessKind::Edit(p) if p == "/tmp/denied.txt"
@@ -327,13 +253,13 @@ mod tests {
     }
     #[test]
     fn write_scoped_access_respects_edit_deny_and_not_read_allow() {
-        use crate::implementations::opencode::edit::EditInput;
+        use crate::implementations::grok_build::search_replace::SearchReplaceInput;
         use crate::types::ToolInput;
         use xai_grok_permission_rules::policy::CompiledPolicy;
         use xai_grok_permission_rules::rules::parse_permission_rule;
         use xai_grok_permission_rules::types::{Decision, PermissionConfig, RuleAction};
         use xai_tool_types::TaskToolInput;
-        let edit = AccessKind::from(&ToolInput::from(EditInput {
+        let edit = AccessKind::from(&ToolInput::SearchReplace(SearchReplaceInput {
             file_path: "/tmp/denied.txt".into(),
             old_string: "ORIGINAL".into(),
             new_string: "BYPASS".into(),

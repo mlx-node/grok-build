@@ -9,7 +9,6 @@ use xai_grok_agent::prompt::context::{PromptAudience, PromptContext};
 use xai_grok_tools::implementations::grok_build::task::types::{
     SubagentCapabilityModeExt, SubagentRuntimeOverrides, prune_orphaned_background_task_tools,
 };
-use xai_grok_tools::registry::types::ToolConfig;
 use xai_grok_tools::types::compat::CompatConfig;
 use xai_grok_tools::types::template_renderer::TemplateRenderer;
 use xai_grok_tools::types::tool::ToolKind;
@@ -35,7 +34,6 @@ pub struct HarnessToolsetContext<'a> {
     pub harness_override: Option<&'a str>,
     pub parent_agent_name: Option<&'a str>,
     pub parent_model_agent_type: Option<&'a str>,
-    pub file_tool_overrides: Option<&'a [ToolConfig]>,
 }
 /// Without the `cursor` feature no flavor is representable: the alternate flavors re-select toolset presets and templates that are compiled out.
 /// This stub keeps ungated call sites compiling.
@@ -46,18 +44,14 @@ pub fn subagent_harness_flavor_is_representable(_agent_type: &str) -> bool {
 pub fn apply_harness_toolset(
     #[allow(unused_variables)] subagent_type: &str,
     context: &HarnessToolsetContext<'_>,
-    definition: &mut AgentDefinition,
+    #[allow(unused_variables)] definition: &mut AgentDefinition,
 ) {
-    let flavor_agent = context.harness_override.or_else(|| {
+    let _flavor_agent = context.harness_override.or_else(|| {
         context
             .parent_agent_name
             .filter(|name| subagent_harness_flavor_is_representable(name))
             .or(context.parent_model_agent_type)
     });
-    if flavor_agent.is_some_and(subagent_harness_flavor_is_representable) {
-    } else if let Some(file_tools) = context.file_tool_overrides {
-        definition.override_file_tools(file_tools.to_vec());
-    }
 }
 /// Discover the same project/builtin/user/plugin definition used by production, with session CLI definitions as the final fallback.
 pub fn discover_agent_definition(
@@ -311,6 +305,7 @@ pub async fn render_subagent_initial_user_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xai_grok_tools::registry::types::ToolConfig;
     fn context<'a>(
         cwd: &'a Path,
         toggles: &'a HashMap<String, bool>,

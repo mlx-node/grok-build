@@ -7,26 +7,21 @@ description = "Grok tools library"
 
 [dependencies]
 anyhow = { workspace = true }
-arc-swap = { workspace = true }
 xai-dirs = { workspace = true }
 derive_more = { workspace = true, features = ["from", "try_into"] }
 dunce = { workspace = true }
 encoding_rs = { workspace = true, optional = true }
 fs2 = { workspace = true }
 educe = { workspace = true, features = ["Debug"] }
-async-openai = { workspace = true }
 xai-tty-utils = { workspace = true }
-xai-grok-auth = { workspace = true }
 xai-grok-config = { path = "../xai-grok-config" }
 xai-grok-permission-rules = { workspace = true }
-xai-grok-extra-ca = { workspace = true }
 xai-grok-tools-api = { path = "../xai-grok-tools-api" }
 xai-grok-workspace-types = { path = "../xai-grok-workspace-types" }
 xai-grok-version = { workspace = true }
 xai-interjection-core = { workspace = true }
 xai-message-delivery-core = { workspace = true }
 xai-token-estimation = { workspace = true }
-async-lsp = { workspace = true }
 async-stream = { workspace = true }
 bstr = { workspace = true }
 async-trait = { workspace = true }
@@ -47,9 +42,6 @@ quick-xml = { workspace = true }
 indexmap = { workspace = true, features = ["serde"] }
 minijinja = { version = "2", features = ["custom_syntax"] }
 parking_lot = { workspace = true }
-htmd = { workspace = true }
-scraper = { workspace = true }
-reqwest = { workspace = true, features = ["rustls-tls", "json", "gzip", "brotli", "deflate"] }
 pulldown-cmark = { workspace = true }
 regex = { workspace = true }
 schemars = { workspace = true }
@@ -110,7 +102,6 @@ windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 pretty_assertions = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true, features = ["fmt"] }
-wiremock = { workspace = true }
 xai-grok-test-support = { workspace = true }
 xai-test-utils = { workspace = true }
 

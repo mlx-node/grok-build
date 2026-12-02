@@ -59,13 +59,10 @@ pub struct AgentBuilder {
     session_env: Option<Arc<HashMap<String, String>>>,
     state_path: Option<PathBuf>,
     memory_backend: Option<Arc<dyn xai_grok_tools::types::memory_backend::MemoryBackend>>,
-    web_search_config: xai_grok_tools::implementations::web_search::WebSearchConfig,
+    /// When true, server-side `HostedTool::WebSearch` may be attached when `backend_search` is active.
+    backend_web_search_enabled: bool,
     /// When true, web search and X search go to the agentic sampler as native server-side tools instead of registering as local Function tools.
     backend_search: bool,
-    web_fetch_config: xai_grok_tools::implementations::grok_build::web_fetch::WebFetchConfig,
-    lsp: Option<std::sync::Arc<dyn xai_grok_tools::implementations::lsp::LspBackend>>,
-    image_gen_config: xai_grok_tools::implementations::grok_build::image_gen::ImageGenConfig,
-    video_gen_config: xai_grok_tools::implementations::grok_build::video_gen::VideoGenConfig,
     app_builder_deployer_config:
         xai_grok_tools::implementations::grok_build::app_builder::AppBuilderDeployerConfig,
     write_file_enabled: bool,
@@ -86,7 +83,6 @@ pub struct AgentBuilder {
     plugin_registry: Option<std::sync::Arc<crate::plugins::PluginRegistry>>,
     context_window_tokens: Option<u64>,
     api_key_provider: Option<xai_grok_tools::types::SharedApiKeyProvider>,
-    attribution_callback: Option<xai_grok_tools::SharedAttributionCallback>,
     /// Seeded into the toolset's `TruncationCfg` after finalize; the MCP truncation path consults it before the process-global
     /// cap. Set only when the repo-level `[mcp] max_output_bytes` tier wins (see `resolve_max_mcp_output_bytes_for_cwd`).
     mcp_max_output_bytes: Option<usize>,
@@ -170,8 +166,6 @@ fn task_lifecycle_satisfier(
         })
     };
     has(ToolNamespace::GrokBuild, "run_terminal_cmd", true)
-        || has(ToolNamespace::GrokBuildConcise, "run_terminal_cmd", true)
-        || has(ToolNamespace::OpenCode, "bash", false)
 }
 /// `Cursor:Shell` can background, but it does not satisfy Grok Build output tools.
 fn cursor_shell_can_background(
@@ -317,12 +311,8 @@ impl AgentBuilder {
             session_env: None,
             state_path: None,
             memory_backend: None,
-            web_search_config: Default::default(),
+            backend_web_search_enabled: false,
             backend_search: false,
-            web_fetch_config: Default::default(),
-            lsp: None,
-            image_gen_config: Default::default(),
-            video_gen_config: Default::default(),
             app_builder_deployer_config: Default::default(),
             write_file_enabled: true,
             active_agent_messages_enabled: false,
@@ -340,7 +330,6 @@ impl AgentBuilder {
             plugin_registry: None,
             context_window_tokens: None,
             api_key_provider: None,
-            attribution_callback: None,
             mcp_max_output_bytes: None,
             system_reminder_tag: xai_grok_tools::reminders::DEFAULT_REMINDER_TAG,
             persisted_announced_skill_names: None,
@@ -513,46 +502,14 @@ impl AgentBuilder {
         self.parent_scheduler_handle = Some(handle);
         self
     }
-    /// `Enabled` injects a `WebSearchClient` resource so `web_search` can call the Responses API; `Disabled` returns a graceful error.
-    pub fn with_web_search_config(
-        mut self,
-        config: xai_grok_tools::implementations::web_search::WebSearchConfig,
-    ) -> Self {
-        self.web_search_config = config;
+    /// Gate server-side `HostedTool::WebSearch` when `backend_search` is enabled (disabled by `--disable-web-search`).
+    pub fn with_backend_web_search_enabled(mut self, enabled: bool) -> Self {
+        self.backend_web_search_enabled = enabled;
         self
     }
     /// Per-model gating is applied at request time, not here.
     pub fn with_backend_search(mut self, enabled: bool) -> Self {
         self.backend_search = enabled;
-        self
-    }
-    /// `Disabled` (default) does not register the tool; flagged via remote `web_fetch_enabled` and the `GROK_WEB_FETCH` env.
-    pub fn with_web_fetch_config(
-        mut self,
-        config: xai_grok_tools::implementations::grok_build::web_fetch::WebFetchConfig,
-    ) -> Self {
-        self.web_fetch_config = config;
-        self
-    }
-    pub fn with_lsp(
-        mut self,
-        handle: std::sync::Arc<dyn xai_grok_tools::implementations::lsp::LspBackend>,
-    ) -> Self {
-        self.lsp = Some(handle);
-        self
-    }
-    pub fn with_image_gen_config(
-        mut self,
-        config: xai_grok_tools::implementations::grok_build::image_gen::ImageGenConfig,
-    ) -> Self {
-        self.image_gen_config = config;
-        self
-    }
-    pub fn with_video_gen_config(
-        mut self,
-        config: xai_grok_tools::implementations::grok_build::video_gen::VideoGenConfig,
-    ) -> Self {
-        self.video_gen_config = config;
         self
     }
     pub fn with_app_builder_deployer_config(
@@ -567,15 +524,6 @@ impl AgentBuilder {
         provider: xai_grok_tools::types::SharedApiKeyProvider,
     ) -> Self {
         self.api_key_provider = Some(provider);
-        self
-    }
-    /// A 401 from `image_gen` / `video_gen` / `web_search` emits `auth_401_attribution` with a per-consumer tag. Pass the
-    /// same `ShellAttribution` wired into the sampler so all 401s share one `AuthManager` and land in the same dataset.
-    pub fn with_attribution_callback(
-        mut self,
-        callback: xai_grok_tools::SharedAttributionCallback,
-    ) -> Self {
-        self.attribution_callback = Some(callback);
         self
     }
     /// Harnesses trained on a different tag variant call this so reminders match what their model was trained on.
@@ -750,10 +698,24 @@ impl AgentBuilder {
             ToolBridge::get_builder()
         };
         let state_path = self.state_path.clone().unwrap_or_default();
+        let known_kinds = tool_bridge_builder.known_tool_kinds();
         let mut tool_config = definition.tool_config.clone();
-        tool_config
-            .tools
-            .retain(|tool| !crate::tool_list::is_retired_tool_id(&tool.id));
+        let mut retired_removed_kinds: std::collections::HashSet<ToolKind> =
+            std::collections::HashSet::new();
+        tool_config.tools.retain(|tool| {
+            if crate::tool_list::is_retired_tool_id(&tool.id) {
+                if let Some(kind) = tool
+                    .kind
+                    .or_else(|| crate::tool_list::retired_tool_kind(&tool.id))
+                {
+                    retired_removed_kinds.insert(kind);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        let mut injected_write_tool = false;
         if !definition.inject_default_tools && tool_config.tools.is_empty() {
             return Err(AgentBuildError::InvalidConfig(format!(
                 "agent '{}' declares a curated toolset (inject_default_tools = false) \
@@ -773,42 +735,10 @@ impl AgentBuilder {
                     .tools
                     .push((&memory::get_tool::MemoryGetImpl).into());
             }
-            if self.web_search_config.is_enabled() {
-                use xai_grok_tools::implementations::grok_build;
-                tool_config.tools.push((&grok_build::WebSearchTool).into());
-            }
-            if self.web_fetch_config.is_enabled() {
-                use xai_grok_tools::implementations::grok_build;
-                tool_config.tools.push((&grok_build::WebFetchTool).into());
-            }
-            if self.lsp.is_some() {
-                tool_config
-                    .tools
-                    .push((&xai_grok_tools::implementations::grok_build::LspTool).into());
-            }
-            if self.image_gen_config.image_gen_enabled() {
-                tool_config
-                    .tools
-                    .push((&xai_grok_tools::implementations::grok_build::ImageGenTool).into());
-            }
-            if self.image_gen_config.image_edit_enabled() {
-                tool_config
-                    .tools
-                    .push((&xai_grok_tools::implementations::grok_build::ImageEditTool).into());
-            }
-            if self.video_gen_config.is_enabled() {
-                tool_config
-                    .tools
-                    .push((&xai_grok_tools::implementations::grok_build::ImageToVideoTool).into());
-                tool_config.tools.push(
-                    (&xai_grok_tools::implementations::grok_build::ReferenceToVideoTool).into(),
-                );
-            }
             let has_write_tool = tool_config
                 .tools
                 .iter()
                 .any(|tc| tc.id.ends_with(":write") || tc.id.ends_with(":Write"));
-            let known_kinds = tool_bridge_builder.known_tool_kinds();
             let has_edit_tool = tool_config.tools.iter().any(|tc| {
                 tc.kind.or_else(|| known_kinds.get(&tc.id).copied()) == Some(ToolKind::Edit)
             });
@@ -816,6 +746,7 @@ impl AgentBuilder {
                 tool_config
                     .tools
                     .push((&xai_grok_tools::implementations::opencode::OpenCodeWriteTool).into());
+                injected_write_tool = true;
             }
             if self.prompt_audience == PromptAudience::Primary {
                 ensure_plan_mode_tools(&mut tool_config);
@@ -933,21 +864,10 @@ impl AgentBuilder {
         if task_stripped && !task_lifecycle_satisfier(&tool_config) {
             strip_task_lifecycle(&mut tool_config);
         }
-        if let xai_grok_tools::implementations::grok_build::web_fetch::WebFetchConfig::Enabled {
-            ref params,
-        } = self.web_fetch_config
-            && let Ok(params_value) = serde_json::to_value(params)
-            && let Some(obj) = params_value.as_object()
-        {
-            merge_tool_params(&mut tool_config, &["GrokBuild:web_fetch"], obj);
-        }
         if let Some(ref bash_params) = self.bash_params_json {
             merge_tool_params(
                 &mut tool_config,
-                &[
-                    "GrokBuild:run_terminal_cmd",
-                    "GrokBuildConcise:run_terminal_cmd",
-                ],
+                &["GrokBuild:run_terminal_cmd"],
                 bash_params,
             );
         }
@@ -963,7 +883,29 @@ impl AgentBuilder {
             ni.insert("non_interactive".into(), serde_json::Value::Bool(true));
             merge_tool_params(&mut tool_config, &["GrokBuild:ask_user_question"], &ni);
         }
+        let directly_denied_by_any_denylist = |id: &str| {
+            crate::config::tool_id_matches(&definition.disallowed_tools, id)
+                || definition
+                    .session_tools_denylist
+                    .as_deref()
+                    .is_some_and(|denylist| crate::config::tool_id_matches(denylist, id))
+        };
         if !definition.disallowed_tools.is_empty() {
+            for tc in &tool_config.tools {
+                if !directly_denied_by_any_denylist(&tc.id)
+                    && definition
+                        .session_tools_allowlist
+                        .as_deref()
+                        .is_none_or(|a| crate::config::tool_id_matches(a, &tc.id))
+                    && crate::tool_list::denylist_matched_via_retired_alias(
+                        &definition.disallowed_tools,
+                        &tc.id,
+                    )
+                    && let Some(kind) = tc.kind.or_else(|| known_kinds.get(&tc.id).copied())
+                {
+                    retired_removed_kinds.insert(kind);
+                }
+            }
             let listed = listed_tools(
                 ToolList::Denylist,
                 &definition.disallowed_tools,
@@ -1001,6 +943,20 @@ impl AgentBuilder {
                 );
             }
             tool_config.tools = listed.tools.into_iter().cloned().collect();
+        }
+        if let Some(denylist) = definition.session_tools_denylist.as_deref() {
+            for tc in &tool_config.tools {
+                if !directly_denied_by_any_denylist(&tc.id)
+                    && definition
+                        .session_tools_allowlist
+                        .as_deref()
+                        .is_none_or(|a| crate::config::tool_id_matches(a, &tc.id))
+                    && crate::tool_list::denylist_matched_via_retired_alias(denylist, &tc.id)
+                    && let Some(kind) = tc.kind.or_else(|| known_kinds.get(&tc.id).copied())
+                {
+                    retired_removed_kinds.insert(kind);
+                }
+            }
         }
         tool_config
             .tools
@@ -1120,8 +1076,36 @@ impl AgentBuilder {
                 !xai_grok_tools::implementations::grok_build::is_workflow_tool(tool.kind, &tool.id)
             });
         }
+        if !retired_removed_kinds.is_empty() {
+            let pruned = tool_bridge_builder
+                .prune_unsatisfied_requirements(&mut tool_config, &retired_removed_kinds);
+            if !pruned.is_empty() {
+                for pruned_id in &pruned {
+                    tracing::warn!(
+                        agent = %definition.name,
+                        tool = %pruned_id,
+                        "pruned surviving tool whose requirements became unsatisfied after retiring tools"
+                    );
+                }
+                if injected_write_tool {
+                    let pruned_edit_tool = pruned
+                        .iter()
+                        .any(|id| known_kinds.get(id).copied() == Some(ToolKind::Edit));
+                    let has_remaining_edit_tool = tool_config.tools.iter().any(|tc| {
+                        tc.kind.or_else(|| known_kinds.get(&tc.id).copied()) == Some(ToolKind::Edit)
+                    });
+                    if pruned_edit_tool && !has_remaining_edit_tool {
+                        let write_id = xai_grok_tools::registry::types::ToolConfig::from(
+                            &xai_grok_tools::implementations::opencode::OpenCodeWriteTool,
+                        )
+                        .id;
+                        tool_config.tools.retain(|tc| tc.id != write_id);
+                    }
+                }
+            }
+        }
         let use_backend_search = self.backend_search;
-        let web_search_enabled = self.web_search_config.is_enabled();
+        let web_search_enabled = self.backend_web_search_enabled;
         let (tool_registry_timer, tool_registry_span) = build_await_step!("tool_registry");
         let tool_bridge = ToolBridge::finalize_builder(
             tool_bridge_builder,
@@ -1142,14 +1126,8 @@ impl AgentBuilder {
                 skills: skill_info.clone(),
                 state_path,
                 memory_backend: self.memory_backend,
-                web_search_config: self.web_search_config,
-                web_fetch_config: self.web_fetch_config,
-                lsp: self.lsp,
-                image_gen_config: self.image_gen_config,
-                video_gen_config: self.video_gen_config,
                 app_builder_deployer_config: self.app_builder_deployer_config,
                 api_key_provider: self.api_key_provider,
-                attribution_callback: self.attribution_callback,
                 system_reminder_tag: self.system_reminder_tag,
             },
         )
@@ -2935,54 +2913,6 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn requested_enabled_web_tools_survive_allowlist() {
-        use xai_grok_tools::computer::local::LocalTerminalBackend;
-        use xai_grok_tools::implementations::grok_build::web_fetch::WebFetchConfig;
-        use xai_grok_tools::implementations::web_search::WebSearchConfig;
-        use xai_grok_tools::notification::ToolNotificationHandle;
-        let mut definition = crate::config::AgentDefinition::default_grok_build();
-        definition.tools = vec![
-            "read_file".into(),
-            "grep".into(),
-            "list_dir".into(),
-            "web_search".into(),
-            "web_fetch".into(),
-        ];
-        let agent = AgentBuilder::new(
-            std::env::temp_dir(),
-            Arc::new(LocalTerminalBackend::new()),
-            ToolNotificationHandle::noop(),
-        )
-        .from_definition(definition)
-        .with_web_search_config(WebSearchConfig::Enabled {
-            api_key: "test-key".into(),
-            base_url: "https://api.x.ai/v1".into(),
-            model: "test-web-search-model".into(),
-            extra_headers: Default::default(),
-            alpha_test_key: None,
-            allowed_domains: None,
-            excluded_domains: None,
-        })
-        .with_web_fetch_config(WebFetchConfig::Enabled {
-            params: Default::default(),
-        })
-        .build()
-        .await
-        .expect("agent should build with requested web tools");
-        let names: Vec<String> = agent
-            .tool_definitions()
-            .await
-            .iter()
-            .map(|d| d.function.name.clone())
-            .collect();
-        for kept in ["read_file", "grep", "list_dir", "web_search", "web_fetch"] {
-            assert!(names.contains(&kept.to_string()), "got: {names:?}");
-        }
-        for excluded in ["run_terminal_command", "search_replace"] {
-            assert!(!names.contains(&excluded.to_string()), "got: {names:?}");
-        }
-    }
-    #[tokio::test]
     async fn skill_allowlist_maps_to_read() {
         let agent = build_with_tools(vec!["Skill".into()], vec![]).await;
         let names: Vec<String> = agent
@@ -3069,21 +2999,7 @@ mod tests {
         tool_overrides: Option<xai_grok_sampling_types::ToolOverrides>,
     ) -> crate::agent::Agent {
         use xai_grok_tools::computer::local::LocalTerminalBackend;
-        use xai_grok_tools::implementations::web_search::WebSearchConfig;
         use xai_grok_tools::notification::ToolNotificationHandle;
-        let web_search_config = if web_search_enabled {
-            WebSearchConfig::Enabled {
-                api_key: "test-key".into(),
-                base_url: "https://api.x.ai/v1".into(),
-                model: "test-web-search-model".into(),
-                extra_headers: Default::default(),
-                alpha_test_key: None,
-                allowed_domains: None,
-                excluded_domains: None,
-            }
-        } else {
-            WebSearchConfig::Disabled
-        };
         let mut def = crate::config::AgentDefinition::default_grok_build();
         def.disallowed_tools = disallowed_tools.iter().map(|s| s.to_string()).collect();
         def.tool_overrides = tool_overrides;
@@ -3093,7 +3009,7 @@ mod tests {
             ToolNotificationHandle::noop(),
         )
         .from_definition(def)
-        .with_web_search_config(web_search_config)
+        .with_backend_web_search_enabled(web_search_enabled)
         .with_backend_search(backend_search_enabled)
         .build()
         .await
@@ -3192,5 +3108,491 @@ mod tests {
                 }),
             "definition tool_overrides must be applied to HostedTool options"
         );
+    }
+
+    #[tokio::test]
+    async fn disallowed_hashline_edit_and_write_blocks_search_replace_and_write() {
+        use xai_grok_tools::computer::local::LocalTerminalBackend;
+        use xai_grok_tools::notification::ToolNotificationHandle;
+        for entry in ["hashline_edit", "GrokBuildHashline:hashline_edit"] {
+            let mut def = crate::config::AgentDefinition::default_grok_build();
+            def.disallowed_tools = vec![entry.to_string(), "write".to_string()];
+            let agent = AgentBuilder::new(
+                std::env::temp_dir(),
+                Arc::new(LocalTerminalBackend::new()),
+                ToolNotificationHandle::noop(),
+            )
+            .from_definition(def)
+            .with_write_file_enabled(true)
+            .build()
+            .await
+            .expect("agent should build");
+            let names: Vec<String> = agent
+                .tool_definitions()
+                .await
+                .into_iter()
+                .map(|d| d.function.name)
+                .collect();
+            assert!(
+                !names.iter().any(|n| n == "search_replace"),
+                "disallowedTools [{entry}, write] must block search_replace; got {names:?}"
+            );
+            assert!(
+                !names.iter().any(|n| n == "write"),
+                "disallowedTools [{entry}, write] must block write; got {names:?}"
+            );
+            assert!(
+                names.iter().any(|n| n == "read_file"),
+                "read_file must remain available; got {names:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_session_denylist_with_retired_hashline_edit_blocks_search_replace() {
+        use xai_grok_tools::computer::local::LocalTerminalBackend;
+        use xai_grok_tools::notification::ToolNotificationHandle;
+        let mut def = crate::config::AgentDefinition::general_purpose();
+        def.session_tools_denylist = Some(vec!["hashline_edit".into(), "write".into()]);
+        assert!(!def.session_tools_allowed("GrokBuild:search_replace"));
+        assert!(!def.session_tools_allowed("OpenCode:write"));
+        assert!(def.session_tools_allowed("GrokBuild:read_file"));
+
+        let agent = AgentBuilder::new(
+            std::env::temp_dir(),
+            Arc::new(LocalTerminalBackend::new()),
+            ToolNotificationHandle::noop(),
+        )
+        .from_definition(def)
+        .with_write_file_enabled(true)
+        .build()
+        .await
+        .expect("subagent should build");
+        let names: Vec<String> = agent
+            .tool_definitions()
+            .await
+            .into_iter()
+            .map(|d| d.function.name)
+            .collect();
+        assert!(
+            !names.iter().any(|n| n == "search_replace" || n == "write"),
+            "subagent session denylist [hashline_edit, write] must block search_replace and write; got {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n == "read_file"),
+            "read_file must survive; got {names:?}"
+        );
+
+        let mut allow_def = crate::config::AgentDefinition::general_purpose();
+        allow_def.session_tools_allowlist = Some(vec!["hashline_edit".into()]);
+        assert!(
+            !allow_def.session_tools_allowed("GrokBuild:search_replace"),
+            "session allowlist with retired alias must never widen to search_replace"
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_inline_profile_with_retired_read_prunes_unsatisfied_search_replace() {
+        use xai_grok_tools::computer::local::LocalTerminalBackend;
+        use xai_grok_tools::notification::ToolNotificationHandle;
+        for inject_default_tools in [false, true] {
+            let saved = crate::config::AgentDefinition::from_json(&serde_json::json!({
+                "name": "legacy-inline-profile",
+                "description": "Saved inline profile mixing OpenCode:read with GrokBuild tools",
+                "injectDefaultTools": inject_default_tools,
+                "toolConfig": {
+                    "tools": [
+                        { "id": "OpenCode:read" },
+                        { "id": "GrokBuild:search_replace" },
+                        { "id": "GrokBuild:list_dir" }
+                    ]
+                }
+            }))
+            .expect("saved inline profile must parse");
+
+            let agent = AgentBuilder::new(
+                std::env::temp_dir(),
+                Arc::new(LocalTerminalBackend::new()),
+                ToolNotificationHandle::noop(),
+            )
+            .from_definition(saved)
+            .with_write_file_enabled(true)
+            .build()
+            .await
+            .expect("saved inline profile must build after stripping retired OpenCode:read");
+
+            let names: Vec<String> = agent
+                .tool_definitions()
+                .await
+                .into_iter()
+                .map(|d| d.function.name)
+                .collect();
+            assert!(
+                names.iter().any(|n| n == "list_dir"),
+                "GrokBuild:list_dir must survive (inject_default_tools={inject_default_tools}); got {names:?}"
+            );
+            assert!(
+                !names.iter().any(|n| n == "search_replace"),
+                "GrokBuild:search_replace must be pruned after OpenCode:read is stripped (inject_default_tools={inject_default_tools}); got {names:?}"
+            );
+            assert!(
+                !names.iter().any(|n| n == "write"),
+                "OpenCode:write must not be injected for a pruned edit tool (inject_default_tools={inject_default_tools}); got {names:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fresh_misconfigured_profile_without_retired_tools_still_fails_validation() {
+        use xai_grok_tools::computer::local::LocalTerminalBackend;
+        use xai_grok_tools::notification::ToolNotificationHandle;
+        let fresh = crate::config::AgentDefinition::from_json(&serde_json::json!({
+            "name": "misconfigured-inline-profile",
+            "description": "Fresh profile missing Read without any retired tool",
+            "injectDefaultTools": false,
+            "toolConfig": {
+                "tools": [
+                    { "id": "GrokBuild:search_replace" },
+                    { "id": "GrokBuild:list_dir" }
+                ]
+            }
+        }))
+        .expect("profile must parse");
+
+        let err = match AgentBuilder::new(
+            std::env::temp_dir(),
+            Arc::new(LocalTerminalBackend::new()),
+            ToolNotificationHandle::noop(),
+        )
+        .from_definition(fresh)
+        .build()
+        .await
+        {
+            Ok(_) => panic!("fresh misconfigured profile without retired tools must fail validation"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, AgentBuildError::ToolError(_)),
+            "expected ToolError for unsatisfied requirements, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_profile_with_retired_tool_and_foreground_allowlist_keeps_run_terminal_cmd() {
+        use xai_grok_tools::computer::local::LocalTerminalBackend;
+        use xai_grok_tools::implementations::grok_build::bash::BashParams;
+        use xai_grok_tools::notification::ToolNotificationHandle;
+        use xai_grok_tools::types::resources::Params;
+
+        for inject_default_tools in [false, true] {
+            let saved = crate::config::AgentDefinition::from_json(&serde_json::json!({
+                "name": "legacy-fg-shell-profile",
+                "description": "Saved profile with retired send_feedback and foreground-only bash allowlist",
+                "injectDefaultTools": inject_default_tools,
+                "tools": ["run_terminal_cmd", "list_dir"],
+                "toolConfig": {
+                    "tools": [
+                        { "id": "GrokBuild:run_terminal_cmd" },
+                        { "id": "GrokBuild:list_dir" },
+                        { "id": "GrokBuild:send_feedback" }
+                    ]
+                }
+            }))
+            .expect("saved profile must parse");
+
+            let agent = AgentBuilder::new(
+                std::env::temp_dir(),
+                Arc::new(LocalTerminalBackend::new()),
+                ToolNotificationHandle::noop(),
+            )
+            .from_definition(saved)
+            .build()
+            .await
+            .expect("saved profile with foreground allowlist must build cleanly");
+
+            let names: Vec<String> = agent
+                .tool_definitions()
+                .await
+                .into_iter()
+                .map(|d| d.function.name)
+                .collect();
+            assert!(
+                names.iter().any(|n| n == "run_terminal_cmd"),
+                "GrokBuild:run_terminal_cmd must be kept in foreground-only mode \
+                 (inject_default_tools={inject_default_tools}); got {names:?}"
+            );
+            assert!(
+                names.iter().any(|n| n == "list_dir"),
+                "GrokBuild:list_dir must be kept \
+                 (inject_default_tools={inject_default_tools}); got {names:?}"
+            );
+            let bash = agent
+                .tool_bridge()
+                .read_resource::<Params<BashParams>>()
+                .await
+                .expect("bash params must be present");
+            assert!(
+                !bash.0.enabled_background,
+                "run_terminal_cmd must be switched to foreground-only mode"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stock_profile_with_disallowed_hashline_read_prunes_search_replace_without_crash() {
+        use xai_grok_tools::computer::local::LocalTerminalBackend;
+        use xai_grok_tools::notification::ToolNotificationHandle;
+
+        for entry in ["hashline_read", "GrokBuildHashline:hashline_read"] {
+            let mut def = crate::config::AgentDefinition::default_grok_build();
+            def.disallowed_tools = vec![entry.to_string()];
+
+            let agent = AgentBuilder::new(
+                std::env::temp_dir(),
+                Arc::new(LocalTerminalBackend::new()),
+                ToolNotificationHandle::noop(),
+            )
+            .from_definition(def)
+            .with_write_file_enabled(true)
+            .build()
+            .await
+            .expect("stock profile denying retired hashline_read must prune search_replace cleanly");
+
+            let names: Vec<String> = agent
+                .tool_definitions()
+                .await
+                .into_iter()
+                .map(|d| d.function.name)
+                .collect();
+            assert!(
+                !names.iter().any(|n| n == "read_file"),
+                "disallowedTools [{entry}] must deny read_file; got {names:?}"
+            );
+            assert!(
+                !names.iter().any(|n| n == "search_replace"),
+                "disallowedTools [{entry}] must prune unsatisfied search_replace; got {names:?}"
+            );
+            assert!(
+                !names.iter().any(|n| n == "write"),
+                "auto-injected write tool must not survive when search_replace was pruned; got {names:?}"
+            );
+            assert!(
+                names.iter().any(|n| n == "list_dir"),
+                "unrelated tools must survive; got {names:?}"
+            );
+        }
+
+        // Session-level denylist using a retired alias on a subagent must also prune cleanly.
+        let mut subagent_def = crate::config::AgentDefinition::general_purpose();
+        subagent_def.session_tools_denylist = Some(vec!["hashline_read".into()]);
+        let subagent = AgentBuilder::new(
+            std::env::temp_dir(),
+            Arc::new(LocalTerminalBackend::new()),
+            ToolNotificationHandle::noop(),
+        )
+        .from_definition(subagent_def)
+        .with_write_file_enabled(true)
+        .build()
+        .await
+        .expect("subagent session_tools_denylist [hashline_read] must prune search_replace cleanly");
+        let sub_names: Vec<String> = subagent
+            .tool_definitions()
+            .await
+            .into_iter()
+            .map(|d| d.function.name)
+            .collect();
+        assert!(!sub_names.iter().any(|n| n == "read_file"));
+        assert!(!sub_names.iter().any(|n| n == "search_replace"));
+        assert!(sub_names.iter().any(|n| n == "list_dir"));
+
+        // Non-retired direct denial of read_file without denying search_replace must STILL fail
+        // validation rather than silently pruning search_replace.
+        let mut direct_deny = crate::config::AgentDefinition::default_grok_build();
+        direct_deny.disallowed_tools = vec!["read_file".to_string()];
+        let err = match AgentBuilder::new(
+            std::env::temp_dir(),
+            Arc::new(LocalTerminalBackend::new()),
+            ToolNotificationHandle::noop(),
+        )
+        .from_definition(direct_deny)
+        .build()
+        .await
+        {
+            Ok(_) => panic!("direct non-retired disallowedTools [read_file] must still fail validation"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, AgentBuildError::ToolError(_)),
+            "expected ToolError for direct non-retired read_file denial, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_read_file_denial_still_fails_even_with_unrelated_retired_denylist_alias() {
+        use xai_grok_tools::computer::local::LocalTerminalBackend;
+        use xai_grok_tools::notification::ToolNotificationHandle;
+
+        // Denying an unrelated retired alias (`OpenCode:todowrite` -> ToolKind::Plan) must NOT
+        // trigger pruning of `search_replace` whose Read dependency was broken by direct `read_file`
+        // denial.
+        let mut stock = crate::config::AgentDefinition::default_grok_build();
+        stock.disallowed_tools = vec!["read_file".to_string(), "OpenCode:todowrite".to_string()];
+        let err = match AgentBuilder::new(
+            std::env::temp_dir(),
+            Arc::new(LocalTerminalBackend::new()),
+            ToolNotificationHandle::noop(),
+        )
+        .from_definition(stock)
+        .build()
+        .await
+        {
+            Ok(_) => panic!(
+                "stock profile with disallowedTools [read_file, OpenCode:todowrite] must fail validation"
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, AgentBuildError::ToolError(_)),
+            "expected ToolError when read_file is directly denied alongside unrelated retired alias, got {err:?}"
+        );
+
+        // Same invariant for subagent session_tools_denylist.
+        let mut subagent = crate::config::AgentDefinition::general_purpose();
+        subagent.session_tools_denylist =
+            Some(vec!["read_file".into(), "OpenCode:todowrite".into()]);
+        let sub_err = match AgentBuilder::new(
+            std::env::temp_dir(),
+            Arc::new(LocalTerminalBackend::new()),
+            ToolNotificationHandle::noop(),
+        )
+        .from_definition(subagent)
+        .build()
+        .await
+        {
+            Ok(_) => panic!(
+                "subagent session_tools_denylist [read_file, OpenCode:todowrite] must fail validation"
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(sub_err, AgentBuildError::ToolError(_)),
+            "expected ToolError for subagent direct read_file denial + unrelated retired alias, got {sub_err:?}"
+        );
+
+        // Same invariant for a saved inline profile stripping an unrelated retired tool
+        // (`GrokBuild:send_feedback` -> ToolKind::Feedback) while missing Read.
+        let inline = crate::config::AgentDefinition::from_json(&serde_json::json!({
+            "name": "misconfigured-plus-unrelated-retired",
+            "description": "Missing Read with only unrelated retired send_feedback stripped",
+            "injectDefaultTools": false,
+            "toolConfig": {
+                "tools": [
+                    { "id": "GrokBuild:send_feedback" },
+                    { "id": "GrokBuild:search_replace" },
+                    { "id": "GrokBuild:list_dir" }
+                ]
+            }
+        }))
+        .expect("profile must parse");
+        let inline_err = match AgentBuilder::new(
+            std::env::temp_dir(),
+            Arc::new(LocalTerminalBackend::new()),
+            ToolNotificationHandle::noop(),
+        )
+        .from_definition(inline)
+        .build()
+        .await
+        {
+            Ok(_) => panic!(
+                "inline profile missing Read with only unrelated retired send_feedback must fail validation"
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(inline_err, AgentBuildError::ToolError(_)),
+            "expected ToolError for unrelated stripped retired tool, got {inline_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_read_file_denial_in_either_layer_still_fails_with_retired_alias_in_other_layer()
+    {
+        use xai_grok_tools::computer::local::LocalTerminalBackend;
+        use xai_grok_tools::notification::ToolNotificationHandle;
+
+        // Profile denies retired alias `hashline_read`, while operator session_tools_denylist
+        // directly denies `read_file`: must NOT attribute ToolKind::Read removal to the retired
+        // alias and must fail validation rather than silently pruning `search_replace`.
+        let mut profile_retired_session_direct = crate::config::AgentDefinition::general_purpose();
+        profile_retired_session_direct.disallowed_tools = vec!["hashline_read".to_string()];
+        profile_retired_session_direct.session_tools_denylist =
+            Some(vec!["read_file".to_string()]);
+        let err = match AgentBuilder::new(
+            std::env::temp_dir(),
+            Arc::new(LocalTerminalBackend::new()),
+            ToolNotificationHandle::noop(),
+        )
+        .from_definition(profile_retired_session_direct)
+        .build()
+        .await
+        {
+            Ok(_) => panic!(
+                "disallowedTools [hashline_read] + session_tools_denylist [read_file] must fail validation"
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, AgentBuildError::ToolError(_)),
+            "expected ToolError when session_tools_denylist directly denies read_file, got {err:?}"
+        );
+
+        // Symmetric case: profile directly denies `read_file` while session_tools_denylist uses
+        // retired alias `hashline_read`.
+        let mut profile_direct_session_retired = crate::config::AgentDefinition::general_purpose();
+        profile_direct_session_retired.disallowed_tools = vec!["read_file".to_string()];
+        profile_direct_session_retired.session_tools_denylist =
+            Some(vec!["hashline_read".to_string()]);
+        let rev_err = match AgentBuilder::new(
+            std::env::temp_dir(),
+            Arc::new(LocalTerminalBackend::new()),
+            ToolNotificationHandle::noop(),
+        )
+        .from_definition(profile_direct_session_retired)
+        .build()
+        .await
+        {
+            Ok(_) => panic!(
+                "disallowedTools [read_file] + session_tools_denylist [hashline_read] must fail validation"
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(rev_err, AgentBuildError::ToolError(_)),
+            "expected ToolError when disallowedTools directly denies read_file, got {rev_err:?}"
+        );
+
+        // Control: when BOTH layers only deny via retired aliases, pruning search_replace still
+        // succeeds cleanly.
+        let mut both_retired = crate::config::AgentDefinition::general_purpose();
+        both_retired.disallowed_tools = vec!["hashline_read".to_string()];
+        both_retired.session_tools_denylist = Some(vec!["Codex:read_file".to_string()]);
+        let agent = AgentBuilder::new(
+            std::env::temp_dir(),
+            Arc::new(LocalTerminalBackend::new()),
+            ToolNotificationHandle::noop(),
+        )
+        .from_definition(both_retired)
+        .build()
+        .await
+        .expect("both layers denying via retired aliases should prune search_replace cleanly");
+        let names: Vec<String> = agent
+            .tool_definitions()
+            .await
+            .into_iter()
+            .map(|d| d.function.name)
+            .collect();
+        assert!(!names.iter().any(|n| n == "read_file"));
+        assert!(!names.iter().any(|n| n == "search_replace"));
+        assert!(names.iter().any(|n| n == "list_dir"));
     }
 }

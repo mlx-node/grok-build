@@ -44,19 +44,19 @@ const fn match_only(claude: &'static str, grok: &'static [&'static str]) -> Clau
 
 #[rustfmt::skip]
 const CLAUDE_TOOLS: &[ClaudeTool] = &[
-    k("Read",            Read,                 &["read_file", "hashline_read"]),
-    k("Write",           Write,                &["write", "search_replace", "hashline_edit"]), // search_replace kept for back-compat
-    k("Edit",            Edit,                 &["search_replace", "hashline_edit"]),
-    k("MultiEdit",       Edit,                 &["search_replace", "hashline_edit"]), // legacy, superseded by Edit
-    k("NotebookEdit",    Edit,                 &["search_replace", "hashline_edit"]),
+    k("Read",            Read,                 &["read_file"]),
+    k("Write",           Write,                &["write", "search_replace"]), // search_replace kept for back-compat
+    k("Edit",            Edit,                 &["search_replace"]),
+    k("MultiEdit",       Edit,                 &["search_replace"]), // legacy, superseded by Edit
+    k("NotebookEdit",    Edit,                 &["search_replace"]),
     k("Bash",            Execute,              &["run_terminal_command"]),
     k("PowerShell",      Execute,              &[]),
-    k("Grep",            Search,               &["grep", "hashline_grep"]),
+    k("Grep",            Search,               &["grep"]),
     k("Glob",            List,                 &["list_dir"]),
     k("LS",              List,                 &[]),                                  // legacy name for Glob
-    k("LSP",             Lsp,                  &["lsp"]),
-    k("WebSearch",       WebSearch,            &["web_search"]),
-    k("WebFetch",        WebFetch,             &["web_fetch"]),
+    k("LSP",             Lsp,                  &[]),
+    k("WebSearch",       WebSearch,            &[]),
+    k("WebFetch",        WebFetch,             &[]),
     k("DeployApp",       DeployApp,            &[]),
     k("TodoWrite",       Plan,                 &["todo_write"]),
     k("AskUserQuestion", AskUser,              &["ask_user_question"]),
@@ -67,7 +67,7 @@ const CLAUDE_TOOLS: &[ClaudeTool] = &[
     k("TaskStop",        KillTaskAction,       &["kill_command_or_subagent", "kill_terminal_command"]),
     k("KillShell",       KillTaskAction,       &["kill_command_or_subagent", "kill_terminal_command"]),
     k("KillBash",        KillTaskAction,       &["kill_command_or_subagent", "kill_terminal_command"]),
-    k("Skill",           Read,                 &["skill"]),                           // matcher: opencode's `skill` tool; allowlist Read (grok-build reads SKILL.md)
+    k("Skill",           Read,                 &[]),                                  // allowlist Read (grok-build reads SKILL.md)
     k("ToolSearch",      SearchTool,           &["search_tool"]),
     match_only("Agent",         &["spawn_subagent"]),                                 // canonical; Task is the legacy alias
     match_only("Task",          &["spawn_subagent"]),

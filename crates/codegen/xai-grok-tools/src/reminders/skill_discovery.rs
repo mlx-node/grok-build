@@ -15,9 +15,7 @@ pub const SKILL_CONFIG_DIRS: &[&str] = &[".agents", ".claude", ".cursor"];
 
 use crate::implementations::skills::discovery;
 use crate::implementations::skills::types::SkillScope;
-use crate::types::output::{
-    ApplyPatchOutput, ListDirOutput, ReadFileOutput, SearchReplaceOutput, ToolOutput,
-};
+use crate::types::output::{ListDirOutput, ReadFileOutput, SearchReplaceOutput, ToolOutput};
 use crate::types::requirements::{Expr, ToolRequirement};
 use crate::types::resources::SharedResources;
 use crate::types::skill_discovery_tracker::SkillManager;
@@ -44,20 +42,13 @@ impl SkillDiscoveryReminder {
         }
     }
 
-    /// Files the tool touched, for activating `paths:`-gated skills — including
-    /// every file of a multi-file `apply_patch`. Bash/grep paths are excluded
-    /// (unparseable / incidental).
+    /// Files the tool touched, for activating `paths:`-gated skills.
+    /// Bash/grep paths are excluded (unparseable / incidental).
     fn extract_activation_paths(tool_output: &ToolOutput) -> Vec<PathBuf> {
-        match tool_output {
-            ToolOutput::ApplyPatch(ApplyPatchOutput::Success { files, .. }) => files
-                .iter()
-                .flat_map(|f| std::iter::once(f.path.clone()).chain(f.move_to.clone()))
-                .collect(),
-            other => Self::extract_target_path(other)
-                .map(Path::to_path_buf)
-                .into_iter()
-                .collect(),
-        }
+        Self::extract_target_path(tool_output)
+            .map(Path::to_path_buf)
+            .into_iter()
+            .collect()
     }
 
     /// Check whether a SKILL.md path is inside a supported skills directory
@@ -221,17 +212,6 @@ impl Reminder for SkillDiscoveryReminder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::output::ApplyPatchFileResult;
-
-    fn edited(path: &str, move_to: Option<&str>) -> ApplyPatchFileResult {
-        ApplyPatchFileResult {
-            path: PathBuf::from(path),
-            action: "modified".into(),
-            old_text: None,
-            new_text: String::new(),
-            move_to: move_to.map(PathBuf::from),
-        }
-    }
 
     #[test]
     fn skill_md_is_supported_only_in_the_agent_folder_and_vendor_dirs() {
@@ -275,23 +255,5 @@ mod tests {
             ),
             SkillScope::Local
         );
-    }
-
-    #[test]
-    fn apply_patch_activation_paths_cover_every_edited_file() {
-        let multi_file_patch = ToolOutput::ApplyPatch(ApplyPatchOutput::Success {
-            files: vec![edited("/r/a.rs", None), edited("/r/b.rs", Some("/r/c.rs"))],
-            tool_output_for_prompt: String::new(),
-        });
-        assert_eq!(
-            SkillDiscoveryReminder::extract_activation_paths(&multi_file_patch),
-            vec![
-                PathBuf::from("/r/a.rs"),
-                PathBuf::from("/r/b.rs"),
-                PathBuf::from("/r/c.rs"),
-            ],
-        );
-        let failed_patch = ToolOutput::ApplyPatch(ApplyPatchOutput::ParseError("x".into()));
-        assert!(SkillDiscoveryReminder::extract_activation_paths(&failed_patch).is_empty());
     }
 }

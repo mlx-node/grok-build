@@ -168,14 +168,8 @@ async fn test_agent_from_config(
         skills: vec![],
         state_path: std::path::PathBuf::from("/tmp/tool_state.json"),
         memory_backend: None,
-        web_search_config: Default::default(),
-        web_fetch_config: Default::default(),
-        lsp: None,
-        image_gen_config: Default::default(),
-        video_gen_config: Default::default(),
         app_builder_deployer_config: Default::default(),
         api_key_provider: None,
-        attribution_callback: None,
         system_reminder_tag: xai_grok_tools::reminders::DEFAULT_REMINDER_TAG,
     };
     let tool_bridge = crate::tools::bridge::ToolBridge::finalize_builder(builder, config, ctx)

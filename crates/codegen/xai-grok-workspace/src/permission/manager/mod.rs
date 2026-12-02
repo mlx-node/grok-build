@@ -16,9 +16,9 @@ use crate::permission::exec_risk::{
 };
 use crate::permission::gate_preflight::GatePreflight;
 use crate::permission::grants::{
-    BashEvaluation, BashGrantOpts, bash_grant_pre_decision, bash_request_floor_requires_prompt,
-    evaluate_bash, mcp_pre_decision, protected_target, record_prompt_outcome,
-    session_grant_pre_decision, web_fetch_deny_pre_decision,
+    BashEvaluation, BashGrantOpts, DEFAULT_ALLOWED_DOMAINS, DomainMatcher, bash_grant_pre_decision,
+    bash_request_floor_requires_prompt, evaluate_bash, mcp_pre_decision, protected_target,
+    record_prompt_outcome, session_grant_pre_decision, web_fetch_deny_pre_decision,
 };
 use crate::permission::manager::bash_policy_allow::{
     broad_allow_deferred, configured_filename_allow, requires_recovered_classification,
@@ -34,9 +34,7 @@ use crate::permission::types::{
     PermissionRequest, PermissionResolution, PromptPolicy,
 };
 use xai_grok_paths::AbsPathBuf;
-use xai_grok_tools::implementations::grok_build::web_fetch::{
-    DomainMatcher, config::DEFAULT_ALLOWED_DOMAINS, domain::normalize_domain,
-};
+use xai_grok_permission_rules::domain::normalize_domain;
 
 mod bash_policy_allow;
 mod request_classification;
@@ -1198,7 +1196,7 @@ pub fn spawn_permission_manager_with_pin(
                                     web_fetch_deny_pre_decision(&parsed_url, &state)
                                 {
                                     Some((reject, reasons::SESSION_DENY))
-                                } else if static_domain_matcher.check(&parsed_url).is_none() {
+                                } else if static_domain_matcher.allows(&parsed_url) {
                                     tracing::debug!(
                                         url = %url,
                                         source = "static_allowlist",

@@ -200,28 +200,12 @@ pub mod attribution {
         ) -> xai_grok_sampler::SharedAttributionCallback {
             Arc::new(Self)
         }
-
-        pub fn new_tool_callback(
-            _auth_manager: Arc<AuthManager>,
-            _session_id: Option<String>,
-        ) -> xai_grok_tools::attribution::SharedAttributionCallback {
-            Arc::new(Self)
-        }
     }
 
     impl xai_grok_sampler::Auth401AttributionCallback for ShellAttribution {
         fn record_401(
             &self,
             _consumer: xai_grok_sampler::SamplingConsumer,
-            _sent_bearer_suffix: Option<&str>,
-        ) {
-        }
-    }
-
-    impl xai_grok_tools::attribution::Auth401AttributionCallback for ShellAttribution {
-        fn record_401(
-            &self,
-            _consumer: xai_grok_tools::attribution::ToolConsumer,
             _sent_bearer_suffix: Option<&str>,
         ) {
         }

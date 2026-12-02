@@ -420,13 +420,12 @@ macro_rules! builtin_inputs {
 #[test]
 fn every_scalar_tool_argument_accepts_its_string_form() {
     use crate::implementations::grok_build::{
-        ask_user_question, enter_plan_mode, exit_plan_mode, grep, image_edit, image_gen, list_dir,
-        monitor, read_file, scheduler, search_replace, send_subagent_message, todo,
-        update_goal, video_gen, web_fetch, web_search, workflow,
+        ask_user_question, enter_plan_mode, exit_plan_mode, grep, list_dir, monitor, read_file,
+        scheduler, search_replace, send_subagent_message, todo, update_goal, workflow,
     };
-    use crate::implementations::{codex, grok_build_hashline, lsp, memory, opencode};
+    use crate::implementations::{memory, opencode};
 
-    let mut checks = builtin_inputs! {
+    let checks = builtin_inputs! {
         ReadFile => read_file::ReadFileInput,
         SearchReplace => search_replace::SearchReplaceInput,
         Bash => crate::implementations::BashToolInput,
@@ -438,18 +437,7 @@ fn every_scalar_tool_argument_accepts_its_string_form() {
         WaitTasks => xai_tool_types::WaitTasksToolInput,
         KillTask => xai_tool_types::KillTaskToolInput,
         Task => xai_tool_types::TaskToolInput,
-        WebSearch => web_search::WebSearchInput,
-        ImageGen => image_gen::ImageGenInput,
-        ImageEdit => image_edit::ImageEditInput,
-        ImageToVideo => video_gen::ImageToVideoInput,
-        ReferenceToVideo => video_gen::ReferenceToVideoInput,
-        WebFetch => web_fetch::WebFetchInput,
         Write => opencode::write::WriteInput,
-        ApplyPatch => codex::apply_patch::tool::ApplyPatchInput,
-        HashlineEdit => grok_build_hashline::edit::types::HashlineEditInput,
-        CodexListDir => codex::list_dir::tool::CodexListDirInput,
-        CodexGrepFiles => codex::grep_files::tool::CodexGrepFilesInput,
-        CodexReadFile => codex::read_file::tool::CodexReadFileInput,
         MemorySearch => memory::types::MemorySearchInput,
         MemoryGet => memory::types::MemoryGetInput,
         SearchTool => crate::implementations::search_tool::SearchToolInput,
@@ -458,7 +446,6 @@ fn every_scalar_tool_argument_accepts_its_string_form() {
         ExitPlanMode => exit_plan_mode::ExitPlanModeInput,
         AskUserQuestion => ask_user_question::AskUserQuestionInput,
         SendSubagentMessage => send_subagent_message::SendSubagentMessageInput,
-        Lsp => lsp::LspToolInput,
         Monitor => monitor::types::MonitorInput,
         SchedulerCreate => scheduler::create::SchedulerCreateInput,
         SchedulerDelete => scheduler::delete::SchedulerDeleteInput,
@@ -466,16 +453,6 @@ fn every_scalar_tool_argument_accepts_its_string_form() {
         UpdateGoal => update_goal::UpdateGoalInput,
         Workflow => workflow::WorkflowToolInput,
     };
-    // Tools whose input has no `ToolInput` variant.
-    checks.extend([
-        check::<opencode::bash::BashInput> as fn() -> Report,
-        check::<opencode::edit::EditInput>,
-        check::<opencode::glob::GlobInput>,
-        check::<opencode::grep::GrepInput>,
-        check::<opencode::read::ReadInput>,
-        check::<opencode::skill::SkillInput>,
-        check::<opencode::todowrite::TodoWriteInput>,
-    ]);
 
     let reports: Vec<Report> = checks.iter().map(|check| check()).collect();
     let walked: Vec<&str> = reports
@@ -486,7 +463,6 @@ fn every_scalar_tool_argument_accepts_its_string_form() {
     for field in [
         "xai_tool_types::task::TaskOutputToolInput.timeout_ms",
         "xai_grok_tools::implementations::grok_build::read_file::ReadFileInput.limit",
-        "xai_grok_tools::implementations::grok_build::video_gen::ReferenceToVideoInput.keyframes.[0].timestamp_s",
     ] {
         assert!(walked.contains(&field), "walk no longer reaches {field}");
     }

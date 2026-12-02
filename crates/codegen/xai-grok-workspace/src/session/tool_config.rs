@@ -19,7 +19,6 @@ pub(crate) fn resolve_session_toolset(
     session_env: Arc<HashMap<String, String>>,
     session_id: &str,
     factory: &dyn SessionContextFactory,
-    lsp: Option<std::sync::Arc<dyn xai_grok_tools::implementations::lsp::LspBackend>>,
     viewer_ctx: Option<xai_tool_runtime::WorkspaceViewerContext>,
     notification_handle: Option<xai_grok_tools::notification::types::ToolNotificationHandle>,
 ) -> WorkspaceResult<(
@@ -37,7 +36,6 @@ pub(crate) fn resolve_session_toolset(
         session_env,
         session_id,
         factory,
-        lsp,
         viewer_ctx,
         notification_handle,
         terminal_backend.backend().clone(),
@@ -58,7 +56,6 @@ pub(crate) fn resolve_session_toolset_rebuild(
     session_env: Arc<HashMap<String, String>>,
     session_id: &str,
     factory: &dyn SessionContextFactory,
-    lsp: Option<std::sync::Arc<dyn xai_grok_tools::implementations::lsp::LspBackend>>,
     viewer_ctx: Option<xai_tool_runtime::WorkspaceViewerContext>,
     notification_handle: Option<xai_grok_tools::notification::types::ToolNotificationHandle>,
     terminal_backend: Arc<dyn xai_grok_tools::computer::types::TerminalBackend>,
@@ -85,9 +82,6 @@ pub(crate) fn resolve_session_toolset_rebuild(
         behavior_preset: filtered.behavior_preset.clone(),
     };
     let mut ctx = factory.build_session_context(session_id, cwd, session_env, terminal_backend);
-    if let Some(lsp_handle) = lsp {
-        ctx.lsp = Some(lsp_handle);
-    }
     if let Some(handle) = notification_handle {
         ctx.notification_handle = handle;
     }
@@ -357,14 +351,8 @@ impl SessionContextFactory for WorkspaceSessionContextFactory {
             skills: vec![],
             state_path: self.resolve_state_path(session_id),
             memory_backend: None,
-            web_search_config: Default::default(),
-            web_fetch_config: build_web_fetch_config(),
-            lsp: None,
-            image_gen_config: Default::default(),
-            video_gen_config: Default::default(),
             app_builder_deployer_config: Default::default(),
             api_key_provider: None,
-            attribution_callback: None,
             system_reminder_tag: xai_grok_tools::reminders::DEFAULT_REMINDER_TAG,
         }
     }
@@ -382,23 +370,6 @@ impl SessionContextFactory for WorkspaceSessionContextFactory {
     fn known_tool_ids(&self) -> Arc<std::collections::HashSet<String>> {
         self.served_tool_ids.clone()
     }
-}
-
-/// Enabled with default params unless `GROK_DISABLE_WEB_FETCH=1` is set.
-fn build_web_fetch_config() -> xai_grok_tools::implementations::grok_build::web_fetch::WebFetchConfig
-{
-    use xai_grok_tools::implementations::grok_build::web_fetch::{WebFetchConfig, WebFetchParams};
-    if std::env::var("GROK_DISABLE_WEB_FETCH").is_ok_and(|v| v == "1" || v == "true") {
-        return WebFetchConfig::Disabled;
-    }
-    let mut params = WebFetchParams::default();
-    if let Ok(proxy) = std::env::var("GROK_WEB_FETCH_PROXY") {
-        params.proxy_endpoint = Some(proxy);
-    }
-    if xai_grok_config::env_bool("GROK_WEB_FETCH_ALLOW_LOCAL") == Some(true) {
-        params.allow_local = Some(true);
-    }
-    WebFetchConfig::Enabled { params }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -474,14 +445,8 @@ pub mod test_support {
                     PathBuf::new()
                 },
                 memory_backend: None,
-                web_search_config: Default::default(),
-                web_fetch_config: Default::default(),
-                lsp: None,
-                image_gen_config: Default::default(),
-                video_gen_config: Default::default(),
                 app_builder_deployer_config: Default::default(),
                 api_key_provider: None,
-                attribution_callback: None,
                 system_reminder_tag: xai_grok_tools::reminders::DEFAULT_REMINDER_TAG,
             }
         }
@@ -556,7 +521,6 @@ mod tests {
             factory.as_ref(),
             None,
             None,
-            None,
         )
         .expect("resolve");
         assert_eq!(
@@ -591,7 +555,6 @@ mod tests {
             empty_env(),
             "main",
             factory.as_ref(),
-            None,
             None,
             None,
         )
@@ -668,7 +631,6 @@ mod tests {
             empty_env(),
             "main",
             factory.as_ref(),
-            None,
             None,
             None,
         )
@@ -1048,7 +1010,6 @@ mod tests {
             &factory,
             None,
             None,
-            None,
         )
         .expect("build toolset A");
         {
@@ -1069,7 +1030,6 @@ mod tests {
             empty_env(),
             "sess-A",
             &factory,
-            None,
             None,
             None,
         )
@@ -1093,7 +1053,6 @@ mod tests {
             empty_env(),
             "sess-B",
             &factory,
-            None,
             None,
             None,
         )

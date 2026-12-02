@@ -1,9 +1,6 @@
 use crate::{
     computer::types::{AsyncFileSystem, TerminalBackend},
-    implementations::{
-        codex, grok_build, grok_build_concise, grok_build_hashline, opencode,
-        skills::types::SkillInfo,
-    },
+    implementations::{grok_build, opencode, skills::types::SkillInfo},
     notification::ToolNotificationHandle,
     persistence::ResourcesPersistence,
     reminders::SkillDiscoveryReminder,
@@ -51,8 +48,7 @@ pub const LOCK_PATH_SHAPED_PROPERTIES: &[&str] = &[
 ];
 /// Registered tools with a path-shaped property that deliberately declare no
 /// [`ToolMetadata::lock_path_param`]. Every entry needs a reason; the audit skips these ids.
-pub const LOCK_PATH_UNLOCKED_BY_DESIGN: &[&str] =
-    &["OpenCode:glob", "Pi:find", "Pi:ls", "GrokBuild:memory_get"];
+pub const LOCK_PATH_UNLOCKED_BY_DESIGN: &[&str] = &["Pi:find", "Pi:ls", "GrokBuild:memory_get"];
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ToolConfig {
     pub id: String,
@@ -234,26 +230,6 @@ pub struct SessionContext {
     /// When `Some`, injected into `Resources` so `memory_search` / `memory_get`
     /// tools can access it. When `None`, the tools return "not enabled".
     pub memory_backend: Option<Arc<dyn crate::types::memory_backend::MemoryBackend>>,
-    /// Optional web search configuration. When `Enabled`, a `WebSearchClient` is created and
-    /// injected into `Resources` so the `web_search` tool can call the Responses API. When
-    /// `Disabled` (default), the tool returns a graceful error if invoked.
-    pub web_search_config: crate::implementations::web_search::WebSearchConfig,
-    /// Optional web fetch configuration. When `Enabled`, a `WebFetchClient`
-    /// is created and injected into `Resources` so the `web_fetch` tool can
-    /// fetch URLs. When `Disabled` (default), the tool is not registered.
-    pub web_fetch_config: crate::implementations::grok_build::web_fetch::WebFetchConfig,
-    /// Optional shared LSP handle — created once by the caller (shell),
-    /// passed to every session. Same pattern as `fs` and `backend`.
-    /// When `Some`, inserted into `Resources` so `LspTool` can use it.
-    pub lsp: Option<std::sync::Arc<dyn crate::implementations::lsp::LspBackend>>,
-    /// Optional image generation configuration. When `Enabled`, an `ImageGenClient` is created and
-    /// injected into `Resources` so the `image_gen` tool can call the xAI Imagine API. When
-    /// `Disabled` (default), the tool is not registered and image generation is unavailable.
-    pub image_gen_config: crate::implementations::grok_build::image_gen::ImageGenConfig,
-    /// Optional video generation configuration. When `Enabled`, a `VideoGenClient` is created and
-    /// injected into `Resources` so the `video_gen` tool can call the xAI Video Generation API.
-    /// When `Disabled` (default), the tool is not registered and video generation is unavailable.
-    pub video_gen_config: crate::implementations::grok_build::video_gen::VideoGenConfig,
     /// Optional deploy service configuration. When enabled, the
     /// `deploy_app` tool connects to the service at call time using the shared
     /// API key provider.
@@ -263,10 +239,6 @@ pub struct SessionContext {
     /// per-request from this provider instead of using the key baked into their config at
     /// construction time. Prevents 401 failures when a session outlives the initial token lifetime.
     pub api_key_provider: Option<crate::types::SharedApiKeyProvider>,
-    /// Optional 401-attribution callback for tool HTTP clients. When set, a 401 from `image_gen` / `video_gen` /
-    /// `web_search` emits an `auth_401_attribution` event via this hook. Hosts can wire this to the same attribution sink
-    /// used for inference-side 401s so tool and chat auth failures share one telemetry path.
-    pub attribution_callback: Option<crate::SharedAttributionCallback>,
     /// Tag name for `<system-reminder>` wrappers in tool result text.
     /// Defaults to [`crate::reminders::DEFAULT_REMINDER_TAG`] (hyphen).
     /// Hosts that expect a different tag name may override this.
@@ -718,13 +690,6 @@ impl ToolRegistryBuilder {
         b.register::<grok_build::WaitTasksTool>();
         b.register_with_params::<grok_build::TaskTool, grok_build::task::TaskParams>();
         b.register::<grok_build::SendSubagentMessageTool>();
-        b.register::<grok_build::WebSearchTool>();
-        b.register_with_params::<grok_build::WebFetchTool, grok_build::web_fetch::WebFetchParams>();
-        b.register::<grok_build::LspTool>();
-        b.register::<grok_build::ImageGenTool>();
-        b.register::<grok_build::ImageEditTool>();
-        b.register::<grok_build::ImageToVideoTool>();
-        b.register::<grok_build::ReferenceToVideoTool>();
         b.register::<grok_build::EnterPlanModeTool>();
         b.register::<grok_build::ExitPlanModeTool>();
         b.register_with_params::<
@@ -735,18 +700,7 @@ impl ToolRegistryBuilder {
         b.register::<grok_build::SchedulerCreateTool>();
         b.register::<grok_build::SchedulerDeleteTool>();
         b.register::<grok_build::SchedulerListTool>();
-        b.register::<codex::apply_patch::ApplyPatchTool>();
-        b.register::<codex::list_dir::CodexListDirTool>();
-        b.register::<codex::grep_files::CodexGrepFilesTool>();
-        b.register::<codex::read_file::CodexReadFileTool>();
-        b.register::<opencode::OpenCodeBashTool>();
-        b.register::<opencode::OpenCodeReadTool>();
-        b.register::<opencode::OpenCodeEditTool>();
         b.register::<opencode::OpenCodeWriteTool>();
-        b.register::<opencode::OpenCodeGrepTool>();
-        b.register::<opencode::OpenCodeGlobTool>();
-        b.register::<opencode::OpenCodeTodoWriteTool>();
-        b.register::<opencode::OpenCodeSkillTool>();
         b.register::<crate::implementations::memory::search_tool::MemorySearchImpl>();
         b.register::<crate::implementations::memory::get_tool::MemoryGetImpl>();
         b.register::<crate::implementations::search_tool::SearchTool>();
@@ -754,31 +708,6 @@ impl ToolRegistryBuilder {
                 crate::implementations::use_tool::UseTool,
                 crate::implementations::use_tool::UseToolParams,
             >();
-        b.register_with_params::<
-                grok_build_concise::ReadFileConciseTool,
-                grok_build::read_file::ReadFileParams,
-            >();
-        b.register_with_params::<
-                grok_build_concise::SearchReplaceConciseTool,
-                grok_build::search_replace::SearchReplaceParams,
-            >();
-        b.register_with_params::<
-                grok_build_concise::BashConciseTool,
-                grok_build::bash::BashParams,
-            >();
-        b.register_with_params::<
-                grok_build_hashline::HashlineReadTool,
-                grok_build_hashline::config::HashlineSchemeParams,
-            >();
-        b.register_with_params::<
-                grok_build_hashline::HashlineEditTool,
-                grok_build_hashline::config::HashlineSchemeParams,
-            >();
-        b.register_with_params::<
-                grok_build_hashline::HashlineGrepTool,
-                grok_build_hashline::config::HashlineSchemeParams,
-            >();
-        b.register_reminder(crate::reminders::LspDiagnosticsReminder);
         b.register_reminder(crate::reminders::TaskCompletionReminder);
         b.register_reminder(SkillDiscoveryReminder);
         for pack in tool_packs().lock().iter() {
@@ -924,42 +853,6 @@ impl ToolRegistryBuilder {
         if !errors.is_empty() {
             return errors;
         }
-        {
-            let standard_file_ids: &[&str] = &[
-                "GrokBuild:read_file",
-                "GrokBuild:search_replace",
-                "GrokBuild:grep",
-            ];
-            let hashline_file_ids: &[&str] = &[
-                "GrokBuildHashline:hashline_read",
-                "GrokBuildHashline:hashline_edit",
-                "GrokBuildHashline:hashline_grep",
-            ];
-            let has_standard = config
-                .tools
-                .iter()
-                .any(|t| standard_file_ids.contains(&t.id.as_str()));
-            let has_hashline = config
-                .tools
-                .iter()
-                .any(|t| hashline_file_ids.contains(&t.id.as_str()));
-            if has_standard && has_hashline {
-                errors.push(
-                    RequirementError::new(
-                        "(file-toolset)",
-                        "mixed standard and hashline file tools are not allowed. \
-                         Use either the standard bundle (read_file, search_replace, grep) \
-                         or the hashline bundle (hashline_read, hashline_edit, hashline_grep), \
-                         not both.",
-                    )
-                    .with_field_path("tools")
-                    .with_category("file_toolset_conflict"),
-                );
-            }
-        }
-        if !errors.is_empty() {
-            return errors;
-        }
         let proposed: Vec<ProposedTool> = resolved
             .iter()
             .map(|(e, params)| ProposedTool {
@@ -980,6 +873,146 @@ impl ToolRegistryBuilder {
             }
         }
         errors
+    }
+    /// Iteratively drop any registered tool in `config.tools` whose `requires_expr()` is
+    /// unsatisfied due to a tool kind in `retired_kinds` (or transitively due to a tool pruned in
+    /// an earlier pass), returning the dropped tool IDs in order.
+    ///
+    /// Unregistered tool IDs, tools with invalid params, and tools whose requirements are
+    /// unsatisfied for unrelated (non-retired) reasons are left untouched so callers still get
+    /// explicit validation errors from [`Self::validate_config`] / [`Self::finalize`].
+    pub fn prune_unsatisfied_requirements(
+        &self,
+        config: &mut ToolServerConfig,
+        retired_kinds: &std::collections::HashSet<ToolKind>,
+    ) -> Vec<String> {
+        if retired_kinds.is_empty() {
+            return Vec::new();
+        }
+        let mut effective_retired_kinds = retired_kinds.clone();
+        let mut pruned = Vec::new();
+        loop {
+            let resolved: Vec<Option<(&ToolEntry, serde_json::Value)>> = config
+                .tools
+                .iter()
+                .map(|tool_config| {
+                    let entry = self.tools.get(tool_config.id.as_str())?;
+                    let effective = compute_effective_params(entry, tool_config).ok()?;
+                    Some((entry, effective))
+                })
+                .collect();
+
+            let proposed: Vec<ProposedTool<'_>> = resolved
+                .iter()
+                .flatten()
+                .map(|(entry, params)| ProposedTool {
+                    namespace: &entry.namespace,
+                    id: &entry.id,
+                    kind: entry.kind,
+                    params,
+                    input_schema: Some(&entry.input_schema),
+                })
+                .collect();
+
+            let mut keep = Vec::with_capacity(config.tools.len());
+            let mut newly_pruned_kinds = Vec::new();
+            let mut dropped_any = false;
+            for (tool_config, entry_and_params) in config.tools.iter().zip(resolved.iter()) {
+                let should_prune = match entry_and_params {
+                    Some((entry, params)) => {
+                        let ctx = EvalContext {
+                            tools: &proposed,
+                            self_params: params,
+                        };
+                        !entry.requires.eval(&|req| req.eval(&ctx))
+                            && self.expr_unsatisfied_due_to_retired(
+                                &entry.requires,
+                                &ctx,
+                                &effective_retired_kinds,
+                            )
+                    }
+                    None => false,
+                };
+                if should_prune {
+                    keep.push(false);
+                    dropped_any = true;
+                    pruned.push(tool_config.id.clone());
+                    if let Some((entry, _)) = entry_and_params {
+                        newly_pruned_kinds.push(entry.kind);
+                    }
+                } else {
+                    keep.push(true);
+                }
+            }
+
+            if !dropped_any {
+                break;
+            }
+            effective_retired_kinds.extend(newly_pruned_kinds);
+            let mut keep_iter = keep.into_iter();
+            config.tools.retain(|_| keep_iter.next().unwrap_or(true));
+        }
+        pruned
+    }
+    /// Whether an unsatisfied requirement expression failed solely because of tool kinds in
+    /// `retired_kinds`. Returns `false` if any unsatisfied branch stems from a non-retired tool.
+    fn expr_unsatisfied_due_to_retired(
+        &self,
+        expr: &Expr<ToolRequirement>,
+        ctx: &EvalContext<'_>,
+        retired_kinds: &std::collections::HashSet<ToolKind>,
+    ) -> bool {
+        match expr {
+            Expr::True | Expr::False | Expr::Not(_) => false,
+            Expr::Value(req) => {
+                !req.eval(ctx) && self.leaf_depends_on_retired_kinds(req, ctx, retired_kinds)
+            }
+            Expr::And(items) => {
+                let mut saw_unsatisfied = false;
+                for item in items {
+                    if !item.eval(&|req| req.eval(ctx)) {
+                        saw_unsatisfied = true;
+                        if !self.expr_unsatisfied_due_to_retired(item, ctx, retired_kinds) {
+                            return false;
+                        }
+                    }
+                }
+                saw_unsatisfied
+            }
+            Expr::Or(items) => {
+                items.iter().all(|item| !item.eval(&|req| req.eval(ctx)))
+                    && items
+                        .iter()
+                        .any(|item| self.expr_unsatisfied_due_to_retired(item, ctx, retired_kinds))
+            }
+        }
+    }
+    fn leaf_depends_on_retired_kinds(
+        &self,
+        req: &ToolRequirement,
+        ctx: &EvalContext<'_>,
+        retired_kinds: &std::collections::HashSet<ToolKind>,
+    ) -> bool {
+        match req {
+            ToolRequirement::Tool { namespace, id, .. } => {
+                let full_id = format!("{namespace}:{id}");
+                self.tools
+                    .get(&full_id)
+                    .is_some_and(|entry| retired_kinds.contains(&entry.kind))
+            }
+            ToolRequirement::ToolKind { kind, .. } | ToolRequirement::InputParam { kind, .. } => {
+                retired_kinds
+                    .iter()
+                    .any(|retired_kind| kind.eval(&|req_kind| retired_kind == req_kind))
+            }
+            ToolRequirement::IfParams {
+                condition,
+                requirement,
+            } => {
+                condition.eval(&|pr| pr.check(ctx.self_params))
+                    && self.leaf_depends_on_retired_kinds(requirement, ctx, retired_kinds)
+            }
+        }
     }
     /// Validate and finalize into an immutable toolset. Consumes the builder — no further modifications possible. Set
     /// whether the client delivers system reminders to the model. Must be called before [`finalize`]; affects how
@@ -1090,75 +1123,6 @@ impl ToolRegistryBuilder {
         }
         if let Some(memory_backend) = ctx.memory_backend {
             resources.insert(memory_backend);
-        }
-        if let Ok(client) = crate::implementations::web_search::client::WebSearchClient::new(
-            &ctx.web_search_config,
-            ctx.api_key_provider.clone(),
-        ) {
-            let client = client.with_attribution_callback(ctx.attribution_callback.clone());
-            resources.insert(client);
-        }
-        if let Some(lsp) = ctx.lsp {
-            resources.insert(lsp);
-        }
-        let image_gen_config = ctx.image_gen_config;
-        let video_gen_config = ctx.video_gen_config;
-        if image_gen_config.has_credentials() {
-            match crate::implementations::grok_build::image_gen::ImageGenClient::new(
-                &image_gen_config,
-                ctx.api_key_provider.clone(),
-            ) {
-                Ok(client) => {
-                    let mut client =
-                        client.with_attribution_callback(ctx.attribution_callback.clone());
-                    if let Some(session_id) = &ctx.owner_session_id {
-                        client = client.with_session_id(session_id);
-                    }
-                    resources.insert(client);
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to create ImageGenClient: {e}");
-                }
-            }
-        }
-        if video_gen_config.is_enabled() {
-            match crate::implementations::grok_build::video_gen::VideoGenClient::new(
-                &video_gen_config,
-                ctx.api_key_provider.clone(),
-            ) {
-                Ok(client) => {
-                    let mut client =
-                        client.with_attribution_callback(ctx.attribution_callback.clone());
-                    if let Some(session_id) = &ctx.owner_session_id {
-                        client = client.with_session_id(session_id);
-                    }
-                    resources.insert(client);
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to create VideoGenClient: {e}");
-                }
-            }
-        }
-        if let crate::implementations::grok_build::web_fetch::WebFetchConfig::Enabled { params } =
-            &ctx.web_fetch_config
-        {
-            match crate::implementations::grok_build::web_fetch::WebFetchClient::new(params) {
-                Ok(client) => {
-                    resources.insert(client);
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to create WebFetchClient: {e}");
-                }
-            }
-        }
-        let concise_ns = crate::types::tool::ToolNamespace::GrokBuildConcise.to_string();
-        let has_concise_tools = config.tools.iter().any(|tc| {
-            self.tools
-                .get(&tc.id)
-                .is_some_and(|e| e.namespace == concise_ns)
-        });
-        if has_concise_tools {
-            resources.insert(crate::types::resources::SystemRemindersEnabled(false));
         }
         resources.register_state::<crate::reminders::task_completion::ReportedTaskCompletions>();
         resources.register_state::<crate::implementations::grok_build::todo::TodoState>();
@@ -2227,14 +2191,6 @@ fn explain_requirement_failure(
                 "enabled_background",
                 true,
             );
-            let has_grok_build_concise_bash = has_tool_with_bool_param(
-                proposed,
-                "GrokBuildConcise",
-                "run_terminal_cmd",
-                "enabled_background",
-                true,
-            );
-            let has_opencode_bash = has_tool(proposed, "OpenCode", "bash");
             let has_task = has_tool(proposed, "GrokBuild", "task");
             let mut notes = vec![];
             if has_tool(proposed, "GrokBuild", "run_terminal_cmd")
@@ -2245,25 +2201,16 @@ fn explain_requirement_failure(
                         "GrokBuild:run_terminal_cmd is present but enabled_background=false",
                     );
             }
-            if has_tool(proposed, "GrokBuildConcise", "run_terminal_cmd")
-                && !has_grok_build_concise_bash
-            {
-                notes
-                    .push(
-                        "GrokBuildConcise:run_terminal_cmd is present but enabled_background=false",
-                    );
-            }
-            let mut message = "get_task_output requires a background-capable bash tool (GrokBuild:run_terminal_cmd or GrokBuildConcise:run_terminal_cmd with enabled_background=true), OpenCode:bash, or GrokBuild:task"
+            let mut message = "get_task_output requires a background-capable bash tool (GrokBuild:run_terminal_cmd with enabled_background=true) or GrokBuild:task"
                 .to_string();
-            let has_provider = has_grok_build_bash || has_grok_build_concise_bash
-                || has_opencode_bash || has_task;
+            let has_provider = has_grok_build_bash || has_task;
             if !has_provider && !notes.is_empty() {
                 message.push_str(&format!("; {}", notes.join("; ")));
             }
             RequirementError::new(fq_tool_id, message)
                 .with_field_path("tools")
                 .with_expected(
-                    "include a background-capable bash tool, OpenCode:bash, or GrokBuild:task",
+                    "include a background-capable bash tool or GrokBuild:task",
                 )
                 .with_category("requirements")
         }
@@ -2378,18 +2325,9 @@ mod tests {
             skills: vec![],
             state_path: tmp.path().join("state.json"),
             memory_backend: None,
-            web_search_config: crate::implementations::web_search::WebSearchConfig::default(),
-            web_fetch_config:
-                crate::implementations::grok_build::web_fetch::WebFetchConfig::default(),
-            lsp: None,
-            image_gen_config:
-                crate::implementations::grok_build::image_gen::ImageGenConfig::default(),
-            video_gen_config:
-                crate::implementations::grok_build::video_gen::VideoGenConfig::default(),
             app_builder_deployer_config:
                 crate::implementations::grok_build::app_builder::AppBuilderDeployerConfig::default(),
             api_key_provider: None,
-            attribution_callback: None,
             system_reminder_tag: crate::reminders::DEFAULT_REMINDER_TAG,
         }
     }
@@ -2498,13 +2436,47 @@ mod tests {
     /// the template `${{ params.edit.replace_all }}` failed with "undefined value".
     #[tokio::test]
     async fn kind_params_merged_across_multiple_tools_of_same_kind() {
+        #[derive(Debug, Default)]
+        struct AltEditMetadata;
+        impl ToolMetadata for AltEditMetadata {
+            fn kind(&self) -> ToolKind {
+                ToolKind::Edit
+            }
+            fn tool_namespace(&self) -> ToolNamespace {
+                ToolNamespace::MCP
+            }
+            fn description_template(&self) -> &str {
+                "alt edit"
+            }
+        }
         let tmp = TempDir::new().unwrap();
         std::fs::write(tmp.path().join("test.txt"), "aaa bbb aaa\n").unwrap();
-        let builder = ToolRegistryBuilder::new();
+        let mut builder = ToolRegistryBuilder::new();
+        builder.tools.insert(
+            "Test:alt_edit".to_string(),
+            ToolEntry {
+                namespace: "Test".to_string(),
+                id: "alt_edit".to_string(),
+                kind: ToolKind::Edit,
+                requires: Expr::True,
+                default_params: serde_json::Value::Null,
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {"patch": {"type": "string"}}
+                }),
+                metadata: Box::new(AltEditMetadata),
+                output_converter: Box::new(serde_json::from_value),
+                validate_params: Box::new(|_| Ok(())),
+                apply_params: Box::new(|_, _| {}),
+                register_params: Box::new(|_| {}),
+                parse_input: Box::new(|v| Ok(ToolInput::Dynamic(v))),
+                register_in_local: Box::new(|_| {}),
+            },
+        );
         let config = ToolServerConfig {
             tools: vec![
                 ToolConfig {
-                    id: "Codex:apply_patch".to_string(),
+                    id: "Test:alt_edit".to_string(),
                     params: None,
                     name_override: None,
                     params_name_overrides: None,
@@ -2550,7 +2522,7 @@ mod tests {
             .await;
         let result = result.expect(
             "search_replace must not fail with template rendering error \
-             when codex:apply_patch appears before it in the config",
+             when another Edit tool appears before it in the config",
         );
         assert!(
             result.prompt_text.contains("replace_all"),
@@ -2615,9 +2587,7 @@ mod tests {
     #[tokio::test]
     async fn full_toolset_descriptions_render_cleanly() {
         use crate::implementations::grok_build::{
-            IMAGE_GEN_TOOL_NAME, IMAGE_TO_VIDEO_TOOL_NAME, REFERENCE_TO_VIDEO_TOOL_NAME,
-            SCHEDULER_CREATE_TOOL_NAME, SCHEDULER_DELETE_TOOL_NAME,
-            SEND_SUBAGENT_MESSAGE_TOOL_NAME,
+            SCHEDULER_CREATE_TOOL_NAME, SCHEDULER_DELETE_TOOL_NAME, SEND_SUBAGENT_MESSAGE_TOOL_NAME,
         };
         let builder = ToolRegistryBuilder::new();
         let config = ToolServerConfig {
@@ -2635,12 +2605,6 @@ mod tests {
                 "todo_write",
                 "task",
                 SEND_SUBAGENT_MESSAGE_TOOL_NAME,
-                "web_search",
-                "web_fetch",
-                "lsp",
-                IMAGE_GEN_TOOL_NAME,
-                IMAGE_TO_VIDEO_TOOL_NAME,
-                REFERENCE_TO_VIDEO_TOOL_NAME,
                 "monitor",
                 SCHEDULER_CREATE_TOOL_NAME,
                 SCHEDULER_DELETE_TOOL_NAME,
@@ -2648,8 +2612,6 @@ mod tests {
             ]
             .into_iter()
             .map(|id| ToolConfig::from_id(format!("GrokBuild:{id}")))
-            .chain(std::iter::empty::<ToolConfig>())
-            .chain(std::iter::empty::<ToolConfig>())
             .collect(),
             behavior_preset: None,
         };
@@ -2800,28 +2762,18 @@ mod tests {
             tools: ids.into_iter().map(ToolConfig::from_id).collect(),
             behavior_preset: None,
         };
-        let opencode_skill = ToolServerConfig {
-            tools: vec![ToolConfig::from_id("OpenCode:skill".to_string())],
-            behavior_preset: None,
-        };
         let tmp = TempDir::new().unwrap();
         let mut texts = String::new();
-        for config in [config, opencode_skill] {
-            let toolset = ToolRegistryBuilder::new()
-                .finalize(config, test_session_context(&tmp))
-                .expect("toolset should finalize");
-            for definition in toolset.tool_definitions() {
-                texts.push_str(&serde_json::to_string(&definition.function).unwrap());
-            }
+        let toolset = ToolRegistryBuilder::new()
+            .finalize(config, test_session_context(&tmp))
+            .expect("toolset should finalize");
+        for definition in toolset.tool_definitions() {
+            texts.push_str(&serde_json::to_string(&definition.function).unwrap());
         }
         for needle in [
             "Save reusable scripts to `.mlx-agent/workflows/<name>.rhai` at the repository root. \
              That folder is local to this machine; do not commit it.",
             "discovered from the project `.mlx-agent/workflows/` or the user workflows folder",
-            &format!(
-                "Skills can be added in {}/skills/ or .mlx-agent/skills/",
-                crate::util::grok_home().display()
-            ),
         ] {
             assert!(texts.contains(needle), "missing {needle:?} in {texts}");
         }
@@ -3249,89 +3201,6 @@ mod tests {
             other => panic!("Expected SearchReplace(NoMatchesFound), got: {other:?}"),
         }
     }
-    /// Verify GrokBuildConcise tools can be finalized and produce concise output.
-    #[tokio::test]
-    async fn test_concise_namespace_tools() {
-        use crate::types::output::{ReadFileOutput, ToolOutput};
-        let tmp = TempDir::new().unwrap();
-        std::fs::write(tmp.path().join("hello.txt"), "hello\nworld\n").unwrap();
-        let builder = ToolRegistryBuilder::new();
-        let config = ToolServerConfig {
-            tools: vec![
-                ToolConfig {
-                    id: "GrokBuildConcise:read_file".to_string(),
-                    params: None,
-                    name_override: None,
-                    params_name_overrides: None,
-                    description_override: None,
-                    behavior_version: None,
-                    kind: None,
-                },
-                ToolConfig {
-                    id: "GrokBuildConcise:search_replace".to_string(),
-                    params: None,
-                    name_override: None,
-                    params_name_overrides: None,
-                    description_override: None,
-                    behavior_version: None,
-                    kind: None,
-                },
-                ToolConfig {
-                    id: "GrokBuildConcise:run_terminal_cmd".to_string(),
-                    params: Some(
-                        serde_json::json!({ "enabled_background": true })
-                            .as_object()
-                            .unwrap()
-                            .clone(),
-                    ),
-                    name_override: None,
-                    params_name_overrides: None,
-                    description_override: None,
-                    behavior_version: None,
-                    kind: None,
-                },
-                ToolConfig::for_tool::<grok_build::GrepTool>(),
-                ToolConfig::for_tool::<grok_build::KillTaskTool>(),
-                ToolConfig::for_tool::<grok_build::TaskOutputTool>(),
-                ToolConfig {
-                    id: "GrokBuild:list_dir".to_string(),
-                    params: None,
-                    name_override: None,
-                    params_name_overrides: None,
-                    description_override: None,
-                    behavior_version: None,
-                    kind: None,
-                },
-            ],
-            behavior_preset: None,
-        };
-        let ctx = test_session_context(&tmp);
-        let toolset = Arc::new(
-            builder
-                .finalize(config, ctx)
-                .expect("finalize should succeed for concise config"),
-        );
-        let result = toolset
-            .call(
-                "read_file",
-                serde_json::json!({ "target_file": "hello.txt" }),
-                "call-concise-1",
-                None,
-            )
-            .await
-            .expect("read_file concise should succeed");
-        match &result.output {
-            ToolOutput::ReadFile(ReadFileOutput::FileContent(fc)) => {
-                assert_eq!(fc.content, "1→hello\nworld\n");
-            }
-            other => panic!("Expected ReadFile(FileContent), got: {other:?}"),
-        }
-        assert!(
-            result.prompt_text.starts_with("1→hello"),
-            "Prompt text should start with concise format: {}",
-            result.prompt_text
-        );
-    }
     /// Renaming any of these ids strands live tool configs that pin
     /// fully-qualified registry ids (e.g. production toolset manifests).
     #[test]
@@ -3384,9 +3253,7 @@ mod tests {
             "unknown ids must be absent"
         );
     }
-    /// Regression test: `validate_config` must reject configurations where two tools resolve to the same `client_name`. Without `name_override`,
-    /// the client_name defaults to `entry.id` (e.g. `"read_file"`). If both `GrokBuild:read_file` and `Codex:read_file` are in the config, both
-    /// would get `client_name = "read_file"`, making the second unreachable at dispatch time.
+    /// Regression test: `validate_config` must reject configurations where two tools resolve to the same `client_name`.
     #[test]
     fn validate_config_rejects_duplicate_client_name() {
         let builder = ToolRegistryBuilder::new();
@@ -3402,9 +3269,9 @@ mod tests {
                     kind: None,
                 },
                 ToolConfig {
-                    id: "Codex:read_file".to_string(),
+                    id: "GrokBuild:list_dir".to_string(),
                     params: None,
-                    name_override: None, // both resolve to "read_file"
+                    name_override: Some("read_file".to_string()), // collides with GrokBuild:read_file
                     params_name_overrides: None,
                     description_override: None,
                     behavior_version: None,
@@ -3455,37 +3322,7 @@ mod tests {
         assert_eq!(error.category.as_deref(), Some("params_type"));
         assert_eq!(error.bad_value, Some(serde_json::json!("yes")));
     }
-    #[test]
-    fn validate_config_reports_semantic_hashline_param_error() {
-        let builder = ToolRegistryBuilder::new();
-        let config = ToolServerConfig {
-            tools: vec![ToolConfig {
-                id: "GrokBuildHashline:hashline_read".to_string(),
-                params: Some(
-                    serde_json::from_value(serde_json::json!({
-                        "hash_len": 0
-                    }))
-                    .unwrap(),
-                ),
-                name_override: None,
-                params_name_overrides: None,
-                description_override: None,
-                behavior_version: None,
-                kind: None,
-            }],
-            behavior_preset: None,
-        };
-        let errors = builder.validate_config(&config);
-        assert_eq!(errors.len(), 1);
-        let Some(error) = errors.first() else {
-            panic!("expected one validation error");
-        };
-        assert_eq!(error.field_path.as_deref(), Some("params.hash_len"));
-        assert_eq!(error.category.as_deref(), Some("params_constraint"));
-        assert_eq!(error.expected.as_deref(), Some("1..=4"));
-    }
-    /// Verify that `name_override` can be used to disambiguate tools that
-    /// would otherwise share the same `client_name`.
+    /// Verify that `name_override` can be used to give tools distinct `client_name`s.
     #[tokio::test]
     async fn validate_config_allows_name_override_to_disambiguate() {
         let tmp = TempDir::new().unwrap();
@@ -3502,9 +3339,9 @@ mod tests {
                     kind: None,
                 },
                 ToolConfig {
-                    id: "Codex:read_file".to_string(),
+                    id: "GrokBuild:list_dir".to_string(),
                     params: None,
-                    name_override: Some("codex_read_file".to_string()), // disambiguated
+                    name_override: Some("list_files".to_string()), // distinct
                     params_name_overrides: None,
                     description_override: None,
                     behavior_version: None,
@@ -3541,9 +3378,9 @@ mod tests {
                     kind: None,
                 },
                 ToolConfig {
-                    id: "Codex:read_file".to_string(),
+                    id: "GrokBuild:list_dir".to_string(),
                     params: None,
-                    name_override: None,
+                    name_override: Some("read_file".to_string()),
                     params_name_overrides: None,
                     description_override: None,
                     behavior_version: None,
@@ -4764,7 +4601,6 @@ mod tests {
         };
         assert_eq!(error.tool, "GrokBuild:get_task_output");
         assert!(error.message.contains("background-capable bash tool"));
-        assert!(error.message.contains("OpenCode:bash"));
         assert!(error.message.contains("GrokBuild:task"));
     }
     #[test]
@@ -4871,15 +4707,6 @@ mod tests {
                     kind: None,
                 },
                 ToolConfig {
-                    id: "GrokBuild:web_search".to_string(),
-                    params: None,
-                    name_override: None,
-                    params_name_overrides: None,
-                    description_override: None,
-                    behavior_version: None,
-                    kind: None,
-                },
-                ToolConfig {
                     id: "GrokBuild:task".to_string(),
                     params: None,
                     name_override: None,
@@ -4930,134 +4757,6 @@ mod tests {
         );
         assert!(!desc.is_empty(), "task tool description must be non-empty");
     }
-    fn hashline_tool_config(id: &str) -> ToolConfig {
-        ToolConfig {
-            id: id.to_string(),
-            params: None,
-            name_override: None,
-            params_name_overrides: None,
-            description_override: None,
-            behavior_version: None,
-            kind: None,
-        }
-    }
-    #[test]
-    fn hashline_tools_registered_in_builder() {
-        let builder = ToolRegistryBuilder::new();
-        assert!(
-            builder
-                .tools
-                .contains_key("GrokBuildHashline:hashline_read"),
-            "hashline_read should be registered"
-        );
-        assert!(
-            builder
-                .tools
-                .contains_key("GrokBuildHashline:hashline_edit"),
-            "hashline_edit should be registered"
-        );
-        assert!(
-            builder
-                .tools
-                .contains_key("GrokBuildHashline:hashline_grep"),
-            "hashline_grep should be registered"
-        );
-    }
-    #[tokio::test]
-    async fn hashline_config_finalizes_successfully() {
-        let tmp = TempDir::new().unwrap();
-        let builder = ToolRegistryBuilder::new();
-        let config = ToolServerConfig {
-            tools: vec![
-                hashline_tool_config("GrokBuildHashline:hashline_read"),
-                hashline_tool_config("GrokBuildHashline:hashline_edit"),
-                hashline_tool_config("GrokBuildHashline:hashline_grep"),
-            ],
-            behavior_preset: None,
-        };
-        let ctx = test_session_context(&tmp);
-        let toolset = builder
-            .finalize(config, ctx)
-            .expect("all-hashline config should finalize");
-        let defs = toolset.tool_definitions();
-        let names: Vec<&str> = defs.iter().map(|d| d.function.name.as_str()).collect();
-        assert!(names.contains(&"hashline_read"), "defs: {names:?}");
-        assert!(names.contains(&"hashline_edit"), "defs: {names:?}");
-        assert!(names.contains(&"hashline_grep"), "defs: {names:?}");
-    }
-    /// Mutual exclusion between standard and hashline toolsets is enforced
-    /// by the client config layer (which sends a coherent toolset config).
-    /// The registry accepts both toolsets independently.
-    #[tokio::test]
-    async fn standard_and_hashline_each_finalize_independently() {
-        let tmp = TempDir::new().unwrap();
-        let builder = ToolRegistryBuilder::new();
-        let standard_config = ToolServerConfig {
-            tools: vec![
-                hashline_tool_config("GrokBuild:read_file"),
-                hashline_tool_config("GrokBuild:search_replace"),
-                hashline_tool_config("GrokBuild:grep"),
-            ],
-            behavior_preset: None,
-        };
-        let ctx = test_session_context(&tmp);
-        builder
-            .finalize(standard_config, ctx)
-            .expect("standard config should finalize");
-        let builder2 = ToolRegistryBuilder::new();
-        let hashline_config = ToolServerConfig {
-            tools: vec![
-                hashline_tool_config("GrokBuildHashline:hashline_read"),
-                hashline_tool_config("GrokBuildHashline:hashline_edit"),
-                hashline_tool_config("GrokBuildHashline:hashline_grep"),
-            ],
-            behavior_preset: None,
-        };
-        let ctx2 = test_session_context(&tmp);
-        builder2
-            .finalize(hashline_config, ctx2)
-            .expect("hashline config should finalize");
-    }
-    #[tokio::test]
-    async fn hashline_tool_kinds_are_correct() {
-        let tmp = TempDir::new().unwrap();
-        let builder = ToolRegistryBuilder::new();
-        let config = ToolServerConfig {
-            tools: vec![
-                hashline_tool_config("GrokBuildHashline:hashline_read"),
-                hashline_tool_config("GrokBuildHashline:hashline_edit"),
-                hashline_tool_config("GrokBuildHashline:hashline_grep"),
-            ],
-            behavior_preset: None,
-        };
-        let ctx = test_session_context(&tmp);
-        let toolset = builder.finalize(config, ctx).unwrap();
-        let defs = toolset.tool_definitions();
-        assert_eq!(defs.len(), 3);
-        let mut names: Vec<&str> = defs.iter().map(|d| d.function.name.as_str()).collect();
-        names.sort();
-        assert_eq!(
-            names,
-            vec!["hashline_edit", "hashline_grep", "hashline_read"]
-        );
-    }
-    #[test]
-    fn mixed_standard_and_hashline_rejected() {
-        let builder = ToolRegistryBuilder::new();
-        let config = ToolServerConfig {
-            tools: vec![
-                hashline_tool_config("GrokBuild:read_file"),
-                hashline_tool_config("GrokBuildHashline:hashline_edit"),
-                hashline_tool_config("GrokBuild:grep"),
-            ],
-            behavior_preset: None,
-        };
-        let errors = builder.validate_config(&config);
-        assert!(
-            errors.iter().any(|e| e.message.contains("mixed")),
-            "mixed file-toolset should be rejected: {errors:?}"
-        );
-    }
     /// Empty-struct tool inputs produce schemas with explicit `properties: {}` and `required: []`
     #[tokio::test]
     async fn empty_struct_schema_has_properties_and_required() {
@@ -5092,53 +4791,6 @@ mod tests {
                 "{tool_name}: schema must have `required: []`",
             );
         }
-    }
-    /// End-to-end: construct a hashline ToolServerConfig with custom
-    /// params + shared utilities, finalize, and verify the resulting
-    /// toolset contains hashline trio + utilities, not standard file tools.
-    #[tokio::test]
-    async fn hashline_toolset_e2e_with_utilities() {
-        let tmp = TempDir::new().unwrap();
-        let builder = ToolRegistryBuilder::new();
-        let config = ToolServerConfig {
-            tools: vec![
-                ToolConfig {
-                    id: "GrokBuildHashline:hashline_read".to_owned(),
-                    params: Some(
-                        serde_json::json!({"scheme": "chunk", "hash_len": 2, "chunk_size": 16})
-                            .as_object()
-                            .unwrap()
-                            .clone(),
-                    ),
-                    name_override: None,
-                    params_name_overrides: None,
-                    description_override: None,
-                    behavior_version: None,
-                    kind: None,
-                },
-                ToolConfig::for_tool::<grok_build_hashline::HashlineEditTool>(),
-                ToolConfig::for_tool::<grok_build_hashline::HashlineGrepTool>(),
-                ToolConfig::for_tool::<grok_build::ListDirTool>(),
-            ],
-            behavior_preset: None,
-        };
-        let errors = builder.validate_config(&config);
-        assert!(
-            errors.is_empty(),
-            "hashline toolset should validate: {errors:?}"
-        );
-        let ctx = test_session_context(&tmp);
-        let toolset = builder
-            .finalize(config, ctx)
-            .expect("hashline toolset should finalize");
-        let defs = toolset.tool_definitions();
-        let names: Vec<&str> = defs.iter().map(|d| d.function.name.as_str()).collect();
-        assert!(names.contains(&"hashline_read"), "defs: {names:?}");
-        assert!(names.contains(&"hashline_edit"), "defs: {names:?}");
-        assert!(names.contains(&"hashline_grep"), "defs: {names:?}");
-        assert!(!names.contains(&"read_file"), "defs: {names:?}");
-        assert!(!names.contains(&"search_replace"), "defs: {names:?}");
-        assert!(names.contains(&"list_dir"), "defs: {names:?}");
     }
     fn bash_config_with_background() -> ToolConfig {
         ToolConfig {
@@ -5636,5 +5288,80 @@ mod tests {
             "gate ON must produce ≥ 1 Progress frame via workspace dispatch, got {progress_count}",
         );
         assert!(got_terminal, "must observe terminal");
+    }
+
+    #[test]
+    fn prune_unsatisfied_requirements_drops_dependent_tools_and_keeps_valid_ones() {
+        let builder = ToolRegistryBuilder::new();
+        let mut config = ToolServerConfig {
+            tools: vec![
+                ToolConfig::from_id("GrokBuild:search_replace"),
+                ToolConfig::from_id("GrokBuild:list_dir"),
+            ],
+            behavior_preset: None,
+        };
+        let retired = std::collections::HashSet::from([ToolKind::Read]);
+        let pruned = builder.prune_unsatisfied_requirements(&mut config, &retired);
+        assert_eq!(pruned, vec!["GrokBuild:search_replace".to_string()]);
+        let remaining: Vec<&str> = config.tools.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(remaining, vec!["GrokBuild:list_dir"]);
+        assert!(builder.validate_config(&config).is_empty());
+    }
+
+    #[test]
+    fn prune_unsatisfied_requirements_ignores_unrelated_retired_kinds() {
+        let builder = ToolRegistryBuilder::new();
+        let mut config = ToolServerConfig {
+            tools: vec![
+                ToolConfig::from_id("GrokBuild:search_replace"),
+                ToolConfig::from_id("GrokBuild:list_dir"),
+            ],
+            behavior_preset: None,
+        };
+        // Retiring Plan (e.g. OpenCode:todowrite) or Edit does not explain a missing Read tool.
+        let unrelated = std::collections::HashSet::from([ToolKind::Plan, ToolKind::Edit]);
+        let pruned = builder.prune_unsatisfied_requirements(&mut config, &unrelated);
+        assert!(pruned.is_empty(), "unrelated retired kinds must not prune search_replace");
+        let remaining: Vec<&str> = config.tools.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            remaining,
+            vec!["GrokBuild:search_replace", "GrokBuild:list_dir"]
+        );
+        let errors = builder.validate_config(&config);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].tool, "GrokBuild:search_replace");
+    }
+
+    #[test]
+    fn prune_unsatisfied_requirements_cascades_iteratively_and_preserves_unknown_ids() {
+        let builder = ToolRegistryBuilder::new();
+        // `run_terminal_cmd` (default enabled_background=true) requires BackgroundTaskAction +
+        // KillTaskAction; `get_task_output` requires `run_terminal_cmd` or `task`. When
+        // KillTaskAction was retired, pass 1 drops `run_terminal_cmd` (cascading Execute) and
+        // pass 2 drops `get_task_output`. Unknown IDs stay untouched so validate_config still
+        // reports them.
+        let mut config = ToolServerConfig {
+            tools: vec![
+                ToolConfig::from_id("GrokBuild:run_terminal_cmd"),
+                ToolConfig::from_id("GrokBuild:get_task_output"),
+                ToolConfig::from_id("GrokBuild:list_dir"),
+                ToolConfig::from_id("Custom:unknown_tool"),
+            ],
+            behavior_preset: None,
+        };
+        let retired = std::collections::HashSet::from([ToolKind::KillTaskAction]);
+        let pruned = builder.prune_unsatisfied_requirements(&mut config, &retired);
+        assert_eq!(
+            pruned,
+            vec![
+                "GrokBuild:run_terminal_cmd".to_string(),
+                "GrokBuild:get_task_output".to_string(),
+            ]
+        );
+        let remaining: Vec<&str> = config.tools.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(remaining, vec!["GrokBuild:list_dir", "Custom:unknown_tool"]);
+        let errors = builder.validate_config(&config);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].tool, "Custom:unknown_tool");
     }
 }

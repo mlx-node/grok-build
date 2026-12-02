@@ -656,7 +656,7 @@ async fn parent_skill_lookup_matches_advertised_gated_collision_and_skill_only_l
             std::fs::write(&skill_path, "goal skill body for $ARGUMENTS").unwrap();
             *actor.agent.borrow_mut() = test_agent_with_tools(vec![
                 xai_grok_tools::registry::types::ToolConfig::for_tool::<
-                    xai_grok_tools::implementations::opencode::OpenCodeSkillTool,
+                    xai_grok_tools::implementations::grok_build::ReadFileTool,
                 >(),
             ])
             .await;

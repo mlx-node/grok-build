@@ -70,7 +70,6 @@ use xai_grok_sampler::SamplerConfig as SamplingConfig;
 use xai_grok_sampling_types::truncate_bytes;
 use xai_grok_tools::computer::local::LocalTerminalBackend;
 use xai_grok_tools::implementations::BashToolInput;
-use xai_grok_tools::implementations::grok_build::web_fetch::WebFetchConfig;
 use xai_grok_tools::types::ToolInput;
 use xai_grok_tools::types::compat::CompatConfig;
 use xai_grok_tools::types::output::{
@@ -2014,9 +2013,6 @@ mod mcp_failed_reminder_tests;
 #[path = "acp_session_tests/media_gen_auth_retry_tests.rs"]
 mod media_gen_auth_retry_tests;
 #[cfg(test)]
-#[path = "acp_session_tests/media_gen_batch_limit_tests.rs"]
-mod media_gen_batch_limit_tests;
-#[cfg(test)]
 #[path = "acp_session_tests/memory_config_tests.rs"]
 mod memory_config_tests;
 #[cfg(test)]
@@ -2066,9 +2062,6 @@ mod turn_start_anchor_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/wait_for_mcp_prefix_tests.rs"]
 mod wait_for_mcp_prefix_tests;
-#[cfg(test)]
-#[path = "acp_session_tests/web_search_e2e_tests.rs"]
-mod web_search_e2e_tests;
 #[cfg(test)]
 mod managed_gateway_tool_tests {
     use super::*;

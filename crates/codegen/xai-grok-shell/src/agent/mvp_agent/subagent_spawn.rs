@@ -160,15 +160,9 @@ impl MvpAgent {
             )
         })?;
         let available_models = self.models_manager.models();
-        let (parent_lsp, parent_process_scope) = {
-            let parent = parent_handle.as_ref();
-            (
-                parent.as_ref().and_then(|h| h.tool_context.lsp.clone()),
-                parent
-                    .as_ref()
-                    .and_then(|h| h.tool_context.process_scope.clone()),
-            )
-        };
+        let parent_process_scope = parent_handle
+            .as_ref()
+            .and_then(|h| h.tool_context.process_scope.clone());
         let am = self.auth_manager.clone();
         let inference_idle_timeout_secs = {
             let per_model = config::find_model_by_id(&available_models, parent_model_id.0.as_ref())
@@ -211,7 +205,6 @@ impl MvpAgent {
             .and_then(|ps| ps.resolved_tool_overrides.load_full().map(|o| (*o).clone()));
         let memory_config = self.memory_config_snapshot();
         let mut ctx = crate::agent::subagent::SubagentSpawnContext {
-            lsp: parent_lsp,
             process_scope: parent_process_scope,
             client_hooks: Default::default(),
             sampling_config: self.sampling_config.borrow().clone(),
@@ -245,7 +238,6 @@ impl MvpAgent {
             parent_depth,
             subagents_max_depth: self.cfg.borrow().subagents_max_depth,
             workflow_max_concurrent_agents: self.cfg.borrow().workflow_max_concurrent_agents,
-            media_gen_batch_limits: self.cfg.borrow().media_gen_batch_limits,
             inference_idle_timeout_secs,
             parent_compaction: crate::session::CompactionPins::default(),
             auto_compact_threshold_tiers:
@@ -266,10 +258,6 @@ impl MvpAgent {
                         crate::config::MemoryMode::Legacy
                     }
                 }),
-            web_search_sampling_config: self.prepare_web_search_sampling_config(),
-            web_fetch_config: self.prepare_web_fetch_config(),
-            image_gen_config: self.prepare_image_gen_config(),
-            video_gen_config: self.prepare_video_gen_config(),
             app_builder_deployer_config: self.prepare_app_builder_deployer_config(),
             write_file_enabled: self
                 .cfg
@@ -323,17 +311,6 @@ impl MvpAgent {
                 .and_then(|h| h.plugin_registry.clone()),
             parent_human_rules: parent_handle.as_ref().and_then(|h| h.human_rules.clone()),
             models_manager: self.models_manager.clone(),
-            file_tool_overrides: {
-                let cfg = self.cfg.borrow();
-                let effective = cfg
-                    .toolset
-                    .resolve_file_toolset(cfg.remote_settings.as_ref());
-                if effective != crate::tools::FileToolset::Standard {
-                    effective.tool_configs(&cfg.toolset.hashline).ok()
-                } else {
-                    None
-                }
-            },
             agent_config: Some(self.cfg.borrow().clone()),
             hook_registry: parent_hook_registry,
             permission_handle: parent_handle.as_ref().map(|h| h.permission_handle.clone()),

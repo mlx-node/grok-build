@@ -224,7 +224,8 @@ fn discover_with_home(
 
 /// Checks built-ins first, then user-level dirs, then bundled.
 pub fn by_name(name: &str) -> Option<AgentDefinition> {
-    let grok = xai_grok_config::user_grok_home();
+    // Live `$GROK_HOME` first: `user_grok_home()` caches via `OnceLock` and misses test EnvGuards.
+    let grok = xai_dirs::resolve_grok_home();
     by_name_with_home(
         name,
         xai_dirs::home_dir().as_deref(),
@@ -264,7 +265,7 @@ fn by_name_with_home(
 
 /// Project-level `.mlx-agent/agents/` has highest priority, then falls back to built-ins, user-level, and finally bundled definitions.
 pub fn by_name_in_cwd(name: &str, cwd: &Path) -> Option<AgentDefinition> {
-    let grok = xai_grok_config::user_grok_home();
+    let grok = xai_dirs::resolve_grok_home();
     by_name_in_cwd_with_home(
         name,
         cwd,
@@ -870,13 +871,6 @@ mod tests {
         let def = by_name("grok-build");
         assert!(def.is_some());
         assert_eq!(def.unwrap().name, "grok-build");
-    }
-
-    #[test]
-    fn test_by_name_builtin_codex() {
-        let def = by_name("codex");
-        assert!(def.is_some());
-        assert_eq!(def.unwrap().name, "codex");
     }
 
     #[test]

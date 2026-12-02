@@ -1131,61 +1131,11 @@ fn list_mcp_servers(
         .collect()
 }
 
-/// Wraps the production LSP loader (`load_servers_with_plugins_sourced`).
 fn list_lsp_servers(
-    cwd: &Path,
-    discovered_plugins: &[xai_grok_agent::plugins::DiscoveredPlugin],
+    _cwd: &Path,
+    _discovered_plugins: &[xai_grok_agent::plugins::DiscoveredPlugin],
 ) -> Vec<LspServerEntry> {
-    let trusted: Vec<_> = discovered_plugins.iter().filter(|p| p.trusted).collect();
-    let plugin_lsp_paths: Vec<std::path::PathBuf> = trusted
-        .iter()
-        .filter_map(|p| p.lsp_config_path.clone())
-        .collect();
-    let plugin_names: Vec<&str> = trusted
-        .iter()
-        .filter(|p| p.lsp_config_path.is_some())
-        .map(|p| p.manifest.name.as_str())
-        .collect();
-    let plugin_inline_lsp: Vec<(&serde_json::Value, &str)> = trusted
-        .iter()
-        .filter_map(|p| {
-            p.manifest
-                .inline_lsp_servers()
-                .map(|v| (v, p.manifest.name.as_str()))
-        })
-        .collect();
-    let inline_values: Vec<&serde_json::Value> =
-        plugin_inline_lsp.iter().map(|(v, _)| *v).collect();
-    let inline_names: Vec<&str> = plugin_inline_lsp.iter().map(|(_, n)| *n).collect();
-
-    let servers = xai_grok_tools::implementations::lsp::config::load_servers_with_plugins_sourced(
-        cwd,
-        &plugin_lsp_paths,
-        &inline_values,
-        &plugin_names,
-        &inline_names,
-    );
-
-    // Folder-trust gate, display-only: inspect never spawns servers
-    // Mark the repo-local (project-scoped) entries a session would skip in an untrusted clone, so the listing matches the live gate
-    // `remote = None` mirrors `grok mcp doctor` (no loaded RemoteSettings in a standalone command)
-    crate::agent::folder_trust::resolve_and_record(cwd, None, false);
-    let project_allowed = crate::agent::folder_trust::project_scope_allowed(cwd);
-
-    servers
-        .into_iter()
-        .map(|(name, (cfg, source))| {
-            let untrusted = !project_allowed && matches!(source, ConfigSource::Project { .. });
-            LspServerEntry {
-                name,
-                command: cfg.command,
-                args: cfg.args,
-                source,
-                extensions: cfg.extensions.keys().cloned().collect(),
-                untrusted,
-            }
-        })
-        .collect()
+    Vec::new()
 }
 
 /// Locates the config files that contribute to the effective config, probing the locations `ConfigLayers::load` and `requirements_layers` use.

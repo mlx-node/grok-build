@@ -721,14 +721,21 @@ fn load_config_agent_name() -> Option<String> {
 /// Mirrors `MvpAgent::resolve_agent_definition` in xai-grok-shell.
 pub fn resolve_default_agent_name(cwd: &Path, model_agent_type: Option<&str>) -> String {
     let agent_config = load_agent_selection_config();
-    xai_grok_shell::agent::mvp_agent::MvpAgent::resolve_agent_definition(
+    match xai_grok_shell::agent::mvp_agent::MvpAgent::resolve_agent_definition(
         cwd,
         None,
         &agent_config,
         None,
         model_agent_type,
-    )
-    .name
+    ) {
+        Ok(def) => def.name,
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed to resolve configured default agent");
+            agent_config
+                .name
+                .unwrap_or_else(|| xai_grok_shell::agent::config::DEFAULT_AGENT_TYPE.to_string())
+        }
+    }
 }
 fn refresh_default_agent(state: &mut AgentsModalState) {
     let model_agent_type = state.model_agent_type.as_deref();

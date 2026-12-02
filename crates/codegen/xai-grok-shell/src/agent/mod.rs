@@ -9,7 +9,6 @@ mod ext_parsers;
 pub mod folder_trust;
 pub(crate) mod handlers;
 pub mod init;
-pub mod media_tool_config;
 pub mod model_providers;
 pub mod mvp_agent;
 pub(crate) mod proxy_headers;

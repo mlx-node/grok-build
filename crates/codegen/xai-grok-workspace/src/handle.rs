@@ -70,37 +70,6 @@ impl WorkspaceHandle {
             );
             (registry, errors)
         };
-        let lsp: Option<Arc<dyn xai_grok_tools::implementations::lsp::LspBackend>> = {
-            let sourced =
-                xai_grok_tools::implementations::lsp::config::load_servers_with_plugins_sourced(
-                    &config.root_cwd,
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                );
-            let servers =
-                xai_grok_tools::implementations::lsp::config::filter_project_lsp_when_untrusted(
-                    sourced,
-                    config.project_lsp_trusted,
-                );
-            if servers.is_empty() {
-                None
-            } else {
-                use xai_grok_tools::implementations::lsp::{
-                    LspBackend, LspBackendAdapter, LspManager,
-                };
-                let mgr = Arc::new(tokio::sync::Mutex::new(LspManager::new(
-                    servers,
-                    config.root_cwd.clone(),
-                    true,
-                    xai_grok_tools::notification::ToolNotificationHandle::noop(),
-                )));
-                let adapter = Arc::new(LspBackendAdapter::new(mgr));
-                adapter.ensure_started_background();
-                Some(adapter)
-            }
-        };
         let session_event_writers: Arc<
             dashmap::DashMap<String, xai_grok_session_events::EventWriter>,
         > = Arc::new(dashmap::DashMap::new());
@@ -125,7 +94,6 @@ impl WorkspaceHandle {
             fuzzy_searches: Arc::new(tokio::sync::Mutex::new(
                 crate::file_system::FuzzySearchManager::new(std::time::Duration::from_secs(300)),
             )),
-            lsp,
             workspace_rewind_all_outcomes,
             workspace_home,
             events_enabled,
@@ -306,7 +274,6 @@ impl WorkspaceHandle {
             session_env.clone(),
             &session_id,
             self.shared.session_factory.as_ref(),
-            self.shared.lsp.clone(),
             viewer_ctx.clone(),
             None,
         )?;
@@ -949,7 +916,6 @@ impl WorkspaceHandle {
             session_env.clone(),
             &config.agent_id,
             self.shared.session_factory.as_ref(),
-            self.shared.lsp.clone(),
             inherited_viewer_ctx.clone(),
             None,
         )?;

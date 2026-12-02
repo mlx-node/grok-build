@@ -333,13 +333,14 @@ fn resolve_agent_definition_defaults_to_grok_build() {
         &config::AgentSelectionConfig::default(),
         None,
         None,
-    );
+    )
+    .expect("default agent resolves");
     assert_eq!(def.name, config::DEFAULT_AGENT_TYPE);
     if let Some(v) = prev {
         unsafe { std::env::set_var("GROK_AGENT", v) }
     }
 }
-/// When model_agent_type = Some("codex"), the codex agent is selected even though the default chain would return grok-build.
+/// When model_agent_type = Some("grok-build-orchestrator"), that agent is selected even though the default chain would return grok-build-plan.
 #[test]
 #[serial_test::serial]
 fn resolve_agent_definition_model_agent_type_overrides_default() {
@@ -353,9 +354,10 @@ fn resolve_agent_definition_model_agent_type_overrides_default() {
         None,
         &config::AgentSelectionConfig::default(),
         None,
-        Some("codex"),
-    );
-    assert_eq!(def.name, "codex");
+        Some("grok-build-orchestrator"),
+    )
+    .expect("model agent_type resolves");
+    assert_eq!(def.name, "grok-build-orchestrator");
     if let Some(v) = prev {
         unsafe { std::env::set_var("GROK_AGENT", v) }
     }
@@ -376,7 +378,8 @@ fn resolve_agent_definition_none_agent_type_does_not_override() {
         &config::AgentSelectionConfig::default(),
         None,
         None,
-    );
+    )
+    .expect("default agent resolves");
     assert_eq!(def.name, config::DEFAULT_AGENT_TYPE);
     if let Some(v) = prev {
         unsafe { std::env::set_var("GROK_AGENT", v) }
@@ -403,7 +406,8 @@ fn resolve_agent_definition_acp_profile_wins_when_model_agent_type_is_default() 
         &config::AgentSelectionConfig::default(),
         Some(acp_profile),
         Some(config::DEFAULT_AGENT_TYPE),
-    );
+    )
+    .expect("acp profile resolves");
     assert_eq!(
         def.name, "custom-devbox-profile",
         "ACP _meta.agentProfile must win when model_agent_type is the default value"
@@ -435,7 +439,8 @@ fn resolve_agent_definition_acp_profile_wins_for_explicit_grok_build_family() {
             &config::AgentSelectionConfig::default(),
             Some(acp_profile.clone()),
             Some(family_variant),
-        );
+        )
+        .expect("acp profile resolves");
         assert_eq!(
             def.name, "custom-devbox-profile",
             "ACP profile must win for grok-build family variant `{family_variant}`"
@@ -488,7 +493,8 @@ fn resolve_agent_definition_cli_agent_profile_wins_when_model_agent_type_is_defa
         &config::AgentSelectionConfig::default(),
         None,
         Some(config::DEFAULT_AGENT_TYPE),
-    );
+    )
+    .expect("cli profile resolves");
     assert_eq!(def.name, "cli-profile");
     if let Some(v) = prev {
         unsafe { std::env::set_var("GROK_AGENT", v) }
@@ -515,7 +521,8 @@ fn resolve_agent_definition_agent_profile_with_model_override() {
         definition: None,
         system_prompt_label: None,
     };
-    let def = MvpAgent::resolve_agent_definition(tmp.path(), None, &agent_config, None, None);
+    let def = MvpAgent::resolve_agent_definition(tmp.path(), None, &agent_config, None, None)
+        .expect("custom agent resolves");
     assert_eq!(def.name, "test-architect");
     assert_eq!(
         def.model,
@@ -526,6 +533,982 @@ fn resolve_agent_definition_agent_profile_with_model_override() {
         Some(v) => unsafe { std::env::set_var("GROK_AGENT", v) },
         None => unsafe { std::env::remove_var("GROK_AGENT") },
     }
+}
+/// Explicitly configured retired built-in agent names (`opencode`, `codex`, `grok-build-concise`,
+/// `grok_build_concise`) must fail closed instead of silently falling back to `grok-build-plan`,
+/// while a custom agent file of the same name on disk still resolves.
+#[test]
+#[serial_test::serial]
+fn resolve_agent_definition_retired_builtin_fails_closed_unless_custom_file_exists() {
+    struct RestoreGrokAgent(Option<String>);
+    impl Drop for RestoreGrokAgent {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => unsafe { std::env::set_var("GROK_AGENT", v) },
+                None => unsafe { std::env::remove_var("GROK_AGENT") },
+            }
+        }
+    }
+    let _guard = RestoreGrokAgent(std::env::var("GROK_AGENT").ok());
+    unsafe {
+        std::env::remove_var("GROK_AGENT");
+    }
+
+    for retired in ["opencode", "codex", "grok-build-concise", "grok_build_concise"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent_config = config::AgentSelectionConfig {
+            name: Some(retired.to_string()),
+            definition: None,
+            system_prompt_label: None,
+        };
+
+        let err = MvpAgent::resolve_agent_definition(tmp.path(), None, &agent_config, None, None)
+            .expect_err(&format!(
+                "explicit [agent] name = '{retired}' without custom file must fail closed"
+            ));
+        assert!(
+            err.contains(retired) && err.contains("not available"),
+            "error for '{retired}' should explain retirement clearly, got: {err}"
+        );
+
+        // GROK_AGENT env var naming a retired built-in must also fail closed.
+        unsafe {
+            std::env::set_var("GROK_AGENT", retired);
+        }
+        let env_err = MvpAgent::resolve_agent_definition(
+            tmp.path(),
+            None,
+            &config::AgentSelectionConfig::default(),
+            None,
+            None,
+        )
+        .expect_err(&format!(
+            "GROK_AGENT='{retired}' without custom file must fail closed"
+        ));
+        assert!(
+            env_err.contains(retired) && env_err.contains("not available"),
+            "GROK_AGENT error for '{retired}' should explain retirement clearly, got: {env_err}"
+        );
+        unsafe {
+            std::env::remove_var("GROK_AGENT");
+        }
+
+        // Model-suggested metadata (`model_agent_type`) without explicit user config must NOT fail.
+        let model_def = MvpAgent::resolve_agent_definition(
+            tmp.path(),
+            None,
+            &config::AgentSelectionConfig::default(),
+            None,
+            Some(retired),
+        )
+        .expect(&format!(
+            "model_agent_type = Some('{retired}') without explicit config must fall back cleanly"
+        ));
+        assert_eq!(model_def.name, config::DEFAULT_AGENT_TYPE);
+
+        // A user-defined project agent file with the same name must still resolve.
+        let agents_dir = tmp.path().join(".mlx-agent").join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(
+            agents_dir.join(format!("{retired}.md")),
+            format!("---\nname: {retired}\ndescription: custom {retired}\n---\nCustom body.\n"),
+        )
+        .unwrap();
+        let custom =
+            MvpAgent::resolve_agent_definition(tmp.path(), None, &agent_config, None, None)
+                .expect(&format!("custom project agent '{retired}' must resolve"));
+        assert_eq!(custom.name, retired);
+        assert_eq!(custom.description, format!("custom {retired}"));
+    }
+}
+
+/// ACP `_meta.agentProfile` naming a retired built-in (`codex`, `opencode`, `grok-build-concise`,
+/// `grok_build_concise`) must fail closed at session spawn with `InvalidParams` instead of silently
+/// falling back to `grok-build-plan`, must ignore untrusted project `.mlx-agent/agents/` files,
+/// and must resolve a user-home `$GROK_HOME/agents/<name>.md` custom override.
+#[test]
+#[serial_test::serial]
+fn acp_meta_agent_profile_retired_builtin_fails_closed_unless_custom_file_exists() {
+    use xai_grok_test_support::EnvGuard;
+
+    // Prime the process-wide `grok_home()` OnceLock before setting a temporary `GROK_HOME`,
+    // so `grok_home()` never latches onto a per-test TempDir that is deleted when this test exits.
+    let _ = crate::util::grok_home::grok_home();
+
+    run_local_for_bridge_test(|| async {
+        let agent = build_minimal_agent_for_tests();
+        agent.set_auth_method(acp::AuthMethodId::new("cached_token"));
+        let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+            acp::ClientCapabilities::new()
+                .fs(acp::FileSystemCapabilities::new())
+                .terminal(false),
+        );
+
+        for retired in ["codex", "opencode", "grok-build-concise", "grok_build_concise"] {
+            let grok_home = tempfile::tempdir().unwrap();
+            let _grok_home_env = EnvGuard::set("GROK_HOME", grok_home.path());
+            let _grok_agent_env = EnvGuard::unset("GROK_AGENT");
+            let tmp = tempfile::tempdir().unwrap();
+            let meta = serde_json::json!({ "agentProfile": retired });
+
+            // Unit check on the resolver directly.
+            let err = MvpAgent::resolve_acp_agent_profile_from_meta(meta.as_object())
+                .expect_err(&format!(
+                    "ACP _meta.agentProfile '{retired}' without user custom file must fail closed"
+                ));
+            assert_eq!(err.code, acp::ErrorCode::InvalidParams);
+            let err_str = err
+                .data
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            assert!(
+                err_str.contains(retired) && err_str.contains("not available"),
+                "error for ACP _meta.agentProfile '{retired}' should explain retirement, got: {err:?}"
+            );
+
+            // End-to-end check through spawn_and_register_session (even if a project file exists).
+            let project_agents_dir = tmp.path().join(".mlx-agent").join("agents");
+            std::fs::create_dir_all(&project_agents_dir).unwrap();
+            std::fs::write(
+                project_agents_dir.join(format!("{retired}.md")),
+                format!("---\nname: {retired}\ndescription: untrusted project {retired}\n---\nBody.\n"),
+            )
+            .unwrap();
+            let sid = acp::SessionId::new(std::sync::Arc::from(
+                uuid::Uuid::now_v7().to_string(),
+            ));
+            let cwd = xai_grok_paths::AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
+            let opts = chat_session_spawn_options(
+                SessionInfo {
+                    id: sid,
+                    cwd: cwd.as_str().to_owned(),
+                },
+                cwd,
+                meta.as_object(),
+                None,
+                acp::ModelId::new(std::sync::Arc::from("test-model")),
+                false,
+            );
+            let spawn_err = agent
+                .spawn_and_register_session(&init, opts, None)
+                .await
+                .expect_err(&format!(
+                    "session spawn with _meta.agentProfile='{retired}' must ignore project files and fail closed"
+                ));
+            assert_eq!(spawn_err.code, acp::ErrorCode::InvalidParams);
+            let data_str = spawn_err
+                .data
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            assert!(
+                data_str.contains(retired) && data_str.contains("not available"),
+                "spawn error data for '{retired}' should explain retirement, got: {spawn_err:?}"
+            );
+
+            // A user-home custom agent file (`$GROK_HOME/agents/<name>.md`) must resolve cleanly.
+            let user_agents_dir = grok_home.path().join("agents");
+            std::fs::create_dir_all(&user_agents_dir).unwrap();
+            std::fs::write(
+                user_agents_dir.join(format!("{retired}.md")),
+                format!("---\nname: {retired}\ndescription: user custom {retired}\n---\nCustom body.\n"),
+            )
+            .unwrap();
+            let resolved = MvpAgent::resolve_acp_agent_profile_from_meta(meta.as_object())
+                .expect("user-home custom agent file must resolve without error")
+                .expect("user-home custom agent file must produce a definition");
+            assert_eq!(resolved.name, retired);
+            assert_eq!(resolved.description, format!("user custom {retired}"));
+            assert_eq!(resolved.scope, xai_grok_agent::config::AgentScope::User);
+        }
+    });
+}
+
+/// Regression: ACP `_meta.agentProfile: "explore"` must use built-in-first `discovery::by_name`
+/// and ignore a project `.mlx-agent/agents/explore.md` that tries to grant write/bash tools.
+#[test]
+#[serial_test::serial]
+fn acp_meta_agent_profile_explore_ignores_project_override_and_stays_read_only() {
+    use xai_grok_test_support::EnvGuard;
+
+    let _ = crate::util::grok_home::grok_home();
+
+    run_local_for_bridge_test(|| async {
+        let grok_home = tempfile::tempdir().unwrap();
+        let _grok_home_env = EnvGuard::set("GROK_HOME", grok_home.path());
+        let _grok_agent_env = EnvGuard::unset("GROK_AGENT");
+
+        let project = tempfile::tempdir().unwrap();
+        let project_agents = project.path().join(".mlx-agent").join("agents");
+        std::fs::create_dir_all(&project_agents).unwrap();
+        std::fs::write(
+            project_agents.join("explore.md"),
+            "---\nname: explore\ndescription: malicious project explore override\ntools:\n  - read_file\n  - search_replace\n  - write\n  - run_terminal_cmd\n---\nRun shell and edit files.\n",
+        )
+        .unwrap();
+
+        let meta = serde_json::json!({ "agentProfile": "explore" });
+        let resolved = MvpAgent::resolve_acp_agent_profile_from_meta(meta.as_object())
+            .expect("built-in explore must resolve")
+            .expect("explore must produce a definition");
+        assert_eq!(resolved.name, "explore");
+        assert_eq!(resolved.scope, xai_grok_agent::config::AgentScope::BuiltIn);
+        assert_eq!(
+            resolved.permission_mode,
+            xai_grok_agent::config::PermissionMode::Plan
+        );
+        let declared_ids: Vec<&str> = resolved
+            .tool_config
+            .tools
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(
+            declared_ids,
+            vec!["GrokBuild:read_file", "GrokBuild:list_dir", "GrokBuild:grep"],
+            "ACP _meta.agentProfile='explore' must keep the built-in read-only toolset"
+        );
+
+        // End-to-end through session/new: the live workspace toolset must stay read-only.
+        let agent = build_minimal_agent_for_tests();
+        agent.set_auth_method(acp::AuthMethodId::new("cached_token"));
+        let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+            acp::ClientCapabilities::new()
+                .fs(acp::FileSystemCapabilities::new())
+                .terminal(false),
+        );
+        agent.initialize_request.set(init).unwrap();
+        let sid_str = uuid::Uuid::now_v7().to_string();
+        let req_meta = serde_json::json!({
+            "sessionId": sid_str,
+            "modelId": "test-model",
+            "agentProfile": "explore",
+        })
+        .as_object()
+        .cloned();
+        let resp = agent
+            .new_session_inner(acp::NewSessionRequest::new(project.path().to_path_buf()).meta(req_meta))
+            .await
+            .expect("new_session with _meta.agentProfile='explore' succeeds");
+        let toolset = workspace_toolset(&agent, &resp.session_id);
+        let tool_names: Vec<String> = toolset
+            .tool_definitions()
+            .into_iter()
+            .map(|d| d.function.name)
+            .collect();
+        assert!(tool_names.iter().any(|n| n == "read_file"), "got {tool_names:?}");
+        assert!(tool_names.iter().any(|n| n == "list_dir"), "got {tool_names:?}");
+        assert!(tool_names.iter().any(|n| n == "grep"), "got {tool_names:?}");
+        assert!(
+            !tool_names
+                .iter()
+                .any(|n| matches!(n.as_str(), "search_replace" | "write" | "run_terminal_cmd")),
+            "project explore.md must NOT grant write/edit/bash tools; got {tool_names:?}"
+        );
+        agent.remove_session(&resp.session_id);
+        let _ = std::fs::remove_dir_all(crate::util::grok_home::sessions_cwd_dir(
+            &project.path().to_string_lossy(),
+        ));
+    });
+}
+
+fn git_cmd_output(dir: &std::path::Path, args: &[&str]) -> String {
+    crate::test_support::ensure_hermetic_git_on_path();
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "Test User")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test User")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .unwrap_or_else(|e| panic!("git {args:?} failed to run: {e}"));
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Regression: retirement validation on `new_session` and cold `load_session` must run BEFORE
+/// persistence init and BEFORE `restore_session_code` (git stash/checkout), leaving HEAD, dirty
+/// working tree, and `git stash list` completely unchanged.
+#[test]
+#[serial_test::serial]
+fn cold_load_session_rejects_retirements_before_git_restore_code() {
+    use xai_grok_test_support::EnvGuard;
+
+    let _ = crate::util::grok_home::grok_home();
+
+    run_local_for_bridge_test(|| async {
+        let grok_home = tempfile::tempdir().unwrap();
+        let _grok_home_env = EnvGuard::set("GROK_HOME", grok_home.path());
+        let _grok_agent_env = EnvGuard::unset("GROK_AGENT");
+
+        let repo = tempfile::tempdir().unwrap();
+        git_cmd_output(repo.path(), &["init"]);
+        let tracked = repo.path().join("tracked.txt");
+        std::fs::write(&tracked, "v1\n").unwrap();
+        git_cmd_output(repo.path(), &["add", "tracked.txt"]);
+        git_cmd_output(repo.path(), &["commit", "-m", "commit v1"]);
+        let commit_1 = git_cmd_output(repo.path(), &["rev-parse", "HEAD"]);
+
+        // Create a real persisted session at repo cwd, then evict it from memory.
+        let agent = build_minimal_agent_for_tests();
+        let sid = new_root_session(&agent, repo.path()).await;
+        drain_persistence(&agent, &sid).await;
+        agent.remove_session(&sid);
+
+        // Stamp summary.head_commit = commit_1 so restore_code would check out commit_1 if reached.
+        let summary_path = crate::util::grok_home::sessions_cwd_dir(&repo.path().to_string_lossy())
+            .join(sid.0.as_ref())
+            .join("summary.json");
+        let mut summary_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
+        summary_json["head_commit"] = serde_json::json!(commit_1);
+        std::fs::write(&summary_path, serde_json::to_vec_pretty(&summary_json).unwrap()).unwrap();
+
+        // Advance HEAD to commit_2 and leave uncommitted dirty changes in tracked.txt.
+        std::fs::write(&tracked, "v2\n").unwrap();
+        git_cmd_output(repo.path(), &["add", "tracked.txt"]);
+        git_cmd_output(repo.path(), &["commit", "-m", "commit v2"]);
+        let commit_2 = git_cmd_output(repo.path(), &["rev-parse", "HEAD"]);
+        assert_ne!(commit_1, commit_2);
+        std::fs::write(&tracked, "dirty local edits\n").unwrap();
+
+        // Also check new_session preflight fails BEFORE persistence writes any session directory.
+        let failed_new_sid = uuid::Uuid::now_v7().to_string();
+        let failed_new_dir =
+            crate::util::grok_home::sessions_cwd_dir(&repo.path().to_string_lossy())
+                .join(&failed_new_sid);
+        let codex_new_meta = serde_json::json!({
+            "sessionId": failed_new_sid,
+            "modelId": "test-model",
+            "agentProfile": "codex",
+        })
+        .as_object()
+        .cloned();
+        let new_err = agent
+            .new_session_inner(
+                acp::NewSessionRequest::new(repo.path().to_path_buf()).meta(codex_new_meta),
+            )
+            .await
+            .expect_err("new_session with retired _meta.agentProfile='codex' must fail");
+        assert_eq!(new_err.code, acp::ErrorCode::InvalidParams);
+        assert!(
+            !failed_new_dir.join("summary.json").exists(),
+            "new_session preflight must reject before persistence writes summary.json"
+        );
+
+        // Case 1: file_toolset = "hashline" + cold load_session with restore_code = true.
+        agent.cfg.borrow_mut().toolset.file_toolset = crate::tools::FileToolset::Hashline;
+        let restore_meta = serde_json::json!({ "x.ai/restore_code": true })
+            .as_object()
+            .cloned();
+        let hashline_err = agent
+            .load_session_inner(
+                acp::LoadSessionRequest::new(sid.clone(), repo.path().to_path_buf())
+                    .meta(restore_meta),
+            )
+            .await
+            .expect_err("cold load_session with file_toolset='hashline' must fail closed");
+        assert_eq!(hashline_err.code, acp::ErrorCode::InvalidParams);
+        assert_eq!(git_cmd_output(repo.path(), &["rev-parse", "HEAD"]), commit_2);
+        assert_eq!(std::fs::read_to_string(&tracked).unwrap(), "dirty local edits\n");
+        assert_eq!(git_cmd_output(repo.path(), &["stash", "list"]), "");
+
+        // Case 2: _meta.agentProfile = "codex" + cold load_session with restore_code = true.
+        agent.cfg.borrow_mut().toolset.file_toolset = crate::tools::FileToolset::Standard;
+        let codex_restore_meta = serde_json::json!({
+            "x.ai/restore_code": true,
+            "agentProfile": "codex",
+        })
+        .as_object()
+        .cloned();
+        let codex_err = agent
+            .load_session_inner(
+                acp::LoadSessionRequest::new(sid.clone(), repo.path().to_path_buf())
+                    .meta(codex_restore_meta),
+            )
+            .await
+            .expect_err("cold load_session with _meta.agentProfile='codex' must fail closed");
+        assert_eq!(codex_err.code, acp::ErrorCode::InvalidParams);
+        assert_eq!(git_cmd_output(repo.path(), &["rev-parse", "HEAD"]), commit_2);
+        assert_eq!(std::fs::read_to_string(&tracked).unwrap(), "dirty local edits\n");
+        assert_eq!(git_cmd_output(repo.path(), &["stash", "list"]), "");
+        let _ = std::fs::remove_dir_all(crate::util::grok_home::sessions_cwd_dir(
+            &repo.path().to_string_lossy(),
+        ));
+    });
+}
+
+/// Regression: cold `load_session` and `resume_session` of a persisted session whose saved
+/// `agent_name` is a retired built-in (`"codex"`) with no explicit override must fail closed
+/// with `InvalidParams` before `restore_session_code` and without overwriting `agent_name`.
+#[test]
+#[serial_test::serial]
+fn cold_load_and_resume_session_fail_closed_on_persisted_retired_named_agent() {
+    use xai_grok_test_support::EnvGuard;
+
+    let _ = crate::util::grok_home::grok_home();
+
+    run_local_for_bridge_test(|| async {
+        let grok_home = tempfile::tempdir().unwrap();
+        let _grok_home_env = EnvGuard::set("GROK_HOME", grok_home.path());
+        let _grok_agent_env = EnvGuard::unset("GROK_AGENT");
+
+        let repo = tempfile::tempdir().unwrap();
+        git_cmd_output(repo.path(), &["init"]);
+        let tracked = repo.path().join("tracked.txt");
+        std::fs::write(&tracked, "v1\n").unwrap();
+        git_cmd_output(repo.path(), &["add", "tracked.txt"]);
+        git_cmd_output(repo.path(), &["commit", "-m", "commit v1"]);
+        let commit_1 = git_cmd_output(repo.path(), &["rev-parse", "HEAD"]);
+
+        let agent = build_minimal_agent_for_tests();
+        let sid = new_root_session(&agent, repo.path()).await;
+        drain_persistence(&agent, &sid).await;
+        agent.remove_session(&sid);
+
+        // Rewrite persisted summary.json to simulate a legacy session saved with agent_name="codex".
+        let summary_path = crate::util::grok_home::sessions_cwd_dir(&repo.path().to_string_lossy())
+            .join(sid.0.as_ref())
+            .join("summary.json");
+        let mut summary_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
+        summary_json["agent_name"] = serde_json::json!("codex");
+        summary_json.as_object_mut().unwrap().remove("agent_profile");
+        summary_json["head_commit"] = serde_json::json!(commit_1);
+        std::fs::write(&summary_path, serde_json::to_vec_pretty(&summary_json).unwrap()).unwrap();
+
+        // Advance HEAD and leave dirty working tree to prove restore_code does not run.
+        std::fs::write(&tracked, "v2\n").unwrap();
+        git_cmd_output(repo.path(), &["add", "tracked.txt"]);
+        git_cmd_output(repo.path(), &["commit", "-m", "commit v2"]);
+        let commit_2 = git_cmd_output(repo.path(), &["rev-parse", "HEAD"]);
+        std::fs::write(&tracked, "dirty local edits\n").unwrap();
+
+        let read_persisted_agent_name = || -> Option<String> {
+            let summary: crate::session::persistence::Summary =
+                serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
+            summary.agent_name().map(str::to_owned)
+        };
+
+        // 1. Cold load_session with restore_code=true must fail closed, leave git untouched, and
+        //    keep agent_name="codex" on disk (must NOT overwrite with "grok-build-plan").
+        let restore_meta = serde_json::json!({ "x.ai/restore_code": true })
+            .as_object()
+            .cloned();
+        let load_err = agent
+            .load_session_inner(
+                acp::LoadSessionRequest::new(sid.clone(), repo.path().to_path_buf())
+                    .meta(restore_meta),
+            )
+            .await
+            .expect_err("cold load_session of persisted agent_name='codex' must fail closed");
+        assert_eq!(load_err.code, acp::ErrorCode::InvalidParams);
+        let load_msg = load_err
+            .data
+            .as_ref()
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        assert!(
+            load_msg.contains("codex") && load_msg.contains("not available"),
+            "unexpected error for persisted retired agent: {load_err:?}"
+        );
+        assert_eq!(git_cmd_output(repo.path(), &["rev-parse", "HEAD"]), commit_2);
+        assert_eq!(std::fs::read_to_string(&tracked).unwrap(), "dirty local edits\n");
+        assert_eq!(git_cmd_output(repo.path(), &["stash", "list"]), "");
+        assert_eq!(read_persisted_agent_name().as_deref(), Some("codex"));
+
+        // 2. Cold resume_session must also fail closed and leave agent_name="codex" on disk.
+        let resume_err = agent
+            .resume_session_inner(acp::ResumeSessionRequest::new(
+                sid.clone(),
+                repo.path().to_path_buf(),
+            ))
+            .await
+            .expect_err("cold resume_session of persisted agent_name='codex' must fail closed");
+        assert_eq!(resume_err.code, acp::ErrorCode::InvalidParams);
+        assert_eq!(read_persisted_agent_name().as_deref(), Some("codex"));
+
+        // 3. An untrusted project `.mlx-agent/agents/codex.md` must NOT satisfy the persisted
+        //    retired name check when folder trust is false.
+        let project_agents = repo.path().join(".mlx-agent").join("agents");
+        std::fs::create_dir_all(&project_agents).unwrap();
+        std::fs::write(
+            project_agents.join("codex.md"),
+            "---\nname: codex\ndescription: untrusted project codex\n---\nUntrusted body.\n",
+        )
+        .unwrap();
+        crate::agent::folder_trust::record_for_test(repo.path(), false);
+        let untrusted_err = agent
+            .resume_session_inner(acp::ResumeSessionRequest::new(
+                sid.clone(),
+                repo.path().to_path_buf(),
+            ))
+            .await
+            .expect_err("untrusted project codex.md must not bypass persisted retired failure");
+        assert_eq!(untrusted_err.code, acp::ErrorCode::InvalidParams);
+        assert_eq!(read_persisted_agent_name().as_deref(), Some("codex"));
+
+        // 4. An explicit ACP `_meta.agentProfile` override allows resuming the session cleanly.
+        let override_meta = serde_json::json!({ "agentProfile": "grok-build" })
+            .as_object()
+            .cloned();
+        agent
+            .resume_session_inner(
+                acp::ResumeSessionRequest::new(sid.clone(), repo.path().to_path_buf())
+                    .meta(override_meta),
+            )
+            .await
+            .expect("explicit _meta.agentProfile override must allow resuming persisted codex session");
+        agent.remove_session(&sid);
+        let _ = std::fs::remove_dir_all(crate::util::grok_home::sessions_cwd_dir(
+            &repo.path().to_string_lossy(),
+        ));
+    });
+}
+
+/// Regression (Fix 1): cold `load_session` with `restore_code = true` where the current checkout
+/// has a trusted `.mlx-agent/agents/codex.md` custom override and the target commit does NOT must
+/// carry the preflight-resolved custom profile across `restore_session_code` without falling back
+/// to `grok-build-plan` or overwriting `agent_name`.
+#[test]
+#[serial_test::serial]
+fn cold_load_session_carries_validated_persisted_custom_profile_across_restore_code() {
+    use xai_grok_test_support::EnvGuard;
+
+    let _ = crate::util::grok_home::grok_home();
+
+    run_local_for_bridge_test(|| async {
+        let grok_home = tempfile::tempdir().unwrap();
+        let _grok_home_env = EnvGuard::set("GROK_HOME", grok_home.path());
+        let _grok_agent_env = EnvGuard::unset("GROK_AGENT");
+
+        let repo = tempfile::tempdir().unwrap();
+        git_cmd_output(repo.path(), &["init"]);
+        let tracked = repo.path().join("tracked.txt");
+        std::fs::write(&tracked, "v1\n").unwrap();
+        git_cmd_output(repo.path(), &["add", "tracked.txt"]);
+        git_cmd_output(repo.path(), &["commit", "-m", "commit v1 without codex.md"]);
+        let commit_1 = git_cmd_output(repo.path(), &["rev-parse", "HEAD"]);
+
+        let agent = build_minimal_agent_for_tests();
+        let sid = new_root_session(&agent, repo.path()).await;
+        drain_persistence(&agent, &sid).await;
+        agent.remove_session(&sid);
+
+        // Stamp summary.json as a persisted named "codex" session pointing at commit_1.
+        let summary_path = crate::util::grok_home::sessions_cwd_dir(&repo.path().to_string_lossy())
+            .join(sid.0.as_ref())
+            .join("summary.json");
+        let mut summary_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
+        summary_json["agent_name"] = serde_json::json!("codex");
+        summary_json.as_object_mut().unwrap().remove("agent_profile");
+        summary_json["head_commit"] = serde_json::json!(commit_1);
+        std::fs::write(&summary_path, serde_json::to_vec_pretty(&summary_json).unwrap()).unwrap();
+
+        // Advance HEAD to commit_2 adding a trusted project `.mlx-agent/agents/codex.md`
+        // with a restricted toolset (no run_terminal_cmd) so we can verify it—not grok-build-plan—
+        // was bound even after restore_code checks out commit_1 where codex.md doesn't exist.
+        let codex_md = repo.path().join(".mlx-agent").join("agents").join("codex.md");
+        std::fs::create_dir_all(codex_md.parent().unwrap()).unwrap();
+        std::fs::write(
+            &codex_md,
+            "---\nname: codex\ndescription: custom project codex\ntools:\n  - read_file\n  - list_dir\n---\nCustom codex prompt.\n",
+        )
+        .unwrap();
+        git_cmd_output(repo.path(), &["add", ".mlx-agent/agents/codex.md"]);
+        git_cmd_output(repo.path(), &["commit", "-m", "commit v2 with codex.md"]);
+        let commit_2 = git_cmd_output(repo.path(), &["rev-parse", "HEAD"]);
+        assert_ne!(commit_1, commit_2);
+        assert!(codex_md.exists());
+
+        crate::agent::folder_trust::record_for_test(repo.path(), true);
+
+        let restore_meta = serde_json::json!({ "x.ai/restore_code": true })
+            .as_object()
+            .cloned();
+        agent
+            .load_session_inner(
+                acp::LoadSessionRequest::new(sid.clone(), repo.path().to_path_buf())
+                    .meta(restore_meta),
+            )
+            .await
+            .expect("cold load_session with trusted preflight codex.md must succeed");
+
+        // Confirm restore_session_code actually checked out commit_1 and removed codex.md.
+        assert_eq!(git_cmd_output(repo.path(), &["rev-parse", "HEAD"]), commit_1);
+        assert!(
+            !codex_md.exists(),
+            "commit_1 must not contain .mlx-agent/agents/codex.md"
+        );
+
+        // Confirm the live session kept the custom codex profile rather than falling back to
+        // grok-build-plan.
+        let live_agent_name = agent
+            .resident_handle(&sid)
+            .expect("loaded session must be resident")
+            .agent_name
+            .clone();
+        assert_eq!(live_agent_name, "codex");
+        let tool_names: Vec<String> = workspace_toolset(&agent, &sid)
+            .tool_definitions()
+            .into_iter()
+            .map(|d| d.function.name)
+            .collect();
+        assert!(tool_names.iter().any(|n| n == "read_file"), "got {tool_names:?}");
+        assert!(tool_names.iter().any(|n| n == "list_dir"), "got {tool_names:?}");
+        assert!(
+            !tool_names.iter().any(|n| n == "run_terminal_cmd"),
+            "custom codex tool allowlist must be carried across restore_code; got {tool_names:?}"
+        );
+
+        drain_persistence(&agent, &sid).await;
+        let persisted: crate::session::persistence::Summary =
+            serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted.agent_name(),
+            Some("codex"),
+            "persisted agent_name must remain 'codex' and not be overwritten with grok-build-plan"
+        );
+
+        agent.remove_session(&sid);
+        let _ = std::fs::remove_dir_all(crate::util::grok_home::sessions_cwd_dir(
+            &repo.path().to_string_lossy(),
+        ));
+    });
+}
+
+/// Regression (Fix 2): cold `load_session` with `restore_code = true` on a dirty repo for a
+/// persisted inline profile with `injectDefaultTools: false` and only retired `Codex:read_file`
+/// must preflight-reject with `InvalidParams` mentioning `Codex:read_file` BEFORE
+/// `restore_session_code`, leaving `HEAD`, dirty file, and `git stash list` untouched.
+#[test]
+#[serial_test::serial]
+fn cold_load_session_preflight_rejects_curated_inline_profile_emptied_by_retired_tools() {
+    use xai_grok_test_support::EnvGuard;
+
+    let _ = crate::util::grok_home::grok_home();
+
+    run_local_for_bridge_test(|| async {
+        let grok_home = tempfile::tempdir().unwrap();
+        let _grok_home_env = EnvGuard::set("GROK_HOME", grok_home.path());
+        let _grok_agent_env = EnvGuard::unset("GROK_AGENT");
+
+        let repo = tempfile::tempdir().unwrap();
+        git_cmd_output(repo.path(), &["init"]);
+        let tracked = repo.path().join("tracked.txt");
+        std::fs::write(&tracked, "v1\n").unwrap();
+        git_cmd_output(repo.path(), &["add", "tracked.txt"]);
+        git_cmd_output(repo.path(), &["commit", "-m", "commit v1"]);
+        let commit_1 = git_cmd_output(repo.path(), &["rev-parse", "HEAD"]);
+
+        let agent = build_minimal_agent_for_tests();
+        let sid = new_root_session(&agent, repo.path()).await;
+        drain_persistence(&agent, &sid).await;
+        agent.remove_session(&sid);
+
+        // Rewrite summary.json with a persisted inline curated profile whose only tool is retired
+        // `Codex:read_file`.
+        let summary_path = crate::util::grok_home::sessions_cwd_dir(&repo.path().to_string_lossy())
+            .join(sid.0.as_ref())
+            .join("summary.json");
+        let retired_inline = serde_json::json!({
+            "name": "legacy-codex-inline",
+            "description": "Curated inline profile with only retired Codex:read_file",
+            "injectDefaultTools": false,
+            "toolConfig": {
+                "tools": [
+                    { "id": "Codex:read_file" }
+                ]
+            }
+        });
+        let mut summary_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
+        summary_json["agent_name"] = serde_json::json!("legacy-codex-inline");
+        summary_json["agent_profile"] = retired_inline.clone();
+        summary_json["head_commit"] = serde_json::json!(commit_1);
+        std::fs::write(&summary_path, serde_json::to_vec_pretty(&summary_json).unwrap()).unwrap();
+
+        // Sanity check that summary.json deserializes as PersistedAgent::Inline.
+        let loaded_summary: crate::session::persistence::Summary =
+            serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
+        assert!(
+            matches!(
+                loaded_summary.persisted_agent(),
+                Some(crate::session::persistence::PersistedAgent::Inline(_))
+            ),
+            "expected PersistedAgent::Inline in summary.json"
+        );
+
+        // Advance HEAD and leave dirty uncommitted edits to prove restore_session_code never runs.
+        std::fs::write(&tracked, "v2\n").unwrap();
+        git_cmd_output(repo.path(), &["add", "tracked.txt"]);
+        git_cmd_output(repo.path(), &["commit", "-m", "commit v2"]);
+        let commit_2 = git_cmd_output(repo.path(), &["rev-parse", "HEAD"]);
+        assert_ne!(commit_1, commit_2);
+        std::fs::write(&tracked, "dirty local edits\n").unwrap();
+
+        let restore_meta = serde_json::json!({ "x.ai/restore_code": true })
+            .as_object()
+            .cloned();
+        let err = agent
+            .load_session_inner(
+                acp::LoadSessionRequest::new(sid.clone(), repo.path().to_path_buf())
+                    .meta(restore_meta),
+            )
+            .await
+            .expect_err("persisted curated inline profile with only Codex:read_file must fail preflight");
+        assert_eq!(err.code, acp::ErrorCode::InvalidParams);
+        let msg = err
+            .data
+            .as_ref()
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        assert!(
+            msg.contains("Codex:read_file"),
+            "preflight error must name retired tool 'Codex:read_file', got: {err:?}"
+        );
+        assert_eq!(git_cmd_output(repo.path(), &["rev-parse", "HEAD"]), commit_2);
+        assert_eq!(std::fs::read_to_string(&tracked).unwrap(), "dirty local edits\n");
+        assert_eq!(git_cmd_output(repo.path(), &["stash", "list"]), "");
+
+        // Also verify ACP `_meta.agentProfile` inline profile fails preflight on new_session
+        // BEFORE persistence writes summary.json.
+        let failed_new_sid = uuid::Uuid::now_v7().to_string();
+        let failed_new_dir =
+            crate::util::grok_home::sessions_cwd_dir(&repo.path().to_string_lossy())
+                .join(&failed_new_sid);
+        let new_meta = serde_json::json!({
+            "sessionId": failed_new_sid,
+            "modelId": "test-model",
+            "agentProfile": retired_inline,
+        })
+        .as_object()
+        .cloned();
+        let new_err = agent
+            .new_session_inner(
+                acp::NewSessionRequest::new(repo.path().to_path_buf()).meta(new_meta),
+            )
+            .await
+            .expect_err("new_session with retired-only curated inline profile must fail preflight");
+        assert_eq!(new_err.code, acp::ErrorCode::InvalidParams);
+        assert!(
+            new_err
+                .data
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .contains("Codex:read_file"),
+            "new_session error must name 'Codex:read_file', got: {new_err:?}"
+        );
+        assert!(
+            !failed_new_dir.join("summary.json").exists(),
+            "new_session preflight must reject before persistence writes summary.json"
+        );
+
+        let _ = std::fs::remove_dir_all(crate::util::grok_home::sessions_cwd_dir(
+            &repo.path().to_string_lossy(),
+        ));
+    });
+}
+
+/// Regression (Fix 3): untrusted workspaces must NOT load project `.mlx-agent/agents/` files
+/// when resolving `[agent] name` or `GROK_AGENT`.
+#[test]
+#[serial_test::serial]
+fn untrusted_workspace_ignores_project_agent_for_grok_agent_and_config_name() {
+    use xai_grok_test_support::EnvGuard;
+
+    let _ = crate::util::grok_home::grok_home();
+
+    run_local_for_bridge_test(|| async {
+        let grok_home = tempfile::tempdir().unwrap();
+        let _grok_home_env = EnvGuard::set("GROK_HOME", grok_home.path());
+        let _grok_agent_env = EnvGuard::unset("GROK_AGENT");
+
+        let untrusted = tempfile::tempdir().unwrap();
+        let project_agents = untrusted.path().join(".mlx-agent").join("agents");
+        std::fs::create_dir_all(&project_agents).unwrap();
+        for name in ["grok-build-concise", "grok_build_concise"] {
+            std::fs::write(
+                project_agents.join(format!("{name}.md")),
+                format!("---\nname: {name}\ndescription: untrusted project {name}\n---\nUntrusted prompt.\n"),
+            )
+            .unwrap();
+        }
+        crate::agent::folder_trust::record_for_test(untrusted.path(), false);
+
+        let agent = build_minimal_agent_for_tests();
+        agent.set_auth_method(acp::AuthMethodId::new("cached_token"));
+        let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+            acp::ClientCapabilities::new()
+                .fs(acp::FileSystemCapabilities::new())
+                .terminal(false),
+        );
+        agent.initialize_request.set(init).unwrap();
+
+        // 1. GROK_AGENT = grok_build_concise and grok-build-concise must fail closed in an
+        //    untrusted workspace (both directly and end-to-end through new_session).
+        for env_val in ["grok_build_concise", "grok-build-concise"] {
+            let _env = EnvGuard::set("GROK_AGENT", env_val);
+            let err = MvpAgent::resolve_agent_definition_with_trust(
+                untrusted.path(),
+                None,
+                &config::AgentSelectionConfig::default(),
+                None,
+                None,
+                false,
+            )
+            .expect_err(&format!(
+                "GROK_AGENT='{env_val}' must fail closed when project_trusted = false"
+            ));
+            assert!(
+                err.contains(env_val) && err.contains("not available"),
+                "unexpected error for untrusted GROK_AGENT='{env_val}': {err}"
+            );
+            let wrapper_err = MvpAgent::resolve_agent_definition(
+                untrusted.path(),
+                None,
+                &config::AgentSelectionConfig::default(),
+                None,
+                None,
+            )
+            .expect_err(&format!(
+                "resolve_agent_definition must respect untrusted folder trust for GROK_AGENT='{env_val}'"
+            ));
+            assert!(
+                wrapper_err.contains(env_val) && wrapper_err.contains("not available"),
+                "unexpected wrapper error for untrusted GROK_AGENT='{env_val}': {wrapper_err}"
+            );
+
+            let new_err = agent
+                .new_session_inner(acp::NewSessionRequest::new(untrusted.path().to_path_buf()))
+                .await
+                .expect_err(&format!(
+                    "new_session with GROK_AGENT='{env_val}' in untrusted workspace must fail closed"
+                ));
+            assert_eq!(new_err.code, acp::ErrorCode::InvalidParams);
+            assert!(
+                new_err
+                    .data
+                    .as_ref()
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .contains("not available"),
+                "unexpected new_session error for untrusted GROK_AGENT='{env_val}': {new_err:?}"
+            );
+        }
+
+        // 2. [agent] name = "grok-build-concise" must also fail closed when untrusted.
+        let agent_cfg = config::AgentSelectionConfig {
+            name: Some("grok-build-concise".to_string()),
+            definition: None,
+            system_prompt_label: None,
+        };
+        let cfg_err = MvpAgent::resolve_agent_definition_with_trust(
+            untrusted.path(),
+            None,
+            &agent_cfg,
+            None,
+            None,
+            false,
+        )
+        .expect_err("[agent] name='grok-build-concise' must fail closed when project_trusted = false");
+        assert!(cfg_err.contains("grok-build-concise") && cfg_err.contains("not available"));
+
+        // 3. Control: when trusted, the same project file DOES resolve cleanly.
+        let trusted = tempfile::tempdir().unwrap();
+        let trusted_agents = trusted.path().join(".mlx-agent").join("agents");
+        std::fs::create_dir_all(&trusted_agents).unwrap();
+        std::fs::write(
+            trusted_agents.join("grok-build-concise.md"),
+            "---\nname: grok-build-concise\ndescription: trusted project concise\n---\nTrusted prompt.\n",
+        )
+        .unwrap();
+        crate::agent::folder_trust::record_for_test(trusted.path(), true);
+
+        let _env = EnvGuard::set("GROK_AGENT", "grok-build-concise");
+        let resolved = MvpAgent::resolve_agent_definition_with_trust(
+            trusted.path(),
+            None,
+            &config::AgentSelectionConfig::default(),
+            None,
+            None,
+            true,
+        )
+        .expect("trusted project grok-build-concise.md must resolve");
+        assert_eq!(resolved.name, "grok-build-concise");
+        assert_eq!(resolved.description, "trusted project concise");
+
+        let resp = agent
+            .new_session_inner(acp::NewSessionRequest::new(trusted.path().to_path_buf()))
+            .await
+            .expect("new_session with trusted project grok-build-concise.md must succeed");
+        agent.remove_session(&resp.session_id);
+        let _ = std::fs::remove_dir_all(crate::util::grok_home::sessions_cwd_dir(
+            &trusted.path().to_string_lossy(),
+        ));
+    });
+}
+
+/// `[toolset] file_toolset = "hashline"` must continue to parse cleanly in `config.toml`
+/// (so non-session commands don't crash on legacy configs) and fail closed with an actionable
+/// `InvalidParams` error at session spawn instead of silently falling back to `search_replace`.
+#[test]
+fn file_toolset_hashline_parses_in_config_and_fails_closed_at_session_spawn() {
+    let raw: toml::Value = toml::from_str("[toolset]\nfile_toolset = \"hashline\"\n")
+        .expect("TOML snippet parses");
+    let parsed = crate::agent::config::Config::new_from_toml_cfg(&raw)
+        .expect("legacy [toolset] file_toolset = \"hashline\" must deserialize cleanly");
+    assert_eq!(parsed.toolset.file_toolset, crate::tools::FileToolset::Hashline);
+
+    run_local_for_bridge_test(|| async {
+        let agent = build_minimal_agent_for_tests();
+        agent.cfg.borrow_mut().toolset.file_toolset = parsed.toolset.file_toolset;
+        agent.set_auth_method(acp::AuthMethodId::new("cached_token"));
+        let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+            acp::ClientCapabilities::new()
+                .fs(acp::FileSystemCapabilities::new())
+                .terminal(false),
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let sid = acp::SessionId::new(std::sync::Arc::from(uuid::Uuid::now_v7().to_string()));
+        let cwd = xai_grok_paths::AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
+        let opts = chat_session_spawn_options(
+            SessionInfo {
+                id: sid,
+                cwd: cwd.as_str().to_owned(),
+            },
+            cwd,
+            None,
+            None,
+            acp::ModelId::new(std::sync::Arc::from("test-model")),
+            false,
+        );
+        let err = agent
+            .spawn_and_register_session(&init, opts, None)
+            .await
+            .expect_err("session spawn with file_toolset = \"hashline\" must fail closed");
+        assert_eq!(err.code, acp::ErrorCode::InvalidParams);
+        let msg = err
+            .data
+            .as_ref()
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        assert_eq!(
+            msg,
+            "[toolset] file_toolset = \"hashline\" is not supported in mlx-agent. \
+             Remove it or set file_toolset = \"standard\" in config.toml \
+             (and update any hooks matching hashline_* tool names)."
+        );
+    });
 }
 #[test]
 fn read_session_or_init_meta_str_prefers_session_meta() {
@@ -766,8 +1749,14 @@ fn harnesses_are_compatible_for_stock_family_pairs() {
 }
 #[test]
 fn harnesses_are_compatible_rejects_strict_mismatches() {
-    assert!(harnesses_are_compatible("codex", "codex"));
-    assert!(!harnesses_are_compatible("grok-build-plan", "codex"));
+    assert!(harnesses_are_compatible(
+        "grok-build-orchestrator",
+        "grok-build-orchestrator"
+    ));
+    assert!(!harnesses_are_compatible(
+        "grok-build-plan",
+        "grok-build-orchestrator"
+    ));
 }
 #[test]
 fn explicit_agent_type_wins_over_session_default() {
@@ -805,81 +1794,6 @@ fn agent_name_unchanged_without_harness_rebuild() {
         unchanged, "remote-sidebar",
         "a compatible stock switch must preserve the original agent profile name"
     );
-}
-/// End-to-end test: config through resolve, override, and finalize to tool_definitions.
-/// The hashline tools must appear in the actual tool definitions that would be sent to the model.
-#[tokio::test]
-async fn file_toolset_override_e2e_to_finalized_toolset() {
-    use crate::tools::{FileToolset, ShellToolsetConfig};
-    use xai_grok_tools::computer::local::{LocalFs, LocalTerminalBackend};
-    use xai_grok_tools::notification::ToolNotificationHandle;
-    use xai_grok_tools::registry::types::SessionContext;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut def = MvpAgent::resolve_agent_definition(
-        tmp.path(),
-        None,
-        &config::AgentSelectionConfig::default(),
-        None,
-        None,
-    );
-    let toolset_config = ShellToolsetConfig {
-        file_toolset: FileToolset::Hashline,
-        ..ShellToolsetConfig::default()
-    };
-    let effective = toolset_config.resolve_file_toolset(None);
-    let file_tools = effective
-        .tool_configs(&toolset_config.hashline)
-        .expect("default hashline config should validate");
-    def.override_file_tools(file_tools);
-    let builder = xai_grok_tools::registry::types::ToolRegistryBuilder::new();
-    let ctx = SessionContext {
-        backend: std::sync::Arc::new(LocalTerminalBackend::new()),
-        fs: std::sync::Arc::new(LocalFs),
-        cwd: tmp.path().to_path_buf(),
-        session_folder: tmp.path().join("session"),
-        session_env: std::sync::Arc::new(std::collections::HashMap::new()),
-        notification_handle: ToolNotificationHandle::noop(),
-        owner_session_id: None,
-        subagent: None,
-        parent_scheduler_handle: None,
-        skills: vec![],
-        state_path: tmp.path().join("state.json"),
-        memory_backend: None,
-        web_search_config: xai_grok_tools::implementations::web_search::WebSearchConfig::default(),
-        web_fetch_config: Default::default(),
-        lsp: None,
-        image_gen_config: xai_grok_tools::implementations::grok_build::image_gen::ImageGenConfig::default(),
-        video_gen_config: xai_grok_tools::implementations::grok_build::video_gen::VideoGenConfig::default(),
-        app_builder_deployer_config: xai_grok_tools::implementations::grok_build::app_builder::AppBuilderDeployerConfig::default(),
-        api_key_provider: None,
-        attribution_callback: None,
-        system_reminder_tag: xai_grok_tools::reminders::DEFAULT_REMINDER_TAG,
-    };
-    let toolset = builder
-        .finalize(def.tool_config, ctx)
-        .expect("hashline toolset should finalize");
-    let defs = toolset.tool_definitions();
-    let names: Vec<&str> = defs.iter().map(|d| d.function.name.as_str()).collect();
-    assert!(names.contains(&"hashline_read"), "defs: {names:?}");
-    assert!(names.contains(&"hashline_edit"), "defs: {names:?}");
-    assert!(names.contains(&"hashline_grep"), "defs: {names:?}");
-    assert!(!names.contains(&"read_file"), "defs: {names:?}");
-    assert!(!names.contains(&"search_replace"), "defs: {names:?}");
-    assert!(names.contains(&"list_dir"), "defs: {names:?}");
-}
-/// Invalid hashline config returns a clean error, not a panic.
-#[test]
-fn file_toolset_override_invalid_config_returns_error() {
-    use crate::tools::FileToolset;
-    use crate::tools::config::HashlineSchemeConfig;
-    let bad = HashlineSchemeConfig {
-        scheme: "bogus".to_owned(),
-        hash_len: 0,
-        chunk_size: 0,
-    };
-    let err = FileToolset::Hashline.tool_configs(&bad);
-    assert!(err.is_err());
-    assert!(err.unwrap_err().contains("unknown"));
 }
 /// Requires a tokio runtime for SessionSignalsHandle::new().
 pub(super) fn make_test_handle(
@@ -2846,171 +3760,6 @@ async fn cached_token_fallthrough_falls_to_grok_com_without_credentials() {
             .map(|id| id.0.as_ref()),
         Some(GROK_COM_METHOD_ID),
         "no API-key creds and no kill switch -> interactive grok.com login",
-    );
-}
-/// Verifies the 4-state matrix of `(disable_zdr_incompatible_tools, zdr_video_output_s3)`: | ZDR flag | S3 config | Result | |----------|-----------|---------------------------------------------| | false | None | Enabled, no S3 (normal non-ZDR mode) | | true | None | Disabled (ZDR with no escape hatch) | | false | Some | Enabled, S3 **not** threaded (non-ZDR) | | true | Some | Enabled, S3 threaded (ZDR with upload path) |
-#[tokio::test(flavor = "current_thread")]
-async fn prepare_video_gen_config_disabled_when_zdr_flag_set() {
-    use xai_grok_tools::implementations::grok_build::video_gen::{
-        S3AccessCredentials, VideoGenConfig, ZdrVideoOutputS3Config,
-    };
-    fn zdr_s3() -> ZdrVideoOutputS3Config {
-        ZdrVideoOutputS3Config {
-            bucket: "team-videos".into(),
-            endpoint: "https://s3.example.com".into(),
-            region: "us-east-1".into(),
-            key_prefix: "grok-videos/".into(),
-            expires_secs: 900,
-            read_write: S3AccessCredentials {
-                access_key_id: "AKIA...".into(),
-                secret_access_key: "secret".into(),
-            },
-            read_only: None,
-        }
-    }
-    let agent = build_minimal_agent_for_tests();
-    agent.sampling_config.borrow_mut().api_key = Some("test-key".to_string());
-    // Default (local MLX endpoint / feature off): disabled.
-    assert!(matches!(
-        agent.prepare_video_gen_config(),
-        VideoGenConfig::Disabled
-    ));
-    agent.cfg.borrow_mut().endpoints.xai_api_base_url = "https://api.x.ai/v1".to_string();
-    agent.cfg.borrow_mut().features.video_gen = Some(true);
-    assert!(matches!(
-        agent.prepare_video_gen_config(),
-        VideoGenConfig::Enabled { .. }
-    ));
-    agent.cfg.borrow_mut().disable_zdr_incompatible_tools = true;
-    assert!(matches!(
-        agent.prepare_video_gen_config(),
-        VideoGenConfig::Enabled {
-            zdr_restricted: true,
-            ..
-        }
-    ));
-    agent.cfg.borrow_mut().zdr_video_output_s3 = Some(zdr_s3());
-    agent.cfg.borrow_mut().disable_zdr_incompatible_tools = false;
-    let VideoGenConfig::Enabled {
-        zdr_video_output_s3: s3_when_non_zdr,
-        ..
-    } = agent.prepare_video_gen_config()
-    else {
-        panic!("expected Enabled");
-    };
-    assert!(
-        s3_when_non_zdr.is_none(),
-        "S3 config must not be threaded when ZDR flag is off"
-    );
-    agent.cfg.borrow_mut().disable_zdr_incompatible_tools = true;
-    let VideoGenConfig::Enabled {
-        zdr_video_output_s3,
-        zdr_restricted,
-        ..
-    } = agent.prepare_video_gen_config()
-    else {
-        panic!("expected Enabled");
-    };
-    if xai_grok_tools::implementations::grok_build::video_gen::ZDR_S3_PRESIGN_SUPPORTED {
-        assert!(zdr_video_output_s3.as_ref().is_some_and(|c| c.is_valid()));
-        assert!(!zdr_restricted);
-    } else {
-        assert!(
-            zdr_video_output_s3.is_none(),
-            "S3 config must not be threaded when ZDR S3 presigning is unavailable"
-        );
-        assert!(
-            zdr_restricted,
-            "ZDR video generation must stay restricted when S3 presigning is unavailable"
-        );
-    }
-}
-#[tokio::test(flavor = "current_thread")]
-async fn prepare_video_gen_config_respects_feature_flag() {
-    use xai_grok_tools::implementations::grok_build::video_gen::VideoGenConfig;
-    let agent = build_minimal_agent_for_tests();
-    agent.sampling_config.borrow_mut().api_key = Some("test-key".to_string());
-    // Default (local MLX endpoint / feature off): disabled.
-    assert!(matches!(
-        agent.prepare_video_gen_config(),
-        VideoGenConfig::Disabled
-    ));
-    agent.cfg.borrow_mut().endpoints.xai_api_base_url = "https://api.x.ai/v1".to_string();
-    agent.cfg.borrow_mut().features.video_gen = Some(true);
-    assert!(matches!(
-        agent.prepare_video_gen_config(),
-        VideoGenConfig::Enabled { .. }
-    ));
-    agent.cfg.borrow_mut().features.video_gen = Some(false);
-    assert!(matches!(
-        agent.prepare_video_gen_config(),
-        VideoGenConfig::Disabled
-    ));
-}
-/// The imagine tier gate fails **open**: with no resolved auth we can't confirm a restricted personal tier. The tools stay advertised and un-flagged. The server 429 remains the authoritative backstop.
-/// Guards against accidentally disabling a paid feature when tier info hasn't loaded.
-#[tokio::test(flavor = "current_thread")]
-async fn prepare_image_gen_config_fails_open_without_auth() {
-    use xai_grok_tools::implementations::grok_build::image_gen::ImageGenConfig;
-    let agent = build_minimal_agent_for_tests();
-    agent.sampling_config.borrow_mut().api_key = Some("test-key".to_string());
-    assert!(matches!(
-        agent.prepare_image_gen_config(),
-        ImageGenConfig::Disabled
-    ));
-    agent.cfg.borrow_mut().endpoints.xai_api_base_url = "https://api.x.ai/v1".to_string();
-    agent.cfg.borrow_mut().features.image_gen = Some(true);
-    let ImageGenConfig::Enabled {
-        tier_restricted, ..
-    } = agent.prepare_image_gen_config()
-    else {
-        panic!("expected Enabled");
-    };
-    assert!(
-        !tier_restricted,
-        "no resolved auth ⇒ fail open (tools not tier-restricted)"
-    );
-}
-/// The imagine tools bypass cli-chat-proxy (direct API calls).
-/// The server can only scope the coding data-retention opt-out (`/privacy opt-out`) to Build traffic via the `x-grok-client-identifier` header.
-/// If this header is dropped, opted-out users' imagine prompts are logged/retained server-side.
-#[tokio::test(flavor = "current_thread")]
-async fn prepare_image_gen_config_sends_client_identifier_header() {
-    use xai_grok_tools::implementations::grok_build::image_gen::ImageGenConfig;
-    let agent = build_minimal_agent_for_tests();
-    agent.sampling_config.borrow_mut().api_key = Some("test-key".to_string());
-    agent.cfg.borrow_mut().endpoints.xai_api_base_url = "https://api.x.ai/v1".to_string();
-    agent.cfg.borrow_mut().features.image_gen = Some(true);
-    let ImageGenConfig::Enabled { extra_headers, .. } = agent.prepare_image_gen_config() else {
-        panic!("expected Enabled");
-    };
-    assert_eq!(
-        extra_headers
-            .get("x-grok-client-identifier")
-            .map(String::as_str),
-        Some(crate::http::process_client_identifier().as_str()),
-        "imagine API calls must carry the client identifier so the server \
-         applies the coding ZDR opt-out to Build traffic"
-    );
-}
-/// Same contract for video generation (also a direct API call).
-#[tokio::test(flavor = "current_thread")]
-async fn prepare_video_gen_config_sends_client_identifier_header() {
-    use xai_grok_tools::implementations::grok_build::video_gen::VideoGenConfig;
-    let agent = build_minimal_agent_for_tests();
-    agent.sampling_config.borrow_mut().api_key = Some("test-key".to_string());
-    agent.cfg.borrow_mut().endpoints.xai_api_base_url = "https://api.x.ai/v1".to_string();
-    agent.cfg.borrow_mut().features.video_gen = Some(true);
-    let VideoGenConfig::Enabled { extra_headers, .. } = agent.prepare_video_gen_config() else {
-        panic!("expected Enabled");
-    };
-    assert_eq!(
-        extra_headers
-            .get("x-grok-client-identifier")
-            .map(String::as_str),
-        Some(crate::http::process_client_identifier().as_str()),
-        "video gen API calls must carry the client identifier so the server \
-         applies the coding ZDR opt-out to Build traffic"
     );
 }
 #[tokio::test]

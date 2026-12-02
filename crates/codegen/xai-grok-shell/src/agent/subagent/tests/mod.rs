@@ -487,6 +487,48 @@ async fn subagent_inherits_session_cli_overrides() {
     assert_eq!(def.disallowed_tools, vec!["write"]);
     assert_eq!(def.permission_mode, PermissionMode::AcceptEdits);
 }
+#[tokio::test]
+async fn subagent_inherited_hashline_edit_denylist_blocks_search_replace_and_write() {
+    use xai_grok_tools::computer::local::LocalTerminalBackend;
+    use xai_grok_tools::notification::ToolNotificationHandle;
+    let mut config = crate::agent::config::Config::default();
+    config.cli_agent_overrides = crate::agent::config::CliAgentOverrides {
+        disallowed_tools: Some(vec!["hashline_edit".into(), "write".into()]),
+        ..Default::default()
+    };
+    let mut ctx = ctx_with_toggle(std::collections::HashMap::new());
+    ctx.agent_config = Some(config);
+    let def = resolve_agent_definition("general-purpose", &ctx)
+        .expect("general-purpose subagent resolves");
+    let agent = xai_grok_agent::AgentBuilder::new(
+        std::env::temp_dir(),
+        std::sync::Arc::new(LocalTerminalBackend::new()),
+        ToolNotificationHandle::noop(),
+    )
+    .from_definition(def)
+    .with_write_file_enabled(true)
+    .build()
+    .await
+    .expect("subagent builds cleanly");
+    let names: Vec<String> = agent
+        .tool_definitions()
+        .await
+        .into_iter()
+        .map(|d| d.function.name)
+        .collect();
+    assert!(
+        !names.iter().any(|n| n == "search_replace"),
+        "inherited disallowed_tools [hashline_edit, write] must block search_replace; got {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n == "write"),
+        "inherited disallowed_tools [hashline_edit, write] must block write; got {names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n == "read_file"),
+        "read_file must remain available; got {names:?}"
+    );
+}
 #[test]
 fn subagent_bypass_permission_mode_gated_by_policy_pin() {
     use xai_grok_agent::config::PermissionMode;

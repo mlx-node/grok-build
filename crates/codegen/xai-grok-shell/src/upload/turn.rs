@@ -47,11 +47,18 @@ pub(crate) async fn take_streaming_partial(
         cap
     })
 }
-/// Parse `_meta.agentProfile` as a JSON object or string name.
-/// Returns `None` if absent or invalid.
+/// Parsed `_meta.agentProfile`: either a deserialized inline JSON profile or a raw string name
+/// preserved for built-in-first discovery and retired-profile validation.
+#[derive(Debug, Clone)]
+pub(crate) enum ParsedAgentProfileMeta {
+    Inline(xai_grok_agent::AgentDefinition),
+    Name(String),
+}
+/// Parse `_meta.agentProfile` as a JSON object or raw string name.
+/// Returns `None` if absent, empty, or malformed.
 pub(crate) fn parse_agent_profile_from_meta(
     meta: Option<&agent_client_protocol::Meta>,
-) -> Option<xai_grok_agent::AgentDefinition> {
+) -> Option<ParsedAgentProfileMeta> {
     let value = meta?.get("agentProfile")?;
     if value.is_object() {
         return match xai_grok_agent::AgentDefinition::from_json(value) {
@@ -60,7 +67,7 @@ pub(crate) fn parse_agent_profile_from_meta(
                     agent_name = %def.name,
                     "Using ACP agent profile from _meta.agentProfile (JSON object)"
                 );
-                Some(def)
+                Some(ParsedAgentProfileMeta::Inline(def))
             }
             Err(e) => {
                 tracing::error!(
@@ -72,11 +79,11 @@ pub(crate) fn parse_agent_profile_from_meta(
         };
     }
     if let Some(name) = value.as_str() {
-        tracing::info!(
-            agent_name = %name,
-            "Resolving agent from _meta.agentProfile (string name)"
-        );
-        return xai_grok_agent::discovery::by_name(name);
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        return Some(ParsedAgentProfileMeta::Name(trimmed.to_string()));
     }
     tracing::warn!(
         "Ignoring _meta.agentProfile: expected a JSON object or string, got {:?}",
@@ -170,5 +177,15 @@ mod tests {
     fn parse_ask_user_question_ignores_non_bool() {
         let meta = serde_json::json!({ "askUserQuestion": "no" });
         assert_eq!(parse_ask_user_question_from_meta(meta.as_object()), None);
+    }
+    #[test]
+    fn parse_agent_profile_from_meta_preserves_raw_string_name() {
+        let meta = serde_json::json!({ "agentProfile": "  codex  " });
+        match parse_agent_profile_from_meta(meta.as_object()) {
+            Some(ParsedAgentProfileMeta::Name(name)) => assert_eq!(name, "codex"),
+            other => panic!("expected raw string name, got {other:?}"),
+        }
+        let empty = serde_json::json!({ "agentProfile": "   " });
+        assert!(parse_agent_profile_from_meta(empty.as_object()).is_none());
     }
 }

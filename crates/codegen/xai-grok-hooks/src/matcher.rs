@@ -180,7 +180,7 @@ mod tests {
         assert!(m.is_match("Edit"));
         assert!(m.is_match("Write"));
         assert!(m.is_match("search_replace"));
-        assert!(m.is_match("hashline_edit"));
+        assert!(m.is_match("write"));
         assert!(!m.is_match("read_file"));
         assert!(!m.is_match("Editorial"));
         assert!(!m.is_match("my_search_replace"));

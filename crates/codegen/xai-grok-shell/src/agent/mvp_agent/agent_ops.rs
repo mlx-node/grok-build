@@ -1687,100 +1687,12 @@ impl MvpAgent {
         );
         (id.clone(), new_config)
     }
-    /// Whether the current session is a personal grok.com account on a gated tier (free / X Basic). The Imagine tools stay advertised to the model but are flagged tier-restricted.
-    /// They then short-circuit at call time with the SuperGrok upsell prose (see `ImageGenConfig`/`VideoGenConfig`'s `tier_restricted`).
-    /// Fails **open** (returns `false`) whenever we can't positively confirm a restricted personal tier. So this client gate is a UX optimization (a clean in-chat upsell instead of a doomed request), never the security boundary. The only difference is the absent-tier policy (the pager hides on `None`, we fail open on `None`).
-    fn is_tier_restricted_capability(&self) -> bool {
-        let Some(auth) = self.auth_manager.current() else {
-            return false;
-        };
-        if !auth.is_xai_auth() || auth.team_id.is_some() {
-            return false;
-        }
-        let tier = self
-            .cfg
-            .borrow()
-            .remote_settings
-            .as_ref()
-            .and_then(|rs| rs.subscription_tier_display.clone())
-            .or_else(|| jwt_tier_claim(&auth.key));
-        tier.as_deref().is_some_and(crate::tier::is_restricted_tier_name)
-    }
-    /// Direct to `xai_api_base_url` so IC authenticates and meters Imagine per user; the bearer rule lives in
-    /// `media_tool_config`.
-    pub(super) fn prepare_image_gen_config(
-        &self,
-    ) -> xai_grok_tools::implementations::grok_build::image_gen::ImageGenConfig {
-        use xai_grok_tools::implementations::grok_build::image_gen::ImageGenConfig;
-        if self.sampling_config.borrow().api_key.is_none() {
-            return ImageGenConfig::Disabled;
-        }
-        let cfg = self.cfg.borrow();
-        if !crate::util::is_xai_api_url(&cfg.endpoints.xai_api_base_url) {
-            return ImageGenConfig::Disabled;
-        }
-        crate::agent::media_tool_config::image_gen_config(
-            &cfg,
-            &self.media_tool_credentials(),
-        )
-    }
-    /// `tier_restricted` keeps the tools advertised so the model can nudge; the call short-circuits with the SuperGrok
-    /// upsell. Fails open; see `is_tier_restricted_capability`.
-    fn media_tool_credentials(
-        &self,
-    ) -> crate::agent::media_tool_config::MediaToolCredentials {
-        crate::agent::media_tool_config::MediaToolCredentials {
-            static_bearer: self.auth_manager.side_call_bearer().ok(),
-            tier_restricted: self.is_tier_restricted_capability(),
-        }
-    }
     /// The tool talks directly to the deployer service.
     pub(super) fn prepare_app_builder_deployer_config(
         &self,
     ) -> xai_grok_tools::implementations::grok_build::app_builder::AppBuilderDeployerConfig {
         use xai_grok_tools::implementations::grok_build::app_builder::AppBuilderDeployerConfig;
         AppBuilderDeployerConfig::Disabled
-    }
-    /// See [`Self::prepare_image_gen_config`] for the bearer rule.
-    pub(super) fn prepare_video_gen_config(
-        &self,
-    ) -> xai_grok_tools::implementations::grok_build::video_gen::VideoGenConfig {
-        use xai_grok_tools::implementations::grok_build::video_gen::VideoGenConfig;
-        if self.sampling_config.borrow().api_key.is_none() {
-            return VideoGenConfig::Disabled;
-        }
-        let cfg = self.cfg.borrow();
-        if !crate::util::is_xai_api_url(&cfg.endpoints.xai_api_base_url) {
-            return VideoGenConfig::Disabled;
-        }
-        crate::agent::media_tool_config::video_gen_config(
-            &cfg,
-            &self.media_tool_credentials(),
-        )
-    }
-    pub(super) fn prepare_web_search_sampling_config(&self) -> Option<SamplingConfig> {
-        let model_id = self.cfg.borrow().web_search_model.clone();
-        let models = self.models_manager.models();
-        let session = self.current_or_buffered_auth();
-        let alpha_test_key = self.cfg.borrow().endpoints.alpha_test_key.clone();
-        let client_version = self.cfg.borrow().client_version.clone();
-        let mut cfg = config::resolve_web_search_sampling_config(
-            &model_id,
-            &models,
-            session.as_ref().map(|a| a.key.as_str()),
-            self.cfg.borrow().grok_com_config.api_key_auth_disabled(),
-            alpha_test_key.clone(),
-            client_version,
-            &self.cfg.borrow().endpoints,
-        )?;
-        crate::agent::proxy_headers::inject_proxy_headers(
-            &mut cfg.extra_headers,
-            cfg.client_version.as_deref(),
-            alpha_test_key.as_deref(),
-            &cfg.base_url,
-        );
-        cfg.extra_body_effort_gate = Some(self.models_manager.extra_body_effort_gate());
-        Some(cfg)
     }
     /// The caller at the process boundary renders the [`crate::agent::init::BootstrapError`] and exits.
     pub fn new(
@@ -1798,36 +1710,6 @@ impl MvpAgent {
             boot,
         )?;
         Ok(Self::with_models(gateway, &cfg, auth_manager, models_manager))
-    }
-    /// Prepare the web fetch configuration based on feature flags.
-    /// Enabled gate: `disable_web_search` kill-switch > `GROK_WEB_FETCH` env > remote settings `web_fetch_enabled` > default (false).
-    /// Params resolution (TOML > env > remote settings > default): `proxy_endpoint`: `[toolset.web_fetch] proxy_endpoint` > `GROK_WEB_FETCH_PROXY` > remote settings > None `allowed_domains`: `[toolset.web_fetch] allowed_domains` > remote settings > built-in defaults `allow_local`: `[toolset.web_fetch] allow_local` > `GROK_WEB_FETCH_ALLOW_LOCAL` > false
-    pub(super) fn prepare_web_fetch_config(
-        &self,
-    ) -> xai_grok_tools::implementations::grok_build::web_fetch::WebFetchConfig {
-        use xai_grok_tools::implementations::grok_build::web_fetch::WebFetchConfig;
-        let cfg = self.cfg.borrow();
-        if cfg.disable_web_search {
-            return WebFetchConfig::Disabled;
-        }
-        let remote = cfg.remote_settings.as_ref();
-        if !cfg.is_feature_enabled(crate::agent::config::Feature::WebFetch) {
-            return WebFetchConfig::Disabled;
-        }
-        let context_window = Some(self.sampling_config.borrow().context_window);
-        let params = cfg
-            .toolset
-            .web_fetch
-            .resolve_params(
-                remote.and_then(|s| s.web_fetch_proxy.as_deref()),
-                remote.and_then(|s| s.web_fetch_allowed_domains.as_deref()),
-                context_window,
-            );
-        if params.allowed_domains.as_ref().is_some_and(Vec::is_empty) {
-            tracing::info!("web_fetch disabled: allowed_domains is explicitly empty");
-            return WebFetchConfig::Disabled;
-        }
-        WebFetchConfig::Enabled { params }
     }
     /// Construct from pre-built components.
     /// Use when the caller needs the `ModelsManager` handle externally (e.g. `run_leader` wires it to the config watcher).
@@ -2736,6 +2618,162 @@ impl MvpAgent {
     pub(crate) fn release_subagent_turn_number(&self, session_id: &acp::SessionId) {
         self.session_registry.clear_turn_number(session_id);
     }
+    const HASHLINE_RETIRED_ERROR: &'static str =
+        "[toolset] file_toolset = \"hashline\" is not supported in mlx-agent. \
+         Remove it or set file_toolset = \"standard\" in config.toml \
+         (and update any hooks matching hashline_* tool names).";
+    fn retired_builtin_agent_error(name: &str) -> String {
+        format!(
+            "Built-in agent profile '{}' is not available in mlx-agent. \
+             Choose 'grok-build-plan' or 'grok-build' (or define a custom agent).",
+            name
+        )
+    }
+    /// Resolve `_meta.agentProfile` using built-in-first `discovery::by_name` (built-ins, then
+    /// user home; never untrusted project `.mlx-agent/agents/`). Fails closed with `InvalidParams`
+    /// when a string name targets a retired built-in with no user-home custom override.
+    pub(crate) fn resolve_acp_agent_profile_from_meta(
+        meta: Option<&acp::Meta>,
+    ) -> Result<Option<xai_grok_agent::AgentDefinition>, acp::Error> {
+        match parse_agent_profile_from_meta(meta) {
+            Some(ParsedAgentProfileMeta::Inline(def)) => Ok(Some(def)),
+            Some(ParsedAgentProfileMeta::Name(name)) => {
+                tracing::info!(
+                    agent_name = %name,
+                    "Resolving agent from _meta.agentProfile (string name)"
+                );
+                if let Some(def) = xai_grok_agent::discovery::by_name(&name) {
+                    return Ok(Some(def));
+                }
+                if let Some(retired) = xai_grok_agent::config::retired_builtin_agent_name(&name) {
+                    tracing::error!(
+                        agent_name = %name,
+                        retired_builtin = %retired,
+                        "ACP _meta.agentProfile '{}' names a retired built-in profile with no custom override",
+                        name
+                    );
+                    return Err(
+                        acp::Error::invalid_params()
+                            .data(Self::retired_builtin_agent_error(retired)),
+                    );
+                }
+                Ok(None)
+            }
+            None => Ok(None),
+        }
+    }
+    /// Whether the user explicitly configured an agent override via CLI `--agent-profile`,
+    /// `config.toml` `[agent]`, or `GROK_AGENT`.
+    pub(super) fn has_explicit_user_agent_override(&self) -> bool {
+        let cfg = self.cfg.borrow();
+        let grok_agent_env_set = std::env::var("GROK_AGENT")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty());
+        cfg.agent_profile_path.is_some()
+            || cfg
+                .agent
+                .definition
+                .as_ref()
+                .is_some_and(|path| xai_grok_agent::AgentDefinition::from_file(path).is_ok())
+            || cfg.agent.name.is_some()
+            || grok_agent_env_set
+    }
+    /// Reject curated profiles (`inject_default_tools = false`) whose declared tool list is
+    /// non-empty and becomes empty once retired tools are stripped.
+    fn validate_curated_retired_toolset(
+        def: &xai_grok_agent::AgentDefinition,
+    ) -> Result<(), acp::Error> {
+        if !def.inject_default_tools
+            && !def.tool_config.tools.is_empty()
+            && def
+                .tool_config
+                .tools
+                .iter()
+                .all(|tool| xai_grok_agent::tool_list::is_retired_tool_id(&tool.id))
+        {
+            let retired_ids: Vec<&str> = def
+                .tool_config
+                .tools
+                .iter()
+                .map(|tool| tool.id.as_str())
+                .collect();
+            return Err(acp::Error::invalid_params().data(format!(
+                "Agent profile '{}' declares a curated toolset (inject_default_tools = false) \
+                 containing only retired tools not available in mlx-agent: {}. \
+                 Update the profile to use surviving standard tools or choose another agent.",
+                def.name,
+                retired_ids.join(", ")
+            )));
+        }
+        Ok(())
+    }
+    /// Fast preflight retirement validation run before workspace/git/persistence side effects on
+    /// `new_session`, `load_session`, and `resume_session`:
+    /// 1. Rejects retired `[toolset] file_toolset = "hashline"`.
+    /// 2. Rejects retired ACP `_meta.agentProfile` string names (built-in-first `by_name`).
+    /// 3. Rejects retired configured `[agent] name` / `GROK_AGENT` when no ACP/inline profile
+    ///    overrides them (respecting `project_trusted`).
+    /// 4. Rejects curated inline/resolved profiles whose toolset is emptied by retired-tool
+    ///    stripping before `restore_session_code` / replay / persistence writes.
+    /// 5. Rejects a persisted `PersistedAgent::Named` retired built-in on cold load/resume when no
+    ///    ACP or user override is set and no trusted custom profile exists on disk, returning any
+    ///    validated custom override so callers carry it through without re-reading disk after
+    ///    `restore_session_code`.
+    pub(super) fn validate_session_start_retirements(
+        &self,
+        meta: Option<&acp::Meta>,
+        cwd: &std::path::Path,
+        project_trusted: bool,
+        persisted_agent: Option<&crate::session::persistence::PersistedAgent>,
+    ) -> Result<Option<xai_grok_agent::AgentDefinition>, acp::Error> {
+        if self.cfg.borrow().toolset.file_toolset == crate::tools::FileToolset::Hashline {
+            return Err(acp::Error::invalid_params().data(Self::HASHLINE_RETIRED_ERROR));
+        }
+        let acp_agent_profile = Self::resolve_acp_agent_profile_from_meta(meta)?;
+        let persisted_inline = persisted_agent
+            .and_then(crate::session::persistence::PersistedAgent::inline_definition)
+            .cloned();
+        let effective_profile = acp_agent_profile.clone().or(persisted_inline);
+        let resolved_agent = {
+            let cfg = self.cfg.borrow();
+            Self::resolve_agent_definition_with_trust(
+                cwd,
+                cfg.agent_profile_path.as_deref(),
+                &cfg.agent,
+                effective_profile,
+                None,
+                project_trusted,
+            )
+            .map_err(|msg| acp::Error::invalid_params().data(msg))?
+        };
+        Self::validate_curated_retired_toolset(&resolved_agent)?;
+        let mut resolved_persisted_override = None;
+        if acp_agent_profile.is_none()
+            && !self.has_explicit_user_agent_override()
+            && let Some(crate::session::persistence::PersistedAgent::Named(name)) = persisted_agent
+            && let Some(retired) = xai_grok_agent::config::retired_builtin_agent_name(name)
+        {
+            let discovered = if project_trusted {
+                xai_grok_agent::discovery::by_name_in_cwd(name, cwd)
+            } else {
+                xai_grok_agent::discovery::by_name(name)
+            };
+            let Some(def) = discovered else {
+                tracing::error!(
+                    agent_name = %name,
+                    retired_builtin = %retired,
+                    "Persisted session agent '{}' is a retired built-in profile with no custom override",
+                    name
+                );
+                return Err(
+                    acp::Error::invalid_params().data(Self::retired_builtin_agent_error(retired)),
+                );
+            };
+            Self::validate_curated_retired_toolset(&def)?;
+            resolved_persisted_override = Some(def);
+        }
+        Ok(resolved_persisted_override)
+    }
     /// Resolve the agent definition for a session. Priority (highest to lowest): Model `agent_type` if it names a strict harness (codex, …). `acp_agent_profile` from ACP `_meta.agentProfile` (remote clients).
     /// `agent_profile_path` from CLI `--agent-profile`. `agent_config` from config.toml `[agent]`. `GROK_AGENT` env var. Built-in default agent. `GROK_AGENT` and an explicit `[agent] name` bypass step 1.
     /// Strict-harness classification is structural; see [`xai_grok_agent::config::is_strict_harness_agent_type`]. Harness inheritance for a profile that pins its own model is applied by the caller via [`inherited_harness_template`], not here.
@@ -2745,8 +2783,35 @@ impl MvpAgent {
         agent_config: &config::AgentSelectionConfig,
         acp_agent_profile: Option<xai_grok_agent::AgentDefinition>,
         model_agent_type: Option<&str>,
-    ) -> xai_grok_agent::AgentDefinition {
+    ) -> Result<xai_grok_agent::AgentDefinition, String> {
+        Self::resolve_agent_definition_with_trust(
+            cwd,
+            agent_profile_path,
+            agent_config,
+            acp_agent_profile,
+            model_agent_type,
+            folder_trust::project_scope_allowed(cwd),
+        )
+    }
+    /// Like [`Self::resolve_agent_definition`], with an explicit `project_trusted` verdict:
+    /// when `false`, name-based discovery uses built-in + user home only (`discovery::by_name`)
+    /// and never loads untrusted project `.mlx-agent/agents/` files.
+    pub fn resolve_agent_definition_with_trust(
+        cwd: &std::path::Path,
+        agent_profile_path: Option<&std::path::Path>,
+        agent_config: &config::AgentSelectionConfig,
+        acp_agent_profile: Option<xai_grok_agent::AgentDefinition>,
+        model_agent_type: Option<&str>,
+        project_trusted: bool,
+    ) -> Result<xai_grok_agent::AgentDefinition, String> {
         use xai_grok_agent::AgentDefinition;
+        let discover_by_name = |name: &str| {
+            if project_trusted {
+                xai_grok_agent::discovery::by_name_in_cwd(name, cwd)
+            } else {
+                xai_grok_agent::discovery::by_name(name)
+            }
+        };
         let grok_agent_env_set = std::env::var("GROK_AGENT")
             .ok()
             .is_some_and(|s| !s.trim().is_empty());
@@ -2755,24 +2820,24 @@ impl MvpAgent {
             .is_some_and(xai_grok_agent::config::is_strict_harness_agent_type);
         if !grok_agent_env_set && !config_agent_explicitly_set
             && model_requires_strict_harness && let Some(required) = model_agent_type
-            && let Some(def) = xai_grok_agent::discovery::by_name_in_cwd(required, cwd)
+            && let Some(def) = discover_by_name(required)
         {
             tracing::info!(
                 agent_name = %def.name,
                 "Using agent definition from model agent_type"
             );
-            return def;
+            return Ok(def);
         }
         if let Some(def) = acp_agent_profile {
             tracing::info!(
                 agent_name = %def.name,
                 "Using agent profile from ACP _meta.agentProfile"
             );
-            return def;
+            return Ok(def);
         }
         if let Some(path) = agent_profile_path {
             match AgentDefinition::from_file(path) {
-                Ok(def) => return def,
+                Ok(def) => return Ok(def),
                 Err(e) => {
                     tracing::error!(
                         path = %path.display(),
@@ -2796,7 +2861,7 @@ impl MvpAgent {
                         path = %path.display(),
                         "Using agent definition from config.toml [agent] definition"
                     );
-                    return def;
+                    return Ok(def);
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -2813,8 +2878,17 @@ impl MvpAgent {
                 agent_name = %name,
                 "Resolving agent definition from config.toml [agent] name"
             );
-            if let Some(def) = xai_grok_agent::discovery::by_name_in_cwd(name, cwd) {
-                return def;
+            if let Some(def) = discover_by_name(name) {
+                return Ok(def);
+            }
+            if let Some(retired) = xai_grok_agent::config::retired_builtin_agent_name(name) {
+                tracing::error!(
+                    agent_name = %name,
+                    retired_builtin = %retired,
+                    "Configured agent '{}' is a retired built-in profile with no custom override",
+                    name
+                );
+                return Err(Self::retired_builtin_agent_error(retired));
             }
             tracing::warn!(
                 agent_name = %name,
@@ -2825,9 +2899,6 @@ impl MvpAgent {
         let agent_name = std::env::var("GROK_AGENT").ok();
         let resolved = match agent_name.as_deref() {
             Some("browser-use") | Some("browser_use") => AgentDefinition::browser_use(),
-            Some("grok-build-concise") | Some("grok_build_concise") => {
-                AgentDefinition::grok_build_concise()
-            }
             Some(path) if std::path::Path::new(path).is_absolute() => {
                 match AgentDefinition::from_file(path) {
                     Ok(def) => def,
@@ -2842,8 +2913,21 @@ impl MvpAgent {
                 }
             }
             Some(name) => {
-                xai_grok_agent::discovery::by_name_in_cwd(name, cwd)
-                    .unwrap_or_else(AgentDefinition::grok_build_plan)
+                if let Some(def) = discover_by_name(name) {
+                    def
+                } else if let Some(retired) =
+                    xai_grok_agent::config::retired_builtin_agent_name(name)
+                {
+                    tracing::error!(
+                        agent_name = %name,
+                        retired_builtin = %retired,
+                        "GROK_AGENT='{}' names a retired built-in profile with no custom override",
+                        name
+                    );
+                    return Err(Self::retired_builtin_agent_error(retired));
+                } else {
+                    AgentDefinition::grok_build_plan()
+                }
             }
             None => AgentDefinition::grok_build_plan(),
         };
@@ -2856,8 +2940,8 @@ impl MvpAgent {
                 model_agent_type = %required,
                 "resolve_agent_definition: model requires different agent, re-resolving"
             );
-            if let Some(def) = xai_grok_agent::discovery::by_name_in_cwd(required, cwd) {
-                return def;
+            if let Some(def) = discover_by_name(required) {
+                return Ok(def);
             }
             tracing::warn!(
                 model_agent_type = %required,
@@ -2867,7 +2951,7 @@ impl MvpAgent {
                 required,
             );
         }
-        resolved
+        Ok(resolved)
     }
     /// Whether the requesting client will draw a status row.
     /// Session `_meta` first, for the same reason as [`Self::resolve_client_io_caps`].
@@ -3009,6 +3093,10 @@ impl MvpAgent {
         } = spec;
         let _timer = crate::instrumentation_timer!("session.spawn_and_register");
         reject_direct_hub_cloud_meta(session_meta)?;
+        if self.cfg.borrow().toolset.file_toolset == crate::tools::FileToolset::Hashline {
+            return Err(acp::Error::invalid_params().data(Self::HASHLINE_RETIRED_ERROR));
+        }
+        let resolved_acp_agent_profile = Self::resolve_acp_agent_profile_from_meta(session_meta)?;
         let spawn_remote_settings = self.cfg.borrow().remote_settings.clone();
         let mut prefetch = match prefetch {
             Some(prefetch) => prefetch,
@@ -3246,21 +3334,25 @@ impl MvpAgent {
         let skills = self.cfg.borrow().skills.clone();
         let compat = self.cfg.borrow().compat_resolved;
         let paths_config = self.cfg.borrow().paths.clone();
-        let acp_agent_profile = parse_agent_profile_from_meta(session_meta)
-            .or(persisted_agent_profile);
+        let acp_agent_profile = resolved_acp_agent_profile.or(persisted_agent_profile);
         let session_default_agent_profile = acp_agent_profile
             .as_ref()
             .map(|d| d.name.clone());
+        let project_trusted =
+            project_env_trusted && folder_trust::project_scope_allowed(cwd.as_path());
         let mut agent_definition = {
             let cfg = self.cfg.borrow();
-            Self::resolve_agent_definition(
+            Self::resolve_agent_definition_with_trust(
                 cwd.as_path(),
                 cfg.agent_profile_path.as_deref(),
                 &cfg.agent,
                 acp_agent_profile,
                 model_agent_type,
+                project_trusted,
             )
+            .map_err(|msg| acp::Error::invalid_params().data(msg))?
         };
+        Self::validate_curated_retired_toolset(&agent_definition)?;
         {
             let cfg = self.cfg.borrow();
             let overrides = &cfg.cli_agent_overrides;
@@ -3355,90 +3447,6 @@ impl MvpAgent {
                 .or(agent_definition.max_turns)
                 .map(|v| v as usize)
         };
-        {
-            let cfg = self.cfg.borrow();
-            let effective = cfg
-                .toolset
-                .resolve_file_toolset(cfg.remote_settings.as_ref());
-            if effective != crate::tools::FileToolset::Standard {
-                let file_tools = effective
-                    .tool_configs(&cfg.toolset.hashline)
-                    .map_err(|e| {
-                        acp::Error::invalid_params()
-                            .data(format!("invalid [toolset.hashline] config: {e}"))
-                    })?;
-                agent_definition.override_file_tools(file_tools);
-            }
-        }
-        let lsp_tools_enabled = self
-            .cfg
-            .borrow()
-            .is_feature_enabled(crate::agent::config::Feature::LspTools);
-        if lsp_tools_enabled && tool_ctx.lsp.is_none() {
-            let snapshot = self.plugin_registry_handle.snapshot();
-            let active: Vec<_> = snapshot
-                .iter()
-                .flat_map(|reg| reg.active_plugins())
-                .collect();
-            let (plugin_lsp_paths, plugin_names): (Vec<std::path::PathBuf>, Vec<&str>) = active
-                .iter()
-                .filter_map(|p| {
-                    p.lsp_config_path.clone().map(|path| (path, p.name.as_str()))
-                })
-                .unzip();
-            let (
-                plugin_inline_lsp,
-                inline_names,
-            ): (Vec<&serde_json::Value>, Vec<&str>) = active
-                .iter()
-                .filter_map(|p| {
-                    p.inline_lsp_servers.as_ref().map(|v| (v, p.name.as_str()))
-                })
-                .unzip();
-            let sourced = xai_grok_tools::implementations::lsp::config::load_servers_with_plugins_sourced(
-                tool_ctx.cwd.as_path(),
-                &plugin_lsp_paths,
-                &plugin_inline_lsp,
-                &plugin_names,
-                &inline_names,
-            );
-            let servers = folder_trust::filter_untrusted_project_lsp(
-                tool_ctx.cwd.as_path(),
-                sourced,
-            );
-            tool_ctx.lsp_server_names = servers.keys().cloned().collect();
-            if servers.is_empty() {
-                let user_path = xai_grok_tools::util::grok_home::grok_home()
-                    .join("lsp.json");
-                let project_path = xai_grok_tools::implementations::lsp::config::project_lsp_path(
-                    tool_ctx.cwd.as_path(),
-                );
-                tracing::debug!(
-                    cwd = %tool_ctx.cwd,
-                    user_lsp_path = %user_path.display(),
-                    project_lsp_path = ?project_path,
-                    "LSP tools enabled, but no language servers are configured"
-                );
-            } else {
-                use xai_grok_tools::implementations::lsp::{
-                    LspBackend, LspBackendAdapter, LspManager,
-                };
-                let mgr = std::sync::Arc::new(
-                    tokio::sync::Mutex::new(
-                        LspManager::new(
-                                servers,
-                                tool_ctx.cwd.as_path().to_path_buf(),
-                                true,
-                                xai_grok_tools::notification::ToolNotificationHandle::noop(),
-                            )
-                            .with_process_scope(tool_ctx.process_scope.clone()),
-                    ),
-                );
-                let adapter = std::sync::Arc::new(LspBackendAdapter::new(mgr));
-                adapter.ensure_started_background();
-                tool_ctx.lsp = Some(adapter as std::sync::Arc<dyn LspBackend>);
-            }
-        }
         let inference_idle_timeout_secs = {
             let models = self.models_manager.models();
             let cfg = self.cfg.borrow();
@@ -3464,11 +3472,7 @@ impl MvpAgent {
             .find(|entry| entry.info.has_model_id(&sampling_config.model))
             .and_then(|entry| entry.info.max_retries);
         let origin_client = self.origin_client_info_from_meta(init.meta.as_ref());
-        let web_search_sampling_config = self.prepare_web_search_sampling_config();
-        let image_gen_config = self.prepare_image_gen_config();
-        let video_gen_config = self.prepare_video_gen_config();
         let app_builder_deployer_config = self.prepare_app_builder_deployer_config();
-        let web_fetch_config = self.prepare_web_fetch_config();
         let write_file_enabled = self
             .cfg
             .borrow()
@@ -3488,7 +3492,6 @@ impl MvpAgent {
             .cfg
             .borrow()
             .workflow_max_concurrent_agents;
-        let media_gen_batch_limits = self.cfg.borrow().media_gen_batch_limits;
         let ask_user_question_enabled = crate::upload::turn::parse_ask_user_question_from_meta(
                 session_meta,
             )
@@ -3726,10 +3729,6 @@ impl MvpAgent {
                     inference_idle_timeout_secs,
                     model_max_retries,
                     subagent_rate_limit_max_attempts,
-                    web_search_sampling_config,
-                    web_fetch_config,
-                    image_gen_config,
-                    video_gen_config,
                     app_builder_deployer_config,
                     write_file_enabled,
                     active_agent_messages_enabled,
@@ -3739,7 +3738,6 @@ impl MvpAgent {
                     subagents_enabled,
                     subagents_max_depth,
                     workflow_max_concurrent_agents,
-                    media_gen_batch_limits,
                     ask_user_question_enabled,
                     client_hooks,
                     prompt_display_cwd,

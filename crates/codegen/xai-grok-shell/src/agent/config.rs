@@ -860,8 +860,6 @@ pub struct Config {
         xai_grok_tools::implementations::grok_build::task::admission::LimitBehavior,
     #[serde(skip)]
     pub workflow_max_concurrent_agents: usize,
-    #[serde(skip)]
-    pub media_gen_batch_limits: xai_grok_tools::media_gen_limits::MediaGenBatchLimits,
     /// Per-subagent model ID overrides from `[subagents.models]` in config.toml.
     /// Keys are agent names, values are model IDs.
     /// Set alongside `subagents_enabled` from `SubagentsConfig::resolve()`.
@@ -901,12 +899,6 @@ pub struct Config {
     /// Resolved by [`crate::config::ToolsConfig::resolve`].
     #[serde(skip)]
     pub disable_zdr_incompatible_tools: bool,
-    /// S3 config for ZDR video output (presigned upload to team bucket).
-    /// Only used when `disable_zdr_incompatible_tools` is `true` and the config is valid.
-    /// Resolved by [`crate::config::ToolsConfig::resolve`].
-    #[serde(skip)]
-    pub zdr_video_output_s3:
-        Option<xai_grok_tools::implementations::grok_build::video_gen::ZdrVideoOutputS3Config>,
     /// Whether to enrich path-not-found errors with CWD reminders, "dropped repo folder" correction, and similar-name suggestions. Default `false`. Enabled via remote settings.
     /// Serialized to `config.json` on GCS so traces can distinguish which sessions had path-not-found hints active.
     #[serde(default)]
@@ -1139,8 +1131,6 @@ impl Default for Config {
             subagents_limit_behavior: Default::default(),
             workflow_max_concurrent_agents:
                 crate::session::workflow::host_service::DEFAULT_WORKFLOW_MAX_CONCURRENT_AGENTS,
-            media_gen_batch_limits: xai_grok_tools::media_gen_limits::MediaGenBatchLimits::default(
-            ),
             subagent_model_overrides: std::collections::HashMap::new(),
             subagent_toggle: std::collections::HashMap::new(),
             subagent_roles: std::collections::HashMap::new(),
@@ -1150,7 +1140,6 @@ impl Default for Config {
             laziness_debug_log: None,
             respect_gitignore: false,
             disable_zdr_incompatible_tools: false,
-            zdr_video_output_s3: None,
             path_not_found_hints: false,
             memory_enabled_override: None,
             cli_subagents: None,
@@ -1653,25 +1642,6 @@ impl Config {
             None => tools.respect_gitignore,
         };
         self.disable_zdr_incompatible_tools = tools.disable_zdr_incompatible_tools;
-        self.zdr_video_output_s3 = tools.zdr_video_output_s3;
-        self.media_gen_batch_limits = xai_grok_tools::media_gen_limits::MediaGenBatchLimits {
-            max_image: crate::config::ToolsConfig::resolve_max_parallel_image_gen_calls(
-                std::env::var(crate::config::ToolsConfig::ENV_MAX_PARALLEL_IMAGE_GEN_CALLS)
-                    .ok()
-                    .as_deref(),
-                tools.media_gen.max_parallel_image_gen_calls,
-                ctx.remote_settings
-                    .and_then(|r| r.max_parallel_image_gen_calls),
-            ),
-            max_video: crate::config::ToolsConfig::resolve_max_parallel_video_gen_calls(
-                std::env::var(crate::config::ToolsConfig::ENV_MAX_PARALLEL_VIDEO_GEN_CALLS)
-                    .ok()
-                    .as_deref(),
-                tools.media_gen.max_parallel_video_gen_calls,
-                ctx.remote_settings
-                    .and_then(|r| r.max_parallel_video_gen_calls),
-            ),
-        };
         let mcps = crate::config::ManagedMcpsConfig::resolve(
             ctx.raw_config,
             ctx.remote_settings,
@@ -1971,14 +1941,13 @@ impl Config {
     /// `imagine_tools_disabled` is a remote force-off (env/config cannot re-enable).
     /// Otherwise: requirement > env > `[features]` > remote > default.
     pub(crate) fn resolve_image_gen(&self) -> Resolved<bool> {
-        use xai_grok_tools::implementations::grok_build::IMAGE_GEN_TOOL_NAME;
         if let Some(pinned) = self.requirements.image_gen.pinned() {
             return Resolved::new(pinned, ConfigSource::Requirement);
         }
         if self
             .remote_settings
             .as_ref()
-            .is_some_and(|s| s.imagine_tool_disabled(IMAGE_GEN_TOOL_NAME))
+            .is_some_and(|s| s.imagine_tool_disabled("image_gen"))
         {
             return Resolved::new(false, ConfigSource::Remote);
         }
@@ -1995,14 +1964,13 @@ impl Config {
     /// `image_edit` tool gate.
     /// Same denylist / requirement pattern as [`Self::resolve_image_gen`]; no `[features]` key (defaults off).
     pub(crate) fn resolve_image_edit(&self) -> Resolved<bool> {
-        use xai_grok_tools::implementations::grok_build::IMAGE_EDIT_TOOL_NAME;
         if let Some(pinned) = self.requirements.image_edit.pinned() {
             return Resolved::new(pinned, ConfigSource::Requirement);
         }
         if self
             .remote_settings
             .as_ref()
-            .is_some_and(|s| s.imagine_tool_disabled(IMAGE_EDIT_TOOL_NAME))
+            .is_some_and(|s| s.imagine_tool_disabled("image_edit"))
         {
             return Resolved::new(false, ConfigSource::Remote);
         }
@@ -2012,15 +1980,12 @@ impl Config {
     /// Registered as a pair; denylisting either tool name (or `video_gen`) disables both.
     /// Otherwise same precedence as [`Self::resolve_image_gen`].
     pub(crate) fn resolve_video_gen(&self) -> Resolved<bool> {
-        use xai_grok_tools::implementations::grok_build::{
-            IMAGE_TO_VIDEO_TOOL_NAME, REFERENCE_TO_VIDEO_TOOL_NAME,
-        };
         if let Some(pinned) = self.requirements.video_gen.pinned() {
             return Resolved::new(pinned, ConfigSource::Requirement);
         }
         if self.remote_settings.as_ref().is_some_and(|s| {
-            s.imagine_tool_disabled(IMAGE_TO_VIDEO_TOOL_NAME)
-                || s.imagine_tool_disabled(REFERENCE_TO_VIDEO_TOOL_NAME)
+            s.imagine_tool_disabled("image_to_video")
+                || s.imagine_tool_disabled("reference_to_video")
                 || s.imagine_tool_disabled("video_gen")
         }) {
             return Resolved::new(false, ConfigSource::Remote);

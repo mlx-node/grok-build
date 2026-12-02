@@ -7,9 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use strum::{AsRefStr, Display, EnumIter, EnumString, IntoStaticStr};
-use xai_grok_tools::implementations::codex;
 use xai_grok_tools::implementations::grok_build;
-use xai_grok_tools::implementations::grok_build_concise;
 use xai_grok_tools::implementations::memory;
 use xai_grok_tools::implementations::opencode;
 use xai_grok_tools::implementations::search_tool;
@@ -147,14 +145,8 @@ pub fn workspace_grok_build_toolset() -> ToolServerConfig {
     tools.push((&grok_build::EnterPlanModeTool).into());
     tools.push((&grok_build::ExitPlanModeTool).into());
     tools.push((&grok_build::AskUserQuestionTool).into());
-    tools.push((&grok_build::WebSearchTool).into());
-    tools.push((&grok_build::ImageGenTool).into());
-    tools.push((&grok_build::ImageToVideoTool).into());
-    tools.push((&grok_build::ReferenceToVideoTool).into());
-    tools.push((&grok_build::WebFetchTool).into());
     tools.push((&memory::search_tool::MemorySearchImpl).into());
     tools.push((&memory::get_tool::MemoryGetImpl).into());
-    tools.push((&grok_build::LspTool).into());
     ToolServerConfig {
         tools,
         behavior_preset: None,
@@ -163,14 +155,7 @@ pub fn workspace_grok_build_toolset() -> ToolServerConfig {
 /// Fully qualified ids of the workspace tools that call the Grok API with the workspace server's own credential.
 /// A server whose credential only serves the hub cannot run them, so it neither advertises nor serves them.
 pub fn api_backed_tool_ids() -> Vec<String> {
-    #[allow(unused_mut)]
-    let mut ids = vec![
-        ToolConfig::from(&grok_build::WebSearchTool).id,
-        ToolConfig::from(&grok_build::ImageGenTool).id,
-        ToolConfig::from(&grok_build::ImageToVideoTool).id,
-        ToolConfig::from(&grok_build::ReferenceToVideoTool).id,
-    ];
-    ids
+    Vec::new()
 }
 /// Toolset for the `grok-computer` (workspace/sandbox) preset.
 fn grok_computer_toolset() -> ToolServerConfig {
@@ -199,9 +184,7 @@ fn grok_computer_toolset() -> ToolServerConfig {
 fn native_toolset_presets() -> Vec<(&'static str, ToolServerConfig)> {
     vec![
         ("grok-build", workspace_grok_build_toolset()),
-        ("grok-build-concise", grok_build_concise_toolset()),
         ("grok-build-plan", grok_build_plan_toolset()),
-        ("codex", codex_toolset()),
         ("explore", explore_toolset()),
         ("plan", plan_toolset()),
         ("grok-computer", grok_computer_toolset()),
@@ -275,73 +258,6 @@ fn grok_build_core_toolset(include_workflow: bool) -> ToolServerConfig {
     }
     ToolServerConfig {
         tools,
-        behavior_preset: None,
-    }
-}
-fn grok_build_concise_toolset() -> ToolServerConfig {
-    ToolServerConfig {
-        tools: vec![
-            (&grok_build_concise::BashConciseTool).into(),
-            (&grok_build_concise::ReadFileConciseTool).into(),
-            (&grok_build_concise::SearchReplaceConciseTool).into(),
-            (&grok_build::ListDirTool).into(),
-            (&grok_build::GrepTool).into(),
-            kill_task_tool_config(),
-            (&grok_build::TodoWriteTool).into(),
-            task_output_tool_config(),
-            (&grok_build::SchedulerCreateTool).into(),
-            (&grok_build::SchedulerDeleteTool).into(),
-            (&grok_build::SchedulerListTool).into(),
-            (&grok_build::MonitorTool).into(),
-            (&grok_build::UpdateGoalTool).into(),
-            (&grok_build::WorkflowTool).into(),
-        ],
-        behavior_preset: None,
-    }
-}
-/// Hashline toolset: anchor-based read/edit/search and standard utilities.
-/// `hashline_tools` should be the 3 hashline `ToolConfig` entries; they carry the scheme parameters as tool params.
-pub fn grok_build_hashline_toolset(
-    hashline_tools: Vec<xai_grok_tools::registry::types::ToolConfig>,
-) -> ToolServerConfig {
-    let mut tools: Vec<xai_grok_tools::registry::types::ToolConfig> = vec![bash_tool_config()];
-    tools.extend(hashline_tools);
-    tools.extend([
-        (&grok_build::ListDirTool).into(),
-        kill_task_tool_config(),
-        (&grok_build::TodoWriteTool).into(),
-        task_output_tool_config(),
-        wait_tasks_tool_config(),
-        task_tool_config(),
-        (&grok_build::WebSearchTool).into(),
-        (&grok_build::SchedulerCreateTool).into(),
-        (&grok_build::SchedulerDeleteTool).into(),
-        (&grok_build::SchedulerListTool).into(),
-        (&grok_build::MonitorTool).into(),
-        (&search_tool::SearchTool).into(),
-        (&use_tool::UseTool).into(),
-        (&grok_build::UpdateGoalTool).into(),
-        (&grok_build::WorkflowTool).into(),
-    ]);
-    ToolServerConfig {
-        tools,
-        behavior_preset: None,
-    }
-}
-fn codex_toolset() -> ToolServerConfig {
-    ToolServerConfig {
-        tools: vec![
-            bash_tool_config(),
-            (&codex::CodexReadFileTool).into(),
-            (&codex::ApplyPatchTool).into(),
-            (&codex::CodexListDirTool).into(),
-            (&codex::CodexGrepFilesTool).into(),
-            kill_task_tool_config(),
-            (&grok_build::TodoWriteTool).into(),
-            task_output_tool_config(),
-            (&search_tool::SearchTool).into(),
-            (&use_tool::UseTool).into(),
-        ],
         behavior_preset: None,
     }
 }
@@ -435,13 +351,6 @@ fn orchestrator_toolset() -> ToolServerConfig {
             (&grok_build::SchedulerDeleteTool).into(),
             (&grok_build::SchedulerListTool).into(),
             (&grok_build::MonitorTool).into(),
-            // Web tools
-            (&grok_build::WebSearchTool).into(),
-            (&grok_build::WebFetchTool).into(),
-            // Imagine
-            (&grok_build::ImageGenTool).into(),
-            (&grok_build::ImageToVideoTool).into(),
-            (&grok_build::ReferenceToVideoTool).into(),
             // Memory
             (&memory::MemorySearchImpl).into(),
             (&memory::MemoryGetImpl).into(),
@@ -506,23 +415,6 @@ fn grok_build_ask_user_toolset() -> ToolServerConfig {
             (&grok_build::UpdateGoalTool).into(),
             (&grok_build::WorkflowTool).into(),
             (&grok_build::AskUserQuestionTool).into(),
-        ],
-        behavior_preset: None,
-    }
-}
-fn opencode_toolset() -> ToolServerConfig {
-    ToolServerConfig {
-        tools: vec![
-            (&opencode::OpenCodeBashTool).into(),
-            (&opencode::OpenCodeReadTool).into(),
-            (&opencode::OpenCodeEditTool).into(),
-            (&opencode::OpenCodeWriteTool).into(),
-            (&opencode::OpenCodeGrepTool).into(),
-            (&opencode::OpenCodeGlobTool).into(),
-            (&opencode::OpenCodeTodoWriteTool).into(),
-            (&opencode::OpenCodeSkillTool).into(),
-            kill_task_tool_config(),
-            task_output_tool_config(),
         ],
         behavior_preset: None,
     }
@@ -636,18 +528,30 @@ where
 #[strum(serialize_all = "kebab-case")]
 pub enum BuiltinAgentName {
     GrokBuild,
-    GrokBuildConcise,
     GrokBuildPlan,
     GrokBuildPlanNoSubagents,
     GrokBuildAskUser,
-    Codex,
-    Opencode,
     GeneralPurpose,
     Explore,
     Plan,
     BrowserUse,
     #[strum(serialize = "grok-build-orchestrator")]
     GrokBuildOrchestrator,
+}
+/// Built-in agent profile names that existed in earlier versions and have been retired.
+pub const RETIRED_BUILTIN_AGENT_NAMES: &[&str] = &[
+    "codex",
+    "opencode",
+    "grok-build-concise",
+    "grok_build_concise",
+];
+/// Returns the matching retired built-in agent name if `name` matches one (trimmed, ASCII case-insensitive).
+pub fn retired_builtin_agent_name(name: &str) -> Option<&'static str> {
+    let trimmed = name.trim();
+    RETIRED_BUILTIN_AGENT_NAMES
+        .iter()
+        .copied()
+        .find(|retired| retired.eq_ignore_ascii_case(trimmed))
 }
 /// Resolves via `BuiltinAgentName` and delegates to [`AgentDefinition::is_strict_harness`].
 /// Unknown names return `false`: never enforce a harness we can't verify.
@@ -662,12 +566,9 @@ impl BuiltinAgentName {
     pub fn definition(self) -> AgentDefinition {
         match self {
             Self::GrokBuild => AgentDefinition::default_grok_build(),
-            Self::GrokBuildConcise => AgentDefinition::grok_build_concise(),
             Self::GrokBuildPlan => AgentDefinition::grok_build_plan(),
             Self::GrokBuildPlanNoSubagents => AgentDefinition::grok_build_plan_no_subagents(),
             Self::GrokBuildAskUser => AgentDefinition::grok_build_ask_user(),
-            Self::Codex => AgentDefinition::codex(),
-            Self::Opencode => AgentDefinition::opencode(),
             Self::GeneralPurpose => AgentDefinition::general_purpose(),
             Self::Explore => AgentDefinition::explore(),
             Self::Plan => AgentDefinition::plan(),
@@ -1325,7 +1226,7 @@ impl AgentDefinition {
         if self
             .session_tools_denylist
             .as_deref()
-            .is_some_and(|d| tool_id_matches(d, id))
+            .is_some_and(|d| crate::tool_list::denylist_matches(d, id))
         {
             return false;
         }
@@ -1337,7 +1238,7 @@ impl AgentDefinition {
     /// Hosted tools aren't in `tool_config`, so they're gated by name here.
     /// The gate is strict: no compat-name mapping or unresolved-entry fallback like the function path.
     pub(crate) fn hosted_tool_allowed(&self, id: &str) -> bool {
-        if tool_id_matches(&self.disallowed_tools, id) {
+        if crate::tool_list::denylist_matches(&self.disallowed_tools, id) {
             return false;
         }
         if !self.tools.is_empty() && !tool_id_matches(&self.tools, id) {
@@ -1378,32 +1279,6 @@ impl AgentDefinition {
             !matches!(self.user_message_template, UserMessageTemplate::Default);
         let toolset_is_curated = !self.inject_default_tools;
         prompt_is_custom || user_template_is_custom || toolset_is_curated
-    }
-    /// Swap the definition's file tools for the equivalents in `file_tools` (hashline vs standard), slot by slot.
-    /// Never grants a slot the definition doesn't already have (read-only toolsets stay read-only).
-    pub fn override_file_tools(
-        &mut self,
-        file_tools: Vec<xai_grok_tools::registry::types::ToolConfig>,
-    ) {
-        const FILE_TOOL_SLOTS: &[[&str; 2]] = &[
-            ["GrokBuild:read_file", "GrokBuildHashline:hashline_read"],
-            [
-                "GrokBuild:search_replace",
-                "GrokBuildHashline:hashline_edit",
-            ],
-            ["GrokBuild:grep", "GrokBuildHashline:hashline_grep"],
-        ];
-        for tool in self.tool_config.tools.iter_mut() {
-            let Some(slot) = FILE_TOOL_SLOTS
-                .iter()
-                .find(|slot| slot.contains(&tool.id.as_str()))
-            else {
-                continue;
-            };
-            if let Some(replacement) = file_tools.iter().find(|ft| slot.contains(&ft.id.as_str())) {
-                *tool = replacement.clone();
-            }
-        }
     }
     /// Shared defaults for built-in constructors.
     fn base(name: BuiltinAgentName, description: &str) -> Self {
@@ -1462,17 +1337,6 @@ impl AgentDefinition {
             )
         }
     }
-    /// Concise output format for SFT/RL.
-    pub fn grok_build_concise() -> Self {
-        Self {
-            tool_config: grok_build_concise_toolset(),
-            agents_md: false,
-            ..Self::base(
-                BuiltinAgentName::GrokBuildConcise,
-                "Grok Build agent with concise output format.",
-            )
-        }
-    }
     pub fn grok_build_plan() -> Self {
         Self {
             tool_config: grok_build_plan_toolset(),
@@ -1497,22 +1361,6 @@ impl AgentDefinition {
             ..Self::base(
                 BuiltinAgentName::GrokBuildAskUser,
                 "Grok Build agent with ask-user-question tool.",
-            )
-        }
-    }
-    pub fn codex() -> Self {
-        Self {
-            tool_config: codex_toolset(),
-            system_prompt: TemplateOverride::Codex,
-            ..Self::base(BuiltinAgentName::Codex, "Codex toolset and prompt")
-        }
-    }
-    pub fn opencode() -> Self {
-        Self {
-            tool_config: opencode_toolset(),
-            ..Self::base(
-                BuiltinAgentName::Opencode,
-                "OpenCode toolset — opencode-style tools and parameter conventions",
             )
         }
     }
@@ -1638,9 +1486,7 @@ mod tests {
         for name in [
             "grok-build",
             "grok_build",
-            "grok-build-concise",
             "grok-build-plan",
-            "codex",
             "explore",
             "plan",
             "grok-computer",
@@ -1734,12 +1580,11 @@ mod tests {
         );
     }
     #[test]
-    fn grok_computer_preset_excludes_plan_and_lsp() {
+    fn grok_computer_preset_excludes_plan() {
         let gc = toolset_for_preset("grok-computer").unwrap();
         let gc_ids: std::collections::HashSet<&str> =
             gc.tools.iter().map(|t| t.id.as_str()).collect();
         for excluded in [
-            ToolConfig::from(&grok_build::LspTool).id,
             ToolConfig::from(&grok_build::EnterPlanModeTool).id,
             ToolConfig::from(&grok_build::ExitPlanModeTool).id,
         ] {
@@ -1752,7 +1597,6 @@ mod tests {
         let full_ids: std::collections::HashSet<&str> =
             full.tools.iter().map(|t| t.id.as_str()).collect();
         for present in [
-            ToolConfig::from(&grok_build::LspTool).id,
             ToolConfig::from(&grok_build::EnterPlanModeTool).id,
             ToolConfig::from(&grok_build::ExitPlanModeTool).id,
         ] {
@@ -1765,16 +1609,14 @@ mod tests {
     /// Exhaustive match, so adding a new `BuiltinAgentName` won't compile until classified.
     fn expected_strict_harness(name: BuiltinAgentName) -> bool {
         match name {
-            BuiltinAgentName::Codex | BuiltinAgentName::GrokBuildOrchestrator => true,
+            BuiltinAgentName::GrokBuildOrchestrator => true,
             BuiltinAgentName::GrokBuild
-            | BuiltinAgentName::GrokBuildConcise
             | BuiltinAgentName::GrokBuildPlan
             | BuiltinAgentName::GrokBuildPlanNoSubagents
             | BuiltinAgentName::GrokBuildAskUser
             | BuiltinAgentName::GeneralPurpose
             | BuiltinAgentName::Explore
             | BuiltinAgentName::Plan
-            | BuiltinAgentName::Opencode
             | BuiltinAgentName::BrowserUse => false,
         }
     }
@@ -1795,7 +1637,7 @@ mod tests {
     }
     #[test]
     fn is_strict_harness_agent_type_classifies_by_name() {
-        for strict in ["codex", "grok-build-orchestrator"] {
+        for strict in ["grok-build-orchestrator"] {
             assert!(
                 is_strict_harness_agent_type(strict),
                 "{strict} should be strict"
@@ -1804,9 +1646,7 @@ mod tests {
         for non_strict in [
             "grok-build",
             "grok-build-plan",
-            "grok-build-concise",
             "grok-build-ask-user",
-            "opencode",
             "browser-use",
             "custom-user-agent",
             "",
@@ -2475,10 +2315,7 @@ description: Test default tool config
         use std::str::FromStr;
         for (s, expected) in [
             ("grok-build", BuiltinAgentName::GrokBuild),
-            ("grok-build-concise", BuiltinAgentName::GrokBuildConcise),
             ("grok-build-ask-user", BuiltinAgentName::GrokBuildAskUser),
-            ("codex", BuiltinAgentName::Codex),
-            ("opencode", BuiltinAgentName::Opencode),
             ("general-purpose", BuiltinAgentName::GeneralPurpose),
             ("explore", BuiltinAgentName::Explore),
             ("plan", BuiltinAgentName::Plan),
@@ -2592,7 +2429,6 @@ description: Test default tool config
     fn carries_discipline_false_for_every_template_and_audience() {
         for tpl in [
             crate::prompt::context::TemplateOverride::None,
-            crate::prompt::context::TemplateOverride::Codex,
             crate::prompt::context::TemplateOverride::Custom("fake".to_string()),
         ] {
             let def = def_with_template(tpl.clone());

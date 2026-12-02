@@ -407,25 +407,6 @@ pub(crate) fn filter_untrusted_project_mcp_with<T>(
         .collect()
 }
 
-/// Drop repo-local (project-scoped) LSP servers from a sourced LSP map when `cwd`'s workspace is untrusted. Mirrors the MCP session gate; user- and plugin-scoped servers are retained. No-op when project scope is allowed.
-/// Thin cwd-to-verdict wrapper over the shared [`xai_grok_tools::implementations::lsp::config::filter_project_lsp_when_untrusted`] predicate. Site B and the workspace build path therefore share one gate.
-pub(crate) fn filter_untrusted_project_lsp(
-    cwd: &Path,
-    sourced: std::collections::BTreeMap<
-        String,
-        (
-            xai_grok_tools::implementations::lsp::config::LspServerConfig,
-            xai_grok_tools::types::config_source::ConfigSource,
-        ),
-    >,
-) -> std::collections::BTreeMap<String, xai_grok_tools::implementations::lsp::config::LspServerConfig>
-{
-    xai_grok_tools::implementations::lsp::config::filter_project_lsp_when_untrusted(
-        sourced,
-        project_scope_allowed(cwd),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1076,99 +1057,6 @@ mod tests {
         assert!(
             has_project_hook(&reg),
             "trusted: repo-local project hook must load"
-        );
-    }
-
-    #[test]
-    fn filter_untrusted_project_lsp_drops_only_project() {
-        use std::collections::BTreeMap;
-        use xai_grok_tools::implementations::lsp::config::LspServerConfig;
-        use xai_grok_tools::types::config_source::ConfigSource;
-
-        fn sourced() -> BTreeMap<String, (LspServerConfig, ConfigSource)> {
-            let mut m = BTreeMap::new();
-            m.insert(
-                "proj".to_string(),
-                (
-                    LspServerConfig::default(),
-                    ConfigSource::Project {
-                        path: PathBuf::from("/repo/.grok/lsp.json"),
-                    },
-                ),
-            );
-            m.insert(
-                "usr".to_string(),
-                (
-                    LspServerConfig::default(),
-                    ConfigSource::User {
-                        path: PathBuf::from("/home/.grok/lsp.json"),
-                    },
-                ),
-            );
-            m
-        }
-
-        // Untrusted workspace: only the project-scoped server is dropped.
-        // `repo_tmp` git-inits so `workspace_key` yields a unique per-dir key even when `$TMPDIR` itself lives inside a git checkout
-        let untrusted = repo_tmp();
-        record_for_test(untrusted.path(), false);
-        let kept = filter_untrusted_project_lsp(untrusted.path(), sourced());
-        assert_eq!(kept.len(), 1);
-        assert!(kept.contains_key("usr"));
-        assert!(!kept.contains_key("proj"));
-
-        // Trusted workspace (a different temp-dir key): both are retained.
-        let trusted = repo_tmp();
-        record_for_test(trusted.path(), true);
-        let kept = filter_untrusted_project_lsp(trusted.path(), sourced());
-        assert_eq!(kept.len(), 2);
-        assert!(kept.contains_key("usr"));
-        assert!(kept.contains_key("proj"));
-    }
-
-    #[test]
-    fn load_servers_sourced_tags_project_lsp_json() {
-        use xai_grok_tools::implementations::lsp::config::load_servers_with_plugins_sourced;
-        use xai_grok_tools::types::config_source::ConfigSource;
-
-        // A `<cwd>/.mlx-agent/lsp.json` server must be tagged `Project` so the gate can distinguish it from user/plugin servers
-        // Asserts on the specific
-        // key, so any real `~/.mlx-agent/lsp.json` on the test host is irrelevant.
-        let tmp = repo_tmp();
-        let grok = tmp.path().join(".mlx-agent");
-        std::fs::create_dir_all(&grok).unwrap();
-        std::fs::write(grok.join("lsp.json"), r#"{"projlsp": {"command": "true"}}"#).unwrap();
-
-        let sourced = load_servers_with_plugins_sourced(tmp.path(), &[], &[], &[], &[]);
-        let (_, source) = sourced.get("projlsp").expect("project server present");
-        assert!(
-            matches!(source, ConfigSource::Project { .. }),
-            "project lsp.json must be tagged Project; got {source:?}"
-        );
-    }
-
-    #[test]
-    fn untrusted_workspace_drops_loaded_project_lsp() {
-        use xai_grok_tools::implementations::lsp::config::load_servers_with_plugins_sourced;
-
-        // End-to-end of the load-site gate (Sites A/B)
-        // A project server loaded from `<cwd>/.mlx-agent/lsp.json` is dropped once the workspace is untrusted
-        let tmp = repo_tmp();
-        let grok = tmp.path().join(".mlx-agent");
-        std::fs::create_dir_all(&grok).unwrap();
-        std::fs::write(grok.join("lsp.json"), r#"{"projlsp": {"command": "true"}}"#).unwrap();
-
-        let sourced = load_servers_with_plugins_sourced(tmp.path(), &[], &[], &[], &[]);
-        assert!(
-            sourced.contains_key("projlsp"),
-            "loader must see the project server"
-        );
-
-        record_for_test(tmp.path(), false);
-        let kept = filter_untrusted_project_lsp(tmp.path(), sourced);
-        assert!(
-            !kept.contains_key("projlsp"),
-            "untrusted folder must drop the project-scoped LSP server"
         );
     }
 

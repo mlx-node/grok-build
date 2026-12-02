@@ -618,27 +618,6 @@ async fn handle_notification(
                 "User question asked"
             );
         }
-        ToolNotification::LspServerStarting(s) => {
-            tracing::debug!(server = %s.server_name, command = %s.command, "LSP server starting");
-        }
-        ToolNotification::LspServerReady(s) => {
-            tracing::info!(server = %s.server_name, "LSP server ready");
-        }
-        ToolNotification::LspServerCrashed(s) => {
-            tracing::warn!(server = %s.server_name, "LSP server crashed");
-        }
-        ToolNotification::LspServerRetrying(s) => {
-            tracing::warn!(
-                server = %s.server_name,
-                attempt = s.attempt,
-                max_restarts = s.max_restarts,
-                backoff_ms = s.backoff_ms,
-                "LSP server retrying"
-            );
-        }
-        ToolNotification::LspServerFailed(s) => {
-            tracing::error!(server = %s.server_name, error = %s.error, "LSP server failed");
-        }
         ToolNotification::ScheduledTaskFired(fired) => {
             tracing::info!(
                 task_id = %fired.task_id,

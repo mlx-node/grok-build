@@ -1121,7 +1121,6 @@ pub(crate) async fn run_shell_child(
     tool_ctx.sampler_retry_only_before_output = task_output_budget.is_some();
     tool_ctx.monitor_event_buffer = Some(MonitorEventBuffer::default());
     tool_ctx.subagent_depth = child_depth;
-    tool_ctx.lsp = ctx.lsp.clone();
     tool_ctx.process_scope = ctx.process_scope.clone();
     let parent_traceparent: Option<String> = None;
     let tracker_child_cwd = child_session_info.cwd.clone();
@@ -1432,10 +1431,6 @@ pub(crate) async fn run_shell_child(
         ctx.inference_idle_timeout_secs,
         None,
         ctx.resolve_subagent_rate_limit_max_attempts(&subagent_model_id),
-        ctx.web_search_sampling_config.clone(),
-        ctx.web_fetch_config.clone(),
-        ctx.image_gen_config.clone(),
-        ctx.video_gen_config.clone(),
         ctx.app_builder_deployer_config.clone(),
         ctx.write_file_enabled,
         active_agent_messages_enabled,
@@ -1445,7 +1440,6 @@ pub(crate) async fn run_shell_child(
         true,
         ctx.subagents_max_depth,
         ctx.workflow_max_concurrent_agents,
-        ctx.media_gen_batch_limits,
         ctx.ask_user_question_enabled,
         ctx.client_hooks.clone(),
         None,

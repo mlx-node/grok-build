@@ -243,3 +243,218 @@ fn retired_send_feedback_in_allowlist_does_not_widen_toolset() {
         assert_eq!(vec![retired], listed.unmatched);
     }
 }
+
+#[test]
+fn all_retired_tools_in_legacy_allowlist_stay_bounded() {
+    let toolset = vec![
+        ToolConfig::from_id("GrokBuild:read_file"),
+        ToolConfig::from_id("GrokBuild:run_terminal_cmd"),
+        ToolConfig::from_id("GrokBuild:update_goal"),
+    ];
+    for &retired in RETIRED_TOOL_IDS {
+        let allowed = vec!["GrokBuild:read_file".to_string(), retired.to_string()];
+        let listed = listed_tools(
+            ToolList::Allowlist {
+                known_tool_ids: &HashSet::new(),
+            },
+            &allowed,
+            &toolset,
+        );
+        assert_eq!(
+            vec!["GrokBuild:read_file"],
+            ids(&listed),
+            "retired {retired} must not widen allowlist to unrelated tools"
+        );
+        assert!(
+            listed.unknown.is_empty(),
+            "retired {retired} must not be classified as unknown: {:?}",
+            listed.unknown
+        );
+        assert_eq!(vec![retired], listed.unmatched);
+    }
+
+    // Legacy allowlist containing every retired tool ID at once stays bounded to `read_file`.
+    let mut combined = vec!["GrokBuild:read_file".to_string()];
+    combined.extend(RETIRED_TOOL_IDS.iter().map(|id| (*id).to_string()));
+    let listed = listed_tools(
+        ToolList::Allowlist {
+            known_tool_ids: &HashSet::new(),
+        },
+        &combined,
+        &toolset,
+    );
+    assert_eq!(vec!["GrokBuild:read_file"], ids(&listed));
+    assert!(listed.unknown.is_empty());
+    assert_eq!(RETIRED_TOOL_IDS.len(), listed.unmatched.len());
+}
+
+#[test]
+fn retired_hashline_and_alt_names_in_denylist_block_surviving_equivalents() {
+    let toolset = [
+        tool("GrokBuild:read_file", ToolKind::Read),
+        tool("GrokBuild:search_replace", ToolKind::Edit),
+        tool("OpenCode:write", ToolKind::Write),
+        tool("GrokBuild:grep", ToolKind::Search),
+        tool("GrokBuild:list_dir", ToolKind::List),
+        tool("GrokBuild:run_terminal_cmd", ToolKind::Execute),
+        tool("GrokBuild:todo_write", ToolKind::Plan),
+    ];
+
+    for edit_alias in [
+        "hashline_edit",
+        "GrokBuildHashline:hashline_edit",
+        "grokbuildhashline:hashline_edit",
+        "HASHLINE_EDIT",
+        "apply_patch",
+        "Codex:apply_patch",
+        "edit",
+        "OpenCode:edit",
+        "GrokBuildConcise:search_replace",
+    ] {
+        let denied = entries(&[edit_alias, "write"]);
+        let listed = listed_tools(ToolList::Denylist, &denied, &toolset);
+        let remaining = ids(&listed);
+        assert!(
+            !remaining.contains(&"GrokBuild:search_replace"),
+            "denying {edit_alias} must block GrokBuild:search_replace; remaining={remaining:?}"
+        );
+        assert!(
+            !remaining.contains(&"OpenCode:write"),
+            "denying write must block OpenCode:write; remaining={remaining:?}"
+        );
+        assert!(
+            remaining.contains(&"GrokBuild:read_file"),
+            "denying {edit_alias} must keep unrelated GrokBuild:read_file; remaining={remaining:?}"
+        );
+        assert!(
+            listed.unmatched.is_empty(),
+            "matched retired alias {edit_alias} must not be reported unmatched: {:?}",
+            listed.unmatched
+        );
+    }
+
+    for (retired_entry, expected_blocked) in [
+        ("hashline_read", "GrokBuild:read_file"),
+        ("GrokBuildHashline:hashline_read", "GrokBuild:read_file"),
+        ("Codex:read_file", "GrokBuild:read_file"),
+        ("GrokBuildConcise:read_file", "GrokBuild:read_file"),
+        ("OpenCode:read", "GrokBuild:read_file"),
+        ("read", "GrokBuild:read_file"),
+        ("hashline_grep", "GrokBuild:grep"),
+        ("GrokBuildHashline:hashline_grep", "GrokBuild:grep"),
+        ("grep_files", "GrokBuild:grep"),
+        ("Codex:grep_files", "GrokBuild:grep"),
+        ("OpenCode:grep", "GrokBuild:grep"),
+        ("Codex:list_dir", "GrokBuild:list_dir"),
+        ("OpenCode:glob", "GrokBuild:list_dir"),
+        ("glob", "GrokBuild:list_dir"),
+        ("GrokBuildConcise:run_terminal_cmd", "GrokBuild:run_terminal_cmd"),
+        ("OpenCode:bash", "GrokBuild:run_terminal_cmd"),
+        ("bash", "GrokBuild:run_terminal_cmd"),
+        ("OpenCode:todowrite", "GrokBuild:todo_write"),
+        ("todowrite", "GrokBuild:todo_write"),
+    ] {
+        let denied = entries(&[retired_entry]);
+        let listed = listed_tools(ToolList::Denylist, &denied, &toolset);
+        assert!(
+            !ids(&listed).contains(&expected_blocked),
+            "denying {retired_entry} must block {expected_blocked}; remaining={:?}",
+            ids(&listed)
+        );
+        assert!(
+            listed.unmatched.is_empty(),
+            "denying {retired_entry} should match {expected_blocked}, not land in unmatched: {:?}",
+            listed.unmatched
+        );
+    }
+}
+
+#[test]
+fn retired_hashline_edit_in_allowlist_stays_empty_and_never_widens() {
+    let toolset = [
+        tool("GrokBuild:read_file", ToolKind::Read),
+        tool("GrokBuild:search_replace", ToolKind::Edit),
+        tool("OpenCode:write", ToolKind::Write),
+    ];
+
+    for retired in [
+        "hashline_edit",
+        "GrokBuildHashline:hashline_edit",
+        "apply_patch",
+        "OpenCode:edit",
+    ] {
+        let allowed = entries(&[retired]);
+        let listed = listed_tools(
+            ToolList::Allowlist {
+                known_tool_ids: &HashSet::new(),
+            },
+            &allowed,
+            &toolset,
+        );
+        assert!(
+            ids(&listed).is_empty(),
+            "allowlist [{retired}] must stay empty and never widen to GrokBuild:search_replace; got {:?}",
+            ids(&listed)
+        );
+        assert!(listed.unknown.is_empty());
+        assert_eq!(vec![retired], listed.unmatched);
+    }
+}
+
+#[test]
+fn retired_denylist_aliases_reference_known_retired_sources_and_registered_targets() {
+    let registered = xai_grok_tools::registry::types::ToolRegistryBuilder::new().known_tool_ids();
+    assert_eq!(RETIRED_TOOL_KINDS.len(), RETIRED_TOOL_IDS.len());
+    for &retired_id in RETIRED_TOOL_IDS {
+        assert!(
+            retired_tool_kind(retired_id).is_some(),
+            "retired tool {retired_id} must map to its historical ToolKind"
+        );
+    }
+    for &(retired_id, surviving_id) in RETIRED_TOOL_DENY_ALIASES {
+        assert!(
+            RETIRED_TOOL_IDS.contains(&retired_id),
+            "alias source {retired_id} must also be in RETIRED_TOOL_IDS"
+        );
+        assert!(
+            registered.contains(surviving_id),
+            "alias target {surviving_id} for {retired_id} must be a registered surviving tool ID"
+        );
+    }
+}
+
+#[test]
+fn denylist_matched_via_retired_alias_distinguishes_direct_and_retired_matches() {
+    // Direct short-name or full-id matches must NOT count as retired-alias matches,
+    // even when a retired namespace shared the same short name (e.g. GrokBuildConcise:read_file).
+    for direct in ["read_file", "GrokBuild:read_file"] {
+        assert!(
+            !denylist_matched_via_retired_alias(&entries(&[direct]), "GrokBuild:read_file"),
+            "direct denylist entry {direct} must not be classified as a retired alias"
+        );
+    }
+    assert!(
+        !denylist_matched_via_retired_alias(
+            &entries(&["read_file", "hashline_read"]),
+            "GrokBuild:read_file"
+        ),
+        "when a direct match is also present, the tool is already directly denied"
+    );
+    for retired in [
+        "hashline_read",
+        "GrokBuildHashline:hashline_read",
+        "OpenCode:read",
+        "read",
+        "Codex:read_file",
+        "GrokBuildConcise:read_file",
+    ] {
+        assert!(
+            denylist_matched_via_retired_alias(&entries(&[retired]), "GrokBuild:read_file"),
+            "retired denylist entry {retired} must match GrokBuild:read_file via retired alias"
+        );
+        assert!(
+            !denylist_matched_via_retired_alias(&entries(&[retired]), "GrokBuild:list_dir"),
+            "retired denylist entry {retired} must not match unrelated GrokBuild:list_dir"
+        );
+    }
+}

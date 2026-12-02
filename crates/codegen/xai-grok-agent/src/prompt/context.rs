@@ -5,7 +5,7 @@
 //! This struct does NOT own a render engine; it provides placeholders and discovered sections.
 use crate::config::PromptMode;
 use crate::prompt::agents_md::{self, AgentConfigFile};
-use crate::prompt::template::{apply_patch_template, base_template, subagent_template};
+use crate::prompt::template::{base_template, subagent_template};
 use serde::de;
 use serde::{Deserialize, Serialize};
 /// Selects which base template to use for `Extend` mode rendering.
@@ -17,13 +17,11 @@ pub enum TemplateOverride {
     /// Use the standard base template (or subagent template based on audience).
     #[default]
     None,
-    /// Use the apply-patch profile prompt template (decrypted on demand).
-    Codex,
     /// A caller-provided custom template string.
     Custom(String),
 }
-/// Backward-compatible deserialization: accepts the new tagged format (`"none"`, `"codex"`, `{"custom": "..."}`).
-/// It also accepts the legacy format where `system_prompt` was `Option<String>` (a raw template string).
+/// Backward-compatible deserialization: accepts the new tagged format (`"none"`, `{"custom": "..."}`).
+/// Legacy `"codex"` maps to `TemplateOverride::None`, and any other string is treated as a raw template string.
 impl<'de> Deserialize<'de> for TemplateOverride {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -37,8 +35,7 @@ impl<'de> Deserialize<'de> for TemplateOverride {
             }
             fn visit_str<E: de::Error>(self, v: &str) -> Result<TemplateOverride, E> {
                 match v {
-                    "none" => Ok(TemplateOverride::None),
-                    "codex" => Ok(TemplateOverride::Codex),
+                    "none" | "codex" => Ok(TemplateOverride::None),
                     other => Ok(TemplateOverride::Custom(other.to_owned())),
                 }
             }
@@ -273,10 +270,6 @@ impl PromptContext {
                 let decrypted;
                 let base = match &self.system_prompt {
                     TemplateOverride::Custom(template) => template.as_str(),
-                    TemplateOverride::Codex => {
-                        decrypted = apply_patch_template();
-                        &decrypted
-                    }
                     TemplateOverride::None => {
                         decrypted = if self.audience == PromptAudience::Subagent {
                             subagent_template()
@@ -408,7 +401,7 @@ mod tests {
         let v: TemplateOverride = serde_json::from_str(r#""none""#).unwrap();
         assert_eq!(v, TemplateOverride::None);
         let v: TemplateOverride = serde_json::from_str(r#""codex""#).unwrap();
-        assert_eq!(v, TemplateOverride::Codex);
+        assert_eq!(v, TemplateOverride::None);
         let v: TemplateOverride = serde_json::from_str(r#"{"custom": "my template"}"#).unwrap();
         assert_eq!(v, TemplateOverride::Custom("my template".to_string()));
     }
@@ -424,7 +417,6 @@ mod tests {
     fn test_template_override_round_trip() {
         for original in [
             TemplateOverride::None,
-            TemplateOverride::Codex,
             TemplateOverride::Custom("my custom prompt".to_string()),
         ] {
             let json = serde_json::to_string(&original).unwrap();
@@ -738,9 +730,9 @@ mod tests {
             persona_instructions => "",
             tools => minijinja::context! {
                 by_kind => minijinja::context! {
-                    read => "hashline_read",
-                    edit => "hashline_edit",
-                    search => "hashline_grep",
+                    read => "read_file",
+                    edit => "search_replace",
+                    search => "grep",
                     execute => "run_terminal_cmd",
                     background_task_action => "get_task_output",
                     memory_search => "memory_search",
@@ -798,9 +790,9 @@ mod tests {
             persona_instructions => "You are a code reviewer",
             tools => minijinja::context! {
                 by_kind => minijinja::context! {
-                    read => "hashline_read",
-                    edit => "hashline_edit",
-                    search => "hashline_grep",
+                    read => "read_file",
+                    edit => "search_replace",
+                    search => "grep",
                     execute => "run_terminal_cmd",
                     background_task_action => "get_task_output",
                 }
@@ -849,9 +841,9 @@ mod tests {
             persona_instructions => "",
             tools => minijinja::context! {
                 by_kind => minijinja::context! {
-                    read => "hashline_read",
-                    edit => "hashline_edit",
-                    search => "hashline_grep",
+                    read => "read_file",
+                    edit => "search_replace",
+                    search => "grep",
                 }
             },
         };
@@ -873,8 +865,8 @@ mod tests {
             persona_instructions => "",
             tools => minijinja::context! {
                 by_kind => minijinja::context! {
-                    read => "hashline_read",
-                    search => "hashline_grep",
+                    read => "read_file",
+                    search => "grep",
                     execute => "run_terminal_cmd",
                     background_task_action => "get_task_output",
                 }
@@ -902,8 +894,8 @@ mod tests {
             persona_instructions => "",
             tools => minijinja::context! {
                 by_kind => minijinja::context! {
-                    read => "hashline_read",
-                    search => "hashline_grep",
+                    read => "read_file",
+                    search => "grep",
                     execute => "run_terminal_cmd",
                     background_task_action => "get_task_output",
                 }

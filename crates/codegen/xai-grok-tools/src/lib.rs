@@ -18,14 +18,11 @@ pub use util::mcp_truncate::{
     mcp_max_output_bytes, mcp_max_output_bytes_from_env, set_mcp_max_output_bytes,
 };
 
-pub mod attribution;
-
 pub mod bridge;
 pub mod computer;
 pub mod gitignore;
 pub mod implementations;
 pub mod mcp_elicitation;
-pub mod media_gen_limits;
 pub mod normalization;
 pub mod notification;
 mod permission_access;
@@ -38,8 +35,5 @@ pub mod types;
 pub mod util;
 pub mod versions;
 
-pub use attribution::{
-    Auth401AttributionCallback, BEARER_SUFFIX_LEN, SharedAttributionCallback, ToolConsumer,
-};
 pub use implementations::grok_build::is_task_tool_id;
 pub use implementations::{SEARCH_TOOL_NAME, USE_TOOL_NAME};

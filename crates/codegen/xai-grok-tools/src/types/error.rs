@@ -1,6 +1,5 @@
 use crate::implementations::grok_build::bash::BashError;
 use crate::implementations::grok_build::todo::TodoError;
-use crate::implementations::grok_build::web_fetch::WebFetchError;
 
 /// Error type for SearchReplace tool operations.
 #[derive(thiserror::Error, Debug)]
@@ -39,6 +38,5 @@ macro_rules! impl_runtime_error_from {
 impl_runtime_error_from! {
     BashError          => "run_terminal_cmd",
     TodoError          => "todo_write",
-    WebFetchError      => "web_fetch",
     SearchReplaceError => "search_replace",
 }

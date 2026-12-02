@@ -70,7 +70,7 @@ use crate::session::{
 use crate::terminal::{AcpTerminalRunner, TerminalRunner};
 use crate::tools::ToolContext;
 use crate::upload::turn::{
-    apply_yolo_mode_to_matching_sessions, lookup_session_model,
+    ParsedAgentProfileMeta, apply_yolo_mode_to_matching_sessions, lookup_session_model,
     parse_agent_profile_from_meta,
 };
 use tokio_util::sync::CancellationToken;

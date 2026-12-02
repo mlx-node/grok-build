@@ -175,8 +175,6 @@ impl RunShellChildHarnessConfig {
 /// Avoids passing `&MvpAgent` (which would require the coordinator to know about the full agent struct).
 /// Built by `MvpAgent::build_subagent_spawn_context()`.
 pub(crate) struct SubagentSpawnContext {
-    /// Parent's LSP runtime, inherited via ToolContext, same as fs/terminal.
-    pub lsp: Option<std::sync::Arc<dyn xai_grok_tools::implementations::lsp::LspBackend>>,
     /// Root session's process scope, inherited so the subagent's own child processes are reaped when the parent session closes. It is the root's, not an intermediate parent's.
     /// The Spawn arm of `handle_command` in xai-grok-tools task/coordinator.rs re-parents nested Spawn requests to the root parent. Every subagent therefore resolves back to the root session.
     pub process_scope: Option<xai_tty_utils::ProcessScope>,
@@ -208,7 +206,6 @@ pub(crate) struct SubagentSpawnContext {
     pub parent_depth: u32,
     pub subagents_max_depth: u32,
     pub workflow_max_concurrent_agents: usize,
-    pub media_gen_batch_limits: xai_grok_tools::media_gen_limits::MediaGenBatchLimits,
     /// Inference idle timeout (secs), resolved from the parent's model config at spawn-context creation time.
     pub inference_idle_timeout_secs: u64,
     pub parent_compaction: crate::session::CompactionPins,
@@ -241,10 +238,6 @@ pub(crate) struct SubagentSpawnContext {
     pub memory_config: Option<crate::config::MemoryConfig>,
     /// Parent's selected memory implementation, retained even when memory is disabled.
     pub memory_mode: crate::config::MemoryMode,
-    pub web_search_sampling_config: Option<xai_grok_sampler::SamplerConfig>,
-    pub web_fetch_config: xai_grok_tools::implementations::grok_build::web_fetch::WebFetchConfig,
-    pub image_gen_config: xai_grok_tools::implementations::grok_build::image_gen::ImageGenConfig,
-    pub video_gen_config: xai_grok_tools::implementations::grok_build::video_gen::VideoGenConfig,
     pub app_builder_deployer_config:
         xai_grok_tools::implementations::grok_build::app_builder::AppBuilderDeployerConfig,
     pub write_file_enabled: bool,
@@ -316,9 +309,6 @@ pub(crate) struct SubagentSpawnContext {
     pub parent_human_rules: Option<std::sync::Arc<str>>,
     /// Shared models manager for etag-triggered refresh.
     pub models_manager: crate::agent::remote_config::ModelsManager,
-    /// Pre-resolved file tool overrides (hashline vs standard) from the parent.
-    /// `None` means use the standard (default) file tools.
-    pub file_tool_overrides: Option<Vec<xai_grok_tools::registry::types::ToolConfig>>,
     /// Parent session's agent config snapshot.
     pub agent_config: Option<crate::agent::config::Config>,
     pub hook_registry: Option<std::sync::Arc<xai_grok_hooks::discovery::HookRegistry>>,
@@ -1655,7 +1645,6 @@ fn resolve_subagent_toolset(
         harness_override: harness_agent_type,
         parent_agent_name: ctx.parent_agent_name.as_deref(),
         parent_model_agent_type: ctx.parent_model_agent_type.as_deref(),
-        file_tool_overrides: ctx.file_tool_overrides.as_deref(),
     };
     xai_grok_subagent_resolution::apply_harness_toolset(
         subagent_type,

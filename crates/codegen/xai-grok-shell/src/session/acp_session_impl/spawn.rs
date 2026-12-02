@@ -258,10 +258,6 @@ pub(crate) async fn spawn_session_actor(
     inference_idle_timeout_secs: u64,
     max_retries: Option<u32>,
     subagent_rate_limit_max_attempts: u32,
-    web_search_sampling_config: Option<xai_grok_sampler::SamplerConfig>,
-    web_fetch_config: xai_grok_tools::implementations::grok_build::web_fetch::WebFetchConfig,
-    image_gen_config: xai_grok_tools::implementations::grok_build::image_gen::ImageGenConfig,
-    video_gen_config: xai_grok_tools::implementations::grok_build::video_gen::VideoGenConfig,
     app_builder_deployer_config: xai_grok_tools::implementations::grok_build::app_builder::AppBuilderDeployerConfig,
     write_file_enabled: bool,
     active_agent_messages_enabled: bool,
@@ -273,7 +269,6 @@ pub(crate) async fn spawn_session_actor(
     subagents_enabled: bool,
     subagents_max_depth: u32,
     workflow_max_concurrent_agents: usize,
-    media_gen_batch_limits: xai_grok_tools::media_gen_limits::MediaGenBatchLimits,
     ask_user_question_enabled: bool,
     client_hooks: crate::extensions::hooks::ClientHooks,
     prompt_display_cwd: Option<String>,
@@ -343,10 +338,7 @@ pub(crate) async fn spawn_session_actor(
             let deny_read_globs = handle.deny_read_globs();
             (handle, dummy_rx, deny_read_globs)
         } else {
-            let web_fetch_allowed_domains = match &web_fetch_config {
-                WebFetchConfig::Enabled { params } => params.allowed_domains(),
-                WebFetchConfig::Disabled => vec![],
-            };
+            let web_fetch_allowed_domains = Vec::new();
             let project_trusted = if prefetch.scan().is_gathered() {
                 prefetch
                     .resolve_trust(tool_context.cwd.as_path(), remote_settings.as_ref())
@@ -486,31 +478,7 @@ pub(crate) async fn spawn_session_actor(
     } else {
         crate::util::config::resolve_web_search_domains_from_disk()
     };
-    let web_search_config = if disable_web_search {
-        xai_grok_tools::implementations::WebSearchConfig::Disabled
-    } else if let Some(cfg) = web_search_sampling_config {
-        if let Some(api_key) = cfg.api_key {
-            xai_grok_tools::implementations::WebSearchConfig::Enabled {
-                api_key,
-                base_url: cfg.base_url,
-                model: cfg.model,
-                extra_headers: cfg.extra_headers,
-                alpha_test_key: credentials.alpha_test_key.clone(),
-                allowed_domains: web_search_domains
-                    .as_ref()
-                    .and_then(|o| o.allowed_domains.clone()),
-                excluded_domains: web_search_domains
-                    .as_ref()
-                    .and_then(|o| o.excluded_domains.clone()),
-            }
-        } else {
-            tracing::warn!("web_search disabled: resolved config has no API key");
-            xai_grok_tools::implementations::WebSearchConfig::Disabled
-        }
-    } else {
-        tracing::warn!("web_search disabled: configured model could not be resolved");
-        xai_grok_tools::implementations::WebSearchConfig::Disabled
-    };
+    let backend_web_search_enabled = !disable_web_search;
     drop(web_search_config_step);
     let embed_base_url = sampling_config.base_url.clone();
     let embed_api_key = sampling_config.api_key.clone();
@@ -794,12 +762,6 @@ pub(crate) async fn spawn_session_actor(
     let (user_question_tx, user_question_rx) = tokio::sync::mpsc::unbounded_channel::<
         xai_grok_tools::implementations::grok_build::ask_user_question::types::UserQuestionRequest,
     >();
-    let attribution_callback_for_spec = auth_manager.as_ref().map(|am| {
-        xai_grok_login::attribution::ShellAttribution::new_tool_callback(
-            am.clone(),
-            Some(session_info.id.0.to_string()),
-        )
-    });
     let (memory_init_timer, memory_init_span) = spawn_await_step!(
         "memory_init",
         memory_chunks = tracing::field::Empty,
@@ -1087,14 +1049,10 @@ pub(crate) async fn spawn_session_actor(
         memory_backend: memory_backend_for_spec,
         memory_v2_access: crate::session::agent_rebuild::MemoryV2AccessSlot::new(memory_v2_access),
         memory_v2_exposed: memory_v2_exposed(memory_config.as_ref()),
-        web_search_config: web_search_config.clone(),
+        backend_web_search_enabled,
         web_search_domains,
         backend_search: backend_tools_enabled,
-        web_fetch_config: web_fetch_config.clone(),
-        image_gen_config: image_gen_config.clone(),
-        video_gen_config: video_gen_config.clone(),
         app_builder_deployer_config: app_builder_deployer_config.clone(),
-        media_gen_batch_limits,
         write_file_enabled,
         active_agent_messages_enabled,
         agent_message_sender,
@@ -1111,10 +1069,8 @@ pub(crate) async fn spawn_session_actor(
         paths_config,
         context_window_tokens,
         prompt_working_directory: prompt_display_cwd.clone(),
-        lsp: tool_context.lsp.clone(),
         plugin_registry: plugin_registry.clone(),
         api_key_provider: api_key_provider.clone(),
-        attribution_callback: attribution_callback_for_spec,
         tool_params_json: tool_params_json.clone(),
         subagent_event_tx: tool_context.subagent_event_tx.clone(),
         subagent_coordinator_sender: tool_context.subagent_coordinator_sender.clone(),
@@ -2337,10 +2293,6 @@ pub(crate) async fn spawn_session_on_thread(
     inference_idle_timeout_secs: u64,
     max_retries: Option<u32>,
     subagent_rate_limit_max_attempts: u32,
-    web_search_sampling_config: Option<xai_grok_sampler::SamplerConfig>,
-    web_fetch_config: xai_grok_tools::implementations::grok_build::web_fetch::WebFetchConfig,
-    image_gen_config: xai_grok_tools::implementations::grok_build::image_gen::ImageGenConfig,
-    video_gen_config: xai_grok_tools::implementations::grok_build::video_gen::VideoGenConfig,
     app_builder_deployer_config: xai_grok_tools::implementations::grok_build::app_builder::AppBuilderDeployerConfig,
     write_file_enabled: bool,
     active_agent_messages_enabled: bool,
@@ -2352,7 +2304,6 @@ pub(crate) async fn spawn_session_on_thread(
     subagents_enabled: bool,
     subagents_max_depth: u32,
     workflow_max_concurrent_agents: usize,
-    media_gen_batch_limits: xai_grok_tools::media_gen_limits::MediaGenBatchLimits,
     ask_user_question_enabled: bool,
     client_hooks: crate::extensions::hooks::ClientHooks,
     prompt_display_cwd: Option<String>,
@@ -2537,10 +2488,6 @@ pub(crate) async fn spawn_session_on_thread(
                     inference_idle_timeout_secs,
                     max_retries,
                     subagent_rate_limit_max_attempts,
-                    web_search_sampling_config,
-                    web_fetch_config,
-                    image_gen_config,
-                    video_gen_config,
                     app_builder_deployer_config,
                     write_file_enabled,
                     active_agent_messages_enabled,
@@ -2550,7 +2497,6 @@ pub(crate) async fn spawn_session_on_thread(
                     subagents_enabled,
                     subagents_max_depth,
                     workflow_max_concurrent_agents,
-                    media_gen_batch_limits,
                     ask_user_question_enabled,
                     client_hooks,
                     prompt_display_cwd,

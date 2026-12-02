@@ -3,7 +3,7 @@
 //! MCP / web_fetch / session-grant pre-decisions.
 //! Holds no session state; callers pass a `PermissionState` snapshot.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::permission::auto_mode::{
@@ -29,9 +29,7 @@ use crate::permission::shell_access::{
 use crate::permission::state::PermissionState;
 use crate::permission::types::{AccessKind, Decision, RequestPathContext};
 use xai_grok_mcp::servers::parse_mcp_qualified_name;
-use xai_grok_tools::implementations::grok_build::web_fetch::{
-    DomainMatcher, domain::normalize_domain,
-};
+use xai_grok_permission_rules::domain::normalize_domain;
 use xai_grok_tools::types::resources::resolve_model_path;
 
 mod bash_grants;
@@ -84,6 +82,198 @@ pub(crate) fn mcp_pre_decision(
         return Some(Decision::Allow);
     }
     None
+}
+
+/// Default static web_fetch allowlist retained for permission-policy compatibility.
+pub(crate) static DEFAULT_ALLOWED_DOMAINS: &[&str] = &[
+    // xAI
+    "x.ai",
+    "console.x.ai",
+    "docs.x.ai",
+    "api.x.ai",
+    // Programming languages
+    "docs.python.org",
+    "en.cppreference.com",
+    "docs.oracle.com",
+    "learn.microsoft.com",
+    "developer.mozilla.org",
+    "go.dev",
+    "pkg.go.dev",
+    "www.php.net",
+    "docs.swift.org",
+    "kotlinlang.org",
+    "ruby-doc.org",
+    "doc.rust-lang.org",
+    "docs.rs",
+    "www.typescriptlang.org",
+    // Web and JS frameworks
+    "react.dev",
+    "angular.io",
+    "vuejs.org",
+    "nextjs.org",
+    "expressjs.com",
+    "nodejs.org",
+    "bun.sh",
+    "jquery.com",
+    "getbootstrap.com",
+    "tailwindcss.com",
+    "d3js.org",
+    "threejs.org",
+    "redux.js.org",
+    "webpack.js.org",
+    "jestjs.io",
+    "reactrouter.com",
+    // Python frameworks
+    "docs.djangoproject.com",
+    "flask.palletsprojects.com",
+    "fastapi.tiangolo.com",
+    "pandas.pydata.org",
+    "numpy.org",
+    "www.tensorflow.org",
+    "pytorch.org",
+    "scikit-learn.org",
+    "matplotlib.org",
+    "requests.readthedocs.io",
+    "jupyter.org",
+    // PHP frameworks
+    "laravel.com",
+    "symfony.com",
+    "wordpress.org",
+    // Java frameworks
+    "docs.spring.io",
+    "hibernate.org",
+    "tomcat.apache.org",
+    "gradle.org",
+    "maven.apache.org",
+    // .NET
+    "asp.net",
+    "dotnet.microsoft.com",
+    "nuget.org",
+    "blazor.net",
+    // Mobile
+    "reactnative.dev",
+    "docs.flutter.dev",
+    "developer.apple.com",
+    "developer.android.com",
+    // Data science / ML
+    "keras.io",
+    "spark.apache.org",
+    "huggingface.co",
+    "www.kaggle.com",
+    // Databases
+    "redis.io",
+    "www.postgresql.org",
+    "dev.mysql.com",
+    "www.sqlite.org",
+    "graphql.org",
+    "prisma.io",
+    // Cloud and DevOps
+    "docs.aws.amazon.com",
+    "cloud.google.com",
+    "kubernetes.io",
+    "www.docker.com",
+    "www.terraform.io",
+    "www.ansible.com",
+    "vercel.com/docs",
+    "docs.netlify.com",
+    "devcenter.heroku.com",
+    // Testing and monitoring
+    "cypress.io",
+    "selenium.dev",
+    // Game development
+    "docs.unity.com",
+    "docs.unrealengine.com",
+    // Other tools
+    "git-scm.com",
+    "nginx.org",
+    "httpd.apache.org",
+];
+
+#[derive(Debug, Clone)]
+enum HostEntry {
+    AnyPath,
+    PathPrefixes(Vec<String>),
+}
+
+/// Precomputed static domain allowlist (O(1) host lookup + path-prefix scan).
+#[derive(Debug, Clone)]
+pub(crate) struct DomainMatcher {
+    entries: HashMap<String, HostEntry>,
+}
+
+impl DomainMatcher {
+    pub(crate) fn new(raw_entries: &[String]) -> Self {
+        let mut entries: HashMap<String, HostEntry> = HashMap::new();
+        for raw in raw_entries {
+            let normalized = normalize_domain(raw);
+            if normalized.is_empty() {
+                continue;
+            }
+            let (host, path) = match normalized.find('/') {
+                Some(i) => match (normalized.get(..i), normalized.get(i..)) {
+                    (Some(host), path) => (host.to_owned(), path),
+                    _ => continue,
+                },
+                None => (normalized, None),
+            };
+            match path {
+                None => {
+                    entries.insert(host, HostEntry::AnyPath);
+                }
+                Some(raw_path) => {
+                    if matches!(entries.get(&host), Some(HostEntry::AnyPath)) {
+                        continue;
+                    }
+                    let prefix = raw_path.trim_end_matches('/');
+                    let prefix = if prefix.is_empty() || prefix == "/" {
+                        entries.insert(host, HostEntry::AnyPath);
+                        continue;
+                    } else if prefix.starts_with('/') {
+                        prefix.to_owned()
+                    } else {
+                        format!("/{prefix}")
+                    };
+                    entries
+                        .entry(host)
+                        .and_modify(|e| {
+                            if let HostEntry::PathPrefixes(v) = e
+                                && !v.contains(&prefix)
+                            {
+                                v.push(prefix.clone());
+                            }
+                        })
+                        .or_insert_with(|| HostEntry::PathPrefixes(vec![prefix]));
+                }
+            }
+        }
+        Self { entries }
+    }
+
+    pub(crate) fn allows(&self, url: &url::Url) -> bool {
+        let Some(raw_host) = url.host_str() else {
+            return false;
+        };
+        let host = normalize_domain(raw_host);
+        match self.entries.get(&host) {
+            Some(HostEntry::AnyPath) => true,
+            Some(HostEntry::PathPrefixes(prefixes)) => {
+                let url_path = url.path().to_lowercase();
+                prefixes.iter().any(|prefix| {
+                    url_path == *prefix
+                        || (url_path.starts_with(prefix.as_str())
+                            && url_path.as_bytes().get(prefix.len()) == Some(&b'/'))
+                })
+            }
+            None => false,
+        }
+    }
+}
+
+/// Extract and normalize the domain from a raw URL string.
+pub(crate) fn domain_from_url(raw_url: &str) -> Option<String> {
+    url::Url::parse(raw_url)
+        .ok()
+        .and_then(|u| u.host_str().map(normalize_domain))
 }
 
 /// Canonical key for a persisted web_fetch deny: the host lowercased with the trailing dot trimmed. Entry `example.com` still denies `www.example.com`, because `www.` is an ordinary subdomain label to the matcher.
@@ -981,7 +1171,7 @@ pub(crate) fn session_grant_pre_decision(
             if let Some(reject) = web_fetch_deny_pre_decision(&parsed_url, state) {
                 return Some((reject, reasons::SESSION_DENY));
             }
-            if static_domain_matcher.is_some_and(|matcher| matcher.check(&parsed_url).is_none()) {
+            if static_domain_matcher.is_some_and(|matcher| matcher.allows(&parsed_url)) {
                 return grant_allow(reasons::STATIC_ALLOWLIST);
             }
             let domain = normalize_domain(parsed_url.host_str()?);

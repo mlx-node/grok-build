@@ -132,6 +132,7 @@ struct SessionWorkspace {
     initial_client_mcp_servers: Vec<acp::McpServer>,
     mcp_servers: Vec<acp::McpServer>,
     mcp_meta_config_map: McpMetaConfigMap,
+    project_trusted: bool,
     trust_scan: crate::agent::folder_trust::TrustScan,
 }
 fn session_info_for(session_id: &acp::SessionId, cwd: &AbsPathBuf) -> SessionInfo {
@@ -179,7 +180,7 @@ impl MvpAgent {
             .map_err(|e| acp::Error::invalid_params().data(e.to_string()))?;
         let remote_settings = self.cfg.borrow().remote_settings.clone();
         self.report_setup_phase(SessionSetupPhase::FolderTrust);
-        let (_allowed, trust_scan) =
+        let (project_trusted, trust_scan) =
             folder_trust::gather_and_record(cwd.as_path(), remote_settings.as_ref(), false);
         let (initial_client_mcp_servers, mcp_servers) = self
             .resolve_mcp_servers(client_mcp_servers, cwd.as_path())
@@ -190,6 +191,7 @@ impl MvpAgent {
             initial_client_mcp_servers,
             mcp_servers,
             mcp_meta_config_map: parse_mcp_meta_config(meta),
+            project_trusted,
             trust_scan,
         })
     }
@@ -329,6 +331,7 @@ impl MvpAgent {
             initial_client_mcp_servers,
             mcp_servers,
             mcp_meta_config_map,
+            project_trusted,
             trust_scan,
         } = self
             .resolve_workspace(
@@ -337,6 +340,14 @@ impl MvpAgent {
                 arguments.meta.as_ref(),
             )
             .await?;
+        let project_trusted =
+            project_trusted && folder_trust::project_scope_allowed(cwd.as_path());
+        self.validate_session_start_retirements(
+            arguments.meta.as_ref(),
+            cwd.as_path(),
+            project_trusted,
+            None,
+        )?;
         let client_session_id = arguments
             .meta
             .as_ref()
@@ -833,6 +844,7 @@ impl MvpAgent {
             initial_client_mcp_servers,
             mcp_servers,
             mcp_meta_config_map,
+            project_trusted,
             trust_scan,
         } = self
             .resolve_workspace(&cwd, client_mcp_servers, request_meta.as_ref())
@@ -919,6 +931,18 @@ impl MvpAgent {
             goal_mode_state: _persisted_goal_mode,
             workflow_runs: persisted_workflow_runs,
         } = persistence_info;
+        let project_trusted =
+            project_trusted && folder_trust::project_scope_allowed(cwd.as_path());
+        let mut resolved_persisted_override = if !session_exists {
+            self.validate_session_start_retirements(
+                request_meta.as_ref(),
+                cwd.as_path(),
+                project_trusted,
+                summary.persisted_agent(),
+            )?
+        } else {
+            None
+        };
         let persisted_base_url = self
             .resolve_sampling_config_for_model(&summary.current_model_id, origin_client.clone())
             .base_url;
@@ -1046,6 +1070,14 @@ impl MvpAgent {
             .map(|s| s.to_string())
             .or_else(|| summary.prompt_display_cwd.clone());
         if !self.is_resident(&session_id) {
+            if session_exists {
+                resolved_persisted_override = self.validate_session_start_retirements(
+                    request_meta.as_ref(),
+                    cwd.as_path(),
+                    project_trusted,
+                    summary.persisted_agent(),
+                )?;
+            }
             tracing::info!(
                 session_id = %session_id.0,
                 "load_session: spawning new session actor (session not in memory)"
@@ -1080,7 +1112,7 @@ impl MvpAgent {
                     (summary.agent_profile().cloned(), None)
                 }
                 Some(crate::session::persistence::PersistedAgent::Named(name)) => {
-                    (None, Some(name.clone()))
+                    (resolved_persisted_override, Some(name.clone()))
                 }
                 None => (
                     None,

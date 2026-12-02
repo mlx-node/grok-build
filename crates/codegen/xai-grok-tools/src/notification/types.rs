@@ -232,48 +232,6 @@ pub struct UserQuestionAsked {
     pub questions_json: serde_json::Value,
 }
 
-/// LSP server is being spawned, waiting for initialize handshake.
-#[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct LspServerStarting {
-    pub server_name: String,
-    pub command: String,
-}
-
-/// LSP server initialized successfully and is ready for use.
-#[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct LspServerReady {
-    pub server_name: String,
-}
-
-/// LSP server process died unexpectedly.
-#[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct LspServerCrashed {
-    pub server_name: String,
-}
-
-/// LSP server is being retried after a crash.
-#[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct LspServerRetrying {
-    pub server_name: String,
-    pub attempt: u32,
-    pub max_restarts: u32,
-    pub backoff_ms: u64,
-}
-
-/// LSP server is dead and will not recover (init failure or max restarts exceeded).
-#[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct LspServerFailed {
-    pub server_name: String,
-    pub error: String,
-    /// 0 = init failure (never started), >0 = gave up after N crash restarts.
-    pub attempts: u32,
-}
-
 /// Notification that a scheduled task has fired and its prompt should be executed.
 /// Sent by the `SchedulerActor` when a recurring or one-shot task's interval elapses.
 #[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema)]
@@ -451,12 +409,6 @@ pub enum ToolNotification {
     /// and collect the user's answers.
     UserQuestionAsked(UserQuestionAsked),
 
-    LspServerStarting(LspServerStarting),
-    LspServerReady(LspServerReady),
-    LspServerCrashed(LspServerCrashed),
-    LspServerRetrying(LspServerRetrying),
-    LspServerFailed(LspServerFailed),
-
     /// A scheduled task fired and its prompt should be injected into the session.
     ScheduledTaskFired(ScheduledTaskFired),
 
@@ -516,11 +468,6 @@ notification_variants! {
     PlanModeEntered => PlanModeEntered,
     PlanModeExited => PlanModeExited,
     UserQuestionAsked => UserQuestionAsked,
-    LspServerStarting => LspServerStarting,
-    LspServerReady => LspServerReady,
-    LspServerCrashed => LspServerCrashed,
-    LspServerRetrying => LspServerRetrying,
-    LspServerFailed => LspServerFailed,
     ScheduledTaskFired => ScheduledTaskFired,
     ScheduledTaskRemoved => ScheduledTaskRemoved,
     ScheduledTaskCreated => ScheduledTaskCreated,

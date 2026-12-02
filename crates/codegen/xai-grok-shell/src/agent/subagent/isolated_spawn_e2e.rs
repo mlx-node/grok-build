@@ -33,7 +33,6 @@ fn test_gateway_with_receiver() -> (
 fn spawn_ctx(parent_cwd: PathBuf) -> SubagentSpawnContext {
     let (tx, _rx) = mpsc::unbounded_channel();
     SubagentSpawnContext {
-        lsp: None,
         process_scope: None,
         parent_max_turns: None,
         client_hooks: Default::default(),
@@ -69,10 +68,6 @@ fn spawn_ctx(parent_cwd: PathBuf) -> SubagentSpawnContext {
         session_env: Arc::new(HashMap::new()),
         memory_config: None,
         memory_mode: crate::config::MemoryMode::Legacy,
-        web_search_sampling_config: None,
-        web_fetch_config: Default::default(),
-        image_gen_config: Default::default(),
-        video_gen_config: Default::default(),
         app_builder_deployer_config: Default::default(),
         write_file_enabled: true,
         active_agent_messages_enabled: false,
@@ -101,14 +96,12 @@ fn spawn_ctx(parent_cwd: PathBuf) -> SubagentSpawnContext {
         parent_plugin_registry: None,
         parent_human_rules: None,
         models_manager: Default::default(),
-        file_tool_overrides: None,
         agent_config: None,
         hook_registry: None,
         parent_depth: 0,
         subagents_max_depth: xai_grok_tools::implementations::grok_build::task::MAX_SUBAGENT_DEPTH,
         workflow_max_concurrent_agents:
             crate::session::workflow::host_service::DEFAULT_WORKFLOW_MAX_CONCURRENT_AGENTS,
-        media_gen_batch_limits: xai_grok_tools::media_gen_limits::MediaGenBatchLimits::default(),
         inference_idle_timeout_secs: 600,
         parent_compaction: crate::session::CompactionPins::default(),
         auto_compact_threshold_tiers: super::AutoCompactThresholdTiers::default(),

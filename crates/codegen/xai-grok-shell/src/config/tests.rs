@@ -2310,80 +2310,32 @@ fn zdr_incompatible_tools_env_overrides_toml_false() {
     );
 }
 #[test]
-fn zdr_video_output_s3_deserializes_from_tools_block() {
-    let config: toml::Value = toml::from_str(
+fn legacy_zdr_video_output_s3_preserves_zdr_flag() {
+    without_grok_respect_gitignore(|| {
+        let config: toml::Value = toml::from_str(
             r#"
             [tools]
             disable_zdr_incompatible_tools = true
+            respect_gitignore = true
 
             [tools.zdr_video_output_s3]
             bucket = "team-videos"
             endpoint = "https://s3.example.com"
             region = "us-east-1"
-
-            [tools.zdr_video_output_s3.read_write]
-            access_key_id = "AKIA..."
-            secret_access_key = "secret"
             "#,
         )
         .unwrap();
-    let tc = ToolsConfig::resolve(&config);
-    let s3 = tc.zdr_video_output_s3.expect("zdr_video_output_s3 should deserialize");
-    assert_eq!(s3.bucket, "team-videos");
-    assert!(s3.is_valid());
-}
-#[test]
-fn incomplete_zdr_video_output_s3_is_ignored() {
-    without_grok_respect_gitignore(|| {
-        let config: toml::Value = toml::from_str(
-                r#"
-                [tools]
-                disable_zdr_incompatible_tools = true
-
-                [tools.zdr_video_output_s3]
-                bucket = "team-videos"
-                "#,
-            )
-            .unwrap();
         let tc = ToolsConfig::resolve(&config);
-        assert!(tc.zdr_video_output_s3.is_none());
-        assert!(
-                tc.disable_zdr_incompatible_tools,
-                "incomplete zdr_video_output_s3 must not drop disable_zdr_incompatible_tools"
-            );
-    });
-}
-#[test]
-fn malformed_zdr_video_output_s3_preserves_zdr_flag() {
-    without_grok_respect_gitignore(|| {
-        let config: toml::Value = toml::from_str(
-                r#"
-                [tools]
-                disable_zdr_incompatible_tools = true
-                respect_gitignore = true
-
-                [tools.zdr_video_output_s3]
-                bucket = "team-videos"
-                endpoint = "https://s3.example.com"
-                region = "us-east-1"
-                "#,
-            )
-            .unwrap();
-        let tc = ToolsConfig::resolve(&config);
-        assert!(tc.zdr_video_output_s3.is_none());
         assert!(tc.disable_zdr_incompatible_tools);
         assert!(tc.respect_gitignore);
     });
 }
 #[test]
 fn media_gen_caps_resolve_env_over_toml_over_remote_over_default() {
-    use xai_grok_tools::media_gen_limits::{
-        DEFAULT_MAX_PARALLEL_IMAGE_GEN, DEFAULT_MAX_PARALLEL_VIDEO_GEN,
-    };
     let config: toml::Value = toml::from_str(
-            "[tools.media_gen]\nmax_parallel_image_gen_calls = 2\nmax_parallel_video_gen_calls = 1\n",
-        )
-        .unwrap();
+        "[tools.media_gen]\nmax_parallel_image_gen_calls = 2\nmax_parallel_video_gen_calls = 1\n",
+    )
+    .unwrap();
     let tc = ToolsConfig::resolve(&config);
     assert_eq!(tc.media_gen.max_parallel_image_gen_calls, Some(2));
     assert_eq!(tc.media_gen.max_parallel_video_gen_calls, Some(1));
@@ -2392,11 +2344,17 @@ fn media_gen_caps_resolve_env_over_toml_over_remote_over_default() {
     assert_eq!(image(Some("3"), Some(2), Some(4)), 3);
     assert_eq!(image(None, Some(2), Some(4)), 2);
     assert_eq!(image(None, None, Some(5)), 5);
-    assert_eq!(image(None, None, None), DEFAULT_MAX_PARALLEL_IMAGE_GEN);
+    assert_eq!(
+        image(None, None, None),
+        ToolsConfig::DEFAULT_MAX_PARALLEL_IMAGE_GEN
+    );
     assert_eq!(image(Some("not-a-number"), Some(2), None), 2);
     assert_eq!(image(Some("0"), Some(2), None), 1);
     assert_eq!(image(None, Some(0), Some(3)), 1);
-    assert_eq!(video(None, None, None), DEFAULT_MAX_PARALLEL_VIDEO_GEN);
+    assert_eq!(
+        video(None, None, None),
+        ToolsConfig::DEFAULT_MAX_PARALLEL_VIDEO_GEN
+    );
     assert_eq!(video(Some("9"), Some(1), Some(2)), 9);
 }
 #[test]
