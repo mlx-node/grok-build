@@ -547,7 +547,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             {
                 vec![Effect::DetectForeignResumeHint {
                     canonical_cwd,
-                    compat: app.foreign_session_compat,
+                    compat: app.effective_foreign_session_compat(),
                     grok_home: xai_grok_tools::util::grok_home::grok_home(),
                     launch_token,
                 }]

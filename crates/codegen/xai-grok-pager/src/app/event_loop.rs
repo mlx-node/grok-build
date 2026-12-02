@@ -1206,6 +1206,8 @@ pub(crate) async fn run(
         codex: compat.codex,
         cursor: compat.cursor,
     };
+    app.disabled_resume_skills =
+        crate::app::foreign_sessions::DisabledResumeSkills::from_effective_config(effective_config);
     if let Some(raw) = effective_config {
         app.notification_service = crate::notifications::NotificationService::new(
             crate::notifications::load_notification_config(raw),

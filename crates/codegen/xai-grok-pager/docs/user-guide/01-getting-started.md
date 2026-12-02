@@ -140,9 +140,9 @@ Every conversation is a **session**. Sessions are automatically saved to `~/.mlx
 - Continue the most recent session for the current directory: `mlx agent -c`
 - Open the multi-session [Agent Dashboard](23-dashboard.md): `/dashboard` or `Ctrl+\` (peek, reply, dispatch, pin, rename, stop, or attach across active sessions)
 
-#### Resuming Sessions from Claude Code or Codex
+#### Resuming Sessions from Claude Code, Codex, or Cursor
 
-When the matching `resume-*` skill (`resume-claude` or `resume-codex`) is installed and `[compat.*] sessions` is enabled (the default), `/resume` lists recent **Claude Code** and **Codex** sessions for your working directory alongside native sessions. On the welcome screen, if a recent session from one of those tools is detected, a hint offers `Ctrl+U` to resume it directly into `mlx-agent`.
+`mlx-agent` bundles `resume-claude`, `resume-codex`, and `resume-cursor` by default in `~/.mlx-agent/bundled/skills/` (overridable via `~/.mlx-agent/skills/`). When `[compat.<vendor>] sessions = true` (the default) and the matching skill is enabled, `/resume` automatically scans and lists recent **Claude Code** and **Codex** sessions for your working directory alongside native sessions, and the welcome screen shows a `Ctrl+U` hint to resume a recent one directly (opt out via `[compat.<vendor>] sessions = false` or `[skills] disabled = [...]`). For **Cursor**, invoke `/resume-cursor <id-or-path>` manually.
 
 ### Scrollback
 

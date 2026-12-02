@@ -197,6 +197,7 @@ fn test_app() -> AppView {
         session_picker_deep_search_seq: 0,
         session_picker_list_seq: 0,
         foreign_session_compat: Default::default(),
+        disabled_resume_skills: Default::default(),
         foreign_session_scan_seq: 0,
         foreign_scan_coordinator: Default::default(),
         session_picker_lanes: Default::default(),

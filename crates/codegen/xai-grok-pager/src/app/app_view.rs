@@ -622,6 +622,8 @@ pub struct AppView {
     pub session_picker_list_seq: u64,
     /// Resolved compat-session cells used before checking resume-skill paths.
     pub(crate) foreign_session_compat: xai_grok_foreign_sessions::EnabledForeignSessionSources,
+    /// Resume skills disabled via `[skills].disabled` (startup config or `/skills` toggle).
+    pub(crate) disabled_resume_skills: crate::app::foreign_sessions::DisabledResumeSkills,
     /// Monotonic picker scan sequence, bumped on every open and close.
     pub(crate) foreign_session_scan_seq: u64,
     /// Coalesces obsolete foreign scans across welcome and modal pickers.
@@ -960,6 +962,7 @@ impl AppView {
             session_picker_deep_search_seq: 0,
             session_picker_list_seq: 0,
             foreign_session_compat: Default::default(),
+            disabled_resume_skills: Default::default(),
             foreign_session_scan_seq: 0,
             foreign_scan_coordinator: Default::default(),
             session_picker_lanes: Default::default(),

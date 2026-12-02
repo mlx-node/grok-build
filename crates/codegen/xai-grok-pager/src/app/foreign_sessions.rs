@@ -11,6 +11,65 @@ use xai_grok_foreign_sessions::{
     EnabledForeignSessionSources, ForeignSessionSummary, ForeignSessionTool, RecentForeignSession,
 };
 pub(crate) const RESUME_HINT_WINDOW: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DisabledResumeSkills {
+    pub claude: bool,
+    pub codex: bool,
+    pub cursor: bool,
+}
+impl DisabledResumeSkills {
+    pub(crate) fn from_effective_config(effective_config: Option<&toml::Value>) -> Self {
+        let Some(disabled) = effective_config
+            .and_then(|cfg| cfg.get("skills"))
+            .and_then(|skills| skills.get("disabled"))
+            .and_then(toml::Value::as_array)
+        else {
+            return Self::default();
+        };
+        Self::from_disabled_names(disabled.iter().filter_map(toml::Value::as_str))
+    }
+    pub(crate) fn from_disabled_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut mask = Self::default();
+        for name in names {
+            if let Some(source) = ForeignPickerSource::from_skill_name(name) {
+                mask.set_disabled(source, true);
+            }
+        }
+        mask
+    }
+    pub(crate) fn updated_from_listing(
+        mut self,
+        listing: &xai_grok_shell::extensions::skills::SkillsListResponse,
+    ) -> Self {
+        for source in ForeignPickerSource::ALL {
+            if let Some(skill) = listing
+                .skills
+                .iter()
+                .find(|skill| skill.plugin_name.is_none() && skill.name == source.skill_name())
+            {
+                self.set_disabled(source, !skill.enabled);
+            }
+        }
+        self
+    }
+    fn set_disabled(&mut self, source: ForeignPickerSource, disabled: bool) {
+        match source {
+            ForeignPickerSource::Claude => self.claude = disabled,
+            ForeignPickerSource::Codex => self.codex = disabled,
+            ForeignPickerSource::Cursor => self.cursor = disabled,
+        }
+    }
+    pub(crate) fn mask_sources(
+        self,
+        compat: EnabledForeignSessionSources,
+    ) -> EnabledForeignSessionSources {
+        EnabledForeignSessionSources {
+            claude: compat.claude && !self.claude,
+            codex: compat.codex && !self.codex,
+            cursor: compat.cursor && !self.cursor,
+        }
+    }
+}
 #[derive(Debug, Clone)]
 pub(crate) struct ForeignResumeLaunch {
     token: u64,
@@ -19,6 +78,33 @@ pub(crate) struct ForeignResumeLaunch {
     hint: Option<RecentForeignSession>,
 }
 impl AppView {
+    pub(crate) fn effective_foreign_session_compat(&self) -> EnabledForeignSessionSources {
+        self.disabled_resume_skills
+            .mask_sources(self.foreign_session_compat)
+    }
+    pub(crate) fn set_disabled_resume_skills(&mut self, disabled: DisabledResumeSkills) {
+        if self.disabled_resume_skills == disabled {
+            return;
+        }
+        self.disabled_resume_skills = disabled;
+        let effective = self.effective_foreign_session_compat();
+        let invalid = self.foreign_resume_launch.as_ref().is_some_and(|launch| {
+            !(effective.claude || effective.codex || effective.cursor)
+                || launch.hint.as_ref().is_some_and(|hint| {
+                    !ForeignPickerSource::from_tool(hint.tool).compat_enabled(effective)
+                })
+        });
+        if invalid {
+            self.invalidate_foreign_resume_launch();
+        }
+    }
+    pub(crate) fn sync_disabled_resume_skills(
+        &mut self,
+        listing: &xai_grok_shell::extensions::skills::SkillsListResponse,
+    ) {
+        let updated = self.disabled_resume_skills.updated_from_listing(listing);
+        self.set_disabled_resume_skills(updated);
+    }
     fn has_foreign_resume_startup_conflict(&self) -> bool {
         !self.deferred_startup.is_empty()
     }
@@ -39,7 +125,7 @@ impl AppView {
         self.foreign_resume_launch = None;
     }
     pub(crate) fn begin_foreign_resume_detection(&mut self) -> Option<Effect> {
-        let compat = self.foreign_session_compat;
+        let compat = self.effective_foreign_session_compat();
         if self.foreign_resume_launch.is_some()
             || !(compat.claude || compat.codex || compat.cursor)
             || !self.pristine_foreign_resume_welcome()
@@ -103,8 +189,10 @@ impl AppView {
         if !matches_launch {
             return;
         }
-        let Some(hint) = hint.filter(|_| {
-            self.pristine_foreign_resume_welcome()
+        let effective = self.effective_foreign_session_compat();
+        let Some(hint) = hint.filter(|hint| {
+            ForeignPickerSource::from_tool(hint.tool).compat_enabled(effective)
+                && self.pristine_foreign_resume_welcome()
                 && self
                     .foreign_resume_launch
                     .as_ref()
@@ -246,6 +334,14 @@ impl ForeignPickerSource {
             Self::Claude => "resume-claude",
             Self::Codex => "resume-codex",
             Self::Cursor => "resume-cursor",
+        }
+    }
+    fn from_skill_name(name: &str) -> Option<Self> {
+        match name {
+            "resume-claude" => Some(Self::Claude),
+            "resume-codex" => Some(Self::Codex),
+            "resume-cursor" => Some(Self::Cursor),
+            _ => None,
         }
     }
     fn compat_enabled(self, compat: EnabledForeignSessionSources) -> bool {
@@ -805,5 +901,222 @@ mod tests {
         );
         let ids: Vec<_> = entries.unwrap().into_iter().map(|entry| entry.id).collect();
         assert_eq!(ids, ["native", "a", "b", "z"]);
+    }
+    #[tokio::test]
+    async fn extracted_bundled_skills_satisfy_foreign_picker_skill_gate() {
+        let home = tempfile::tempdir().unwrap();
+        xai_grok_shell::builtin::extract_bundled_skills(home.path());
+        for source in ForeignPickerSource::ALL {
+            let paths = source.skill_paths(home.path());
+            assert!(
+                paths.iter().any(|path| path.is_file()),
+                "expected extracted bundled skill for {:?} at {:?}",
+                source,
+                paths
+            );
+        }
+        let enabled = gated_sources_async(compat_all(), home.path()).await;
+        assert_eq!(
+            enabled,
+            EnabledForeignSessionSources {
+                claude: true,
+                codex: true,
+                cursor: true,
+            }
+        );
+    }
+    #[tokio::test]
+    async fn skills_disabled_suppresses_codex_even_with_bundled_skill_on_disk() {
+        let home = tempfile::tempdir().unwrap();
+        xai_grok_shell::builtin::extract_bundled_skills(home.path());
+        assert!(home.path().join("bundled/skills/resume-codex/SKILL.md").is_file());
+
+        let effective: toml::Value = toml::from_str(
+            r#"
+            [skills]
+            disabled = ["resume-codex"]
+            "#,
+        )
+        .unwrap();
+        let disabled = DisabledResumeSkills::from_effective_config(Some(&effective));
+        assert_eq!(
+            disabled,
+            DisabledResumeSkills {
+                claude: false,
+                codex: true,
+                cursor: false,
+            }
+        );
+
+        let masked = disabled.mask_sources(compat_all());
+        assert_eq!(
+            masked,
+            EnabledForeignSessionSources {
+                claude: true,
+                codex: false,
+                cursor: true,
+            }
+        );
+
+        let gated = gated_sources_async(masked, home.path()).await;
+        assert_eq!(
+            gated,
+            EnabledForeignSessionSources {
+                claude: true,
+                codex: false,
+                cursor: true,
+            }
+        );
+
+        // When only Codex is enabled in compat and `resume-codex` is disabled,
+        // both picker scans and welcome hint detection must be completely suppressed.
+        let mut app = crate::app::app_view::tests::test_app();
+        app.foreign_session_compat = EnabledForeignSessionSources {
+            codex: true,
+            ..Default::default()
+        };
+        app.disabled_resume_skills = disabled;
+        assert_eq!(
+            app.effective_foreign_session_compat(),
+            EnabledForeignSessionSources::default()
+        );
+        assert!(app.begin_foreign_resume_detection().is_none());
+        assert!(
+            scan_effect(
+                Path::new("/repo"),
+                app.effective_foreign_session_compat(),
+                home.path(),
+                ForeignScanCoordinator::default(),
+                1,
+            )
+            .is_none()
+        );
+
+        // Enabling Claude in compat still schedules detection while Codex stays masked off.
+        app.foreign_session_compat.claude = true;
+        assert_eq!(
+            app.effective_foreign_session_compat(),
+            EnabledForeignSessionSources {
+                claude: true,
+                codex: false,
+                cursor: false,
+            }
+        );
+        assert!(app.begin_foreign_resume_detection().is_some());
+    }
+    #[test]
+    fn skills_listing_sync_updates_disabled_mask_without_clobbering_compat() {
+        use xai_grok_shell::extensions::skills::SkillsListResponse;
+        use xai_grok_tools::implementations::skills::types::SkillInfo;
+
+        let mut app = crate::app::app_view::tests::test_app();
+        app.foreign_session_compat = EnabledForeignSessionSources {
+            claude: false,
+            codex: true,
+            cursor: false,
+        };
+        app.disabled_resume_skills = DisabledResumeSkills {
+            claude: false,
+            codex: true,
+            cursor: false,
+        };
+        assert_eq!(
+            app.effective_foreign_session_compat(),
+            EnabledForeignSessionSources::default()
+        );
+
+        // Re-enabling resume-codex in `/skills` restores Codex while preserving
+        // `[compat.claude].sessions = false`.
+        let re_enabled = SkillsListResponse {
+            skills: vec![
+                SkillInfo {
+                    name: "resume-claude".into(),
+                    enabled: true,
+                    ..SkillInfo::default()
+                },
+                SkillInfo {
+                    name: "resume-codex".into(),
+                    enabled: true,
+                    ..SkillInfo::default()
+                },
+            ],
+            scan_errors: Vec::new(),
+        };
+        app.sync_disabled_resume_skills(&re_enabled);
+        assert_eq!(
+            app.effective_foreign_session_compat(),
+            EnabledForeignSessionSources {
+                claude: false,
+                codex: true,
+                cursor: false,
+            }
+        );
+
+        // Seed a detected Codex welcome hint, then disable resume-codex via `/skills`.
+        let Effect::CanonicalizeForeignResumeCwd {
+            requested_cwd,
+            launch_token,
+        } = app.begin_foreign_resume_detection().unwrap()
+        else {
+            panic!("expected canonicalization effect");
+        };
+        let canonical = dunce::canonicalize(&requested_cwd).unwrap();
+        assert!(app.accept_foreign_resume_canonical_cwd(
+            launch_token,
+            &requested_cwd,
+            Some(canonical.clone()),
+        ));
+        app.apply_foreign_resume_detection(
+            launch_token,
+            &canonical,
+            Some(RecentForeignSession {
+                tool: ForeignSessionTool::Codex,
+                native_id: "codex-1".into(),
+                age: Duration::from_secs(10),
+            }),
+        );
+        assert!(app.foreign_resume_hint().is_some());
+
+        // Plugin skill with the same name must not affect the native resume mask.
+        let plugin_only = SkillsListResponse {
+            skills: vec![SkillInfo {
+                name: "resume-codex".into(),
+                plugin_name: Some("third-party".into()),
+                enabled: false,
+                ..SkillInfo::default()
+            }],
+            scan_errors: Vec::new(),
+        };
+        app.sync_disabled_resume_skills(&plugin_only);
+        assert!(app.effective_foreign_session_compat().codex);
+        assert!(app.foreign_resume_hint().is_some());
+
+        // Disabling the native resume-codex skill clears effective Codex and invalidates the hint.
+        let disabled_again = SkillsListResponse {
+            skills: vec![SkillInfo {
+                name: "resume-codex".into(),
+                enabled: false,
+                ..SkillInfo::default()
+            }],
+            scan_errors: Vec::new(),
+        };
+        app.sync_disabled_resume_skills(&disabled_again);
+        assert_eq!(
+            app.effective_foreign_session_compat(),
+            EnabledForeignSessionSources::default()
+        );
+        assert!(app.foreign_resume_hint().is_none());
+
+        // An unrelated listing leaves the existing disabled mask intact.
+        let unrelated = SkillsListResponse {
+            skills: vec![SkillInfo {
+                name: "deploy".into(),
+                enabled: true,
+                ..SkillInfo::default()
+            }],
+            scan_errors: Vec::new(),
+        };
+        app.sync_disabled_resume_skills(&unrelated);
+        assert!(app.disabled_resume_skills.codex);
     }
 }

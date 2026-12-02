@@ -3144,3 +3144,83 @@ fn a_skills_listing_replaces_the_scan_errors() {
         "a retry that scans cleanly clears the errors"
     );
 }
+
+#[test]
+fn skills_toggle_done_syncs_disabled_resume_skills_without_clobbering_compat() {
+    use xai_grok_foreign_sessions::EnabledForeignSessionSources;
+    use xai_grok_tools::implementations::skills::types::SkillInfo;
+
+    let mut app = test_app_with_agent();
+    app.foreign_session_compat = EnabledForeignSessionSources {
+        claude: true,
+        codex: true,
+        cursor: false,
+    };
+
+    // Disable resume-codex via /skills toggle (even if the modal was closed mid-RPC).
+    dispatch(
+        Action::TaskComplete(TaskResult::SkillsToggleDone {
+            agent_id: AgentId(0),
+            result: Ok(xai_grok_shell::extensions::skills::SkillsListResponse {
+                skills: vec![
+                    SkillInfo {
+                        name: "resume-claude".into(),
+                        enabled: true,
+                        ..SkillInfo::default()
+                    },
+                    SkillInfo {
+                        name: "resume-codex".into(),
+                        enabled: false,
+                        ..SkillInfo::default()
+                    },
+                    SkillInfo {
+                        name: "resume-cursor".into(),
+                        enabled: true,
+                        ..SkillInfo::default()
+                    },
+                ],
+                scan_errors: Vec::new(),
+            }),
+        }),
+        &mut app,
+    );
+    assert_eq!(
+        app.effective_foreign_session_compat(),
+        EnabledForeignSessionSources {
+            claude: true,
+            codex: false,
+            cursor: false,
+        }
+    );
+
+    // Re-enabling resume-codex restores Codex while keeping Cursor off (`[compat.cursor].sessions = false`).
+    dispatch(
+        Action::TaskComplete(TaskResult::SkillsToggleDone {
+            agent_id: AgentId(0),
+            result: Ok(xai_grok_shell::extensions::skills::SkillsListResponse {
+                skills: vec![
+                    SkillInfo {
+                        name: "resume-codex".into(),
+                        enabled: true,
+                        ..SkillInfo::default()
+                    },
+                    SkillInfo {
+                        name: "resume-cursor".into(),
+                        enabled: true,
+                        ..SkillInfo::default()
+                    },
+                ],
+                scan_errors: Vec::new(),
+            }),
+        }),
+        &mut app,
+    );
+    assert_eq!(
+        app.effective_foreign_session_compat(),
+        EnabledForeignSessionSources {
+            claude: true,
+            codex: true,
+            cursor: false,
+        }
+    );
+}

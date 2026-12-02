@@ -131,9 +131,9 @@ Important behavior notes:
 
 When you launch `mlx-agent`, the welcome screen lists recent sessions for the current directory. Select one to resume it.
 
-### Foreign Session Resume (Claude Code and Codex)
+### Foreign Session Resume (Claude Code, Codex, and Cursor)
 
-`mlx-agent` can detect and resume recent sessions from Claude Code and Codex for the current directory when the corresponding resume skill (`resume-claude` or `resume-codex`) is installed under `~/.mlx-agent/skills/` (or bundled skills) and compatibility is enabled:
+`mlx-agent` bundles the `resume-claude`, `resume-codex`, and `resume-cursor` skills automatically under `~/.mlx-agent/bundled/skills/` (overridable via `~/.mlx-agent/skills/`). You can invoke `/resume-claude <id>`, `/resume-codex <id>`, or `/resume-cursor <id-or-path>` directly at any time. When `[compat.<vendor>] sessions` is enabled (the default), `mlx-agent` also detects recent Claude Code and Codex sessions for the current directory:
 
 - **In `/resume`**: detected Claude Code and Codex sessions appear alongside native `mlx-agent` sessions with a source badge (`claude`, `codex`). Selecting one launches a new `mlx-agent` session seeded with `/resume-claude <id>` or `/resume-codex <id>`.
 - **On the welcome screen**: if a recent Claude Code or Codex session (within the last 10 minutes) is found for the current working directory, `mlx-agent` shows a tip above the prompt (`Coming from Claude Code? Resume your session from ... using ctrl+u`). Press `Ctrl+U` to resume that session directly.

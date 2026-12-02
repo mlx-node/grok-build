@@ -95,7 +95,7 @@ pub(in crate::app::dispatch) fn dispatch_fetch_session_list(app: &mut AppView) -
         let grok_home = xai_grok_tools::util::grok_home::grok_home();
         crate::app::foreign_sessions::scan_effect(
             &app.cwd,
-            app.foreign_session_compat,
+            app.effective_foreign_session_compat(),
             &grok_home,
             app.foreign_scan_coordinator.clone(),
             foreign_seq,

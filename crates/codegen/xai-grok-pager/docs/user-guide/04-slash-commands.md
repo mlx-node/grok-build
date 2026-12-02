@@ -16,7 +16,7 @@ Start a fresh session and clear the current conversation. Alias: `/clear`.
 
 ### `/resume`
 
-Open the session picker to reload a previous session from disk. When the matching `resume-claude` or `resume-codex` skill is installed and `[compat.*] sessions` is enabled, the picker also includes recent Claude Code and Codex sessions for the current directory.
+Open the session picker to reload a previous session from disk. `resume-claude`, `resume-codex`, and `resume-cursor` ship bundled by default in `~/.mlx-agent/bundled/skills/`; when `[compat.<vendor>] sessions = true` (the default) and the matching skill is enabled, `/resume` automatically scans and includes recent Claude Code and Codex sessions for the current directory (opt out via `[compat.<vendor>] sessions = false` or `[skills] disabled = [...]`). You can also invoke `/resume-claude <id>`, `/resume-codex <id>`, or `/resume-cursor <id-or-path>` directly.
 
 ### `/dashboard`
 

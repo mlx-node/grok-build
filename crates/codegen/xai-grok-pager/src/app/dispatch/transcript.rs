@@ -803,6 +803,9 @@ pub(super) fn handle_skills_toggle_done(
     agent_id: AgentId,
     result: Result<xai_grok_shell::extensions::skills::SkillsListResponse, String>,
 ) -> Vec<Effect> {
+    if let Ok(ref listing) = result {
+        app.sync_disabled_resume_skills(listing);
+    }
     if let Some(agent) = app.agents.get_mut(&agent_id)
         && let Some(ref mut modal) = agent.extensions_modal
     {

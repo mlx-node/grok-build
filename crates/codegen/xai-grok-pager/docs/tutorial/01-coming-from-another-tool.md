@@ -23,10 +23,12 @@ the selected items into `~/.mlx-agent/config.toml`. Re-run it anytime.
 
 ## Resume foreign sessions
 
-When matching `resume-claude` or `resume-codex` skills are installed in
-`~/.mlx-agent/skills/`, `/resume` lists recent Claude Code and Codex
-sessions, and the welcome screen offers a **`Ctrl+U`** shortcut for a recent
-session from the last 10 minutes.
+`resume-claude`, `resume-codex`, and `resume-cursor` ship bundled in
+`~/.mlx-agent/bundled/skills/` by default. When `[compat.<vendor>] sessions = true`
+(default), `/resume` auto-scans recent Claude Code and Codex sessions and
+the welcome screen offers **`Ctrl+U`** for one from the last 10 minutes
+(opt out via `[compat.<vendor>] sessions = false` or `[skills] disabled = [...]`).
+Resume Cursor sessions manually with **`/resume-cursor <id-or-path>`**.
 
 ## Check what was discovered
 

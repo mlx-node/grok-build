@@ -1287,7 +1287,9 @@ fn main() {
         }
         std::process::exit(2);
     }
-    xai_grok_pager::docs::extract_user_guide_docs(&xai_grok_shell::util::grok_home::grok_home());
+    let grok_home = xai_grok_shell::util::grok_home::grok_home();
+    xai_grok_pager::docs::extract_user_guide_docs(&grok_home);
+    xai_grok_shell::builtin::extract_bundled_skills(&grok_home);
     xai_crash_handler::install_terminal_restore_only();
     if xai_grok_shell::util::config::load_crash_handler_enabled_sync() {
         let crash_dir = crash_dir_for(&args);

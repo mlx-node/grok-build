@@ -212,7 +212,7 @@ The `--json` report includes the full detail for each skill: its `name`, `descri
 
 ### Foreign Session Resume Skills
 
-`mlx-agent` looks for foreign session resume skills (`resume-claude` and `resume-codex`) under `~/.mlx-agent/skills/` and `~/.mlx-agent/bundled/skills/`. When a tool's resume skill is installed (and its `[compat.<vendor>] sessions` setting is enabled), `/resume` lists recent Claude Code and Codex sessions alongside native sessions, and the welcome screen shows a `Ctrl+U` hint to resume your most recent foreign session directly.
+`mlx-agent` bundles `resume-claude`, `resume-codex`, and `resume-cursor` automatically under `~/.mlx-agent/bundled/skills/` (you can override any of them by placing your own copy in `~/.mlx-agent/skills/`). They are user-invocable slash commands (`/resume-claude`, `/resume-codex`, `/resume-cursor`) with `disable-model-invocation: true`, so they add zero prompt overhead on normal turns. When `[compat.<vendor>] sessions` is enabled (the default), `/resume` lists recent Claude Code and Codex sessions alongside native sessions, and the welcome screen shows a `Ctrl+U` hint to resume your most recent foreign session directly.
 
 Skills can also come from plugins. When you install a plugin that includes skills, they appear alongside your user and project skills. `mlx-agent inspect` labels each plugin-provided skill with its source as `plugin: <name>`.
 

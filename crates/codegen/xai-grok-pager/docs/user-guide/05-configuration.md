@@ -363,7 +363,7 @@ disabled = ["wip-skill"]              # skill names to keep listed but inactive
 
 ### Harness compatibility
 
-Control vendor compatibility for Cursor, Claude, and Codex. Every cell defaults to `true`. Foreign session discovery (`sessions = true`) requires both the tool's `sessions` cell and the matching `resume-claude` or `resume-codex` skill — a missing skill means zero foreign-session filesystem I/O.
+Control vendor compatibility for Cursor, Claude, and Codex. Every cell defaults to `true`. `mlx-agent` bundles `resume-claude`, `resume-codex`, and `resume-cursor` by default in `~/.mlx-agent/bundled/skills/` (overridable via `~/.mlx-agent/skills/`). Claude Code and Codex auto-scan when `[compat.<vendor>] sessions = true` and the matching skill is enabled; opt out via `[compat.<vendor>] sessions = false` or `[skills] disabled = ["resume-claude", "resume-codex"]` (either skips foreign-session filesystem I/O for that vendor). Cursor supports manual `/resume-cursor <id-or-path>` today (`[compat.cursor] sessions` is reserved for future session scanning).
 
 ```toml
 [compat.cursor]
@@ -372,7 +372,7 @@ rules = true      # scan ~/.cursor/rules/ and <dir>/.cursor/rules/
 agents = true     # scan ~/.cursor/ for named instruction files
 mcps = true       # scan ~/.cursor/mcp.json and <cwd>/.cursor/mcp.json
 hooks = true      # scan ~/.cursor/hooks.json and <cwd>/.cursor/hooks.json
-sessions = true   # reserved for Cursor session scanning
+sessions = true   # reserved for future Cursor session scanning (use /resume-cursor <id-or-path> manually)
 
 [compat.claude]
 skills = true     # scan ~/.claude/skills/ and <cwd>/.claude/skills/
@@ -380,11 +380,11 @@ rules = true      # scan ~/.claude/rules/ and <dir>/.claude/rules/
 agents = true     # scan ~/.claude/ and <dir>/.claude/CLAUDE*.md
 mcps = true       # scan ~/.claude.json for MCP servers
 hooks = true      # scan ~/.claude/settings.json for hooks
-sessions = true   # scan recent Claude Code sessions (when resume-claude skill is present)
+sessions = true   # auto-scan recent Claude Code sessions (opt out here or via [skills] disabled = ["resume-claude"])
 plugins = true    # Claude plugins and <dir>/.claude/agents/, ~/.claude/agents/
 
 [compat.codex]
-sessions = true   # scan recent Codex sessions (when resume-codex skill is present)
+sessions = true   # auto-scan recent Codex sessions (opt out here or via [skills] disabled = ["resume-codex"])
 ```
 
 Codex's `skills`, `rules`, `agents`, `mcps`, and `hooks` cells are reserved and currently inert — they do not enable `.codex` discovery.
