@@ -10,7 +10,6 @@ use crate::app::actions::{
 use crate::app::agent::{AgentCommand, AgentId, AgentSession, AgentState, DeferredModelSwitch};
 use crate::app::agent_view::{ActivePane, AgentView};
 use crate::app::app_view::{ActiveView, AppView, TrustState};
-use crate::app::consent::ConsentState;
 use crate::app::dispatch::ctx::{
     SwitchCause, get_active_agent, reseed_tip_for_new_session, show_welcome, switch_to_agent,
 };
@@ -403,9 +402,8 @@ pub(in crate::app::dispatch) fn dispatch_new_session_inner_with_id(
             loading_replay: false,
             restore_degree: None,
             rate_limited: false,
+            quota_exhausted: false,
             model_incompatible: false,
-            credit_limit_blocked: false,
-            free_usage_blocked: false,
             available_commands: app.bootstrap_acp_commands.clone(),
             available_commands_generation: 1,
             available_tools: None,
@@ -428,7 +426,6 @@ pub(in crate::app::dispatch) fn dispatch_new_session_inner_with_id(
     configure_agent_composer(app, agent_id);
     {
         let agent = app.agents.get_mut(&agent_id).unwrap();
-        agent.apply_credit_balance(app.credit_balance.clone(), app.auto_topup.clone());
         agent.active_pane = ActivePane::Prompt;
     }
     if stay_on_welcome {
@@ -469,7 +466,6 @@ pub(in crate::app::dispatch) fn dispatch_new_session_inner_with_id(
             agent.workspace_mode = mode;
             agent.workspace_mode_cli_locked = locked;
         }
-        agent.apply_credit_balance(app.credit_balance.clone(), app.auto_topup.clone());
         agent.session_starting_since = Some(Instant::now());
         agent.session.prompt_history_loading = true;
     }
@@ -498,7 +494,7 @@ pub(in crate::app::dispatch) fn dispatch_exit_session(app: &mut AppView) -> Vec<
     app.session_picker_content_results = None;
     app.session_picker_content_loading = false;
     app.exit_session_pending = None;
-    if app.screen_mode.is_minimal() && !app.is_zdr_blocked() {
+    if app.screen_mode.is_minimal() {
         effects.extend(dispatch_new_session(app));
     }
     effects
@@ -694,43 +690,7 @@ pub(in crate::app::dispatch) fn dispatch_trust_folder(app: &mut AppView) -> Vec<
 /// Drains only when [`AppView::session_startup_allowed`], the same predicate `AuthComplete` uses, so whichever gate resolves last drains exactly once.
 pub(in crate::app::dispatch) fn finish_trust(app: &mut AppView) -> Vec<Effect> {
     app.trust_state = TrustState::Done;
-    app.welcome_prompt_focused = !app.is_access_blocked();
-    if app.session_startup_allowed() {
-        drain_startup_actions(app)
-    } else {
-        vec![]
-    }
-}
-/// Resolves `consent_state` before the marker write, so a failed write cannot trap the user.
-pub(in crate::app::dispatch) fn dispatch_accept_consent(app: &mut AppView) -> Vec<Effect> {
-    let ConsentState::Pending {
-        notice, legibility, ..
-    } = &app.consent_state
-    else {
-        return vec![];
-    };
-    if !legibility.can_accept() {
-        return vec![];
-    }
-    let notice_id = notice.id.clone();
-    let version = notice.version;
-    app.consent_answered = Some((notice_id.clone(), version));
-    let mut effects = Vec::new();
-    if let Some(account) = app.account_email.clone() {
-        effects.push(Effect::PersistConsentAnswer {
-            account: Some(account),
-            notice_id: notice_id.clone(),
-            version,
-            acked: false,
-        });
-    }
-    effects.push(Effect::RecordConsentUpstream { notice_id, version });
-    effects.extend(finish_consent(app));
-    effects
-}
-fn finish_consent(app: &mut AppView) -> Vec<Effect> {
-    app.consent_state = ConsentState::Done;
-    app.welcome_prompt_focused = !app.is_access_blocked();
+    app.welcome_prompt_focused = true;
     if app.session_startup_allowed() {
         drain_startup_actions(app)
     } else {
@@ -738,7 +698,6 @@ fn finish_consent(app: &mut AppView) -> Vec<Effect> {
     }
 }
 /// Clear EVERY deferred `startup_*` action without replaying any.
-/// Used on paths that must not run startup at all: ZDR-blocked login, and mid-session re-auth (`auth_return_view`) where a session already exists.
 /// A stash (including an incidental mid-session `Ctrl+N` that the chokepoint deferred) can therefore never linger and fire later.
 pub(in crate::app::dispatch) fn clear_startup_actions(app: &mut AppView) {
     let _ = app.deferred_startup.take();
@@ -752,9 +711,9 @@ pub(in crate::app::dispatch) fn welcome_always_isolates(app: &AppView) -> bool {
             crate::app::app_view::WorktreeMode::Always
         )
 }
-/// Auth, folder trust and consent are settled, the account has access, and no logout is underway
+/// Folder trust is settled.
 fn can_create_session(app: &AppView) -> bool {
-    app.session_startup_allowed() && !app.is_access_blocked() && !app.logout_pending
+    app.session_startup_allowed()
 }
 /// Create a background session for the home screen without leaving Welcome.
 /// No-ops when the gate is closed, access is blocked, a session already exists, the user is not on home, or deferred startup will leave home.
@@ -786,11 +745,8 @@ fn configure_agent_composer(app: &mut AppView, agent_id: AgentId) {
     let plan_mode = app.contextual_hints.plan_mode;
     let recap = app.session_recap_available;
     let sharing_enabled = app.sharing_enabled;
-    let usage_visible = app.usage_visible;
-    let usage_command_visible = !app.has_external_auth_provider;
     let chat_mode = app.chat_mode;
     let screen_mode = app.screen_mode;
-    let restricted = app.tier_restricted_commands.clone();
     let plugins_visible = !app.appearance.disable_plugins;
     let Some(agent) = app.agents.get_mut(&agent_id) else {
         return;
@@ -800,14 +756,7 @@ fn configure_agent_composer(app: &mut AppView, agent_id: AgentId) {
     agent.prompt.adopt_command_tags(command_tags);
     agent.prompt.set_contextual_hints(undo, plan_mode);
     agent.set_session_recap_available(recap);
-    agent.apply_app_scoped_gates(
-        sharing_enabled,
-        usage_visible,
-        usage_command_visible,
-        chat_mode,
-        screen_mode,
-        &restricted,
-    );
+    agent.apply_app_scoped_gates(sharing_enabled, chat_mode, screen_mode);
     agent
         .prompt
         .slash_controller
@@ -1220,9 +1169,8 @@ pub(in crate::app::dispatch) fn dispatch_new_worktree_session(
             loading_replay: false,
             restore_degree: None,
             rate_limited: false,
+            quota_exhausted: false,
             model_incompatible: false,
-            credit_limit_blocked: false,
-            free_usage_blocked: false,
             available_commands: app.bootstrap_acp_commands.clone(),
             available_commands_generation: 1,
             available_tools: None,
@@ -1263,14 +1211,7 @@ pub(in crate::app::dispatch) fn dispatch_new_worktree_session(
             .prompt
             .set_contextual_hints(app.contextual_hints.undo, app.contextual_hints.plan_mode);
         agent.set_session_recap_available(app.session_recap_available);
-        agent.apply_app_scoped_gates(
-            app.sharing_enabled,
-            app.usage_visible,
-            !app.has_external_auth_provider,
-            app.chat_mode,
-            app.screen_mode,
-            &app.tier_restricted_commands,
-        );
+        agent.apply_app_scoped_gates(app.sharing_enabled, app.chat_mode, app.screen_mode);
         agent.chat_kind = chat_kind;
         agent.conversation_entry = chat_kind;
         #[cfg(feature = "local-workspace")]
@@ -1293,7 +1234,6 @@ pub(in crate::app::dispatch) fn dispatch_new_worktree_session(
             agent.workspace_mode = mode;
             agent.workspace_mode_cli_locked = locked;
         }
-        agent.apply_credit_balance(app.credit_balance.clone(), app.auto_topup.clone());
         agent
             .prompt
             .slash_controller
@@ -1446,11 +1386,6 @@ pub(in crate::app::dispatch) fn handle_session_created(
                 session_id: session_id_clone.clone(),
             });
         }
-        effects.push(Effect::FetchBilling {
-            agent_id,
-            silent: true,
-            nonce: Default::default(),
-        });
         if let Some(switch) = deferred {
             effects.push(Effect::SwitchModel {
                 agent_id,
@@ -1580,11 +1515,6 @@ pub(in crate::app::dispatch) fn handle_worktree_session_created(
                 session_id: session_id_clone.clone(),
             });
         }
-        effects.push(Effect::FetchBilling {
-            agent_id,
-            silent: true,
-            nonce: Default::default(),
-        });
         if let Some(switch) = deferred {
             effects.push(Effect::SwitchModel {
                 agent_id,

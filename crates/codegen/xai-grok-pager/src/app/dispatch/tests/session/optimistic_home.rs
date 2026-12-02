@@ -69,7 +69,9 @@ fn maybe_create_home_session_is_idempotent() {
 #[test]
 fn maybe_create_home_session_skips_when_gated() {
     let mut app = test_app();
-    app.auth_state = AuthState::Pending { error: None };
+    app.trust_state = TrustState::Pending {
+        workspace: app.cwd.clone(),
+    };
     let effects = maybe_create_home_session(&mut app);
     assert!(effects.is_empty());
     assert!(app.agents.is_empty());
@@ -85,18 +87,6 @@ fn maybe_create_home_session_skips_when_startup_will_leave_home() {
     assert!(app.home_session_agent.is_none());
 }
 #[test]
-fn maybe_create_home_session_skips_when_access_blocked() {
-    let mut app = test_app();
-    app.gate = Some(xai_grok_login::GateInfo {
-        message: "paywall".into(),
-        url: None,
-        label: None,
-    });
-    let effects = maybe_create_home_session(&mut app);
-    assert!(effects.is_empty());
-    assert!(app.agents.is_empty());
-}
-#[test]
 fn maybe_create_home_session_does_not_consume_pending_chat() {
     let mut app = test_app();
     app.deferred_startup.pending_chat = true;
@@ -109,15 +99,6 @@ fn maybe_create_home_session_does_not_consume_pending_chat() {
         app.home_session()
             .is_none_or(|a| !a.chat_kind && !a.conversation_entry)
     );
-}
-#[test]
-fn maybe_create_home_session_skips_when_zdr_blocked() {
-    let mut app = test_app();
-    app.is_zdr = true;
-    app.zdr_access_enabled = false;
-    let effects = maybe_create_home_session(&mut app);
-    assert!(effects.is_empty());
-    assert!(app.agents.is_empty());
 }
 #[test]
 fn welcome_keystroke_reveals_home_session_and_types() {
@@ -671,53 +652,6 @@ fn leave_home_is_a_no_op_behind_the_startup_gate() {
     };
     assert!(dispatch(Action::LeaveHome, &mut app).is_empty());
     assert!(app.agents.is_empty());
-    let mut app = test_app();
-    app.consent_state = crate::app::consent::ConsentState::Pending {
-        notice: crate::app::consent::ConsentNotice {
-            id: "terms".into(),
-            version: 1,
-            title: "Updated terms".into(),
-            segments: vec![crate::app::consent::ConsentSegment::Text("Review.".into())],
-            links: Vec::new(),
-            accept_label: "Got it".into(),
-        },
-        legibility: crate::app::consent::ConsentLegibility::Painted,
-        painted_at: Some(std::time::Instant::now()),
-    };
-    assert!(dispatch(Action::LeaveHome, &mut app).is_empty());
-    assert!(app.agents.is_empty());
-}
-/// The paywall / ZDR menus own every key on Welcome, so typing there never
-/// reaches the leave-home branch (the shared helper is deliberately not access-gated).
-#[test]
-fn typing_on_a_gated_welcome_does_not_leave_home() {
-    let mut app = test_app();
-    app.gate = Some(xai_grok_shell::auth::GateInfo {
-        message: "SuperGrok subscription required".into(),
-        url: Some("https://grok.com/supergrok".into()),
-        label: Some("Subscribe".into()),
-    });
-    app.welcome_prompt_focused = true;
-    let outcome = app.handle_input(&key_event(KeyCode::Char('h'), KeyModifiers::NONE));
-    assert!(
-        !matches!(
-            outcome,
-            InputOutcome::ActionThenForward(_) | InputOutcome::Action(_)
-        ),
-        "paywalled welcome must swallow text keys, got {outcome:?}"
-    );
-    let mut app = test_app();
-    app.is_zdr = true;
-    app.zdr_access_enabled = false;
-    app.welcome_prompt_focused = true;
-    let outcome = app.handle_input(&key_event(KeyCode::Char('h'), KeyModifiers::NONE));
-    assert!(
-        !matches!(
-            outcome,
-            InputOutcome::ActionThenForward(_) | InputOutcome::Action(_)
-        ),
-        "ZDR-blocked welcome must swallow text keys, got {outcome:?}"
-    );
 }
 #[test]
 fn welcome_enter_with_text_sends_prompt_and_leaves_home() {

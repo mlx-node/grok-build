@@ -351,10 +351,6 @@ pub struct SlashController {
     /// Set on session-less surfaces (the agent dashboard's dispatch input) so the dropdown only offers pager-global commands.
     /// Defaults to `false`.
     hide_session_scoped: bool,
-    /// Consumer billing surface; gates `/usage` subcommands. Default `true`.
-    billing_surface_visible: bool,
-    /// Whether `/usage` is offered. Default `true`; cleared for external auth.
-    usage_command_visible: bool,
     workflows_available: bool,
     /// Session run handles for `/workflow` manage-verb autocomplete.
     workflow_runs: Vec<crate::slash::command::WorkflowRunChoice>,
@@ -395,8 +391,6 @@ impl SlashController {
             matcher: FuzzyMatcher::new(),
             cwd,
             hide_session_scoped: false,
-            billing_surface_visible: true,
-            usage_command_visible: true,
             workflows_available: false,
             workflow_runs: Vec::new(),
             screen_mode: crate::app::ScreenMode::Fullscreen,
@@ -421,22 +415,6 @@ impl SlashController {
         command_tags: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>>,
     ) {
         self.command_tags = command_tags;
-    }
-
-    pub fn set_billing_surface_visible(&mut self, visible: bool) {
-        self.billing_surface_visible = visible;
-    }
-
-    pub fn billing_surface_visible(&self) -> bool {
-        self.billing_surface_visible
-    }
-
-    pub fn set_usage_command_visible(&mut self, visible: bool) {
-        self.usage_command_visible = visible;
-    }
-
-    pub fn usage_command_visible(&self) -> bool {
-        self.usage_command_visible
     }
 
     pub fn set_workflows_available(&mut self, available: bool) {
@@ -480,8 +458,6 @@ impl SlashController {
         AppCtx {
             models,
             cwd: &self.cwd,
-            billing_surface_visible: self.billing_surface_visible,
-            usage_command_visible: self.usage_command_visible,
             workflows_available: self.workflows_available,
             saved_workflows: self.registry.saved_workflows(),
             workflow_runs: &self.workflow_runs,
@@ -1461,6 +1437,30 @@ pub fn is_command_complete(line: &str, registry: &CommandRegistry) -> bool {
     !invocation.args.trim().is_empty()
 }
 
+/// User-facing guidance when a retired xAI account slash command (`/login`, `/logout`) is submitted.
+pub const RETIRED_ACCOUNT_COMMAND_MESSAGE: &str = "Account login/logout is not supported in mlx-agent. Configure XAI_API_KEY or api_key/env_key in config.toml.";
+
+/// User-facing guidance when the retired xAI account `/privacy` slash command is submitted.
+pub const RETIRED_PRIVACY_COMMAND_MESSAGE: &str = "xAI account privacy settings are not available in mlx-agent. Requests are sent to your configured model endpoint.";
+
+/// Returns guidance for retired xAI slash commands (`/login`, `/logout`, `/privacy`), which remain
+/// reserved so typing them never falls through as a prompt to the model.
+pub fn retired_local_command_message(token: &str) -> Option<&'static str> {
+    if token.eq_ignore_ascii_case("login") || token.eq_ignore_ascii_case("logout") {
+        Some(RETIRED_ACCOUNT_COMMAND_MESSAGE)
+    } else if token.eq_ignore_ascii_case("privacy") {
+        Some(RETIRED_PRIVACY_COMMAND_MESSAGE)
+    } else {
+        None
+    }
+}
+
+/// Parses a raw input line and returns retired-command guidance when it invokes a retired bare
+/// slash command (`/login`, `/logout`, `/privacy`). Qualified names such as `/acme:login` return `None`.
+pub fn retired_local_command_message_for_input(text: &str) -> Option<&'static str> {
+    parse_invocation(text.trim()).and_then(|invocation| retired_local_command_message(invocation.token))
+}
+
 /// A pager-owned name must never be sent to the model as text: the agent's `resolve()` reserves those names without
 /// handling them. Some builtins enqueue rather than execute (`/compact`, `/imagine`, `/loop`): dispatch re-adds
 /// those at the tail of the local queue, so the row's position is not preserved.
@@ -1484,6 +1484,9 @@ pub(crate) fn is_typed_slash_selected(
 ) -> bool {
     if !snap.cursor_in_command {
         return false;
+    }
+    if retired_local_command_message_for_input(text).is_some() {
+        return true;
     }
     let Some(invocation) = parse_invocation(text) else {
         return false;
@@ -1766,16 +1769,6 @@ mod tests {
         assert!(!is_complete_builtin_invocation("great /compact go", &reg));
         assert!(!is_complete_builtin_invocation("plain prompt", &reg));
         assert!(!is_complete_builtin_invocation("/", &reg));
-    }
-
-    #[test]
-    fn is_complete_builtin_invocation_rejects_restricted_builtin() {
-        let mut reg = test_registry();
-        reg.set_restricted_commands(&["usage".to_string()]);
-        assert!(
-            !is_complete_builtin_invocation("/usage", &reg),
-            "a tier-gated command must stay saved as text, not run from a queue row"
-        );
     }
 
     #[test]
@@ -2458,31 +2451,31 @@ mod tests {
     #[test]
     fn smart_case_prefix_match_aligns_ghost_with_fuzzy_ranker() {
         // Nucleo Smart case: all-lowercase query is case-insensitive.
-        assert!(command_prefix_matches_smart("Privacy", "p"));
-        assert!(command_prefix_matches_smart("Privacy", "pr"));
+        assert!(command_prefix_matches_smart("Plugins", "p"));
+        assert!(command_prefix_matches_smart("Plugins", "pl"));
         // Any uppercase in query requires exact (case-sensitive) prefix.
-        assert!(command_prefix_matches_smart("Privacy", "P")); // "P" is exact prefix of "Privacy"
-        assert!(!command_prefix_matches_smart("privacy", "Pr"));
-        assert!(!command_prefix_matches_smart("Privacy", "PR"));
+        assert!(command_prefix_matches_smart("Plugins", "P")); // "P" is exact prefix of "Plugins"
+        assert!(!command_prefix_matches_smart("plugins", "Pl"));
+        assert!(!command_prefix_matches_smart("Plugins", "PL"));
 
         let row = SuggestionRow {
-            display: "/Privacy".to_string(),
+            display: "/Plugins".to_string(),
             description: String::new(),
-            insert_text: "/Privacy ".to_string(),
+            insert_text: "/Plugins ".to_string(),
             indices: Vec::new(),
             tag: None,
             provenance: None,
         };
-        // Without smart-case, starts_with("p") fails on "Privacy" and the ghost disappears
+        // Without smart-case, starts_with("p") fails on "Plugins" and the ghost disappears
         // The dropdown would still highlight the row via CaseMatching::Smart
         let ghost = inline_ghost_from_selected_command("p", 1..2, &row, true).expect(
             "lowercase query must ghost-complete a title-case command (dropdown can select it)",
         );
-        assert_eq!(ghost.full_name, "Privacy");
-        assert_eq!(ghost.text, "rivacy");
+        assert_eq!(ghost.full_name, "Plugins");
+        assert_eq!(ghost.text, "lugins");
 
         // Mixed-case query that is not an exact prefix must not ghost.
-        assert!(inline_ghost_from_selected_command("PR", 1..3, &row, true).is_none());
+        assert!(inline_ghost_from_selected_command("PL", 1..3, &row, true).is_none());
     }
 
     /// Minimal command used to build a hermetic registry where several names tie at the same fuzzy score.
@@ -2524,9 +2517,9 @@ mod tests {
     fn mru_beats_tiebreak_on_equal_fuzzy_score() {
         // Hermetic: three names tie on fuzzy score for `/p`; MRU recency must pick the winner regardless of the live builtin registry
         let mut ctrl = tie_controller(
-            &["privacy", "personas", "plan"],
+            &["plugins", "personas", "plan"],
             &[
-                ("privacy", 1_700_000_900),
+                ("plugins", 1_700_000_900),
                 ("personas", 1_700_000_010),
                 ("plan", 1_700_000_050),
             ],
@@ -2538,37 +2531,14 @@ mod tests {
         let snapshot = state.snapshot();
         let top = snapshot.selection().expect("dropdown open").display.clone();
         assert_eq!(
-            top, "/privacy",
+            top, "/plugins",
             "MRU should rank the most-recently-used tie winner first, got {top}"
         );
         let ghost = snapshot
             .inline_ghost
             .as_ref()
             .expect("ghost tracks selected row");
-        assert_eq!(ghost.full_name, "privacy");
-    }
-
-    /// Tier-restricted commands stay in the dropdown (discoverability) even though `get()` blocks execution.
-    /// Invoking one shows the SuperGrok upsell (covered by the dispatch-level tests).
-    #[test]
-    fn restricted_commands_stay_visible_in_dropdown() {
-        let mut ctrl = SlashController::with_builtins(std::path::PathBuf::from("."));
-        ctrl.registry_mut()
-            .set_restricted_commands(&["usage".to_string()]);
-        assert!(
-            ctrl.registry().get("usage").is_none(),
-            "execution stays blocked"
-        );
-
-        let state = SlashState::default();
-        let models = ModelState::default();
-        ctrl.refresh(&state, "/usa", 4, &models);
-        let snapshot = state.snapshot();
-        let top = snapshot.selection().expect("dropdown open").display.clone();
-        assert_eq!(
-            top, "/usage",
-            "restricted command stays discoverable in the dropdown"
-        );
+        assert_eq!(ghost.full_name, "plugins");
     }
 
     /// With the gate open, both `/always-approve` and `/auto` are offered and dispatchable.
@@ -3416,19 +3386,19 @@ mod tests {
         let state = SlashState::default();
         let models = ModelState::default();
 
-        let text = "hi /imagine\n\n  /execute-plan";
-        let cursor = text.find("/imagine").unwrap() + "/imagine".len();
+        let text = "hi /model\n\n  /execute-plan";
+        let cursor = text.find("/model").unwrap() + "/model".len();
         ctrl.refresh(&state, text, cursor, &models);
         let snapshot = state.snapshot();
         assert!(
             snapshot.cursor_in_command,
-            "cursor at end of /imagine must stay in command mode for Tab"
+            "cursor at end of /model must stay in command mode for Tab"
         );
         assert_eq!(snapshot.args_range, None);
         assert_eq!(
             snapshot.command_range,
-            Some(3..11),
-            "Tab must target /imagine, not the later /execute-plan token"
+            Some(3..9),
+            "Tab must target /model, not the later /execute-plan token"
         );
     }
 

@@ -1229,12 +1229,6 @@ impl DashboardState {
         self.peek_reply.set_auto_mode_available(available);
     }
 
-    /// Replace the restricted slash-command deny list on both dashboard prompt registries (dispatch and peek reply).
-    pub(crate) fn set_restricted_commands(&mut self, names: &[String]) {
-        self.dispatch.set_restricted_commands(names);
-        self.peek_reply.set_restricted_commands(names);
-    }
-
     /// Prefix error text that has no glyph of its own. Messages that already
     /// carry a glyph should not go through this helper.
     pub(crate) fn set_error_toast(&mut self, msg: &str) {
@@ -3136,16 +3130,26 @@ impl DashboardState {
                     // Accept the selected completion; if its insert text ends with a space the row "chains" (more input expected, e.g. `/model `),
                     // otherwise close the dropdown and fall through to the Enter handler which dispatches the slash command
                     let snap = self.dispatch.slash_snapshot();
-                    let chains = snap
-                        .selection()
-                        .is_some_and(|row| row.insert_text.ends_with(' '));
-                    // Accept records MRU and queues an off-thread persist internally
-                    self.dispatch.accept_slash_completion(&self.models);
-                    if chains {
-                        return InputOutcome::Changed;
+                    if snap.cursor_in_command
+                        && crate::slash::retired_local_command_message_for_input(
+                            self.dispatch.text(),
+                        )
+                        .is_some()
+                    {
+                        self.dispatch.slash_close();
+                        slash_accepted_send = true;
+                    } else {
+                        let chains = snap
+                            .selection()
+                            .is_some_and(|row| row.insert_text.ends_with(' '));
+                        // Accept records MRU and queues an off-thread persist internally
+                        self.dispatch.accept_slash_completion(&self.models);
+                        if chains {
+                            return InputOutcome::Changed;
+                        }
+                        self.dispatch.slash_close();
+                        slash_accepted_send = true;
                     }
-                    self.dispatch.slash_close();
-                    slash_accepted_send = true;
                 }
                 _ => {}
             }

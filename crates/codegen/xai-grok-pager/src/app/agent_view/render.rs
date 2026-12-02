@@ -582,11 +582,9 @@ impl AgentView {
         self.overlay_stop_label = overlay_stop_label;
         let super::BannerSlotParams {
             height: banner_height,
-            privacy_banner,
-            mouse_pos,
+            mouse_pos: _,
             tip,
         } = banner;
-        self.privacy_banner.active = privacy_banner;
         self.frame_occluder_rects.clear();
         self.clear_scrollback_selection_state();
         self.refresh_prompt_suggestion_gate();
@@ -630,7 +628,6 @@ impl AgentView {
             self.hit_dashboard.clear();
             self.hit_overlay_prev.clear();
             self.hit_overlay_next.clear();
-            self.privacy_banner.clear_hits();
             self.take_dock_row_request();
             return self.draw_subagent_fullscreen(
                 &child_sid.clone(),
@@ -762,11 +759,6 @@ impl AgentView {
             } else {
                 banner_height
             }
-        } else {
-            banner_height
-        };
-        let banner_height = if privacy_banner {
-            banner_height.max(crate::views::privacy_banner::height(inner_width))
         } else {
             banner_height
         };
@@ -1051,7 +1043,6 @@ impl AgentView {
         let btw_height =
             crate::views::btw_overlay::btw_panel_height(self.btw_state.as_ref(), inner_width);
         let cta_height = match &self.plugin_cta.phase {
-            _ if privacy_banner => 0,
             CtaPhase::Hidden => 0,
             CtaPhase::Matched { .. } if self.prompt.text().trim().is_empty() => 0,
             _ => 1,
@@ -2042,26 +2033,7 @@ impl AgentView {
             self.hit_watching_cue.clear();
             self.hit_plan_approval_status.clear();
         }
-        let privacy_banner_owns_slot =
-            privacy_banner && layout.banner.height >= crate::views::privacy_banner::MIN_HEIGHT;
-        if !privacy_banner_owns_slot {
-            self.privacy_banner.clear_hits();
-        }
-        if privacy_banner_owns_slot {
-            let rects = crate::views::privacy_banner::render(layout.banner, buf, &theme, mouse_pos);
-            self.privacy_banner
-                .hit_opt_in
-                .set_unless_dropdown(Some(rects.opt_in), dropdown_open);
-            self.privacy_banner
-                .hit_opt_out
-                .set_unless_dropdown(Some(rects.opt_out), dropdown_open);
-            self.privacy_banner
-                .hit_terms
-                .set_unless_dropdown(Some(rects.terms), dropdown_open);
-            self.privacy_banner
-                .hit_policy
-                .set_unless_dropdown(Some(rects.policy), dropdown_open);
-        } else if let Some((ref msg, remaining)) = self.mode_switch_banner {
+        if let Some((ref msg, remaining)) = self.mode_switch_banner {
             if layout.banner.height > 0 && layout.banner.width > 4 {
                 let bg = theme.bg_base;
                 for col in 0..layout.banner.width {
@@ -2174,17 +2146,8 @@ impl AgentView {
         let flags: Vec<PromptFlag> =
             mode_flags(mode_label, self.session.permission_label(), &theme);
         let multiline = self.multiline_mode;
-        let warning = self.credit_balance.as_ref().and_then(|bal| {
-            crate::views::credit_bar::usage_warning_for_session(
-                bal,
-                self.auto_topup.as_ref(),
-                self.billing_surface_visible,
-                self.chat_kind,
-            )
-        });
-        let usage_warning_text: Option<String> = warning.as_ref().map(|(t, _)| t.clone());
-        let usage_warning = usage_warning_text.as_deref();
-        let usage_warning_critical = warning.is_some_and(|(_, critical)| critical);
+        let usage_warning = None;
+        let usage_warning_critical = false;
         let info = match &self.prompt_mode {
             PromptMode::Normal => PromptInfo {
                 model_name: &model_label,

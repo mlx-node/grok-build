@@ -1469,6 +1469,12 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                 );
                 return Ok(());
             }
+            Command::Login { .. } | Command::Logout { .. } => {
+                anyhow::bail!(
+                    "xAI account login is not supported in mlx-agent. \
+                     Set XAI_API_KEY or configure a provider in config.toml."
+                );
+            }
             Command::Memory(memory_args) => {
                 let config = xai_grok_shell::config::load_effective_config()?;
                 let mode = xai_grok_shell::config::MemoryConfig::resolve(
@@ -1479,35 +1485,6 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                 )
                 .mode;
                 return xai_grok_pager::memory_cmd::run(memory_args, mode);
-            }
-            Command::Login {
-                legacy: _,
-                oauth,
-                device_auth,
-                devbox,
-            } => {
-                init_tracing_simple("cli");
-                let config = xai_grok_shell::config::load_agent_config_disk_only()
-                    .map_err(|e| anyhow::anyhow!("Failed to create agent config: {e}"))?;
-                let _authenticated = xai_grok_login::run_cli_login(
-                    config.grok_com_config.clone(),
-                    config.login_device_flow,
-                    config.endpoints.proxy_url(),
-                    oauth,
-                    device_auth,
-                    devbox,
-                    |_| {},
-                )
-                .await?;
-                println!();
-                xai_grok_shell::instrumentation::finalize_and_exit(0);
-            }
-            Command::Logout => {
-                init_tracing_simple("cli");
-                let config = xai_grok_shell::config::load_agent_config_disk_only()
-                    .map_err(|e| anyhow::anyhow!("Failed to create agent config: {e}"))?;
-                xai_grok_shell::agent::init::run_cli_logout(&config.grok_com_config)?;
-                xai_grok_shell::instrumentation::finalize_and_exit(0);
             }
             Command::Wrap(ref wrap_args) => {
                 return xai_grok_pager::wrap_cmd::run(wrap_args);
@@ -1612,6 +1589,36 @@ mod tests {
             assert!(matches!(parsed.command, Some(Command::Update { .. })));
             assert!(parsed.prompt.is_none());
         }
+        for args in [
+            vec!["grok", "login"],
+            vec!["grok", "login", "--device-code"],
+        ] {
+            let parsed = PagerArgs::try_parse_from(args).unwrap();
+            assert!(matches!(parsed.command, Some(Command::Login { .. })));
+            assert!(parsed.prompt.is_none());
+        }
+        let parsed = PagerArgs::try_parse_from(["grok", "logout"]).unwrap();
+        assert!(matches!(parsed.command, Some(Command::Logout { .. })));
+        assert!(parsed.prompt.is_none());
+    }
+    #[test]
+    fn headless_resume_parses_restore_code_flag() {
+        let with_restore = PagerArgs::try_parse_from([
+            "grok",
+            "-p",
+            "continue",
+            "--resume",
+            "sess-1",
+            "--restore-code",
+        ])
+        .expect("-p --resume --restore-code parses");
+        assert!(with_restore.restore_code);
+        assert_eq!(with_restore.resume_session.as_deref(), Some("sess-1"));
+
+        let without_restore =
+            PagerArgs::try_parse_from(["grok", "-p", "continue", "--resume", "sess-1"])
+                .expect("-p --resume without --restore-code parses");
+        assert!(!without_restore.restore_code);
     }
     #[test]
     fn default_caps_the_core_count() {

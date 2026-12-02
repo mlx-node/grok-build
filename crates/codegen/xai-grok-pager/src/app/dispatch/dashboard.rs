@@ -83,25 +83,6 @@ pub(super) fn ensure_dashboard_state(app: &mut AppView) {
     state.adopt_command_tags(app.command_tags.clone());
     state.set_screen_mode(app.screen_mode);
     state.set_recap_visible(app.session_recap_available);
-    state.set_restricted_commands(&app.tier_restricted_commands);
-    let billing = app.usage_visible;
-    let usage_cmd = !app.has_external_auth_provider;
-    state
-        .dispatch
-        .slash_controller
-        .set_billing_surface_visible(billing);
-    state
-        .dispatch
-        .slash_controller
-        .set_usage_command_visible(usage_cmd);
-    state
-        .peek_reply
-        .slash_controller
-        .set_billing_surface_visible(billing);
-    state
-        .peek_reply
-        .slash_controller
-        .set_usage_command_visible(usage_cmd);
     app.dashboard = Some(state);
 }
 /// Configure the dashboard for display: snapshot app-wide state (cwd, models, plugins, permission mode) and clear the staged dispatch settings.
@@ -156,17 +137,6 @@ pub(super) fn dispatch_open_dashboard(app: &mut AppView) -> Vec<Effect> {
         app.show_toast("Agent dashboard is disabled in this configuration");
         return vec![];
     }
-    if !matches!(app.auth_state, crate::app::app_view::AuthState::Done) {
-        app.show_toast("Sign in to open the dashboard");
-        return vec![];
-    }
-    if matches!(
-        app.consent_state,
-        crate::app::consent::ConsentState::Pending { .. }
-    ) {
-        app.show_toast("Answer the terms notice to open the dashboard");
-        return vec![];
-    }
     if matches!(app.trust_state, TrustState::Pending { .. }) {
         app.show_toast("Answer the folder-trust question to open the dashboard");
         return vec![];
@@ -185,7 +155,6 @@ pub(super) fn dispatch_open_dashboard(app: &mut AppView) -> Vec<Effect> {
         let workspace = app.workspace_membership.view();
         d.gc_stale_refs(&dashboard_alive_fn(&app.agents, workspace.as_ref()));
         d.set_recap_visible(app.session_recap_available);
-        d.set_restricted_commands(&app.tier_restricted_commands);
     }
     let agent_cwds: Vec<(AgentId, std::path::PathBuf)> = app
         .agents
@@ -975,9 +944,7 @@ pub(super) fn dispatch_dashboard_overlay_cycle(app: &mut AppView, delta: i32) ->
         match app.dashboard.as_ref() {
             Some(d) => crate::views::dashboard::overlay_cycle_order(d, &app.agents),
             None => {
-                if !crate::views::dashboard::dashboard_enabled()
-                    || !matches!(app.auth_state, crate::app::app_view::AuthState::Done)
-                {
+                if !crate::views::dashboard::dashboard_enabled() {
                     return vec![];
                 }
                 let transient = dashboard_state_for_mode(app);
@@ -1021,6 +988,15 @@ pub(super) fn dispatch_dashboard_dispatch(
     text: String,
     attach: bool,
 ) -> Vec<Effect> {
+    dispatch_dashboard_dispatch_inner(app, text, attach, /* check_retired_slash */ true)
+}
+
+fn dispatch_dashboard_dispatch_inner(
+    app: &mut AppView,
+    text: String,
+    attach: bool,
+    check_retired_slash: bool,
+) -> Vec<Effect> {
     if let Some(d) = app.dashboard.as_mut()
         && d.paste_probe_in_flight > 0
     {
@@ -1035,6 +1011,15 @@ pub(super) fn dispatch_dashboard_dispatch(
             d.error_toast = None;
         }
         return dispatch(Action::Quit, app);
+    }
+    if check_retired_slash
+        && let Some(message) = crate::slash::retired_local_command_message_for_input(&trimmed)
+    {
+        if let Some(d) = app.dashboard.as_mut() {
+            d.dispatch.set_text("");
+            d.set_error_toast(message);
+        }
+        return vec![];
     }
     if trimmed.is_empty() {
         if let Some(d) = app.dashboard.as_mut() {
@@ -1119,8 +1104,6 @@ pub(super) fn dispatch_dashboard_dispatch_slash(app: &mut AppView, text: String)
     if trimmed.is_empty() || !trimmed.starts_with('/') {
         return vec![];
     }
-    let coding_data_sharing_opt_out_from_app = app.coding_data_retention_opt_out;
-    let coding_data_sharing_lock_from_app = app.coding_data_sharing_lock();
     let show_tips_from_app = app.show_tips;
     let auto_update_from_app = app.auto_update;
     let respect_manual_folds_from_app = app.appearance.scrollback.scroll.respect_manual_folds;
@@ -1131,21 +1114,17 @@ pub(super) fn dispatch_dashboard_dispatch_slash(app: &mut AppView, text: String)
         let Some(invocation) = parse_invocation(trimmed.as_str()) else {
             return vec![];
         };
+        if let Some(message) = crate::slash::retired_local_command_message(invocation.token) {
+            if let Some(d) = app.dashboard.as_mut() {
+                d.dispatch.set_text("");
+                d.set_error_toast(message);
+            }
+            return vec![];
+        }
         let Some(dashboard) = app.dashboard.as_ref() else {
             return vec![];
         };
         let reg = dashboard.dispatch.slash_controller.registry();
-        if reg.is_restricted(invocation.token) {
-            let token = invocation.token.to_string();
-            if let Some(d) = app.dashboard.as_mut() {
-                d.dispatch.set_text("");
-                d.set_error_toast(&format!(
-                    "/{token} requires SuperGrok: upgrade at {}",
-                    super::billing::UPSELL_URL_UPGRADE
-                ));
-            }
-            return vec![];
-        }
         let Some(command) = reg.get(invocation.token).cloned() else {
             return dispatch_dashboard_dispatch(app, text, false);
         };
@@ -1174,8 +1153,6 @@ pub(super) fn dispatch_dashboard_dispatch_slash(app: &mut AppView, text: String)
             models: &app.models,
             session_id: None,
             screen_mode: app.screen_mode,
-            billing_surface_visible: app.usage_visible,
-            usage_command_visible: !app.has_external_auth_provider,
             pager_state: crate::settings::PagerLocalSnapshot {
                 multiline_mode: dashboard_multiline,
                 yolo_mode: app.default_yolo,
@@ -1188,8 +1165,6 @@ pub(super) fn dispatch_dashboard_dispatch_slash(app: &mut AppView, text: String)
                     .iter()
                     .map(|(id, info)| (info.name.clone(), id.clone()))
                     .collect(),
-                coding_data_sharing_opt_out: coding_data_sharing_opt_out_from_app,
-                coding_data_sharing_lock: coding_data_sharing_lock_from_app,
                 plan_mode_active: false,
                 show_tips: show_tips_from_app,
                 auto_update: auto_update_from_app,
@@ -1264,7 +1239,7 @@ pub(super) fn dispatch_dashboard_dispatch_slash(app: &mut AppView, text: String)
                 d.pending_mode = crate::views::dashboard::DashboardDispatchMode::Plan;
             }
             match description {
-                Some(desc) => dispatch_dashboard_dispatch(app, desc, false),
+                Some(desc) => dispatch_dashboard_dispatch_inner(app, desc, false, false),
                 None => {
                     if let Some(d) = app.dashboard.as_mut() {
                         d.dispatch.set_text("");
@@ -1428,6 +1403,12 @@ pub(super) fn dispatch_dashboard_peek_reply(
     {
         if let Some(d) = app.dashboard.as_mut() {
             d.set_error_toast(super::prompt::LOAD_FAILED_NOTICE);
+        }
+        return vec![];
+    }
+    if let Some(message) = crate::slash::retired_local_command_message_for_input(&text) {
+        if let Some(d) = app.dashboard.as_mut() {
+            d.set_error_toast(message);
         }
         return vec![];
     }

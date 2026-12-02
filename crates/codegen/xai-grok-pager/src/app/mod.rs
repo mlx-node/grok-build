@@ -15,7 +15,6 @@ pub mod agent_view;
 pub mod app_view;
 pub mod cli;
 pub(crate) mod command_catalog;
-pub mod consent;
 pub(crate) mod deferred_subagent_finishes;
 pub use crate::link_opener;
 use xai_grok_telemetry::region;
@@ -44,7 +43,6 @@ pub mod status_blocks;
 pub(crate) mod status_line;
 mod status_line_policy;
 pub mod subagent;
-pub mod subscription;
 pub(crate) mod worktree_session;
 pub(crate) use dispatch::dashboard_stop_readiness;
 /// Display-refresh probe + motion cadence + terminal telemetry at startup.
@@ -517,37 +515,7 @@ pub async fn run(mut args: PagerArgs) -> anyhow::Result<bool> {
     let screen_mode_override = screen_mode_relaunch::take_screen_mode_env_override();
     let cancel = CancellationToken::new();
     let startup_start = std::time::Instant::now();
-    let raw_config = xai_grok_shell::config::load_effective_config()
-        .map_err(|e| anyhow::anyhow!("Failed to load config: {e}"))?;
-    let (grok_com_config, proxy_base_url) =
-        match xai_grok_shell::agent::config::Config::new_from_toml_cfg(&raw_config) {
-            Ok(c) => (c.grok_com_config, c.endpoints.proxy_url()),
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to parse config for auth refresh, using defaults");
-                (
-                    xai_grok_login::GrokComConfig::default(),
-                    xai_grok_shell::agent::config::EndpointsConfig::default().proxy_url(),
-                )
-            }
-        };
-    if let xai_grok_login::PreTuiLoginOutcome::SignedIn(_auth) =
-        xai_grok_login::maybe_run_pre_tui_external_login(
-            &grok_com_config,
-            proxy_base_url.clone(),
-            args.force_login,
-            io::stdin().is_terminal(),
-        )
-        .await?
-    {
-        args.force_login = false;
-    }
     xai_tty_utils::redirect_native_stderr();
-    let _refreshed_auth = tokio::time::timeout(
-        xai_grok_shell::http::STARTUP_AUTH_REFRESH_TIMEOUT,
-        xai_grok_login::try_ensure_fresh_auth(&grok_com_config, proxy_base_url),
-    )
-    .await
-    .unwrap_or(None);
     xai_grok_shell::agent::mvp_agent::warm_async_http_client();
     tokio::task::spawn_blocking(|| {});
     if let Ok(cwd) = std::env::current_dir() {
@@ -711,7 +679,6 @@ pub async fn run(mut args: PagerArgs) -> anyhow::Result<bool> {
         disable_web_search: args.disable_web_search,
         todo_gate: args.todo_gate,
         laziness_debug_log: None,
-        storage_mode: args.storage_mode.clone(),
         client_identifier: args.client_identifier.clone(),
         hunk_tracker_mode,
         terminal: args.terminal,

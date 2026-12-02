@@ -146,8 +146,6 @@ fn app_ctx(models: &ModelState) -> AppCtx<'_> {
     AppCtx {
         models,
         cwd: std::path::Path::new("."),
-        billing_surface_visible: true,
-        usage_command_visible: true,
         workflows_available: true,
         saved_workflows: &[],
         workflow_runs: &[],

@@ -256,34 +256,6 @@ fn init_process(cfg: &AgentConfig) {
     });
 }
 
-/// `grok logout` CLI subcommand: clear the cached session.
-pub fn run_cli_logout(grok_com_config: &xai_grok_login::GrokComConfig) -> anyhow::Result<()> {
-    let grok_home = xai_grok_shell_base::util::grok_home::grok_home();
-    let auth_manager = xai_grok_login::AuthManager::new_with_proxy_base_url(
-        &grok_home,
-        grok_com_config.clone(),
-        crate::agent::config::EndpointsConfig::from_effective_config().proxy_url(),
-    );
-    let result = xai_grok_login::perform_logout(&auth_manager, None, || {})
-        .map_err(|e| anyhow::anyhow!("Failed to clear auth: {e}"))?;
-    if !result.was_logged_in {
-        eprintln!("No cached session to log out of.");
-        if result.api_key_still_set {
-            eprintln!("You are authenticated via XAI_API_KEY (environment variable).");
-        }
-        return Ok(());
-    }
-    if let Some(email) = result.email {
-        eprintln!("Logged out (was signed in as {email})");
-    } else {
-        eprintln!("Logged out");
-    }
-    if result.api_key_still_set {
-        eprintln!("XAI_API_KEY is still set and will be used for authentication.");
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 #[path = "init_tests.rs"]
 mod tests;

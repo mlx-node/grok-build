@@ -95,8 +95,6 @@ mod tests {
             models,
             session_id: None,
             screen_mode: crate::app::ScreenMode::Inline,
-            billing_surface_visible: true,
-            usage_command_visible: true,
             pager_state: crate::settings::PagerLocalSnapshot {
                 multiline_mode: false,
                 yolo_mode: false,
@@ -204,8 +202,6 @@ mod tests {
         let ctx = AppCtx {
             models: &models,
             cwd,
-            billing_surface_visible: true,
-            usage_command_visible: true,
             workflows_available: true,
             saved_workflows: &[],
             workflow_runs: &[],

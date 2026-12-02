@@ -48,7 +48,7 @@ use xai_grok_test_support::MockInferenceServer;
 use super::actions::{Action, TaskResult};
 use super::agent::AgentState;
 use super::agent_view::AgentView;
-use super::app_view::{AppView, AuthState, TrustState};
+use super::app_view::{AppView, TrustState};
 use super::{acp_handler, dispatch, effects};
 use crate::acp::leader_bridge::bridge_channels;
 use crate::acp::model_state::ModelState;
@@ -154,7 +154,7 @@ impl ClusterClient {
             ) else {
                 continue;
             };
-            let (_quit, _meta) = effects::execute(
+            let _quit = effects::execute(
                 eff,
                 &mut self.tasks,
                 &self.app.acp_tx,
@@ -537,7 +537,6 @@ impl PagerLeaderCluster {
             crate::render::draw::EscapeWriter::disconnected(),
         );
         app.leader_mode = true;
-        app.auth_state = AuthState::Done;
         app.trust_state = TrustState::Done;
         app.cwd = self.workdir.path().to_path_buf();
 

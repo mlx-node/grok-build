@@ -477,7 +477,7 @@ fn small_screen_trigger_defers_while_banner_row_occluded() {
     {
         let agent = app.agents.get_mut(&id).unwrap();
         agent.last_terminal_size = (100, 24);
-        agent.privacy_banner.active = true;
+        agent.active_modal = Some(crate::views::modal::howto_list_modal(None));
     }
 
     app.maybe_trigger_small_screen_tip();
@@ -486,7 +486,7 @@ fn small_screen_trigger_defers_while_banner_row_occluded() {
     assert!(app.tip_seen_counts.is_empty(), "no count burned");
 
     // Occluder gone: the next draw evaluates and shows.
-    app.agents.get_mut(&id).unwrap().privacy_banner.active = false;
+    app.agents.get_mut(&id).unwrap().active_modal = None;
     app.maybe_trigger_small_screen_tip();
     assert!(app.small_screen_tip_evaluated);
     assert!(agent_ref(&app, id).ephemeral_tip.is_active());
@@ -1305,17 +1305,14 @@ fn turn_end_drains_next_queued_prompt() {
             agent_id: id,
             result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
     );
 
-    // No re-send (the prompt was already sent at enqueue time): only the billing refresh effect
-    assert_eq!(effects.len(), 1);
-    assert!(matches!(
-        effects.first(),
-        Some(Effect::FetchBilling { silent: true, .. })
-    ));
+    // No re-send (the prompt was already sent at enqueue time)
+    assert!(effects.is_empty());
     assert!(agent_ref(&app, id).session.state.is_turn_running());
     // current_prompt_id was handed off to the second prompt for correlation.
     assert_eq!(
@@ -1352,6 +1349,7 @@ fn prompt_response_fifo_handoff_paints_multi_bubble_combined() {
             agent_id: id,
             result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
@@ -1387,17 +1385,13 @@ fn turn_end_with_empty_queue_stays_idle() {
             agent_id: id,
             result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
     );
 
-    // Silent billing refresh after turn completion.
-    assert_eq!(effects.len(), 1);
-    assert!(matches!(
-        effects.first(),
-        Some(Effect::FetchBilling { silent: true, .. })
-    ));
+    assert!(effects.is_empty());
     assert!(agent_ref(&app, id).session.state.is_idle());
     // Session event "Worked for" added.
     assert_eq!(agent_ref(&app, id).scrollback.len(), 1);
@@ -1422,35 +1416,26 @@ fn multiple_queued_prompts_drain_one_per_turn() {
             agent_id: AgentId(0),
             result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         })
     };
 
-    // Turn end: drain "b" and FetchBilling
-    let effects = dispatch(end_turn(), &mut app);
-    assert!(matches!(effects.first(), Some(Effect::SendPrompt { text, .. }) if text == "b"));
-    assert!(matches!(
-        effects.get(1),
-        Some(Effect::FetchBilling { silent: true, .. })
-    ));
-    assert_eq!(agent_ref(&app, id).session.queue_len(), 1);
-
-    // Turn end: drain "c" and FetchBilling
-    let effects = dispatch(end_turn(), &mut app);
-    assert!(matches!(effects.first(), Some(Effect::SendPrompt { text, .. }) if text == "c"));
-    assert!(matches!(
-        effects.get(1),
-        Some(Effect::FetchBilling { silent: true, .. })
-    ));
-    assert_eq!(agent_ref(&app, id).session.queue_len(), 0);
-
-    // Turn end: FetchBilling only
+    // Turn end: drain "b"
     let effects = dispatch(end_turn(), &mut app);
     assert_eq!(effects.len(), 1);
-    assert!(matches!(
-        effects.first(),
-        Some(Effect::FetchBilling { silent: true, .. })
-    ));
+    assert!(matches!(effects.first(), Some(Effect::SendPrompt { text, .. }) if text == "b"));
+    assert_eq!(agent_ref(&app, id).session.queue_len(), 1);
+
+    // Turn end: drain "c"
+    let effects = dispatch(end_turn(), &mut app);
+    assert_eq!(effects.len(), 1);
+    assert!(matches!(effects.first(), Some(Effect::SendPrompt { text, .. }) if text == "c"));
+    assert_eq!(agent_ref(&app, id).session.queue_len(), 0);
+
+    // Turn end: idle
+    let effects = dispatch(end_turn(), &mut app);
+    assert!(effects.is_empty());
     assert!(agent_ref(&app, id).session.state.is_idle());
 }
 
@@ -1468,16 +1453,12 @@ fn prompt_response_resets_turn_state() {
             agent_id: id,
             result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
     );
-    // Silent billing refresh after turn completion.
-    assert_eq!(effects.len(), 1);
-    assert!(matches!(
-        effects.first(),
-        Some(Effect::FetchBilling { silent: true, .. })
-    ));
+    assert!(effects.is_empty());
     assert!(agent_ref(&app, id).session.state.is_idle());
     assert!(agent_ref(&app, id).turn_started_at.is_none());
     // mark_turn_finished must stamp the activity anchor used by the dashboard relative-time label
@@ -1505,6 +1486,7 @@ fn prompt_response_releases_retained_memory_once() {
             agent_id: id,
             result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
@@ -1527,12 +1509,13 @@ fn turn_end_fetches_prompt_suggestion_when_enabled() {
             agent_id: id,
             result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
     );
 
-    assert_eq!(effects.len(), 2, "suggestion fetch + billing: {effects:?}");
+    assert_eq!(effects.len(), 1, "suggestion fetch: {effects:?}");
     let Some(Effect::FetchPromptSuggestion {
         agent_id,
         generation,
@@ -1585,6 +1568,7 @@ fn cancelled_turn_does_not_fetch_prompt_suggestion() {
             agent_id: id,
             result: Ok(acp::PromptResponse::new(acp::StopReason::Cancelled)),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
@@ -1623,6 +1607,7 @@ fn turn_end_with_draft_does_not_fetch_prompt_suggestion() {
             agent_id: id,
             result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
@@ -1659,6 +1644,7 @@ fn reconnect_pending_turn_end_still_wipes_prompt_suggestion() {
             agent_id: id,
             result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
@@ -1709,6 +1695,7 @@ fn turn_end_with_shared_queue_does_not_fetch_prompt_suggestion() {
             agent_id: id,
             result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
@@ -1857,6 +1844,7 @@ fn prompt_response_context_overflow_suppresses_turn_failed_and_toast() {
                                  model's context window"
                     .to_string()),
                 http_status: None,
+                quota_exhausted: false,
                 prompt_id: None,
             }),
             &mut app,
@@ -1912,6 +1900,7 @@ fn prompt_response_request_failed_banner_suppresses_turn_failed_and_toast() {
                 agent_id: id,
                 result: Err("Server error (500): Something went wrong on our side.".to_string()),
                 http_status: Some(500),
+                quota_exhausted: false,
                 prompt_id: None,
             }),
             &mut app,
@@ -1964,6 +1953,7 @@ fn prompt_response_formatted_401_suppresses_turn_failed_and_stashes_prompt() {
             agent_id: id,
             result: Err("Request failed (401): Invalid or expired credentials".to_string()),
             http_status: Some(401),
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
@@ -1979,82 +1969,6 @@ fn prompt_response_formatted_401_suppresses_turn_failed_and_stashes_prompt() {
     assert!(
         !has_turn_failed,
         "401 must suppress the redundant TurnFailed"
-    );
-    assert_eq!(
-        agent
-            .reauth_stashed_prompt
-            .as_ref()
-            .map(|p| p.text.as_str()),
-        Some("resend me"),
-        "401 must stash the prompt for auto-resubmit after /login"
-    );
-}
-
-#[test]
-fn prompt_response_formatted_402_takes_credit_limit_path() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    {
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.state = AgentState::TurnRunning;
-        agent.turn_started_at = Some(std::time::Instant::now());
-    }
-    // http_status field absent (older shell): the status must be recovered from the formatted text
-    dispatch(
-        Action::TaskComplete(TaskResult::PromptResponse {
-            agent_id: id,
-            result: Err("Request failed (402): Grok Build usage balance exhausted".to_string()),
-            http_status: None,
-            prompt_id: None,
-        }),
-        &mut app,
-    );
-    let agent = agent_ref(&app, id);
-    let has_turn_failed = (0..agent.scrollback.len()).any(|idx| {
-        matches!(
-            agent.scrollback.entry(idx).map(|e| &e.block),
-            Some(RenderBlock::SessionEvent(ev))
-                if matches!(ev.event, SessionEvent::TurnFailed { .. })
-        )
-    });
-    assert!(
-        !has_turn_failed,
-        "a credit-limit 402 shows the upsell, not TurnFailed"
-    );
-}
-
-#[test]
-fn credit_limit_402_does_not_overwrite_stash_when_in_flight_cleared() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    {
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.state = AgentState::TurnRunning;
-        agent.turn_started_at = Some(std::time::Instant::now());
-        agent.session.in_flight_prompt = None;
-        agent.credit_limit_stashed_prompt = Some(crate::app::agent::InFlightPrompt {
-            text: "kept".into(),
-            images: Vec::new(),
-            scrollback_entry: crate::scrollback::EntryId::new(0),
-            combined_scrollback_entries: Vec::new(),
-            chip_elements: Vec::new(),
-        });
-    }
-    dispatch(
-        Action::TaskComplete(TaskResult::PromptResponse {
-            agent_id: id,
-            result: Err("Request failed (402): Grok Build usage balance exhausted".to_string()),
-            http_status: Some(402),
-            prompt_id: None,
-        }),
-        &mut app,
-    );
-    assert_eq!(
-        agent_ref(&app, id)
-            .credit_limit_stashed_prompt
-            .as_ref()
-            .map(|p| p.text.as_str()),
-        Some("kept")
     );
 }
 
@@ -2083,6 +1997,7 @@ fn prompt_response_disk_full_suppresses_turn_failed_and_toast() {
                 agent_id: id,
                 result: Err(xai_fast_worktree::ENOSPC_OS_MESSAGE.to_string()),
                 http_status: None,
+                quota_exhausted: false,
                 prompt_id: None,
             }),
             &mut app,
@@ -2131,6 +2046,7 @@ fn prompt_response_routes_idle_title_through_frame_pipeline() {
             agent_id: id,
             result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
@@ -2192,16 +2108,13 @@ fn turn_complete_notification_suppressed_when_queue_non_empty() {
             agent_id: id,
             result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
     );
-    // No re-send; only billing refresh. The second prompt is adopted.
-    assert_eq!(effects.len(), 1);
-    assert!(matches!(
-        effects.first(),
-        Some(Effect::FetchBilling { silent: true, .. })
-    ));
+    // No re-send; the second prompt is adopted.
+    assert!(effects.is_empty());
     assert!(agent_ref(&app, id).session.state.is_turn_running());
     assert!(
         app.deferred_notification.is_none(),
@@ -2218,6 +2131,7 @@ fn turn_complete_notification_suppressed_when_queue_non_empty() {
             agent_id: id,
             result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
@@ -2467,6 +2381,7 @@ fn prompt_response_disarms_pending_reconcile() {
                     .cloned(),
             )),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: Some("pid-stuck".into()),
         }),
         &mut app,
@@ -2495,16 +2410,12 @@ fn prompt_response_resets_cancelling_to_idle() {
             agent_id: id,
             result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
     );
-    // Silent billing refresh after turn completion.
-    assert_eq!(effects.len(), 1);
-    assert!(matches!(
-        effects.first(),
-        Some(Effect::FetchBilling { silent: true, .. })
-    ));
+    assert!(effects.is_empty());
     assert!(agent_ref(&app, id).session.state.is_idle());
     // Cancellation produces a "Turn cancelled" session event.
     assert_eq!(agent_ref(&app, id).scrollback.len(), 1);
@@ -2536,17 +2447,14 @@ fn cancel_with_queued_prompt_drains_on_completion() {
             agent_id: id,
             result: Ok(acp::PromptResponse::new(acp::StopReason::Cancelled)),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
     );
 
-    assert_eq!(effects.len(), 2);
+    assert_eq!(effects.len(), 1);
     assert!(matches!(effects.first(), Some(Effect::SendPrompt { text, .. }) if text == "queued"));
-    assert!(matches!(
-        effects.get(1),
-        Some(Effect::FetchBilling { silent: true, .. })
-    ));
     assert!(agent_ref(&app, id).session.state.is_turn_running());
     assert_eq!(agent_ref(&app, id).session.queue_len(), 0);
 }
@@ -2564,16 +2472,12 @@ fn cancel_with_empty_queue_stays_idle() {
             agent_id: id,
             result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
     );
-    // Silent billing refresh after turn completion.
-    assert_eq!(effects.len(), 1);
-    assert!(matches!(
-        effects.first(),
-        Some(Effect::FetchBilling { silent: true, .. })
-    ));
+    assert!(effects.is_empty());
     assert!(agent_ref(&app, id).session.state.is_idle());
 }
 
@@ -2617,17 +2521,14 @@ fn cancel_with_multiple_queued_prompts_drains_only_front_prompt() {
             agent_id: id,
             result: Ok(acp::PromptResponse::new(acp::StopReason::Cancelled)),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
     );
 
-    assert_eq!(effects.len(), 2);
+    assert_eq!(effects.len(), 1);
     assert!(matches!(effects.first(), Some(Effect::SendPrompt { text, .. }) if text == "queued-1"));
-    assert!(matches!(
-        effects.get(1),
-        Some(Effect::FetchBilling { silent: true, .. })
-    ));
     assert!(agent_ref(&app, id).session.state.is_turn_running());
     assert_eq!(agent_ref(&app, id).session.queue_len(), 1);
     assert_eq!(
@@ -2670,17 +2571,14 @@ fn cancel_drain_is_blocked_when_editing_front_prompt() {
             agent_id: id,
             result: Ok(acp::PromptResponse::new(acp::StopReason::Cancelled)),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
     );
 
-    // Drain blocked but billing refresh still happens.
-    assert_eq!(effects.len(), 1);
-    assert!(matches!(
-        effects.first(),
-        Some(Effect::FetchBilling { silent: true, .. })
-    ));
+    // Drain blocked.
+    assert!(effects.is_empty());
     assert!(agent_ref(&app, id).session.state.is_idle());
     assert_eq!(agent_ref(&app, id).session.queue_len(), 2);
     assert_eq!(
@@ -2974,6 +2872,7 @@ fn prompt_response_keeps_a_post_turn_plan_review() {
             agent_id: id,
             result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
@@ -3009,6 +2908,7 @@ fn prompt_response_opens_post_turn_review_after_a_successful_plan_turn() {
             agent_id: id,
             result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
@@ -3040,6 +2940,7 @@ fn prompt_response_keeps_the_plan_file_after_a_failed_turn() {
             agent_id: id,
             result: Err("plan turn failed".to_string()),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
@@ -3068,6 +2969,7 @@ fn prompt_response_keeps_the_plan_file_after_a_failed_turn() {
             agent_id: id,
             result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
@@ -3137,6 +3039,7 @@ fn failed_execute_plan_reopens_review() {
             agent_id: id,
             result: Err("execute plan failed".to_owned()),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: Some(prompt_id),
         }),
         &mut app,
@@ -3207,6 +3110,7 @@ fn failed_execute_plan_after_default_confirm_forgets_the_keep() {
             agent_id: id,
             result: Err("execute plan failed".to_owned()),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: Some(prompt_id),
         }),
         &mut app,
@@ -3448,6 +3352,7 @@ fn prompt_response_does_not_drain_during_reconnect() {
             agent_id: id,
             result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
@@ -4260,6 +4165,7 @@ fn cancelled_prompt_response(id: AgentId, cancel_trigger: Option<&str>) -> Actio
         agent_id: id,
         result: Ok(pr),
         http_status: None,
+        quota_exhausted: false,
         prompt_id: None,
     })
 }
@@ -4457,6 +4363,7 @@ fn cancelled_removed_from_queue(id: AgentId, prompt_id: &str) -> Action {
         agent_id: id,
         result: Ok(acp::PromptResponse::new(acp::StopReason::Cancelled).meta(Some(meta))),
         http_status: None,
+        quota_exhausted: false,
         prompt_id: Some(prompt_id.into()),
     })
 }
@@ -4536,6 +4443,7 @@ fn cancelled_response_during_newer_wake_still_shows_cancel_marker() {
             agent_id: id,
             result: Ok(acp::PromptResponse::new(acp::StopReason::Cancelled).meta(Some(meta))),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: Some(prompt_id),
         }),
         &mut app,
@@ -4835,6 +4743,7 @@ fn goal_send_now_painted_block_survives_removed_from_queue_response() {
                     .cloned(),
             )),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: None,
         }),
         &mut app,
@@ -6720,3 +6629,267 @@ fn send_now_from_dashboard_view_still_flushes_image_notice() {
     );
     assert!(toast_text(&app, AgentId(0)).is_none());
 }
+
+#[test]
+fn quota_exhausted_wire_error_without_retry_notification_parks_local_queue() {
+    use xai_grok_shell::sampling::error::{FREE_USAGE_USER_MESSAGE, RATE_LIMITED_ERROR_CODE};
+
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.state = AgentState::TurnRunning;
+        agent.session.current_prompt_id = Some("p-run".into());
+        agent.turn_started_at = Some(std::time::Instant::now());
+        agent.session.enqueue_prompt("queued follow-up".into());
+    }
+
+    let wire_err = acp::Error::new(RATE_LIMITED_ERROR_CODE, "Rate limited").data(
+        "API error (status 429 Too Many Requests): \
+         subscription:free-usage-exhausted: You have used all your free usage.",
+    );
+    let task_result = crate::app::effects::prompt_response_task_result(
+        id,
+        Some("p-run".into()),
+        Err(wire_err),
+        true,
+    );
+
+    let effects = dispatch(Action::TaskComplete(task_result), &mut app);
+    assert!(
+        effects.is_empty(),
+        "quota exhaustion must park the local queue instead of draining, got {effects:?}"
+    );
+    let agent = agent_ref(&app, id);
+    assert!(agent.session.state.is_idle());
+    assert_eq!(agent.session.queue_len(), 1, "queued follow-up must stay parked");
+    assert_eq!(
+        agent.session.pending_prompts.front().map(|p| p.text.as_str()),
+        Some("queued follow-up")
+    );
+    let turn_failed_msg = (0..agent.scrollback.len()).find_map(|idx| match agent.scrollback.entry(idx).map(|e| &e.block) {
+        Some(RenderBlock::SessionEvent(ev)) => match &ev.event {
+            SessionEvent::TurnFailed { error, .. } => Some(error.clone()),
+            _ => None,
+        },
+        _ => None,
+    });
+    assert_eq!(turn_failed_msg.as_deref(), Some(FREE_USAGE_USER_MESSAGE));
+    assert!(
+        !FREE_USAGE_USER_MESSAGE.contains("SuperGrok")
+            && !FREE_USAGE_USER_MESSAGE.contains("grok.com/supergrok")
+    );
+}
+
+#[test]
+fn quota_exhausted_wire_error_with_retry_notification_parks_local_queue() {
+    use xai_grok_shell::extensions::notification::{RetryState, SessionUpdate as XaiSessionUpdate};
+    use xai_grok_shell::sampling::error::{FREE_USAGE_USER_MESSAGE, RATE_LIMITED_ERROR_CODE};
+
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.state = AgentState::TurnRunning;
+        agent.session.current_prompt_id = Some("p-run".into());
+        agent.turn_started_at = Some(std::time::Instant::now());
+        agent.session.enqueue_prompt("queued follow-up".into());
+    }
+
+    let raw_reason = "API error (status 429 Too Many Requests): \
+        subscription:free-usage-exhausted: You have used all your free usage.";
+    let payload = serde_json::json!({
+        "sessionId": "test-session",
+        "update": XaiSessionUpdate::RetryState(RetryState::Exhausted {
+            attempts: 1,
+            reason: raw_reason.into(),
+            is_rate_limited: true,
+        }),
+    });
+    let raw = serde_json::value::RawValue::from_string(payload.to_string()).unwrap();
+    let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
+    let msg = xai_acp_lib::AcpClientMessage::ExtNotification(xai_acp_lib::AcpArgs {
+        request: acp::ExtNotification::new("x.ai/session/update", std::sync::Arc::from(raw)),
+        response_tx,
+    });
+    let _ = crate::app::acp_handler::handle(msg, &mut app);
+    assert!(agent_ref(&app, id).session.quota_exhausted);
+
+    // Even if PromptResponse carries only the already-formatted message, the retry flag keeps the queue parked.
+    let wire_err = acp::Error::new(RATE_LIMITED_ERROR_CODE, "Rate limited").data(raw_reason);
+    let task_result = crate::app::effects::prompt_response_task_result(
+        id,
+        Some("p-run".into()),
+        Err(wire_err),
+        false,
+    );
+    let effects = dispatch(Action::TaskComplete(task_result), &mut app);
+    assert!(
+        effects.is_empty(),
+        "quota exhaustion after retry notification must park the local queue, got {effects:?}"
+    );
+    let agent = agent_ref(&app, id);
+    assert!(agent.session.state.is_idle());
+    assert!(!agent.session.quota_exhausted, "finish_turn must reset quota_exhausted");
+    assert_eq!(agent.session.queue_len(), 1, "queued follow-up must stay parked");
+    let retry_failed_msg = (0..agent.scrollback.len()).find_map(|idx| match agent.scrollback.entry(idx).map(|e| &e.block) {
+        Some(RenderBlock::SessionEvent(ev)) => match &ev.event {
+            SessionEvent::RetryFailed { error, .. } => Some(error.clone()),
+            _ => None,
+        },
+        _ => None,
+    });
+    assert_eq!(retry_failed_msg.as_deref(), Some(FREE_USAGE_USER_MESSAGE));
+}
+
+#[test]
+fn quota_exhausted_wire_error_adopts_pending_server_followup_without_draining_local_queue() {
+    use xai_grok_shell::sampling::error::{FREE_USAGE_USER_MESSAGE, RATE_LIMITED_ERROR_CODE};
+
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.state = AgentState::TurnRunning;
+        agent.session.current_prompt_id = Some("p-run".into());
+        agent.turn_started_at = Some(std::time::Instant::now());
+        agent.session.enqueue_prompt("local queued follow-up".into());
+        // Model buffered stream deltas that arrived for the already-promoted server turn before p-run's PromptResponse landed.
+        agent.pending_adoption_updates.push((
+            "p-server-next".into(),
+            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
+                acp::TextContent::new("buffered server reply"),
+            ))),
+            crate::acp::meta::NotificationMeta {
+                event_id: Some("evt-42".into()),
+                event_seq: Some(42),
+                ..Default::default()
+            },
+        ));
+    }
+    app.pending_running_adoptions.insert(
+        id,
+        crate::app::acp_handler::PendingRunningAdoption {
+            prompt_id: "p-server-next".into(),
+            text: Some("server follow-up".into()),
+            combined_texts: None,
+            kind: "prompt".into(),
+            turn_ended: false,
+        },
+    );
+
+    let wire_err = acp::Error::new(RATE_LIMITED_ERROR_CODE, "Rate limited").data(
+        "API error (status 429 Too Many Requests): \
+         subscription:free-usage-exhausted: You have used all your free usage.",
+    );
+    let task_result = crate::app::effects::prompt_response_task_result(
+        id,
+        Some("p-run".into()),
+        Err(wire_err),
+        true,
+    );
+
+    let effects = dispatch(Action::TaskComplete(task_result), &mut app);
+    assert!(
+        effects.is_empty(),
+        "quota exhaustion must not drain local queue or fetch suggestions, got {effects:?}"
+    );
+    assert!(
+        app.pending_running_adoptions.is_empty(),
+        "stashed server follow-up must be consumed and adopted"
+    );
+
+    let agent = agent_ref(&app, id);
+    assert!(
+        agent.session.state.is_turn_running(),
+        "already-promoted server follow-up must keep pager in TurnRunning instead of orphaning it"
+    );
+    assert_eq!(
+        agent.session.current_prompt_id.as_deref(),
+        Some("p-server-next")
+    );
+    assert!(
+        !agent.session.quota_exhausted,
+        "adopted turn must not inherit stale quota_exhausted state from finished turn"
+    );
+    assert!(
+        agent.pending_adoption_updates.is_empty(),
+        "buffered updates for adopted server follow-up must be flushed"
+    );
+    assert_eq!(
+        agent.last_seen_event_id.as_deref(),
+        Some("evt-42"),
+        "flushed buffered updates must advance last_seen_event_id"
+    );
+    assert_eq!(
+        agent.session.queue_len(),
+        1,
+        "local pending_prompts must remain parked and not drain"
+    );
+    assert_eq!(
+        agent.session.pending_prompts.front().map(|p| p.text.as_str()),
+        Some("local queued follow-up")
+    );
+    let saw_buffered_reply = (0..agent.scrollback.len()).any(|idx| {
+        matches!(
+            agent.scrollback.entry(idx).map(|e| &e.block),
+            Some(RenderBlock::AgentMessage(msg)) if msg.text().contains("buffered server reply")
+        )
+    });
+    assert!(
+        saw_buffered_reply,
+        "buffered assistant chunk from adopted server follow-up must be replayed into scrollback"
+    );
+    let turn_failed_msg = (0..agent.scrollback.len()).find_map(|idx| match agent.scrollback.entry(idx).map(|e| &e.block) {
+        Some(RenderBlock::SessionEvent(ev)) => match &ev.event {
+            SessionEvent::TurnFailed { error, .. } => Some(error.clone()),
+            _ => None,
+        },
+        _ => None,
+    });
+    assert_eq!(turn_failed_msg.as_deref(), Some(FREE_USAGE_USER_MESSAGE));
+}
+
+#[test]
+fn retired_login_logout_and_privacy_rejected_locally_without_model_turn() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+
+    for (cmd, expected) in [
+        ("/login", crate::slash::RETIRED_ACCOUNT_COMMAND_MESSAGE),
+        ("/Login --device-code", crate::slash::RETIRED_ACCOUNT_COMMAND_MESSAGE),
+        ("/logout", crate::slash::RETIRED_ACCOUNT_COMMAND_MESSAGE),
+        ("/LOGOUT now", crate::slash::RETIRED_ACCOUNT_COMMAND_MESSAGE),
+        ("/privacy", crate::slash::RETIRED_PRIVACY_COMMAND_MESSAGE),
+        ("/PRIVACY opt-out", crate::slash::RETIRED_PRIVACY_COMMAND_MESSAGE),
+    ] {
+        app.agents.get_mut(&id).unwrap().prompt.set_text(cmd);
+        let effects = dispatch(Action::SendPrompt(cmd.into()), &mut app);
+        assert!(
+            effects.is_empty(),
+            "{cmd} must not emit model turn effects, got {effects:?}"
+        );
+        let agent = agent_ref(&app, id);
+        assert!(agent.session.state.is_idle(), "{cmd} must leave session idle");
+        assert_eq!(agent.session.queue_len(), 0, "{cmd} must not enqueue a prompt");
+        assert_eq!(agent.prompt.text(), "", "{cmd} must clear composer");
+        let sys = last_system_text(&app, id);
+        assert_eq!(
+            sys, expected,
+            "{cmd} must show retired-command guidance, got {sys:?}"
+        );
+    }
+
+    // Qualified skill names like `/acme:login` and `/acme:privacy` must still pass through / dispatch normally.
+    for qualified in ["/acme:login now", "/acme:privacy"] {
+        let mut fresh_app = test_app_with_agent();
+        let effects = dispatch(Action::SendPrompt(qualified.into()), &mut fresh_app);
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::SendPrompt { text, .. } if text == qualified)),
+            "qualified {qualified} must not be blocked by retired command guard, got {effects:?}"
+        );
+    }
+}
+

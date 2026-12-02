@@ -78,14 +78,8 @@ pub enum Action {
     DeleteCurrentSessionAnswered {
         confirmed: bool,
     },
-    /// Open grok.com in the browser for SuperGrok subscription upsell.
-    OpenSupergrokUrl,
-    /// Re-check subscription status via the shell's `x.ai/auth/check_subscription`.
-    CheckSubscription,
     /// Open an arbitrary URL in the system browser (with scheme validation).
     OpenUrl(String),
-    /// Resubmit the prompt that last hit the credit/usage limit.
-    RetryCreditLimitPrompt,
     /// Open a semantic scrollback link.
     OpenLink(crate::render::osc8::LinkTarget),
     /// Open grok.com managed connectors, appending session teamId when set.
@@ -569,10 +563,6 @@ pub enum Action {
     OpenSettingsFocus {
         key: &'static str,
     },
-    /// Privacy banner `[Opt in]` (ack only after ACP success).
-    PrivacyBannerOptIn,
-    /// Privacy banner `[Opt out]` (always writes the decline; ack only after ACP success).
-    PrivacyBannerOptOut,
     /// Open the command palette (`/help`).
     /// The keybinding path (Ctrl+P) opens it directly in `handle_agent_action`; this lets a slash command reach the same modal through dispatch.
     OpenCommandPalette,
@@ -599,32 +589,10 @@ pub enum Action {
     PermissionFollowup(String),
     /// User cancelled the front permission request (Ctrl-C / Esc in Options mode).
     PermissionCancel,
-    /// Log out: remove credentials and return to the login screen.
-    Logout,
-    /// Log out and immediately start a new login flow.
-    SwitchAccount,
-    /// User pressed login on the welcome screen.
-    Login,
-    /// Cancel an in-progress login that was started from inside a session (`/login` or a 401 re-auth prompt) and return to the previous view.
-    /// Distinct from `Quit`: abandoning a mid-session re-auth must not exit the app or lose the open session.
-    CancelLogin,
-    /// User submitted a manually-pasted auth token (loopback mode).
-    SubmitAuthCode(String),
-    /// Copy the auth URL to the clipboard during authentication.
-    CopyAuthUrl,
-    /// Show the raw auth URL with mouse capture disabled for manual copy.
-    ShowRawAuthUrl,
-    /// Hide the raw auth URL and re-enable mouse capture.
-    HideRawAuthUrl,
     /// Persist the shown workspace key. `Done` only after a durable write, an already-durable key, or auto-trust. A process-local persist stays `Pending`.
     /// already-durable key, or auto-trust. A process-local persist stays `Pending`.
     /// (Declining quits via [`Action::Quit`]; there is no decline action.)
     TrustFolder,
-    /// Replays any session startup deferred behind the notice.
-    /// (Declining quits via [`Action::Quit`]; there is no decline action.)
-    AcceptConsent,
-    /// Opens the notice's nth link. The url is re-read from validated state, never carried here.
-    OpenConsentLink(usize),
     /// A spawned task completed.
     TaskComplete(TaskResult),
     /// Show session info (auth, ID, cwd, model, context usage) instantly.
@@ -642,10 +610,8 @@ pub enum Action {
     ResetSessionTitleToAuto,
     /// Show detailed context usage (progress bar, token breakdown, stats).
     ShowContextInfo,
-    /// `/usage`: session token/cost, plus consumer credits when visible.
+    /// `/usage`: local session token/cost summary.
     ShowUsage,
-    /// `/usage manage`: open consumer billing (a no-op when billing is hidden).
-    ManageBilling,
     /// Commit a read-only list of the queued prompts as a system block (`/queue`).
     /// This is what minimal mode uses in place of the `QueuePane`.
     ShowQueue,
@@ -701,9 +667,6 @@ pub enum Action {
     TriggerDeepSearch,
     /// Force an immediate deep content search, skipping the debounce.
     ForceDeepSearch,
-    SetCodingDataSharing {
-        opted_in: bool,
-    },
     /// `/fork` slash command: parsed args produced by [`crate::slash::commands::fork::parse_fork_args`].
     /// The dispatcher resolves the worktree question (via flag or the local QuestionView modal) before constructing the placeholder.
     Fork(crate::slash::commands::fork::ForkArgs),
@@ -1531,24 +1494,9 @@ pub enum Effect {
         /// Threaded through to `SwitchModelComplete` so `IncompatibleAgent` can roll back.
         prev_model_id: Option<acp::ModelId>,
     },
-    /// Fetch changelog from CDN (both markdown and structured JSON).
-    /// Runs off the render path via `spawn_blocking`.
-    /// Result is cached on `AppView` so `/release-notes` and the welcome screen share it.
-    FetchChangelog,
-    /// Persist `[privacy].privacy_banner_acked` (RFC 3339 dismiss time).
-    PersistPrivacyBannerAcked { acked_at: String },
     /// Persist a plugin CTA dismissal to `[plugin_cta].dismissed`; the locked write sleep-polls the config-init flock, so it must run off the render path.
     /// config-init flock, so it must run off the render path.
     PersistPluginCtaDismissed { plugin_id: String },
-    /// Persist the consent answer to `[consent]` in config.toml.
-    PersistConsentAnswer {
-        account: Option<String>,
-        notice_id: String,
-        version: i32,
-        acked: bool,
-    },
-    /// Files the acceptance server side; the local marker is what stops the re-prompt if it fails.
-    RecordConsentUpstream { notice_id: String, version: i32 },
     /// Persist memory modal fullscreen preference to `[hints]` in config.toml.
     PersistMemoryFullscreen { fullscreen: bool },
     /// Persist the dashboard's `[dashboard]` configuration to `~/.grok/config.toml`.
@@ -1682,17 +1630,6 @@ pub enum Effect {
         agent_id: AgentId,
         session_id: acp::SessionId,
     },
-    /// Send AuthenticateRequest to the agent.
-    Authenticate {
-        request_seq: u64,
-        method_id: acp::AuthMethodId,
-        use_oauth: bool,
-        force_interactive: bool,
-    },
-    /// Poll for auth URL from the agent (ext request).
-    PollAuthUrl { request_seq: u64 },
-    /// Submit a manually-pasted auth code (ext request).
-    SubmitAuthCode { request_seq: u64, code: String },
     /// Fetch MCP server list from the shell (x.ai/mcp/list).
     FetchMcpsList {
         agent_id: AgentId,
@@ -1933,35 +1870,6 @@ pub enum Effect {
         /// `None` for text-only interjections; the wire shape stays byte-identical to legacy.
         blocks: Option<Vec<acp::ContentBlock>>,
     },
-    /// Log out via `x.ai/auth/logout` (shell clears auth.json and in-memory state).
-    Logout,
-    /// Cancel an in-flight interactive auth on the shell (`x.ai/auth/cancel`).
-    /// Used when the user abandons mid-session `/login` so the device-code poll stops instead of running until the code expires.
-    /// `request_seq` scopes the cancel so a delayed RPC cannot tear down a successor login.
-    CancelAuth { request_seq: u64 },
-    /// Re-check subscription status via `x.ai/auth/check_subscription`.
-    /// `verify` scopes the result to a deferred-gate verification (see [`crate::app::subscription`]); `None` for generic checks.
-    CheckSubscription { verify: Option<u64> },
-    /// `x.ai/auth/hydrate_team_capability` for `identity`; the answer is dropped if the account changed meanwhile.
-    HydrateTeamCapability {
-        identity: crate::app::app_view::AuthIdentity,
-    },
-    /// One-shot subscription re-check triggered by a credit-limit 403.
-    /// If the tier changed, the stashed prompt is retried instead of showing the upsell modal.
-    CreditLimitRecheck { agent_id: AgentId },
-    /// Schedule a 5s timer that fires `TaskResult::PaywallCheckTick`.
-    SchedulePaywallCheck,
-    /// Schedule `TaskResult::GateVerifyTimeout { generation }` after [`crate::app::subscription::GATE_VERIFY_TIMEOUT`].
-    /// [`crate::app::subscription::GATE_VERIFY_TIMEOUT`].
-    ScheduleGateVerifyTimeout { generation: u64 },
-    /// Log out then authenticate sequentially in one task.
-    SwitchAccount {
-        request_seq: u64,
-        method_id: acp::AuthMethodId,
-        use_oauth: bool,
-    },
-    /// Clear the auth copy feedback after a delay if its generation is still current.
-    ScheduleClearAuthCopyFeedback { generation: u64 },
     /// Register the current session in the active-session registry
     /// (`~/.grok/active_sessions.json`).
     RegisterActiveSession {
@@ -1972,14 +1880,6 @@ pub enum Effect {
     UnregisterActiveSession { session_id: acp::SessionId },
     /// Quit the application.
     Quit,
-    /// Toggle coding data sharing via ACP.
-    SetCodingDataSharing {
-        agent_id: AgentId,
-        opted_in: bool,
-        /// Write generation, echoed back on the `TaskResult`.
-        /// Writes to this endpoint are concurrent, so only the newest result sets the mirror; an older success only updates the pending write's rollback.
-        seq: u64,
-    },
     /// Rename the current session.
     RenameSession {
         agent_id: AgentId,
@@ -2055,21 +1955,6 @@ pub enum Effect {
         session_id: acp::SessionId,
         target_prompt_index: usize,
     },
-    /// Fetch billing/credit usage from the agent's `x.ai/billing` extension.
-    /// When `silent` is true the result updates `credit_balance` without pushing a system message into scrollback.
-    /// The silent form is used for automatic refreshes on session init and after each turn.
-    FetchBilling {
-        agent_id: AgentId,
-        silent: bool,
-        /// Usage-modal fetch generation (`0` means a background refresh; those never touch the modal's loading/error flags).
-        nonce: u64,
-    },
-    /// Fetch billing data at the app level (no agent required).
-    /// Used on startup to populate the welcome-screen credit warning, and by the dashboard's `/usage` modal.
-    FetchAppBilling {
-        /// Usage-modal fetch generation (`0` means a background refresh that settles no modal).
-        nonce: u64,
-    },
     /// Fetch per-session token/cost via `x.ai/session/usage` (auth-agnostic).
     FetchSessionUsage {
         agent_id: AgentId,
@@ -2077,8 +1962,6 @@ pub enum Effect {
         /// Usage-modal fetch generation; echoed back on the task result.
         nonce: u64,
     },
-    /// Re-fetch remote settings to check subscription gate.
-    RefreshGate,
     /// Spawn a debounce sleep task for shell suggestions.
     /// `agent_id` rides to the expiry so the fetch is built from the arming agent, not whatever view is active when the timer fires.
     DebounceSuggestions { agent_id: AgentId, generation: u64 },
@@ -2471,8 +2354,11 @@ pub enum TaskResult {
         agent_id: AgentId,
         result: Result<acp::PromptResponse, String>,
         /// HTTP status code from the upstream API error, if available.
-        /// Used by dispatch to show targeted UI (e.g. credit-limit upsell on 403).
+        /// Used by dispatch to show targeted UI (e.g. 401 re-auth).
         http_status: Option<u16>,
+        /// True when the raw ACP error carried a quota-exhaustion code (`subscription:free-usage-exhausted`),
+        /// classified before `format_acp_error` rewrites the error for display.
+        quota_exhausted: bool,
         /// This is therefore the ONLY way to attribute an *error* response to its prompt.
         /// The dispatch gate uses it to discard errors from queued/stale prompts instead of painting them onto the running turn.
         /// `None` for synthetic/test constructions that don't need gating.
@@ -2495,15 +2381,6 @@ pub enum TaskResult {
     /// `pending_post_turn_commit` so abandon/leave can retry; keep and review stay mounted.
     SetSessionModeFailed {
         session_id: acp::SessionId,
-    },
-    /// The marker can stop advertising itself as unsent.
-    ConsentRecorded {
-        notice_id: String,
-        version: i32,
-    },
-    /// The answer stands for this run, but nothing on disk holds it, so the notice returns at the next launch.
-    ConsentPersistFailed {
-        error: String,
     },
     /// Response to `x.ai/subagent/cancel`; see [`SubagentKillOutcome`].
     KillSubagentComplete {
@@ -2541,11 +2418,6 @@ pub enum TaskResult {
         /// Forwarded from `Effect::SwitchModel.prev_model_id` for rollback on `IncompatibleAgent`.
         prev_model_id: Option<acp::ModelId>,
     },
-    /// Changelog fetched from CDN (both formats).
-    ChangelogFetched {
-        markdown: Option<String>,
-        entries: Vec<xai_grok_shell::util::changelog::ChangelogEntry>,
-    },
     /// Cross-session prompt history loaded from ACP.
     PromptHistoryLoaded {
         agent_id: AgentId,
@@ -2555,30 +2427,6 @@ pub enum TaskResult {
     SessionAgentNameResolved {
         agent_id: AgentId,
         agent_name: Option<String>,
-    },
-    /// Authentication completed successfully.
-    AuthComplete {
-        request_seq: u64,
-        meta: Option<serde_json::Value>,
-    },
-    /// Authentication failed.
-    AuthFailed {
-        request_seq: u64,
-        error: String,
-    },
-    /// Auth URL is ready (from the provider).
-    AuthUrlReady {
-        request_seq: u64,
-        auth_url: Option<String>,
-        /// Deprecated: superseded by `mode` (authoritative).
-        /// Kept only as a back-compat fallback for older agents that don't send `mode`.
-        external: bool,
-        /// Presentation mode from `x.ai/auth/get_url`; `None` on older agents.
-        mode: Option<String>,
-    },
-    /// Auth code was submitted (fire-and-forget).
-    AuthCodeSubmitted {
-        request_seq: u64,
     },
     /// MCP server list fetched from shell.
     McpsListLoaded {
@@ -2725,18 +2573,6 @@ pub enum TaskResult {
         error: String,
         nonce: u64,
     },
-    /// Coding data sharing preference updated.
-    CodingDataSharingUpdated {
-        agent_id: AgentId,
-        opted_in: bool,
-        seq: u64,
-    },
-    /// Coding data sharing update failed.
-    CodingDataSharingFailed {
-        agent_id: AgentId,
-        error: String,
-        seq: u64,
-    },
     /// Session rename completed successfully.
     RenameSessionComplete {
         agent_id: AgentId,
@@ -2854,37 +2690,6 @@ pub enum TaskResult {
         session_id: acp::SessionId,
         commands: Vec<acp::AvailableCommand>,
     },
-    /// Shell acknowledged logout (auth cleared).
-    LogoutComplete,
-    /// Best-effort `x.ai/auth/cancel` finished (no UI update; state already left Authenticating).
-    AuthCancelComplete,
-    /// Shell responded to `x.ai/auth/check_subscription`.
-    /// `verify` echoes the generation from `Effect::CheckSubscription` for deferred-gate verifications.
-    CheckSubscriptionComplete {
-        verify: Option<u64>,
-        meta: Option<serde_json::Value>,
-    },
-    /// `None` is unresolved or a failed RPC; the next launch asks again.
-    TeamCapabilityHydrated {
-        identity: crate::app::app_view::AuthIdentity,
-        can_administer_team: Option<bool>,
-    },
-    /// Result of the credit-limit subscription re-check.
-    /// If the tier changed the stashed prompt is retried; otherwise the upsell is shown.
-    CreditLimitRecheckComplete {
-        agent_id: AgentId,
-        meta: Option<serde_json::Value>,
-    },
-    /// 5s paywall check timer fired: time to send another check.
-    PaywallCheckTick,
-    /// The deferred-gate verification window expired.
-    GateVerifyTimeout {
-        generation: u64,
-    },
-    /// The 2-second auth copy feedback timer expired.
-    AuthCopyFeedbackTimeout {
-        generation: u64,
-    },
     DeepSearchResults {
         /// Echo of [`Effect::DeepSearchSessions::host`].
         host: crate::views::session_picker_surface::SessionPickerHost,
@@ -2924,44 +2729,6 @@ pub enum TaskResult {
     RewindExecuteFailed {
         agent_id: AgentId,
         error: String,
-    },
-    /// Billing data fetched from the agent.
-    BillingFetched {
-        agent_id: AgentId,
-        balance: Option<crate::views::credit_bar::CreditBalance>,
-        /// When true, update `credit_balance` silently (no scrollback message).
-        silent: bool,
-        /// Subscription tier piggybacked from remote settings.
-        subscription_tier: Option<String>,
-        /// Auto top-up rule fetch result; `Unchanged` keeps any cached rule.
-        autotopup: crate::views::credit_bar::AutoTopupFetch,
-        /// Usage-modal fetch generation (`0` means a background refresh).
-        nonce: u64,
-    },
-    /// App-level billing data (welcome screen, dashboard usage modal).
-    AppBillingFetched {
-        balance: Option<crate::views::credit_bar::CreditBalance>,
-        autotopup: crate::views::credit_bar::AutoTopupFetch,
-        /// Usage-modal fetch generation (`0` means a background refresh).
-        nonce: u64,
-    },
-    /// App-level billing fetch failed (transport or parse); the cached balance is kept.
-    AppBillingError {
-        error: String,
-        /// Usage-modal fetch generation (`0` means a background refresh).
-        nonce: u64,
-    },
-    GateRefreshed {
-        settings: Option<xai_grok_shell::util::config::RemoteSettings>,
-    },
-    /// Billing fetch failed with an error message.
-    BillingError {
-        agent_id: AgentId,
-        error: String,
-        /// When true, swallow the error silently (background refresh).
-        silent: bool,
-        /// Usage-modal fetch generation (`0` means a background refresh).
-        nonce: u64,
     },
     /// Debounce timer for shell suggestions expired.
     /// Routed by the arming `agent_id`, like the sibling `PluginCtaDebounceExpired`.

@@ -526,18 +526,14 @@ mod link_click_tests {
     /// Draw one 80x30 frame with the requested banner slot height.
     /// Shared fixture for the banner dropdown-suppression tests so `draw`'s long positional signature is spelled once.
     fn draw_banner_frame(agent: &mut AgentView, reg: &ActionRegistry, banner_height: u16) {
-        draw_frame_privacy(agent, reg, banner_height, 80, false);
-    }
-    fn draw_frame_privacy(
-        agent: &mut AgentView,
-        reg: &ActionRegistry,
-        banner_height: u16,
-        cols: u16,
-        privacy_banner: bool,
-    ) -> Buffer {
-        let area = Rect::new(0, 0, cols, 30);
-        let mut buf = Buffer::empty(area);
-        let mut scratch = ScratchBuffer::new();
+        let area = ratatui::layout::Rect::new(0, 0, 80, 30);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        let mut scratch = crate::scrollback::render::ScratchBuffer::new();
+        let mut link_spans = Vec::new();
+        let banner = crate::app::agent_view::BannerSlotParams {
+            height: banner_height,
+            ..crate::app::agent_view::BannerSlotParams::none()
+        };
         agent.draw(
             area,
             &mut buf,
@@ -545,81 +541,11 @@ mod link_click_tests {
             &mut scratch,
             None,
             false,
-            crate::app::agent_view::BannerSlotParams {
-                height: banner_height,
-                privacy_banner,
-                mouse_pos: None,
-                tip: None,
-            },
+            banner,
             false,
-            &mut Vec::new(),
+            &mut link_spans,
             crate::app::agent_view::AppRenderParams::default(),
         );
-        buf
-    }
-    /// When the caller passes `privacy_banner: true`, the render layer gives the privacy upsell banner the slot.
-    /// The draw arms the banner's rects and clicks dispatch the banner actions; turning it off clears the rects.
-    #[test]
-    fn privacy_banner_owns_slot_and_clicks_dispatch() {
-        let reg = ActionRegistry::defaults();
-        let mut agent = make_agent();
-        agent.last_terminal_size = (80, 30);
-        let buf = draw_frame_privacy(&mut agent, &reg, 2, 80, true);
-        let text: String = (0..buf.area.height)
-            .map(|y| {
-                (0..buf.area.width)
-                    .map(|x| buf.cell((x, y)).map(|c| c.symbol()).unwrap_or(" "))
-                    .collect::<String>()
-            })
-            .collect();
-        assert!(text.contains("Help improve Grok"), "banner copy painted");
-        let rect = agent
-            .privacy_banner
-            .hit_opt_in
-            .rect
-            .expect("accept rect armed");
-        let outcome = agent.handle_input(&Event::Mouse(mouse_down(rect.x + 1, rect.y)), &reg);
-        assert!(matches!(
-            outcome,
-            InputOutcome::Action(Action::PrivacyBannerOptIn)
-        ));
-        let rect = agent
-            .privacy_banner
-            .hit_opt_out
-            .rect
-            .expect("customize rect armed");
-        let outcome = agent.handle_input(&Event::Mouse(mouse_down(rect.x + 1, rect.y)), &reg);
-        assert!(matches!(
-            outcome,
-            InputOutcome::Action(Action::PrivacyBannerOptOut)
-        ));
-        let rect = agent
-            .privacy_banner
-            .hit_terms
-            .rect
-            .expect("terms rect armed");
-        let outcome = agent.handle_input(&Event::Mouse(mouse_down(rect.x + 1, rect.y)), &reg);
-        assert!(matches!(
-            outcome,
-            InputOutcome::Action(Action::OpenUrl(ref url))
-                if url == crate::views::privacy_banner::PRIVACY_BANNER_TERMS_URL
-        ));
-        let rect = agent
-            .privacy_banner
-            .hit_policy
-            .rect
-            .expect("privacy policy rect armed");
-        let outcome = agent.handle_input(&Event::Mouse(mouse_down(rect.x + 1, rect.y)), &reg);
-        assert!(matches!(
-            outcome,
-            InputOutcome::Action(Action::OpenUrl(ref url))
-                if url == crate::views::privacy_banner::PRIVACY_BANNER_POLICY_URL
-        ));
-        draw_frame_privacy(&mut agent, &reg, 0, 80, false);
-        assert!(agent.privacy_banner.hit_opt_in.rect.is_none());
-        assert!(agent.privacy_banner.hit_opt_out.rect.is_none());
-        assert!(agent.privacy_banner.hit_terms.rect.is_none());
-        assert!(agent.privacy_banner.hit_policy.rect.is_none());
     }
     /// Turn-status twin of the banner suppression tests: dropdowns paint over the stop button's row, so its rect must drop while one is open.
     /// A click on dropdown chrome must never cancel the running turn.
@@ -2018,74 +1944,6 @@ mod link_click_tests {
             bold_cols,
             (chord_start..chord_start + chord.chars().count() as u16).collect::<Vec<u16>>(),
             "only the Enter chord may be bold, got row {row:?}"
-        );
-    }
-    /// A privacy banner takes the slot over an active ephemeral tip and occludes new shows.
-    #[test]
-    fn privacy_banner_draw_path_yields_and_occludes_ephemeral_tip() {
-        use std::collections::HashMap;
-        let reg = ActionRegistry::defaults();
-        let tall = Rect::new(0, 0, 80, 30);
-        let mut agent = make_agent();
-        agent.last_terminal_size = (80, 30);
-        let _ = agent.ephemeral_tip.show(
-            crate::tips::EphemeralTip::new("t", ratatui::text::Line::from("ZZTIPZZ")),
-            &mut HashMap::new(),
-        );
-        assert!(agent.ephemeral_tip.is_active());
-        let long_tip = format!("LONGTIPWRAP {}", "word ".repeat(40).trim_end());
-        assert!(
-            crate::tips::render::tip_height(80, &long_tip) > 2,
-            "fixture tip must wrap taller than privacy banner height"
-        );
-        let mut buf = Buffer::empty(tall);
-        let mut scratch = ScratchBuffer::new();
-        agent.draw(
-            tall,
-            &mut buf,
-            &reg,
-            &mut scratch,
-            None,
-            false,
-            crate::app::agent_view::BannerSlotParams {
-                height: 2,
-                privacy_banner: true,
-                mouse_pos: None,
-                tip: Some(long_tip.as_str()),
-            },
-            false,
-            &mut Vec::new(),
-            crate::app::agent_view::AppRenderParams::default(),
-        );
-        let frame: String = (0..tall.height)
-            .map(|y| buffer_row(&buf, tall.width, y))
-            .collect();
-        assert!(
-            frame.contains("Help improve Grok"),
-            "privacy banner must paint into the banner row"
-        );
-        assert!(
-            !frame.contains("ZZTIPZZ"),
-            "ephemeral tip must yield while privacy banner owns the slot"
-        );
-        assert!(
-            !frame.contains("LONGTIPWRAP"),
-            "session tip must not paint under privacy banner"
-        );
-        assert!(
-            agent.ephemeral_tip.is_active(),
-            "pre-existing tip stays active (yield, not clear)"
-        );
-        assert!(
-            agent.privacy_banner.active,
-            "draw must set the privacy-banner occluder flag"
-        );
-        assert!(
-            !agent.show_ephemeral_tip(
-                crate::tips::EphemeralTip::new("t2", ratatui::text::Line::from("NEWTIP")),
-                &mut HashMap::new(),
-            ),
-            "show_ephemeral_tip must refuse while privacy banner occludes"
         );
     }
     #[test]

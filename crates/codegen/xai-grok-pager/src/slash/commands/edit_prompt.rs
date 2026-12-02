@@ -39,8 +39,6 @@ mod tests {
             models,
             session_id,
             screen_mode: mode,
-            billing_surface_visible: true,
-            usage_command_visible: true,
             pager_state: PagerLocalSnapshot::default(),
         }
     }

@@ -25,12 +25,8 @@ pub mod fork;
 pub mod help;
 pub mod history;
 pub mod home;
-pub mod imagine;
-pub mod imagine_video;
 pub mod import_claude;
 pub mod jump;
-pub mod login;
-pub mod logout;
 pub mod loop_cmd;
 pub mod mcps;
 pub mod memory;
@@ -41,10 +37,8 @@ pub mod new;
 pub mod personas;
 pub mod plan;
 pub mod plugin;
-pub mod privacy;
 pub mod queue;
 pub mod recap;
-pub mod release_notes;
 pub mod remember;
 pub mod rename;
 pub mod resume;
@@ -134,16 +128,10 @@ pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
         // Reached for occasionally.
         Arc::new(timeline::TimelineCommand),
         Arc::new(cd::CdCommand),
-        Arc::new(imagine::ImagineCommand),
-        Arc::new(imagine_video::ImagineVideoCommand),
-        // Docs, account and one-off maintenance.
+        // Docs and one-off maintenance.
         Arc::new(docs::DocsCommand),
-        Arc::new(release_notes::ReleaseNotesCommand),
-        Arc::new(privacy::PrivacyCommand),
         Arc::new(doctor::DoctorCommand),
         Arc::new(import_claude::ImportClaudeCommand),
-        Arc::new(login::LoginCommand),
-        Arc::new(logout::LogoutCommand),
         Arc::new(home::HomeCommand),
         Arc::new(delete::DeleteCommand),
         Arc::new(help::HelpCommand),
@@ -181,8 +169,6 @@ mod tests {
             models,
             session_id: None,
             screen_mode: crate::app::ScreenMode::Inline,
-            billing_surface_visible: true,
-            usage_command_visible: true,
             pager_state: crate::settings::PagerLocalSnapshot {
                 multiline_mode: false,
                 yolo_mode: false,
@@ -415,8 +401,6 @@ mod tests {
         let ctx = crate::slash::command::AppCtx {
             models: &models,
             cwd: std::path::Path::new("."),
-            billing_surface_visible: true,
-            usage_command_visible: true,
             workflows_available: true,
             saved_workflows: &[],
             workflow_runs: &[],
@@ -443,8 +427,6 @@ mod tests {
         let ctx = crate::slash::command::AppCtx {
             models: &models,
             cwd: std::path::Path::new("."),
-            billing_surface_visible: true,
-            usage_command_visible: true,
             workflows_available: true,
             saved_workflows: &[],
             workflow_runs: &[],
@@ -489,84 +471,19 @@ mod tests {
             CommandResult::Action(Action::EnterRememberMode)
         ));
     }
-    fn run_usage(args: &str, billing: bool) -> CommandResult {
-        run_usage_gated(args, billing, true)
-    }
-    fn run_usage_gated(args: &str, billing: bool, usage_cmd: bool) -> CommandResult {
+    fn run_usage(args: &str) -> CommandResult {
         let models = ModelState::default();
         let mut ctx = make_ctx(&models);
-        ctx.billing_surface_visible = billing;
-        ctx.usage_command_visible = usage_cmd;
         usage::UsageCommand.run(&mut ctx, args)
     }
     #[test]
-    fn usage_consumer_show_and_manage() {
+    fn usage_bare_shows_usage_and_rejects_args() {
         assert!(matches!(
-            run_usage("", true),
+            run_usage(""),
             CommandResult::Action(Action::ShowUsage)
         ));
-        assert!(matches!(
-            run_usage("show", true),
-            CommandResult::Action(Action::ShowUsage)
-        ));
-        assert!(matches!(
-            run_usage("  manage  ", true),
-            CommandResult::Action(Action::ManageBilling)
-        ));
-        assert!(matches!(run_usage("delete", true), CommandResult::Error(_)));
-    }
-    #[test]
-    fn usage_non_consumer_is_bare_only() {
-        assert!(matches!(
-            run_usage("", false),
-            CommandResult::Action(Action::ShowUsage)
-        ));
-        assert!(matches!(
-            run_usage("manage", false),
-            CommandResult::Error(_)
-        ));
-        assert!(matches!(run_usage("show", false), CommandResult::Error(_)));
-    }
-    #[test]
-    fn usage_takes_args_only_for_consumer() {
-        let models = ModelState::default();
-        let mut ctx = crate::slash::command::AppCtx {
-            models: &models,
-            cwd: std::path::Path::new("."),
-            billing_surface_visible: true,
-            usage_command_visible: true,
-            workflows_available: true,
-            saved_workflows: &[],
-            workflow_runs: &[],
-            screen_mode: crate::app::ScreenMode::Fullscreen,
-            current_title: None,
-        };
-        let cmd = usage::UsageCommand;
-        assert!(cmd.takes_args_now(&ctx));
-        ctx.billing_surface_visible = false;
-        assert!(!cmd.takes_args_now(&ctx));
-    }
-    #[test]
-    fn usage_suggest_args_consumer_only() {
-        let models = ModelState::default();
-        let mut ctx = crate::slash::command::AppCtx {
-            models: &models,
-            cwd: std::path::Path::new("."),
-            billing_surface_visible: true,
-            usage_command_visible: true,
-            workflows_available: false,
-            saved_workflows: &[],
-            workflow_runs: &[],
-            screen_mode: crate::app::ScreenMode::Fullscreen,
-            current_title: None,
-        };
-        let items = usage::UsageCommand.suggest_args(&ctx, "").unwrap();
-        assert_eq!(
-            items.iter().map(|i| i.display.as_str()).collect::<Vec<_>>(),
-            ["show", "manage"]
-        );
-        ctx.billing_surface_visible = false;
-        assert!(usage::UsageCommand.suggest_args(&ctx, "").is_none());
+        assert!(matches!(run_usage("manage"), CommandResult::Error(_)));
+        assert!(matches!(run_usage("show"), CommandResult::Error(_)));
     }
     #[test]
     fn usage_registered_in_builtin_commands() {
@@ -575,28 +492,6 @@ mod tests {
                 .get("usage")
                 .is_some()
         );
-    }
-    #[test]
-    fn usage_hidden_when_command_not_visible() {
-        let models = ModelState::default();
-        let ctx = crate::slash::command::AppCtx {
-            models: &models,
-            cwd: std::path::Path::new("."),
-            billing_surface_visible: true,
-            usage_command_visible: false,
-            workflows_available: false,
-            saved_workflows: &[],
-            workflow_runs: &[],
-            screen_mode: crate::app::ScreenMode::Fullscreen,
-            current_title: None,
-        };
-        assert!(!usage::UsageCommand.visible(&ctx));
-        assert!(!usage::UsageCommand.takes_args_now(&ctx));
-        assert!(usage::UsageCommand.suggest_args(&ctx, "").is_none());
-        assert!(matches!(
-            run_usage_gated("", true, false),
-            CommandResult::Error(msg) if msg.contains("not available")
-        ));
     }
     #[test]
     fn cd_registered_in_builtin_commands() {

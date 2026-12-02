@@ -169,20 +169,6 @@ pub(super) fn show_welcome(app: &mut AppView) {
     }
 }
 
-/// Restore the view a mid-session auth flow launched from, falling back to the welcome screen (via `show_welcome`) when the original agent is gone.
-/// Shared by cancel-login and AuthComplete so they can't diverge.
-pub(super) fn restore_auth_return_view(app: &mut AppView, return_view: ActiveView) {
-    match return_view {
-        ActiveView::Agent(id) if app.agents.contains_key(&id) => {
-            app.active_view = ActiveView::Agent(id)
-        }
-        ActiveView::AgentDashboard => {
-            app.active_view = ActiveView::AgentDashboard;
-        }
-        _ => show_welcome(app),
-    }
-}
-
 /// Why a switch from one [`ActiveView::Agent`] to another is happening.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SwitchCause {

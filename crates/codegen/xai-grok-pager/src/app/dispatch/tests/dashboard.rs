@@ -669,97 +669,6 @@ fn local_workspace_row_uses_the_same_strict_load_path() {
     ));
     std::fs::remove_dir_all(planted).expect("remove planted session");
 }
-/// `grok dashboard` before login: the startup hook consumes the `GROK_OPEN_DASHBOARD_AT_STARTUP` env var and stashes
-/// `deferred_startup.open_dashboard`; `AuthComplete` must then open the dashboard view. Regression test for the silent drop where the user landed on the welcome screen / agent view instead.
-#[serial_test::serial(GROK_AGENT_DASHBOARD)]
-#[test]
-fn auth_complete_opens_deferred_dashboard() {
-    let mut app = test_app();
-    app.auth_state = AuthState::Authenticating {
-        request_seq: 1,
-        handle: None,
-        auth_url: None,
-        mode: AuthMode::Pending,
-    };
-    app.deferred_startup.open_dashboard = true;
-    dispatch(
-        Action::TaskComplete(TaskResult::AuthComplete {
-            request_seq: 1,
-            meta: None,
-        }),
-        &mut app,
-    );
-    assert!(matches!(app.auth_state, AuthState::Done));
-    assert!(
-        matches!(app.active_view, ActiveView::AgentDashboard),
-        "deferred `grok dashboard` must open the dashboard after login",
-    );
-    assert!(
-        !app.deferred_startup.open_dashboard,
-        "the deferred-dashboard flag must be consumed",
-    );
-}
-/// Mid-session re-auth completed from the dashboard still consumes the stash on the agent that 401'd (auth is global, not per-view).
-/// stash on the agent that 401'd (auth is global, not per-view).
-#[test]
-fn auth_complete_retries_stashed_prompt_from_dashboard() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    let mut image = crate::prompt_images::from_clipboard_data(&crate::clipboard::ImageData {
-        data: vec![1, 2, 3],
-        mime_type: "image/png".into(),
-    });
-    image.display_number = 1;
-    app.agents.get_mut(&id).unwrap().reauth_stashed_prompt =
-        Some(crate::app::agent::InFlightPrompt {
-            text: "retry me [Image #1]".into(),
-            images: vec![image],
-            scrollback_entry: crate::scrollback::EntryId::new(0),
-            combined_scrollback_entries: Vec::new(),
-            chip_elements: vec![crate::app::agent::ChipElement {
-                range: 9..19,
-                kind: crate::views::prompt_widget::KIND_IMAGE,
-                display: None,
-            }],
-        });
-    app.active_view = ActiveView::AgentDashboard;
-    dispatch(Action::Login, &mut app);
-    let seq = authenticating_seq(&app);
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::AuthComplete {
-            request_seq: seq,
-            meta: None,
-        }),
-        &mut app,
-    );
-    assert_eq!(app.active_view, ActiveView::AgentDashboard);
-    assert!(test_agent(&app, id).reauth_stashed_prompt.is_none());
-    assert!(
-        effects
-            .iter()
-            .any(|effect| matches!(effect, Effect::SendPromptBlocks { .. })),
-        "stash must be retried even when login returns to the dashboard, got: {effects:?}"
-    );
-}
-/// Cancelling a mid-session re-auth from the dashboard also drops the stash (auth is global, not per-view).
-/// stash (auth is global, not per-view).
-#[test]
-fn cancel_login_from_dashboard_drops_reauth_stashed_prompt() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    app.agents.get_mut(&id).unwrap().reauth_stashed_prompt =
-        Some(crate::app::agent::InFlightPrompt {
-            text: "stale".into(),
-            images: Vec::new(),
-            scrollback_entry: crate::scrollback::EntryId::new(0),
-            combined_scrollback_entries: Vec::new(),
-            chip_elements: Vec::new(),
-        });
-    app.active_view = ActiveView::AgentDashboard;
-    dispatch(Action::Login, &mut app);
-    dispatch(Action::CancelLogin, &mut app);
-    assert!(test_agent(&app, id).reauth_stashed_prompt.is_none());
-}
 #[test]
 fn resolve_location_input_expands_and_joins() {
     let cwd = PathBuf::from("/work/dir");
@@ -2721,31 +2630,6 @@ fn dashboard_slash_model_with_a_window_stages_the_model_and_explains_the_window(
         dashboard.error_toast.as_deref()
     );
 }
-/// A tier-restricted command typed into the dashboard dispatch input must upsell via the feedback toast, not execute, and not fall through the unknown-command path, which would spawn a session whose first prompt is the raw slash text.
-#[serial_test::serial(GROK_AGENT_DASHBOARD)]
-#[test]
-fn dashboard_slash_restricted_command_upsells_via_toast() {
-    let mut app = test_app();
-    app.tier_restricted_commands = vec!["imagine".to_string()];
-    open_dashboard(&mut app);
-    let effects = dispatch_dashboard_dispatch_slash(&mut app, "/imagine a sunset".into());
-    assert!(effects.is_empty(), "restricted command must not dispatch");
-    assert!(
-        app.agents.is_empty(),
-        "no session may be spawned for the raw slash text"
-    );
-    let toast = app
-        .dashboard
-        .as_ref()
-        .unwrap()
-        .error_toast
-        .as_deref()
-        .expect("restricted command must set the upsell toast");
-    assert!(
-        toast.contains("/imagine") && toast.contains("SuperGrok"),
-        "toast must carry the upsell: {toast}"
-    );
-}
 /// A slash command that fails (`CommandResult::Error`) surfaces on the dashboard with the `✗` error prefix: command error strings carry no glyph of their own, and the feedback badge paints the toast verbatim in a neutral colour, so without the prefix an error would be indistinguishable from a success message.
 #[serial_test::serial(GROK_AGENT_DASHBOARD)]
 #[test]
@@ -2890,41 +2774,6 @@ fn dashboard_does_not_advertise_or_dispatch_doctor() {
         assert_eq!(dashboard.error_toast.as_deref(), Some(expected.as_str()));
     }
 }
-/// External-auth hides `/usage` via `visible()`, not session-scope. Typed
-/// `/usage` on the dashboard must refuse with the command's message, not
-/// claim it only works in a session.
-#[serial_test::serial(GROK_AGENT_DASHBOARD)]
-#[test]
-fn dashboard_slash_usage_hidden_for_external_auth() {
-    let mut app = three_agent_app();
-    app.has_external_auth_provider = true;
-    app.apply_auth_meta(&xai_grok_login::AuthMeta::default());
-    open_dashboard(&mut app);
-    let before = app.agents.len();
-    let effects = dispatch_dashboard_dispatch_slash(&mut app, "/usage".into());
-    assert!(effects.is_empty(), "must not enqueue spawn effects");
-    assert_eq!(app.agents.len(), before, "must not add an agent");
-    assert_eq!(app.dashboard.as_ref().unwrap().dispatch.text(), "");
-    let toast = app
-        .dashboard
-        .as_ref()
-        .unwrap()
-        .error_toast
-        .as_deref()
-        .expect("error toast for gated /usage");
-    assert!(
-        toast.contains("/usage is not available"),
-        "unexpected toast: {toast}"
-    );
-    assert!(
-        !toast.contains("only works in a session"),
-        "must not mis-label /usage as session-scoped: {toast}"
-    );
-    assert!(
-        !toast.contains("SuperGrok"),
-        "must not upsell billing on external auth: {toast}"
-    );
-}
 /// The dashboard modal's own fetch generation and its open state.
 fn dashboard_usage_modal(app: &AppView) -> &crate::views::usage_modal::UsageInfoModalState {
     app.dashboard
@@ -2943,13 +2792,7 @@ fn dashboard_slash_usage_opens_dashboard_modal() {
     open_dashboard(&mut app);
     let before = app.agents.len();
     let effects = dispatch_dashboard_dispatch_slash(&mut app, "/usage".into());
-    let [Effect::FetchAppBilling { nonce }] = effects.as_slice() else {
-        panic!("session-less open refreshes only the account allowance, got: {effects:?}");
-    };
-    assert_ne!(
-        *nonce, 0,
-        "a modal-driven fetch must carry a real generation"
-    );
+    assert!(effects.is_empty(), "session-less local open emits no billing fetch, got: {effects:?}");
     assert_eq!(app.agents.len(), before, "must not add an agent");
     assert!(
         matches!(app.active_view, ActiveView::AgentDashboard),
@@ -2964,11 +2807,7 @@ fn dashboard_slash_usage_opens_dashboard_modal() {
     );
     let modal = dashboard_usage_modal(&app);
     assert_eq!(modal.active_tab, UsageInfoTab::UsageLimit);
-    assert_eq!(modal.fetch_nonce, *nonce);
     assert!(modal.ctx.session_id.is_none());
-    assert!(modal.ctx.usage_visible);
-    assert!(!modal.ctx.chat_kind);
-    assert!(modal.billing_loading);
     for agent in app.agents.values() {
         assert!(
             agent.active_modal.is_none(),
@@ -3020,114 +2859,6 @@ fn dashboard_usage_modal_reopen_retabs_without_refetch_and_session_slashes_stay_
         toast.contains("/context only works in a session"),
         "unexpected toast: {toast}"
     );
-}
-/// The reply that carries the modal's generation settles it; a background reply (nonce 0) updates the cache but not the modal.
-#[serial_test::serial(GROK_AGENT_DASHBOARD)]
-#[test]
-fn dashboard_usage_modal_settles_only_on_its_own_app_billing_generation() {
-    let mut app = three_agent_app();
-    open_dashboard(&mut app);
-    let _ = dispatch_dashboard_dispatch_slash(&mut app, "/usage".into());
-    let nonce = dashboard_usage_modal(&app).fetch_nonce;
-    let _ = dispatch(
-        Action::TaskComplete(TaskResult::AppBillingFetched {
-            balance: Some(test_bal(10.0)),
-            autotopup: crate::views::credit_bar::AutoTopupFetch::Unchanged,
-            nonce: 0,
-        }),
-        &mut app,
-    );
-    assert!(
-        dashboard_usage_modal(&app).billing_loading,
-        "a startup/login refresh must not settle the modal's fetch"
-    );
-    assert_eq!(app.credit_balance.as_ref().map(|b| b.usage_pct), Some(10.0));
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::AppBillingFetched {
-            balance: Some(test_bal(42.0)),
-            autotopup: crate::views::credit_bar::AutoTopupFetch::Unchanged,
-            nonce,
-        }),
-        &mut app,
-    );
-    assert!(effects.is_empty(), "got: {effects:?}");
-    let modal = dashboard_usage_modal(&app);
-    assert!(!modal.billing_loading);
-    assert!(modal.billing_error.is_none());
-    assert_eq!(app.credit_balance.as_ref().map(|b| b.usage_pct), Some(42.0));
-}
-/// A failed fetch surfaces its error in the modal and keeps the last-known-good balance (the welcome warning and new-agent seed read it).
-#[serial_test::serial(GROK_AGENT_DASHBOARD)]
-#[test]
-fn dashboard_usage_modal_billing_error_keeps_cached_balance() {
-    let mut app = three_agent_app();
-    app.credit_balance = Some(test_bal(63.0));
-    open_dashboard(&mut app);
-    let _ = dispatch_dashboard_dispatch_slash(&mut app, "/usage".into());
-    let nonce = dashboard_usage_modal(&app).fetch_nonce;
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::AppBillingError {
-            error: "proxy unreachable".to_string(),
-            nonce,
-        }),
-        &mut app,
-    );
-    assert!(effects.is_empty(), "got: {effects:?}");
-    let modal = dashboard_usage_modal(&app);
-    assert!(!modal.billing_loading);
-    assert_eq!(modal.billing_error.as_deref(), Some("proxy unreachable"));
-    assert_eq!(
-        app.credit_balance.as_ref().map(|b| b.usage_pct),
-        Some(63.0),
-        "a transport failure must not wipe the cached balance"
-    );
-}
-#[serial_test::serial(GROK_AGENT_DASHBOARD)]
-#[test]
-fn dashboard_slash_usage_redirect_url_skips_billing_fetch() {
-    let mut app = three_agent_app();
-    app.usage_billing_redirect_url = Some("https://billing.example.com/me".to_string());
-    open_dashboard(&mut app);
-    let effects = dispatch_dashboard_dispatch_slash(&mut app, "/usage".into());
-    assert!(effects.is_empty(), "got: {effects:?}");
-    let modal = dashboard_usage_modal(&app);
-    assert!(!modal.billing_loading);
-    assert_eq!(modal.fetch_nonce, 0);
-    assert_eq!(
-        modal.ctx.billing_redirect_url.as_deref(),
-        Some("https://billing.example.com/me")
-    );
-}
-/// Team / API-key accounts have no consumer billing surface: no fetch, and the modal explains who manages the limits.
-#[serial_test::serial(GROK_AGENT_DASHBOARD)]
-#[test]
-fn dashboard_slash_usage_team_account_skips_billing_fetch() {
-    let mut app = three_agent_app();
-    app.usage_visible = false;
-    app.sync_billing_surface_to_agents();
-    open_dashboard(&mut app);
-    let effects = dispatch_dashboard_dispatch_slash(&mut app, "/usage".into());
-    assert!(effects.is_empty(), "got: {effects:?}");
-    let modal = dashboard_usage_modal(&app);
-    assert!(!modal.ctx.usage_visible);
-    assert!(!modal.billing_loading);
-    assert_eq!(modal.fetch_nonce, 0);
-}
-/// `--chat` processes carry `chat_kind` on every session; the dashboard modal follows so it hides Build coding credits the same way.
-#[serial_test::serial(GROK_AGENT_DASHBOARD)]
-#[test]
-fn dashboard_slash_usage_in_chat_mode_marks_modal_chat_kind() {
-    let mut app = three_agent_app();
-    app.chat_mode = true;
-    open_dashboard(&mut app);
-    let effects = dispatch_dashboard_dispatch_slash(&mut app, "/usage".into());
-    assert!(
-        effects.is_empty(),
-        "chat kind never fetches Build billing, got: {effects:?}"
-    );
-    let modal = dashboard_usage_modal(&app);
-    assert!(modal.ctx.chat_kind);
-    assert!(!modal.billing_loading);
 }
 #[serial_test::serial(GROK_AGENT_DASHBOARD)]
 #[test]
@@ -3213,6 +2944,91 @@ fn dashboard_slash_compact_does_not_spawn() {
         toast.contains("/compact only works in a session"),
         "unexpected toast: {toast}"
     );
+}
+#[serial_test::serial(GROK_AGENT_DASHBOARD)]
+#[test]
+fn dashboard_slash_retired_login_logout_and_privacy_do_not_spawn() {
+    let mut app = three_agent_app();
+    open_dashboard(&mut app);
+    let before = app.agents.len();
+    for (cmd, expected) in [
+        ("/login", crate::slash::RETIRED_ACCOUNT_COMMAND_MESSAGE),
+        ("/LOGIN --device-code", crate::slash::RETIRED_ACCOUNT_COMMAND_MESSAGE),
+        ("/logout", crate::slash::RETIRED_ACCOUNT_COMMAND_MESSAGE),
+        ("/privacy", crate::slash::RETIRED_PRIVACY_COMMAND_MESSAGE),
+        ("/PRIVACY opt-out", crate::slash::RETIRED_PRIVACY_COMMAND_MESSAGE),
+    ] {
+        app.dashboard.as_mut().unwrap().dispatch.set_text(cmd);
+        let effects = dispatch_dashboard_dispatch_slash(&mut app, cmd.into());
+        assert!(effects.is_empty(), "{cmd} must not spawn a session, got {effects:?}");
+        assert_eq!(app.agents.len(), before, "{cmd} must not add an agent");
+        assert_eq!(app.dashboard.as_ref().unwrap().dispatch.text(), "");
+        let toast = app
+            .dashboard
+            .as_ref()
+            .unwrap()
+            .error_toast
+            .as_deref()
+            .expect("error toast for retired command");
+        assert!(
+            toast.contains(expected),
+            "unexpected toast for {cmd}: {toast}"
+        );
+    }
+
+    // Peek reply composer must also reject retired `/login`, `/logout`, and `/privacy`
+    // without enqueuing, starting a turn, or discarding the user's draft/attachments/undo history.
+    let row = crate::views::dashboard::DashboardRowId::TopLevel(AgentId(0));
+    let test_img = || {
+        crate::prompt_images::from_clipboard_data(&crate::clipboard::ImageData {
+            data: vec![1, 2, 3],
+            mime_type: "image/png".into(),
+        })
+    };
+    for (cmd, expected) in [
+        ("/login", crate::slash::RETIRED_ACCOUNT_COMMAND_MESSAGE),
+        ("/privacy", crate::slash::RETIRED_PRIVACY_COMMAND_MESSAGE),
+    ] {
+        let (draft_text, cursor) = {
+            let d = app.dashboard.as_mut().unwrap();
+            d.clear_peek_reply();
+            d.peek_reply.handle_paste(&format!("{cmd} "));
+            d.peek_reply.insert_image(test_img()).unwrap();
+            d.peek_reply.push_image_undo_stash_for_test(test_img());
+            d.peek_reply.set_cursor(cmd.len());
+            (d.peek_reply.text().to_string(), d.peek_reply.cursor())
+        };
+        let peek_effects = dispatch(
+            Action::DashboardPeekReply {
+                row: row.clone(),
+                text: draft_text.clone(),
+                attach: false,
+            },
+            &mut app,
+        );
+        assert!(
+            peek_effects.is_empty(),
+            "peek reply {cmd} must not start a turn, got {peek_effects:?}"
+        );
+        assert!(app.agents.get(&AgentId(0)).unwrap().session.state.is_idle());
+        assert_eq!(app.agents.get(&AgentId(0)).unwrap().session.queue_len(), 0);
+        let d = app.dashboard.as_mut().unwrap();
+        let peek_toast = d
+            .error_toast
+            .as_deref()
+            .expect("peek error toast for retired command");
+        assert!(
+            peek_toast.contains(expected),
+            "unexpected peek toast for {cmd}: {peek_toast}"
+        );
+        assert_eq!(d.peek_reply.text(), draft_text);
+        assert_eq!(d.peek_reply.cursor(), cursor);
+        assert_eq!(d.peek_reply.images.len(), 1);
+        assert!(!d.peek_reply.textarea().elements().is_empty());
+        assert_eq!(d.peek_reply.image_undo_stash_len(), 1);
+        assert!(d.peek_reply.textarea.can_undo());
+        assert!(d.peek_reply.textarea.undo());
+    }
 }
 /// Extensions / config-agents modals only mount on an agent view. From the dashboard they must toast (not silently clear the dispatch input).
 /// dashboard they must toast (not silently clear the dispatch input).
@@ -4913,33 +4729,6 @@ fn dashboard_overlay_cycle_from_unopened_dashboard_configures_state() {
         ),
         "pending_mode must reflect default_yolo (configure_dashboard_state ran), got {:?}",
         d.pending_mode,
-    );
-}
-/// Cycling from a never-opened dashboard honors the auth gate, mirroring
-/// `dispatch_open_dashboard`: it never creates the dashboard state ungated.
-#[serial_test::serial(GROK_AGENT_DASHBOARD)]
-#[test]
-fn dashboard_overlay_cycle_unopened_respects_auth_gate() {
-    let mut app = test_app_with_agent();
-    let id1 = AgentId(0);
-    mark_agent_nonempty(&mut app, id1);
-    let id2 = AgentId(1);
-    let session2 = make_test_agent_session(&app, id2, "second");
-    let mut agent2 = AgentView::new(session2, ScrollbackState::new());
-    agent2.generated_session_title = Some("Second".into());
-    app.agents.insert(id2, agent2);
-    app.active_view = ActiveView::Agent(id1);
-    app.auth_state = AuthState::Pending { error: None };
-    assert!(app.dashboard.is_none());
-    let _ = dispatch_dashboard_overlay_cycle(&mut app, 1);
-    assert!(
-        matches!(app.active_view, ActiveView::Agent(a) if a == id1),
-        "unauthenticated cycle must not switch agents, got {:?}",
-        app.active_view,
-    );
-    assert!(
-        app.dashboard.is_none(),
-        "unauthenticated cycle must not materialize the dashboard",
     );
 }
 #[serial_test::serial(GROK_AGENT_DASHBOARD)]
@@ -7362,7 +7151,6 @@ fn dashboard_peek_auto_opens_for_selected_row() {
         crate::views::dashboard::WorkspaceRowInputs::default(),
         None,
         false,
-        None,
     );
     assert!(
         app.dashboard.as_ref().unwrap().peek.is_some(),
@@ -7382,7 +7170,6 @@ fn dashboard_peek_auto_opens_for_selected_row() {
         crate::views::dashboard::WorkspaceRowInputs::default(),
         None,
         false,
-        None,
     );
     assert!(
         app.dashboard.as_ref().unwrap().peek.is_none(),
@@ -7418,7 +7205,6 @@ fn dashboard_peek_box_grows_for_multiline_reply() {
                 crate::views::dashboard::WorkspaceRowInputs::default(),
                 None,
                 false,
-                None,
             );
         };
         render(&mut app);
@@ -7679,4 +7465,30 @@ fn stop_readiness_predicate_matches_the_built_plan() {
         .insert("bg-2".into(), super::make_bg_task("bg-2"));
     assert!(!DashboardStopPlan::would_stop_anything(agent));
     agree(agent);
+}
+
+#[serial_test::serial(GROK_AGENT_DASHBOARD)]
+#[test]
+fn dashboard_plan_description_starting_with_retired_name_spawns() {
+    let mut app = test_app_with_agent();
+    open_dashboard(&mut app);
+    let before = app.agents.len();
+    let effects = dispatch_dashboard_dispatch_slash(
+        &mut app,
+        "/plan /privacy should explain data retention".into(),
+    );
+    assert_eq!(app.agents.len(), before + 1, "expected new agent to spawn");
+    assert!(
+        !effects.is_empty(),
+        "expected spawn effects for literal /plan description"
+    );
+    let spawned = app.agents.values().last().unwrap();
+    assert_eq!(
+        spawned
+            .session
+            .pending_prompts
+            .front()
+            .map(|p| p.text.as_str()),
+        Some("/privacy should explain data retention")
+    );
 }

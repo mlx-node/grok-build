@@ -9,8 +9,6 @@
             &mut app
         ));
         assert!(app.is_api_key_auth);
-        assert!(!app.usage_visible);
-        assert!(app.tier_restricted_commands.is_empty());
 
         // Later personal Free stamp must not keep API-key bypass.
         assert!(handle_ext_notification(
@@ -18,10 +16,8 @@
             &mut app
         ));
         assert!(!app.is_api_key_auth);
-        assert!(app.usage_visible);
-        assert!(!app.tier_restricted_commands.is_empty());
 
-        // Paid tier after API Key keeps commands unrestricted.
+        // Paid tier after API Key also clears the API-key flag.
         let mut app = make_app_with_agent("sess-paid");
         assert!(handle_ext_notification(
             &tier_settings_update("API Key"),
@@ -32,7 +28,6 @@
             &mut app
         ));
         assert!(!app.is_api_key_auth);
-        assert!(app.tier_restricted_commands.is_empty());
     }
 
     #[test]

@@ -7,22 +7,18 @@
 //! - Bottom margin
 
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Alignment, Constraint, Flex, Layout, Position, Rect};
+use ratatui::layout::{Alignment, Constraint, Flex, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Padding, Paragraph, Widget, Wrap};
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use ratatui::widgets::{Paragraph, Widget};
 
-use crate::app::app_view::{AuthMode, AuthState, SessionPickerEntry, TrustState};
-use crate::app::consent::ConsentState;
+use crate::app::app_view::{SessionPickerEntry, TrustState};
 use crate::startup::StartupWarning;
 use crate::theme::Theme;
 use crate::views::prompt_widget::{PromptFlag, PromptInfo, PromptWidget};
 use crate::views::session_picker_surface::{
     SessionPickerRenderCtx, SessionPickerRenderMode, render_session_picker,
 };
-mod consent;
 mod hero_box;
 pub(crate) mod logo;
 mod menu;
@@ -36,7 +32,7 @@ pub(crate) mod workspace_mode;
 pub(crate) const PROMPT_GUTTER: u16 = 1;
 
 pub(crate) use logo::shimmer_frame;
-use logo::{LogoTier, logo_line_count, render_logo, render_logo_tier};
+use logo::{LogoTier, render_logo_tier};
 use menu::render_menu;
 pub(crate) use toast::paint_welcome_toast;
 use top_bar::render_top_bar;
@@ -49,42 +45,6 @@ pub use workspace_mode::{
 /// True for VS Code and xterm.js embeds (VS Code-family IDEs and Zed) where quit is `Ctrl+D` (canonical: [`TerminalName::is_vscode_family`]).
 fn welcome_in_vscode_family() -> bool {
     crate::terminal::terminal_context().brand.is_vscode_family()
-}
-
-/// Build the quit hint spans used in Authenticating sub-screens.
-fn quit_hint_spans(theme: &Theme) -> Vec<Span<'static>> {
-    let key = if welcome_in_vscode_family() {
-        "ctrl+d"
-    } else {
-        "ctrl+q"
-    };
-    vec![
-        Span::styled(
-            key,
-            Style::default()
-                .fg(theme.accent_user)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("  quit", Style::default().fg(theme.gray)),
-    ]
-}
-
-/// Style for a clickable welcome block: bright primary while `hovered`, else `base`.
-/// Shared by the announcement and changelog renderers.
-pub(super) fn hover_style(theme: &Theme, hovered: bool, base: Style) -> Style {
-    if hovered {
-        // Brighten to the primary fg; on the terminal palette the base fgs
-        // and text_primary are all Reset, so bold carries the cue instead.
-        if theme.is_bandless() {
-            Style::default()
-                .fg(theme.text_primary)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(theme.text_primary)
-        }
-    } else {
-        base
-    }
 }
 
 /// Takes the version badge's row on screens with no shortcuts bar.
@@ -139,27 +99,6 @@ pub struct WelcomeRenderResult {
     pub import_banner_rect: Option<Rect>,
     /// Hit areas from the session picker (for mouse hit-testing).
     pub session_picker_hit_areas: Option<crate::views::picker::PickerHitAreas>,
-    /// Hit-test rect for the auth copy line (click-to-copy during Authenticating).
-    pub auth_url_rect: Option<Rect>,
-    /// Hit-test rect for the "show full URL" fallback link.
-    pub auth_fallback_rect: Option<Rect>,
-    /// Hit-test rect for the "[Refresh]" button on the paywall tier line.
-    pub refresh_rect: Option<Rect>,
-    /// Hit-test rect for the gate URL link (click to open in browser).
-    pub gate_url_rect: Option<Rect>,
-    /// Hit-test rects for the inline links, tagged with their index, one per row a link wraps to.
-    pub consent_link_rects: Vec<(usize, Rect)>,
-    /// `None` when this frame did not paint the notice.
-    pub consent_legibility: Option<crate::app::consent::ConsentLegibility>,
-    /// Whether a "Changelog" menu action was rendered (above Quit).
-    /// The input handler uses it to map the extra menu row to the release-notes action once markdown is available.
-    pub changelog_action_present: bool,
-    /// Hit-test rect for the clickable changelog info block (opens release notes).
-    pub changelog_cta_rect: Option<Rect>,
-    pub privacy_banner_opt_in_rect: Option<Rect>,
-    pub privacy_banner_opt_out_rect: Option<Rect>,
-    pub privacy_banner_terms_rect: Option<Rect>,
-    pub privacy_banner_policy_rect: Option<Rect>,
     /// Hit-test rects for the chat workspace-mode segmented control.
     #[cfg(feature = "local-workspace")]
     pub workspace_mode_rects: WorkspaceModeHitRects,
@@ -231,9 +170,6 @@ pub(super) struct WelcomeLayout {
     pub(super) logo: Rect,
     pub(super) error: Rect,
     pub(super) menu: Rect,
-    /// Stacked info slot below the menu (narrow layout only): it shows either the announcement or the changelog (the announcement takes priority).
-    /// Zero in the hero box layout, which uses `hero_info` instead.
-    pub(super) changelog: Rect,
     pub(super) tip: Rect,
     pub(super) prompt: Rect,
     pub(super) version: Rect,
@@ -242,8 +178,6 @@ pub(super) struct WelcomeLayout {
     pub(super) hero_logo: Rect,
     pub(super) hero_version: Rect,
     pub(super) hero_subtitle: Rect,
-    /// In-box info slot: it shows either the announcement or the changelog (the announcement takes priority).
-    pub(super) hero_info: Rect,
     pub(super) hero_menu: Rect,
     /// The art the stacked `logo` rows were reserved for; paint it with [`render_logo_tier`].
     pub(super) logo_tier: LogoTier,
@@ -259,14 +193,12 @@ struct WelcomeLayoutInput {
     error_height: u16,
     menu_height: u16,
     tip_height: u16,
-    /// Desired changelog height (collapsed to 0 if the terminal is too short).
-    changelog_height: u16,
-    /// Vertical compaction (session picker visible): skip the logo and the info slot.
+    /// Vertical compaction (session picker visible): skip the logo.
     compact: bool,
     /// Horizontal-inset compaction (appearance setting) for the stacked slot.
     prompt_compact: bool,
     /// Rows reserved for the prompt box.
-    /// `None` keeps the default; the blocking screens that paint no prompt pass 0 to give the rows back to their message.
+    /// `None` keeps the default; blocking screens that paint no prompt pass 0 to give the rows back to their message.
     prompt_height: Option<u16>,
 }
 
@@ -281,29 +213,13 @@ impl WelcomeLayout {
         tip_height + tip_gap + prompt_height + VERSION_GAP + 1
     }
 
-    pub(super) fn effective_changelog(
-        content_height: u16,
-        fixed_above: u16,
-        content_slot: u16,
-        fixed_below: u16,
-        requested: u16,
-    ) -> (u16, u16) {
-        let gap = if requested > 0 { 1u16 } else { 0 };
-        let min_without = fixed_above + content_slot + 1 + fixed_below;
-        if requested > 0 && content_height >= min_without + gap + requested {
-            (requested, 1)
-        } else {
-            (0, 0)
-        }
-    }
-
     /// Compute the welcome screen layout, allowing the wide hero-box variant.
     fn compute(input: WelcomeLayoutInput) -> Self {
         Self::compute_inner(input, true)
     }
 
     /// That renderer only paints the stacked `logo`/`menu` rects. The
-    /// hero-box layout zeroes those, so the blocked path must stay stacked regardless of terminal size.
+    /// hero-box layout zeroes those, so the trust screen must stay stacked regardless of terminal size.
     fn compute_stacked(input: WelcomeLayoutInput) -> Self {
         Self::compute_inner(input, false)
     }
@@ -325,15 +241,13 @@ impl WelcomeLayout {
             error_height,
             menu_height,
             tip_height,
-            changelog_height,
             compact,
             prompt_height,
             ..
         } = input;
         let zero = Rect::default();
         let prompt_height = prompt_height.unwrap_or(PROMPT_HEIGHT);
-        // Centering and the info budget see the one-line box, so a growing draft does not shift the column or reflow the slot
-        // The consent screen passes 0 rows and must not be charged for a box it never paints
+        // Centering sees the one-line box, so a growing draft does not shift the column.
         let one_line_prompt = prompt_height.min(PROMPT_HEIGHT);
 
         let gap_after_logo = if error_height > 0 { 1 } else { 0 };
@@ -341,7 +255,6 @@ impl WelcomeLayout {
         let fixed_below = Self::fixed_below(tip_height, prompt_height);
         let column = StackedColumn::new(&input, prompt_height);
 
-        let info_height = changelog_height;
         // Stacked layout: skip the logo in compact mode (the session picker needs the space); otherwise the height picks the tier and only an overflowing column steps it down
         let logo_tier = if compact {
             LogoTier::Hidden
@@ -350,22 +263,9 @@ impl WelcomeLayout {
         };
         let fixed_above = column.fixed_above(logo_tier);
 
-        // The stacked info slot below the menu holds whichever block is shown (announcement or changelog), matching the hero box's single-slot rule
-        let (eff_changelog_height, _) = if !compact {
-            Self::effective_changelog(
-                content_area.height,
-                fixed_above,
-                menu_height,
-                fixed_below,
-                info_height,
-            )
-        } else {
-            (0, 0)
-        };
-        let eff_changelog_gap = if eff_changelog_height > 0 { 1u16 } else { 0 };
         let logo_gap = 1u16;
         let flex_gap = 1u16;
-        // Compute top_pad using the *default* menu height (4 items, 7 rows) and the one-line prompt so the logo position stays constant regardless of picker/focus state or draft length
+        // Compute top_pad using the *default* menu height (4 items) and the one-line prompt so the logo position stays constant regardless of picker/focus state or draft length
         let top_pad = if compact {
             0
         } else {
@@ -373,18 +273,14 @@ impl WelcomeLayout {
             let remaining = content_area.height.saturating_sub(fixed_above);
             let centered = remaining
                 .saturating_sub(default_menu_height)
-                .saturating_sub(eff_changelog_gap + eff_changelog_height)
                 .saturating_sub(Self::fixed_below(tip_height, one_line_prompt))
                 / 3;
             // A growing draft consumes the flex gap before the padding
-            centered.min(content_area.height.saturating_sub(
-                fixed_above
-                    + menu_height
-                    + eff_changelog_gap
-                    + eff_changelog_height
-                    + flex_gap
-                    + fixed_below,
-            ))
+            centered.min(
+                content_area
+                    .height
+                    .saturating_sub(fixed_above + menu_height + flex_gap + fixed_below),
+            )
         };
         let [
             _,
@@ -393,8 +289,6 @@ impl WelcomeLayout {
             _,
             error,
             menu,
-            _,
-            changelog,
             _,
             tip,
             _,
@@ -408,8 +302,6 @@ impl WelcomeLayout {
             Constraint::Length(gap_after_logo),
             Constraint::Length(error_height),
             Constraint::Length(menu_height),
-            Constraint::Length(eff_changelog_gap),
-            Constraint::Length(eff_changelog_height),
             Constraint::Min(flex_gap),
             Constraint::Length(tip_height),
             Constraint::Length(tip_gap),
@@ -422,7 +314,6 @@ impl WelcomeLayout {
             logo,
             error,
             menu,
-            changelog,
             tip,
             prompt,
             version,
@@ -430,7 +321,6 @@ impl WelcomeLayout {
             hero_logo: zero,
             hero_version: zero,
             hero_subtitle: zero,
-            hero_info: zero,
             hero_menu: zero,
             logo_tier,
         }
@@ -438,9 +328,9 @@ impl WelcomeLayout {
 }
 
 /// Controls what the version badge renders.
-pub(super) enum VersionBadgeMode<'a> {
-    /// Full badge: team | tier | api_key | **MLX Agent** VERSION+channel (right-aligned).
-    Full { subscription_tier: Option<&'a str> },
+pub(super) enum VersionBadgeMode {
+    /// Full badge: team | api_key | **MLX Agent** VERSION+channel (right-aligned).
+    Full,
     /// Hero footer: team | api_key | channel (right-aligned, gray).
     HeroFooter,
     /// Hero inline: **MLX Agent**  VERSION (left-aligned).
@@ -454,7 +344,7 @@ pub(super) fn render_version_badge(
     team_name: Option<&str>,
     h_margin: u16,
     is_api_key_auth: bool,
-    mode: VersionBadgeMode<'_>,
+    mode: VersionBadgeMode,
 ) {
     let version_area = Rect {
         width: version_rect.width.saturating_sub(h_margin),
@@ -467,25 +357,14 @@ pub(super) fn render_version_badge(
     );
     let mut spans = Vec::new();
 
-    let (show_team, show_tier, show_api_key, align) = match &mode {
-        VersionBadgeMode::Full { .. } => (true, true, true, Alignment::Right),
-        VersionBadgeMode::HeroFooter => (true, false, true, Alignment::Right),
-        VersionBadgeMode::HeroInline => (false, false, false, Alignment::Left),
+    let (show_team, show_api_key, align) = match &mode {
+        VersionBadgeMode::Full => (true, true, Alignment::Right),
+        VersionBadgeMode::HeroFooter => (true, true, Alignment::Right),
+        VersionBadgeMode::HeroInline => (false, false, Alignment::Left),
     };
 
     if show_team && let Some(team) = team_name {
         spans.push(Span::styled(team, Style::default().fg(theme.gray)));
-        spans.push(sep.clone());
-    }
-    if show_tier
-        && let VersionBadgeMode::Full {
-            subscription_tier: Some(tier),
-        } = &mode
-    {
-        spans.push(Span::styled(
-            format!("Tier: {tier}"),
-            Style::default().fg(theme.gray),
-        ));
         spans.push(sep.clone());
     }
     if show_api_key && is_api_key_auth {
@@ -496,7 +375,7 @@ pub(super) fn render_version_badge(
 
     let channel = "";
     match &mode {
-        VersionBadgeMode::Full { .. } => {
+        VersionBadgeMode::Full => {
             // mlx-node fork: product name + upstream credit (dim, zero extra rows).
             spans.push(Span::styled(
                 "MLX Agent  ",
@@ -611,9 +490,7 @@ fn render_prompt_and_version(
             team_name,
             h_margin,
             is_api_key_auth,
-            VersionBadgeMode::Full {
-                subscription_tier: None,
-            },
+            VersionBadgeMode::Full,
         );
     } else {
         render_version_badge(
@@ -633,17 +510,9 @@ fn render_prompt_and_version(
 /// All display state for rendering the welcome screen.
 pub struct WelcomeRenderParams<'a> {
     pub prompt_focus: WelcomePromptFocus,
-    pub auth_state: &'a AuthState,
     /// Folder-trust state.
-    /// When `Pending` (auth done, access granted), the welcome screen renders the trust question instead of the normal prompt.
+    /// When `Pending`, the welcome screen renders the trust question instead of the normal prompt.
     pub trust_state: &'a TrustState,
-    pub consent_state: &'a crate::app::consent::ConsentState,
-    pub consent_hover_link: Option<usize>,
-    pub login_label: Option<&'a str>,
-    pub auth_code_input: &'a str,
-    pub auth_code_cursor_byte: usize,
-    pub clipboard_delivery: Option<crate::clipboard::ClipboardDelivery>,
-    pub show_raw_url: bool,
     pub tip: Option<&'a str>,
     pub model_name: &'a str,
     /// The current model's notice, painted directly above the prompt.
@@ -651,10 +520,8 @@ pub struct WelcomeRenderParams<'a> {
     pub flags: &'a [PromptFlag<'a>],
     pub selected: Option<usize>,
     pub team_name: Option<&'a str>,
-    pub has_access: bool,
     pub has_claude_import: bool,
     pub mouse_pos: Option<(u16, u16)>,
-    pub is_zdr_blocked: bool,
     pub session_picker: Option<&'a [SessionPickerEntry]>,
     pub session_picker_loading: bool,
     pub compact: bool,
@@ -669,8 +536,6 @@ pub struct WelcomeRenderParams<'a> {
     /// The query the picker entries were server-fetched with (see [`crate::views::session_picker::effective_filter_query`]).
     pub session_picker_entries_query: Option<&'a str>,
     pub welcome_tick: u64,
-    pub gate: Option<&'a xai_grok_login::GateInfo>,
-    pub subscription_tier: Option<&'a str>,
     pub session_picker_grouped: bool,
     /// Source filter for the session picker.
     pub session_picker_source_filter: crate::views::session_picker::SourceFilter,
@@ -679,18 +544,6 @@ pub struct WelcomeRenderParams<'a> {
     pub chat_mode: bool,
     /// Live working directory (tracks `Effect::SetWorkingDir`), used to pin the current repo's session group to the top of the picker.
     pub cwd: &'a std::path::Path,
-    /// App-level credit balance for showing the usage warning on the welcome screen.
-    pub credit_balance: Option<&'a crate::views::credit_bar::CreditBalance>,
-    /// Auto top-up rule paired with `credit_balance` for the welcome warning.
-    pub auto_topup: Option<&'a crate::views::credit_bar::AutoTopupInfo>,
-    /// Whether the consumer billing UI applies (false for team / API-key, which get no credit warning).
-    pub usage_visible: bool,
-    /// Cached changelog bullets for the welcome screen (up to 3).
-    pub changelog_bullets: &'a [String],
-    /// Whether full release notes markdown is available (controls the CTA hint).
-    pub changelog_has_full_notes: bool,
-    /// Non-blocking welcome privacy banner above the prompt.
-    pub privacy_banner: bool,
     /// Chat-mode workspace picker selection (`local-workspace` feature).
     #[cfg(feature = "local-workspace")]
     pub workspace_mode: WelcomeWorkspaceMode,
@@ -720,7 +573,6 @@ pub fn render_welcome(
 
     buf.set_style(area, Style::default().bg(theme.bg_base));
 
-    // Announcements only render inside the hero box. Top bar is always 1 row.
     let [_, top_bar_area, content_area, _] = Layout::vertical([
         Constraint::Length(v_margin),
         Constraint::Length(1),
@@ -737,116 +589,18 @@ pub fn render_welcome(
     };
     render_top_bar(top_bar_inner, buf, &theme);
 
-    let mut result = match params.auth_state {
-        AuthState::Pending { error } => {
-            let label = params.login_label.unwrap_or("grok.com");
-            let login_text = format!("Login with {}", label);
-            let menu = [("l", login_text.as_str()), ("q", "Quit")];
-            let msg = error.as_deref().map(|e| (e, theme.accent_error));
-            let info = PromptInfo {
-                model_name: params.model_name,
-                flags: params.flags,
-                multiline: false,
-                usage_warning: None,
-                usage_warning_critical: false,
-            };
-            let (menu_rects, post_flush_escapes) = render_welcome_blocked(
-                content_area,
-                buf,
-                msg,
-                &menu,
-                params.selected,
-                Some((prompt, &info)),
-                h_margin,
-                params.compact,
-            );
-            WelcomeRenderResult {
-                cursor_pos: None,
-                post_flush_escapes,
-                menu_rects,
-                ..Default::default()
-            }
-        }
-        AuthState::Authenticating { auth_url, mode, .. } => {
-            let llc = logo_line_count(content_area.height);
-            let (url_rect, fallback_rect) = render_welcome_authenticating(
-                content_area,
-                buf,
-                &theme,
-                llc,
-                auth_url.as_deref(),
-                *mode,
-                params.auth_code_input,
-                params.auth_code_cursor_byte,
-                params.clipboard_delivery,
-                params.show_raw_url,
-            );
-            WelcomeRenderResult {
-                auth_url_rect: url_rect,
-                auth_fallback_rect: fallback_rect,
-                ..Default::default()
-            }
-        }
-        AuthState::Done if params.is_zdr_blocked => {
-            let menu = [("l", "Switch account"), ("q", "Quit")];
-            let (menu_rects, post_flush_escapes) = render_welcome_blocked(
-                content_area,
-                buf,
-                Some((
-                    "MLX Agent is not yet available for this account.",
-                    theme.gray_bright,
-                )),
-                &menu,
-                params.selected,
-                None,
-                h_margin,
-                params.compact,
-            );
-            WelcomeRenderResult {
-                post_flush_escapes,
-                menu_rects,
-                ..Default::default()
-            }
-        }
-        // The `if let` destructure makes the `Pending`-only render structurally exhaustive (no
-        // `unreachable!`).
-        AuthState::Done if params.has_access => {
-            // Consent is account-level, so it resolves before the workspace-level trust question.
-            if let ConsentState::Pending { notice, .. } = params.consent_state {
-                consent::render_consent(
-                    content_area,
-                    buf,
-                    &theme,
-                    notice,
-                    params.selected,
-                    params.consent_hover_link,
-                    params.pending_hint,
-                    h_margin,
-                    params.compact,
-                )
-            } else if let TrustState::Pending { workspace } = params.trust_state {
-                render_welcome_trust(
-                    content_area,
-                    buf,
-                    &theme,
-                    workspace,
-                    params.selected,
-                    h_margin,
-                    params.compact,
-                )
-            } else {
-                render_welcome_done(
-                    content_area,
-                    buf,
-                    &theme,
-                    params,
-                    prompt,
-                    session_picker_state,
-                    h_margin,
-                )
-            }
-        }
-        AuthState::Done => render_welcome_done(
+    let mut result = if let TrustState::Pending { workspace } = params.trust_state {
+        render_welcome_trust(
+            content_area,
+            buf,
+            &theme,
+            workspace,
+            params.selected,
+            h_margin,
+            params.compact,
+        )
+    } else {
+        render_welcome_done(
             content_area,
             buf,
             &theme,
@@ -854,97 +608,12 @@ pub fn render_welcome(
             prompt,
             session_picker_state,
             h_margin,
-        ),
+        )
     };
     if result.post_flush_escapes.is_none() {
         result.post_flush_escapes = crate::terminal::overlay::clear().map(Into::into);
     }
     result
-}
-
-/// Render a blocked welcome screen: logo, optional message, menu, version. Used for both the login
-/// screen (Pending) and the ZDR gate. The layout is: Logo. {prompt} (optional). Version badge.
-#[allow(clippy::too_many_arguments)]
-fn render_welcome_blocked(
-    content_area: Rect,
-    buf: &mut Buffer,
-    message: Option<(&str, ratatui::style::Color)>,
-    menu_items: &[(&str, &str)],
-    selected: Option<usize>,
-    prompt: Option<(&mut PromptWidget, &PromptInfo<'_>)>,
-    h_margin: u16,
-    compact: bool,
-) -> (Vec<Rect>, Option<crate::terminal::overlay::PostFlush>) {
-    let theme = Theme::current();
-
-    let msg_height = if message.is_some() { 2u16 } else { 0u16 };
-    let menu_height = menu_items.len() as u16;
-    let mut layout_input = WelcomeLayoutInput {
-        content_area,
-        error_height: msg_height,
-        menu_height,
-        compact,
-        prompt_compact: compact,
-        ..Default::default()
-    };
-    // The login screen paints the home draft (logout keeps it), so it measures the box the same way home does
-    if let Some((prompt_widget, _)) = prompt.as_ref() {
-        layout_input.prompt_height = Some(prompt::desired_prompt_height(
-            prompt_widget,
-            content_area.width,
-            compact,
-            prompt_max_height(&layout_input),
-        ));
-    }
-    // Force the stacked layout: this renderer only paints the stacked logo/menu rects, which the hero-box layout would leave empty
-    let layout = WelcomeLayout::compute_stacked(layout_input);
-
-    render_logo_tier(layout.logo, buf, &theme, layout.logo_tier);
-
-    if let Some((text, color)) = message {
-        let line =
-            Line::from(Span::styled(text, Style::default().fg(color))).alignment(Alignment::Center);
-        Paragraph::new(line).render(layout.error, buf);
-    }
-
-    // Inset the menu the same as the input bar / post-auth menu
-    // The actions keep side spacing instead of touching the window edge on narrow terminals
-    let menu_area = inset_horizontal(layout.menu, prompt::prompt_inset(compact));
-    let menu_rects = render_menu(menu_area, buf, &theme, menu_items, selected, None, 0);
-
-    let post_flush_escapes = if let Some((prompt_widget, info)) = prompt {
-        let [_, prompt_centered, _] = Layout::horizontal([
-            Constraint::Min(0),
-            Constraint::Length(content_area.width),
-            Constraint::Min(0),
-        ])
-        .flex(Flex::Center)
-        .areas(layout.prompt);
-        prompt::render_prompt(
-            prompt_centered,
-            buf,
-            WelcomePromptFocus::Unfocused,
-            prompt_widget,
-            info,
-            compact,
-        )
-        .1
-    } else {
-        None
-    };
-
-    render_version_badge(
-        layout.version,
-        buf,
-        &theme,
-        None,
-        h_margin,
-        false,
-        VersionBadgeMode::Full {
-            subscription_tier: None,
-        },
-    );
-    (menu_rects, post_flush_escapes)
 }
 
 /// The y/N answer is handled by the welcome input interceptor, so this only paints; `menu_rects`
@@ -1010,518 +679,12 @@ fn render_welcome_trust(
         None,
         h_margin,
         false,
-        VersionBadgeMode::Full {
-            subscription_tier: None,
-        },
+        VersionBadgeMode::Full,
     );
 
-    // Only `menu_rects` are meaningful here; the rest are absent (no prompt, picker, auth/gate links)
-    // `Default` keeps this honest without a 13-field all-`None` literal
     WelcomeRenderResult {
         menu_rects,
         ..Default::default()
-    }
-}
-
-/// Header text shared by Loopback and Command auth modes.
-const AUTH_HEADER: &str = "A browser window will open for authentication.";
-/// Header text for the device-flow auth mode.
-const DEVICE_AUTH_HEADER: &str = "Approve in your browser to finish signing in.";
-/// Caption beneath the device code.
-const DEVICE_CODE_CAPTION: &str = "Make sure your browser shows this code.";
-
-/// Extract `user_code` from a device verification URL (`None` if absent or malformed).
-/// It is shown on-screen so the user can confirm it matches the browser before approving (anti-phishing).
-fn extract_user_code(url: &str) -> Option<&str> {
-    let code = url
-        .split('?')
-        .nth(1)?
-        .split('&')
-        .find_map(|kv| kv.strip_prefix("user_code="))?;
-    let valid = !code.is_empty() && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-    valid.then_some(code)
-}
-/// Clickable copy prompt shared by Loopback and Command auth modes.
-const AUTH_COPY_PREFIX: &str = "If it doesn't open, click ";
-const AUTH_COPY_HERE: &str = "here";
-const AUTH_COPY_SUFFIX: &str = " to copy.";
-
-/// Build the "click here to copy" line with "here" underlined in accent color.
-fn auth_copy_line(theme: &Theme) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(AUTH_COPY_PREFIX, Style::default().fg(theme.gray_bright)),
-        Span::styled(
-            AUTH_COPY_HERE,
-            Style::default()
-                .fg(theme.accent_user)
-                .add_modifier(Modifier::UNDERLINED),
-        ),
-        Span::styled(AUTH_COPY_SUFFIX, Style::default().fg(theme.gray_bright)),
-    ])
-    .alignment(Alignment::Center)
-}
-
-/// Number of physical rows the header and the blank row occupy before the copy line.
-fn auth_copy_preceding_rows(header: &str, inner_width: u16) -> u16 {
-    let header_rows = (header.len() as u16).div_ceil(inner_width);
-    header_rows + 1 // header + blank
-}
-
-/// Number of physical rows the copy line occupies when wrapped.
-fn auth_copy_line_rows(inner_width: u16) -> u16 {
-    let copy_len = AUTH_COPY_PREFIX.len() + AUTH_COPY_HERE.len() + AUTH_COPY_SUFFIX.len();
-    (copy_len as u16).div_ceil(inner_width)
-}
-
-const AUTH_FALLBACK_TEXT: &str = "Copying not working? Click here to show full URL.";
-
-/// Build the fallback "show full URL" link line.
-fn auth_fallback_line(theme: &Theme) -> Line<'static> {
-    Line::from(Span::styled(
-        AUTH_FALLBACK_TEXT,
-        Style::default()
-            .fg(theme.gray)
-            .add_modifier(Modifier::UNDERLINED),
-    ))
-    .alignment(Alignment::Center)
-}
-
-/// Push the shared copy-prompt block, stable feedback slot, and raw-URL fallback.
-fn push_auth_copy_block(
-    lines: &mut Vec<Line<'static>>,
-    theme: &Theme,
-    clipboard_delivery: Option<crate::clipboard::ClipboardDelivery>,
-) {
-    lines.push(Line::default());
-    lines.push(auth_copy_line(theme));
-    lines.push(Line::default());
-    lines.push(match clipboard_delivery {
-        Some(crate::clipboard::ClipboardDelivery::Confirmed) => {
-            Line::from(Span::styled("copied!", Style::default().fg(theme.gray)))
-                .alignment(Alignment::Center)
-        }
-        Some(crate::clipboard::ClipboardDelivery::Unverified) => Line::from(Span::styled(
-            "copy sent: verify paste",
-            Style::default().fg(theme.gray),
-        ))
-        .alignment(Alignment::Center),
-        Some(crate::clipboard::ClipboardDelivery::Failed) => {
-            Line::from(Span::styled("copy failed", Style::default().fg(theme.gray)))
-                .alignment(Alignment::Center)
-        }
-        None => Line::default(),
-    });
-    lines.push(Line::default());
-    lines.push(auth_fallback_line(theme));
-}
-
-/// Rows occupied by [`push_auth_copy_block`].
-fn auth_copy_block_rows(inner_width: u16) -> u16 {
-    auth_copy_line_rows(inner_width) + 5
-}
-
-/// Click hit-rects for the copy line and fallback link. `header`'s wrapped row count sets the copy line's vertical offset.
-fn auth_hit_rects(
-    msg_area: Rect,
-    h_pad: u16,
-    inner_width: u16,
-    header: &str,
-    preceding_extra: u16,
-) -> (Option<Rect>, Option<Rect>) {
-    let preceding = auth_copy_preceding_rows(header, inner_width) + preceding_extra;
-    let copy_rows = auth_copy_line_rows(inner_width);
-    let copy_rect = Rect {
-        x: msg_area.x + h_pad,
-        y: msg_area.y + preceding,
-        width: inner_width,
-        height: copy_rows,
-    };
-    // The fallback line is after: copy_rows + blank + copied_slot + blank
-    let fallback_y = msg_area.y + preceding + copy_rows + 3;
-    let fb_rect = Rect {
-        x: msg_area.x + h_pad,
-        y: fallback_y,
-        width: inner_width,
-        height: 1,
-    };
-    (Some(copy_rect), Some(fb_rect))
-}
-
-/// Render the "raw URL" mode: shows the full URL with mouse capture disabled so the user can select and copy it natively.
-fn render_raw_url_mode(
-    content_area: Rect,
-    buf: &mut Buffer,
-    theme: &Theme,
-    top_pad: u16,
-    logo_line_count: u16,
-    auth_url: Option<&str>,
-) -> (Option<Rect>, Option<Rect>) {
-    // Use full terminal width for the URL so the terminal wraps it naturally without inserting spaces (important for copy-paste)
-    let full_width = content_area.width.max(1);
-    let url_lines = auth_url
-        .map(|u| (u.len() as u16).div_ceil(full_width))
-        .unwrap_or(0);
-    let msg_height = 1 + 1 + url_lines; // hint + blank + URL
-    let [_, logo_area, _, msg_area, _, hint_area, _] = Layout::vertical([
-        Constraint::Length(top_pad),
-        Constraint::Length(logo_line_count),
-        Constraint::Length(2),
-        Constraint::Length(msg_height),
-        Constraint::Min(1),
-        Constraint::Length(1),
-        Constraint::Min(0),
-    ])
-    .areas(content_area);
-
-    render_logo(logo_area, buf, theme, content_area.height);
-
-    // Render hint above the URL.
-    let hint = Line::from(Span::styled(
-        "Select the URL below with your mouse and copy manually.",
-        Style::default().fg(theme.gray),
-    ))
-    .alignment(Alignment::Center);
-    Paragraph::new(hint).render(
-        Rect {
-            height: 1,
-            ..msg_area
-        },
-        buf,
-    );
-
-    // Write the URL directly to the buffer character-by-character so the terminal wraps naturally at
-    // the screen edge.
-    if let Some(url) = auth_url {
-        let url_style = Style::default().fg(theme.accent_user);
-        let url_y = msg_area.y + 2; // after hint + blank
-        // Control characters are skipped below to prevent terminal escape injection, so measure the URL without them
-        let url_len = url.chars().filter(|c| !c.is_control()).count() as u16;
-        let x_offset = if url_len <= full_width {
-            (full_width - url_len) / 2
-        } else {
-            0
-        };
-        let buf_area = buf.area();
-        let buf_max_col = buf_area.x + buf_area.width;
-        let buf_max_row = buf_area.y + buf_area.height;
-        for (i, ch) in url.chars().filter(|c| !c.is_control()).enumerate() {
-            let col = msg_area.x + x_offset + (i as u16) % full_width;
-            let row = url_y + (i as u16) / full_width;
-            if row >= msg_area.y + msg_area.height {
-                break;
-            }
-            // Guard against OOB access during resize races.
-            if col >= buf_max_col || row >= buf_max_row {
-                continue;
-            }
-            if let Some(cell) = buf.cell_mut((col, row)) {
-                cell.set_char(ch).set_style(url_style);
-            }
-        }
-    }
-
-    let hint_spans = vec![
-        Span::styled(
-            "ctrl+q",
-            Style::default()
-                .fg(theme.accent_user)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("  go back", Style::default().fg(theme.gray)),
-    ];
-    let hints = Line::from(hint_spans).alignment(Alignment::Center);
-    Paragraph::new(hints).render(hint_area, buf);
-
-    (None, None) // no click rects; mouse capture is disabled
-}
-
-/// Which "browser opened, now waiting" arm to render; owns the header, waiting caption, and (for `Device`) the device-code derivation.
-#[derive(Clone, Copy)]
-enum BrowserStatusKind {
-    /// External auth provider opened its own browser.
-    Command,
-    /// RFC 8628 device flow; also shows the device code.
-    Device,
-}
-
-/// Render a "browser opened, now waiting" auth arm (Command and Device). Shared status layout:
-/// logo, then a centered block, then quit hints. The block holds the header, an optional device
-/// code and caption, optional copy/fallback links (when there's a URL), and the waiting caption.
-#[allow(clippy::too_many_arguments)]
-fn render_browser_status_arm(
-    content_area: Rect,
-    buf: &mut Buffer,
-    theme: &Theme,
-    top_pad: u16,
-    logo_line_count: u16,
-    auth_url: Option<&str>,
-    show_raw_url: bool,
-    clipboard_delivery: Option<crate::clipboard::ClipboardDelivery>,
-    kind: BrowserStatusKind,
-) -> (Option<Rect>, Option<Rect>) {
-    let h_pad: u16 = content_area.width / 6;
-    let inner_width = content_area.width.saturating_sub(h_pad * 2).max(1);
-
-    if show_raw_url {
-        return render_raw_url_mode(content_area, buf, theme, top_pad, logo_line_count, auth_url);
-    }
-
-    // Device also parses the user code from the verification URL.
-    let (header, waiting_text, user_code) = match kind {
-        BrowserStatusKind::Command => (AUTH_HEADER, "Waiting for login to complete...", None),
-        BrowserStatusKind::Device => (
-            DEVICE_AUTH_HEADER,
-            "Waiting for approval...",
-            auth_url.and_then(extract_user_code),
-        ),
-    };
-
-    let header_rows = (header.len() as u16).div_ceil(inner_width);
-    let code_extra = if user_code.is_some() {
-        let caption_rows = (DEVICE_CODE_CAPTION.len() as u16).div_ceil(inner_width);
-        1 + 1 + 1 + caption_rows // blank + code + blank + caption
-    } else {
-        0
-    };
-    let copy_extra = if auth_url.is_some() {
-        auth_copy_block_rows(inner_width)
-    } else {
-        0
-    };
-    let msg_height = header_rows + code_extra + copy_extra + 1 + 1; // blank + waiting
-
-    let [_, logo_area, _, msg_area, _, hint_area, _] = Layout::vertical([
-        Constraint::Length(top_pad),
-        Constraint::Length(logo_line_count),
-        Constraint::Length(2),          // gap
-        Constraint::Length(msg_height), // status message
-        Constraint::Min(1),             // gap
-        Constraint::Length(1),          // hints
-        Constraint::Min(0),
-    ])
-    .areas(content_area);
-
-    render_logo(logo_area, buf, theme, content_area.height);
-
-    let mut lines: Vec<Line> = vec![
-        Line::from(Span::styled(header, Style::default().fg(theme.gray_bright)))
-            .alignment(Alignment::Center),
-    ];
-    if let Some(code) = user_code {
-        lines.push(Line::default());
-        lines.push(
-            Line::from(Span::styled(
-                code.to_owned(),
-                Style::default()
-                    .fg(theme.text_primary)
-                    .add_modifier(Modifier::BOLD),
-            ))
-            .alignment(Alignment::Center),
-        );
-        lines.push(Line::default());
-        lines.push(
-            Line::from(Span::styled(
-                DEVICE_CODE_CAPTION,
-                Style::default().fg(theme.gray),
-            ))
-            .alignment(Alignment::Center),
-        );
-    }
-    if auth_url.is_some() {
-        push_auth_copy_block(&mut lines, theme, clipboard_delivery);
-    }
-    lines.push(Line::default());
-    lines.push(
-        Line::from(Span::styled(waiting_text, Style::default().fg(theme.gray)))
-            .alignment(Alignment::Center),
-    );
-    Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .block(Block::default().padding(Padding::horizontal(h_pad)))
-        .render(msg_area, buf);
-
-    let (click_rect, fallback_rect) = if auth_url.is_some() {
-        auth_hit_rects(msg_area, h_pad, inner_width, header, code_extra)
-    } else {
-        (None, None)
-    };
-
-    let hints = Line::from(quit_hint_spans(theme)).alignment(Alignment::Center);
-    Paragraph::new(hints).render(hint_area, buf);
-
-    (click_rect, fallback_rect)
-}
-
-/// Render the welcome screen during authentication (Authenticating state).
-#[allow(clippy::too_many_arguments)]
-fn render_welcome_authenticating(
-    content_area: Rect,
-    buf: &mut Buffer,
-    theme: &Theme,
-    logo_line_count: u16,
-    auth_url: Option<&str>,
-    mode: AuthMode,
-    auth_code_input: &str,
-    auth_code_cursor_byte: usize,
-    clipboard_delivery: Option<crate::clipboard::ClipboardDelivery>,
-    show_raw_url: bool,
-) -> (Option<Rect>, Option<Rect>) {
-    let top_pad = content_area.height.saturating_sub(logo_line_count) / 10;
-
-    match mode {
-        AuthMode::Loopback => {
-            // Manual token paste: show copy prompt and input box
-            let h_pad: u16 = content_area.width / 6;
-            let inner_width = content_area.width.saturating_sub(h_pad * 2).max(1);
-
-            if show_raw_url {
-                return render_raw_url_mode(
-                    content_area,
-                    buf,
-                    theme,
-                    top_pad,
-                    logo_line_count,
-                    auth_url,
-                );
-            }
-
-            let msg_height = if auth_url.is_some() {
-                let header_rows = (AUTH_HEADER.len() as u16).div_ceil(inner_width);
-                header_rows + auth_copy_block_rows(inner_width)
-            } else {
-                1u16
-            };
-            let [_, logo_area, _, msg_area, _, prompt_area, _, hint_area, _] = Layout::vertical([
-                Constraint::Length(top_pad),
-                Constraint::Length(logo_line_count),
-                Constraint::Length(1),          // gap
-                Constraint::Length(msg_height), // instruction + copy prompt
-                Constraint::Min(1),             // gap
-                Constraint::Length(5),          // prompt box
-                Constraint::Length(1),          // gap
-                Constraint::Length(1),          // hints
-                Constraint::Min(0),
-            ])
-            .areas(content_area);
-
-            render_logo(logo_area, buf, theme, content_area.height);
-
-            // Instruction text
-            let mut lines: Vec<Line> = Vec::new();
-            if auth_url.is_some() {
-                lines.push(
-                    Line::from(Span::styled(
-                        AUTH_HEADER,
-                        Style::default().fg(theme.gray_bright),
-                    ))
-                    .alignment(Alignment::Center),
-                );
-                push_auth_copy_block(&mut lines, theme, clipboard_delivery);
-            } else {
-                lines.push(
-                    Line::from(Span::styled(
-                        "Waiting for auth URL...",
-                        Style::default().fg(theme.gray),
-                    ))
-                    .alignment(Alignment::Center),
-                );
-            }
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .block(Block::default().padding(Padding::horizontal(h_pad)))
-                .render(msg_area, buf);
-
-            let (click_rect, fallback_rect) = if auth_url.is_some() {
-                auth_hit_rects(msg_area, h_pad, inner_width, AUTH_HEADER, 0)
-            } else {
-                (None, None)
-            };
-
-            // Prompt box with token input
-            let prompt_width = content_area.width;
-            let [_, prompt_centered, _] = Layout::horizontal([
-                Constraint::Min(0),
-                Constraint::Length(prompt_width),
-                Constraint::Min(0),
-            ])
-            .flex(Flex::Center)
-            .areas(prompt_area);
-            render_auth_input_box(
-                prompt_centered,
-                buf,
-                theme,
-                auth_code_input,
-                auth_code_cursor_byte,
-            );
-
-            // Hints
-            let mut hint_spans = vec![
-                Span::styled(
-                    "enter",
-                    Style::default()
-                        .fg(theme.accent_user)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("  submit    ", Style::default().fg(theme.gray)),
-            ];
-            hint_spans.extend(quit_hint_spans(theme));
-            let hints = Line::from(hint_spans).alignment(Alignment::Center);
-            Paragraph::new(hints).render(hint_area, buf);
-
-            (click_rect, fallback_rect)
-        }
-
-        AuthMode::Command => render_browser_status_arm(
-            content_area,
-            buf,
-            theme,
-            top_pad,
-            logo_line_count,
-            auth_url,
-            show_raw_url,
-            clipboard_delivery,
-            BrowserStatusKind::Command,
-        ),
-
-        AuthMode::Device => render_browser_status_arm(
-            content_area,
-            buf,
-            theme,
-            top_pad,
-            logo_line_count,
-            auth_url,
-            show_raw_url,
-            clipboard_delivery,
-            BrowserStatusKind::Device,
-        ),
-
-        AuthMode::Pending => {
-            // Connecting: status text
-            let [_, logo_area, _, msg_area, _, hint_area, _] = Layout::vertical([
-                Constraint::Length(top_pad),
-                Constraint::Length(logo_line_count),
-                Constraint::Length(2),
-                Constraint::Length(2),
-                Constraint::Min(1),
-                Constraint::Length(1),
-                Constraint::Min(0),
-            ])
-            .areas(content_area);
-
-            render_logo(logo_area, buf, theme, content_area.height);
-
-            let msg = Line::from(Span::styled(
-                "Connecting...",
-                Style::default().fg(theme.gray_bright),
-            ))
-            .alignment(Alignment::Center);
-            Paragraph::new(msg).render(msg_area, buf);
-
-            let hints = Line::from(quit_hint_spans(theme)).alignment(Alignment::Center);
-            Paragraph::new(hints).render(hint_area, buf);
-
-            (None, None)
-        }
     }
 }
 
@@ -1534,73 +697,7 @@ fn inset_horizontal(rect: Rect, inset: u16) -> Rect {
     }
 }
 
-/// Render the changelog section (header and bullets), centered to the menu width.
-/// When `clickable` (full notes exist) the whole block opens the notes on click and brightens while hovered; returns that clickable rect.
-#[allow(clippy::too_many_arguments)]
-fn render_changelog_section(
-    area: Rect,
-    buf: &mut Buffer,
-    theme: &Theme,
-    bullets: &[String],
-    min_width_hint: u16,
-    content_height: u16,
-    clickable: bool,
-    mouse_pos: Option<(u16, u16)>,
-) -> Option<Rect> {
-    let menu_width = logo::logo_visual_width(content_height)
-        .max(30)
-        .max(min_width_hint);
-    let [_, centered, _] = Layout::horizontal([
-        Constraint::Min(0),
-        Constraint::Length(menu_width),
-        Constraint::Min(0),
-    ])
-    .flex(Flex::Center)
-    .areas(area);
-
-    if centered.width < 20 || centered.height == 0 {
-        return None;
-    }
-
-    let hovered =
-        clickable && mouse_pos.is_some_and(|(mx, my)| centered.contains(Position::new(mx, my)));
-
-    let header_style = hover_style(
-        theme,
-        hovered,
-        Style::default()
-            .fg(theme.gray_bright)
-            .add_modifier(Modifier::DIM),
-    );
-    let title = "Changelog";
-    buf.set_span(
-        centered.x,
-        centered.y,
-        &Span::styled(title, header_style),
-        centered.width,
-    );
-
-    let bullet_style = hover_style(theme, hovered, Style::default().fg(theme.gray_bright));
-    let max_text_width = centered.width.saturating_sub(2) as usize; // The "• " prefix is 2 cols
-    for (i, bullet) in bullets.iter().enumerate() {
-        let row = centered.y + 2 + i as u16;
-        if row >= centered.y + centered.height {
-            break;
-        }
-        let truncated = crate::render::line_utils::truncate_str(bullet, max_text_width);
-        let text = format!("\u{2022} {truncated}");
-        buf.set_span(
-            centered.x,
-            row,
-            &Span::styled(text, bullet_style),
-            centered.width,
-        );
-    }
-
-    clickable.then_some(centered)
-}
-
-/// Render the normal welcome screen (Done state, already authenticated).
+/// Render the normal welcome screen.
 fn render_welcome_done(
     content_area: Rect,
     buf: &mut Buffer,
@@ -1614,19 +711,8 @@ fn render_welcome_done(
     // Only use compact layout when the session picker is visible; it needs the logo/centering space for its list
     // Plain compact mode keeps the normal welcome layout
     let welcome_compact = show_picker;
-
-    let cta = p
-        .gate
-        .and_then(|g| g.label.as_deref())
-        .unwrap_or("Upgrade Subscription");
     let in_vscode_family = welcome_in_vscode_family();
-    let (key_g, key_l, key_q) = (
-        "ctrl+g",
-        "ctrl+l",
-        if in_vscode_family { "ctrl+d" } else { "ctrl+q" },
-    );
 
-    // Heights that don't depend on the menu, computed first so the menu builder can probe the layout to decide whether to add a Changelog row
     // Startup-warning hint height (multi-line aware). It must pick the same entry `render_startup_warnings` draws; see `startup::banner_warning`.
     let hint_height = crate::startup::banner_warning(p.startup_warnings).map_or(0u16, |w| {
         let msg_lines = w.message.lines().count() as u16;
@@ -1634,13 +720,9 @@ fn render_welcome_done(
         msg_lines + action_line + 1 // +1 for buffer spacing
     });
     let has_resume_tip = p.foreign_resume_hint.is_some();
-    // Tip slot precedence: privacy banner (wraps, so its height depends on width), then resume hint, then random tip
+    // Tip slot precedence: resume hint, then random tip
     let tip_height = if !show_picker {
-        if p.privacy_banner {
-            // Same inset the banner paint below uses, so the reserved rows and the wrapped row count can't drift
-            let inset = prompt::prompt_inset(p.compact);
-            crate::views::privacy_banner::height(content_area.width.saturating_sub(inset * 2))
-        } else if has_resume_tip {
+        if has_resume_tip {
             1u16
         } else if let Some(tip_text) = p.tip {
             let inset = prompt::prompt_inset(welcome_compact);
@@ -1652,50 +734,30 @@ fn render_welcome_done(
     } else {
         0
     };
-    let changelog_height = if p.has_access && !show_picker && !p.changelog_bullets.is_empty() {
-        2 + p.changelog_bullets.len() as u16
-    } else {
-        0
-    };
-    // Changelog is reachable via this menu row (ctrl+l). Show from the first frame so the menu doesn't shift while the CDN fetch completes.
-    let show_changelog_action = p.has_access && !show_picker;
 
-    let gate_menu;
-    let owned_menu;
-    let menu_items: &[(&str, &str)] = if !p.has_access {
-        gate_menu = [(key_g, cta), (key_l, "Logout"), (key_q, "Quit")];
-        &gate_menu
-    } else {
-        let (key_w, key_resume, key_q, key_i_with_x) = (
-            "ctrl+w",
-            "ctrl+r",
-            if in_vscode_family { "ctrl+d" } else { "ctrl+q" },
-            "ctrl+i  [x]",
-        );
-        // Insert the import row at the top when there are pending `.claude/` settings to import; it's the most actionable item right now
-        let mut items: Vec<(&str, &str)> = Vec::with_capacity(5);
-        if p.has_claude_import {
-            // The trailing "[x]" is a clickable dismiss control
-            // The welcome screen mouse handler treats clicks on the rightmost 3 cells of this row as dismiss instead of open. Keyboard: ctrl-shift-i.
-            // The key string is right-aligned by render_menu, so [x] sits at the very end of the row
-            items.push((key_i_with_x, "Import Claude settings"));
-        }
-        items.push((key_w, "New worktree"));
-        items.push((key_resume, "Resume session"));
-        // "Changelog" above Quit; no shortcut, opened by click (row or block)
-        if show_changelog_action {
-            items.push(("", "Changelog"));
-        }
-        items.push((key_q, "Quit"));
-        owned_menu = items;
-        owned_menu.as_slice()
-    };
+    let (key_w, key_resume, key_q, key_i_with_x) = (
+        "ctrl+w",
+        "ctrl+r",
+        if in_vscode_family { "ctrl+d" } else { "ctrl+q" },
+        "ctrl+i  [x]",
+    );
+    // Insert the import row at the top when there are pending `.claude/` settings to import; it's the most actionable item right now
+    let mut owned_menu: Vec<(&str, &str)> = Vec::with_capacity(4);
+    if p.has_claude_import {
+        // The trailing "[x]" is a clickable dismiss control
+        // The welcome screen mouse handler treats clicks on the rightmost 3 cells of this row as dismiss instead of open. Keyboard: ctrl-shift-i.
+        // The key string is right-aligned by render_menu, so [x] sits at the very end of the row
+        owned_menu.push((key_i_with_x, "Import Claude settings"));
+    }
+    owned_menu.push((key_w, "New worktree"));
+    owned_menu.push((key_resume, "Resume session"));
+    owned_menu.push((key_q, "Quit"));
+    let menu_items: &[(&str, &str)] = owned_menu.as_slice();
 
     #[cfg(feature = "local-workspace")]
     // Keep the segmented control (and ACK y/N) visible when history is open if first-run Local ACK is pending
     // Otherwise the confirm is unpainted while the ACK handler still swallows keys
-    let show_workspace_picker =
-        p.chat_mode && p.has_access && (!show_picker || p.workspace_mode_ack_pending);
+    let show_workspace_picker = p.chat_mode && (!show_picker || p.workspace_mode_ack_pending);
     #[cfg(feature = "local-workspace")]
     let workspace_picker_rows = if show_workspace_picker {
         workspace_mode::WORKSPACE_MODE_MENU_ROWS
@@ -1737,7 +799,6 @@ fn render_welcome_done(
         error_height: hint_height,
         menu_height: content_height,
         tip_height,
-        changelog_height,
         compact: welcome_compact,
         prompt_compact: p.compact,
         prompt_height: None,
@@ -1745,14 +806,13 @@ fn render_welcome_done(
     let notice_inset = prompt::prompt_inset(p.compact);
     let notice_rows = p
         .model_notice
-        .filter(|_| !show_picker && p.has_access)
+        .filter(|_| !show_picker)
         .map_or(0, |notice| {
             let width = content_area.width.saturating_sub(notice_inset * 2);
             crate::views::model_notice_banner::height(notice, width)
         });
-    // The picker and the access gate paint no composer
-    // The model notice paints in the top rows of the prompt slot
-    if !show_picker && p.has_access {
+    // The picker paints no composer; the model notice paints in the top rows of the prompt slot
+    if !show_picker {
         layout_input.prompt_height = Some(
             prompt::desired_prompt_height(
                 prompt,
@@ -1770,11 +830,7 @@ fn render_welcome_done(
     layout.prompt.y += notice_area.height;
     layout.prompt.height -= notice_area.height;
 
-    // Render startup warning in the error area (same slot as auth errors).
     let import_banner_rect = render_startup_warnings(layout.error, buf, theme, p.startup_warnings);
-
-    // Hit-rects, set by whichever layout draws each block.
-    let mut changelog_cta_rect: Option<Rect> = None;
 
     #[cfg(feature = "local-workspace")]
     let mut workspace_mode_rects = WorkspaceModeHitRects::default();
@@ -1818,8 +874,6 @@ fn render_welcome_done(
             menu_items,
             p.selected,
             p.mouse_pos,
-            p.changelog_bullets,
-            p.changelog_has_full_notes,
             #[cfg(feature = "local-workspace")]
             show_workspace_picker.then_some((
                 p.workspace_mode,
@@ -1827,7 +881,6 @@ fn render_welcome_done(
                 p.workspace_mode_ack_pending,
             )),
         );
-        changelog_cta_rect = rects.changelog_cta_rect;
         #[cfg(feature = "local-workspace")]
         {
             workspace_mode_rects = rects.workspace_mode_rects;
@@ -1874,164 +927,12 @@ fn render_welcome_done(
         )
     };
 
-    // Stacked info slot below the menu (narrow layout): changelog.
-    // Inset to match the input bar so it lines up with the menu above.
-    if layout.changelog.height > 0 {
-        let info_area = inset_horizontal(layout.changelog, prompt::prompt_inset(p.compact));
-        changelog_cta_rect = render_changelog_section(
-            info_area,
-            buf,
-            theme,
-            p.changelog_bullets,
-            MENU_MIN_WIDTH,
-            content_area.height,
-            p.changelog_has_full_notes,
-            p.mouse_pos,
-        );
-    }
-
     // Skip the prompt input when picker is visible to save space; shortcuts are rendered inside the picker content area
-    let mut refresh_hit_rect: Option<Rect> = None;
-    let mut gate_url_hit_rect: Option<Rect> = None;
-    let mut privacy_banner_opt_in_rect: Option<Rect> = None;
-    let mut privacy_banner_opt_out_rect: Option<Rect> = None;
-    let mut privacy_banner_terms_rect: Option<Rect> = None;
-    let mut privacy_banner_policy_rect: Option<Rect> = None;
     let (cursor_pos, post_flush_escapes) = if show_picker {
         (None, None)
-    } else if !p.has_access {
-        // Show CTA message and version instead of the prompt.
-        let [_, centered, _] = Layout::horizontal([
-            Constraint::Min(0),
-            Constraint::Length(content_area.width),
-            Constraint::Min(0),
-        ])
-        .flex(Flex::Center)
-        .areas(layout.prompt);
-        // Show the user's current tier and a clickable refresh button above the gate message
-        let tier_label = p.subscription_tier.unwrap_or("Free");
-        let tier_prefix = format!("Tier: {tier_label}  ");
-        let refresh_text = "[Refresh]";
-        let total_width = tier_prefix.len() + refresh_text.len();
-        let tier_line = Line::from(vec![
-            Span::styled("Tier: ", Style::default().fg(theme.gray)),
-            Span::styled(
-                tier_label,
-                Style::default()
-                    .fg(theme.gray_bright)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  ", Style::default()),
-            Span::styled(
-                refresh_text,
-                Style::default()
-                    .fg(theme.accent_user)
-                    .add_modifier(Modifier::UNDERLINED),
-            ),
-        ])
-        .alignment(Alignment::Center);
-        let tier_area = Rect {
-            height: 1,
-            ..centered
-        };
-        Paragraph::new(tier_line).render(tier_area, buf);
-
-        // Compute the click rect for "[Refresh]" within the centered line.
-        let line_start_x = tier_area.x + tier_area.width.saturating_sub(total_width as u16) / 2;
-        refresh_hit_rect = Some(Rect {
-            x: line_start_x + tier_prefix.len() as u16,
-            y: tier_area.y,
-            width: refresh_text.len() as u16,
-            height: 1,
-        });
-
-        let gate_text = p
-            .gate
-            .map(|g| g.message.as_str())
-            .unwrap_or("SuperGrok subscription required");
-        let msg = Line::from(Span::styled(
-            gate_text,
-            Style::default().fg(theme.gray_bright),
-        ))
-        .alignment(Alignment::Center);
-        Paragraph::new(msg).render(
-            Rect {
-                y: centered.y + 1,
-                height: 1,
-                ..centered
-            },
-            buf,
-        );
-
-        if centered.height > 2 {
-            let url_area = Rect {
-                y: centered.y + 2,
-                height: 1,
-                ..centered
-            };
-            let gate_link = p
-                .gate
-                .and_then(|g| g.url.as_deref())
-                .unwrap_or("https://grok.com/supergrok?referrer=grok-build");
-            let url = Line::from(Span::styled(
-                gate_link,
-                Style::default()
-                    .fg(theme.accent_user)
-                    .add_modifier(Modifier::UNDERLINED),
-            ))
-            .alignment(Alignment::Center);
-            Paragraph::new(url).render(url_area, buf);
-
-            // Compute click rect for the gate URL text (centered within url_area).
-            let link_width = gate_link.len() as u16;
-            let link_x = url_area.x + url_area.width.saturating_sub(link_width) / 2;
-            gate_url_hit_rect = Some(Rect {
-                x: link_x,
-                y: url_area.y,
-                width: link_width.min(url_area.width),
-                height: 1,
-            });
-        }
-
-        render_version_badge(
-            layout.version,
-            buf,
-            theme,
-            p.team_name,
-            h_margin,
-            p.is_api_key_auth,
-            VersionBadgeMode::Full {
-                subscription_tier: p.subscription_tier,
-            },
-        );
-        (None, None)
     } else {
-        // Privacy banner owns the tip slot when visible (above the prompt)
-        if p.privacy_banner && layout.tip.height > 0 {
-            let [_, tip_centered, _] = Layout::horizontal([
-                Constraint::Min(0),
-                Constraint::Length(content_area.width),
-                Constraint::Min(0),
-            ])
-            .flex(Flex::Center)
-            .areas(layout.tip);
-            let inset = prompt::prompt_inset(p.compact);
-            let tip_inset = Rect {
-                x: tip_centered.x + inset,
-                y: tip_centered.y,
-                width: tip_centered.width.saturating_sub(inset * 2),
-                height: tip_centered.height,
-            };
-            let rects = crate::views::privacy_banner::render(tip_inset, buf, theme, p.mouse_pos);
-            privacy_banner_opt_in_rect = Some(rects.opt_in);
-            privacy_banner_opt_out_rect = Some(rects.opt_out);
-            privacy_banner_terms_rect = Some(rects.terms);
-            privacy_banner_policy_rect = Some(rects.policy);
-        }
-
         // Recent foreign session: offer a one-click resume in the tip area
-        if !p.privacy_banner
-            && let Some(hint) = p.foreign_resume_hint
+        if let Some(hint) = p.foreign_resume_hint
             && layout.tip.height > 0
         {
             let [_, tip_centered, _] = Layout::horizontal([
@@ -2068,19 +969,12 @@ fn render_welcome_done(
                 .render(tip_inset, buf);
         }
 
-        let warning = p.credit_balance.and_then(|bal| {
-            crate::views::credit_bar::usage_warning(bal, p.auto_topup, p.usage_visible)
-        });
-        let (usage_warning_text, usage_warning_critical) = match warning {
-            Some((text, critical)) => (Some(text), critical),
-            None => (None, false),
-        };
         let usage_info = PromptInfo {
             model_name: p.model_name,
             flags: p.flags,
             multiline: false,
-            usage_warning: usage_warning_text.as_deref(),
-            usage_warning_critical,
+            usage_warning: None,
+            usage_warning_critical: false,
         };
 
         if let Some(notice) = p.model_notice {
@@ -2098,8 +992,8 @@ fn render_welcome_done(
             p.prompt_focus,
             prompt,
             &usage_info,
-            if p.privacy_banner || p.foreign_resume_hint.is_some() {
-                // Banner/resume tip already rendered above with custom styling.
+            if p.foreign_resume_hint.is_some() {
+                // Resume tip already rendered above with custom styling.
                 None
             } else {
                 p.tip
@@ -2117,25 +1011,13 @@ fn render_welcome_done(
         cursor_pos,
         post_flush_escapes,
         menu_rects,
-        prompt_rect: if show_picker || !p.has_access {
+        prompt_rect: if show_picker {
             None
         } else {
             Some(layout.prompt)
         },
         session_picker_hit_areas: picker_close_button,
         import_banner_rect,
-        auth_url_rect: None,
-        auth_fallback_rect: None,
-        refresh_rect: refresh_hit_rect,
-        gate_url_rect: gate_url_hit_rect,
-        consent_link_rects: Vec::new(),
-        consent_legibility: None,
-        changelog_action_present: show_changelog_action,
-        changelog_cta_rect,
-        privacy_banner_opt_in_rect,
-        privacy_banner_opt_out_rect,
-        privacy_banner_terms_rect,
-        privacy_banner_policy_rect,
         #[cfg(feature = "local-workspace")]
         workspace_mode_rects,
     }
@@ -2394,53 +1276,6 @@ pub(crate) fn render_session_picker_body(
     )
 }
 
-/// Render the auth token input box (loopback mode).
-fn render_auth_input_box(
-    area: Rect,
-    buf: &mut Buffer,
-    theme: &Theme,
-    input: &str,
-    cursor_byte: usize,
-) {
-    let prompt_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.accent_user))
-        .padding(Padding {
-            left: 2,
-            right: 1,
-            top: 0,
-            bottom: 0,
-        });
-    let inner = prompt_block.inner(area);
-    prompt_block.render(area, buf);
-
-    if inner.height > 0 && inner.width > 2 {
-        let prompt = crate::glyphs::prompt_arrow();
-        let prompt_width = prompt.width() as u16;
-        let input_width = inner.width.saturating_sub(prompt_width);
-        let (display, cursor_column) =
-            masked_auth_token_view(input, cursor_byte, input_width as usize);
-
-        let style = if input.is_empty() {
-            Style::default().fg(theme.gray_dim)
-        } else {
-            Style::default().fg(theme.accent_user)
-        };
-
-        let line = Line::from(vec![
-            Span::styled(prompt, Style::default().fg(theme.accent_user)),
-            Span::styled(display, style),
-        ]);
-        buf.set_line(inner.x, inner.y, &line, inner.width);
-        if input_width > 0 {
-            let cursor_x = inner.x + prompt_width + cursor_column as u16;
-            if let Some(cell) = buf.cell_mut((cursor_x, inner.y)) {
-                cell.set_style(theme.block_cursor_over(theme.bg_base));
-            }
-        }
-    }
-}
-
 /// Only one is rendered: the severity-aware pick from `startup::banner_warning`, so a
 /// runtime-pushed Warning displaces an earlier Info entry.
 fn render_startup_warnings(
@@ -2478,54 +1313,6 @@ fn render_startup_warnings(
     None
 }
 
-fn auth_token_grapheme_visible(index: usize, total: usize) -> bool {
-    total <= 8 || index + 4 >= total
-}
-
-struct MaskedAuthToken {
-    display: String,
-    cursor_byte: usize,
-}
-
-fn build_masked_auth_token(input: &str, cursor_byte: usize) -> MaskedAuthToken {
-    let graphemes: Vec<(usize, &str)> = input.grapheme_indices(true).collect();
-    let total = graphemes.len();
-    let mut display = String::new();
-    let mut mapped_cursor = None;
-    for (index, (byte, grapheme)) in graphemes.into_iter().enumerate() {
-        if byte == cursor_byte {
-            mapped_cursor = Some(display.len());
-        }
-        if auth_token_grapheme_visible(index, total) {
-            display.push_str(grapheme);
-        } else {
-            display.push('\u{2022}');
-        }
-    }
-    MaskedAuthToken {
-        cursor_byte: mapped_cursor.unwrap_or(display.len()),
-        display,
-    }
-}
-
-fn masked_auth_token_view(input: &str, cursor_byte: usize, width: usize) -> (String, usize) {
-    if input.is_empty() {
-        return ("Paste your token here...".to_string(), 0);
-    }
-    let masked = build_masked_auth_token(input, cursor_byte);
-    let buffer =
-        xai_ratatui_textarea::EditBuffer::from_parts(masked.display.as_str(), masked.cursor_byte);
-    let viewport = buffer.single_line_viewport(width);
-    (
-        masked
-            .display
-            .get(viewport.visible_byte_range)
-            .unwrap_or("")
-            .to_owned(),
-        viewport.cursor_display_column,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2533,7 +1320,7 @@ mod tests {
     use crate::views::picker::PickerState;
     use crate::views::session_picker::{build_grouped_picker_entries, build_session_entry_data};
 
-    fn badge_text(mode: VersionBadgeMode<'_>, team: Option<&str>) -> String {
+    fn badge_text(mode: VersionBadgeMode, team: Option<&str>) -> String {
         let area = Rect::new(0, 0, 80, 1);
         let mut buf = Buffer::empty(area);
         render_version_badge(area, &mut buf, &Theme::current(), team, 0, false, mode);
@@ -2548,12 +1335,7 @@ mod tests {
     /// The hero footer prints a channel only on alpha and beta builds, so on stable it must not end on a separator.
     #[test]
     fn version_badge_carries_no_release_label() {
-        let full = badge_text(
-            VersionBadgeMode::Full {
-                subscription_tier: None,
-            },
-            Some("acme"),
-        );
+        let full = badge_text(VersionBadgeMode::Full, Some("acme"));
         let inline = badge_text(VersionBadgeMode::HeroInline, None);
         let footer = badge_text(VersionBadgeMode::HeroFooter, Some("acme"));
 
@@ -2570,107 +1352,6 @@ mod tests {
             !footer.ends_with('\u{2502}'),
             "footer must not end on a separator: {footer:?}"
         );
-    }
-
-    #[test]
-    fn auth_copy_feedback_covers_delivery_states() {
-        let theme = Theme::current();
-        for (delivery, expected) in [
-            (crate::clipboard::ClipboardDelivery::Confirmed, "copied!"),
-            (
-                crate::clipboard::ClipboardDelivery::Unverified,
-                "copy sent: verify paste",
-            ),
-            (crate::clipboard::ClipboardDelivery::Failed, "copy failed"),
-        ] {
-            let mut lines = Vec::new();
-            push_auth_copy_block(&mut lines, &theme, Some(delivery));
-            let Some(line) = lines.get(3) else {
-                panic!("expected copy-feedback line: {lines:?}");
-            };
-            let feedback = line
-                .spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect::<String>();
-            assert_eq!(feedback, expected);
-        }
-    }
-
-    #[test]
-    fn masked_auth_token_preserves_reveal_policy() {
-        assert_eq!(
-            masked_auth_token_view("", 0, 24),
-            ("Paste your token here...".to_string(), 0)
-        );
-        assert_eq!(build_masked_auth_token("12345678", 8).display, "12345678");
-        assert_eq!(build_masked_auth_token("123456789", 9).display, "•••••6789");
-
-        let input = "abcdefghMIDDLEwxyz";
-        let masked = build_masked_auth_token(input, input.len()).display;
-        assert!(masked.starts_with("••••"));
-        assert!(masked.ends_with("wxyz"));
-        assert!(!masked.contains("MIDDLE"));
-        assert!(masked.contains("\u{2022}"));
-
-        let input = "测试令牌一二三四五六七八九十";
-        let masked = build_masked_auth_token(input, input.len()).display;
-        assert!(masked.starts_with("••••"));
-        assert!(masked.contains("\u{2022}"));
-    }
-
-    #[test]
-    fn masked_auth_mapping_handles_zero_width_combining_and_zwj_middle() {
-        let prefix = "abcdefgh";
-        let hidden = "\u{200b}e\u{301}👩🏽\u{200d}💻MID";
-        let suffix = "wxyz";
-        let token = format!("{prefix}{hidden}{suffix}");
-        let before = prefix.len();
-        let inside = prefix.len() + "\u{200b}e\u{301}".len();
-        let after = prefix.len() + hidden.len();
-        let expected = format!("{}{}", "\u{2022}".repeat(14), suffix);
-
-        let before_masked = build_masked_auth_token(&token, before);
-        let inside_masked = build_masked_auth_token(&token, inside);
-        let after_masked = build_masked_auth_token(&token, after);
-        assert_eq!(before_masked.display, expected);
-        assert_eq!(inside_masked.display, expected);
-        assert_eq!(after_masked.display, expected);
-        assert_eq!(before_masked.cursor_byte, "\u{2022}".len() * 8);
-        assert_eq!(inside_masked.cursor_byte, "\u{2022}".len() * 10);
-        assert_eq!(after_masked.cursor_byte, "\u{2022}".len() * 14);
-
-        for width in [1, 2, 5] {
-            for cursor in [before, inside, after] {
-                let (view, cursor_column) = masked_auth_token_view(&token, cursor, width);
-                assert!(view.width() <= width);
-                assert!(cursor_column < width);
-                assert!(!view.contains('\u{200b}'));
-                assert!(!view.contains("e\u{301}"));
-                assert!(!view.contains("👩🏽\u{200d}💻"));
-                assert!(!view.contains("MID"));
-            }
-        }
-
-        let wide_prefix = "中bcdefgh";
-        let wide_token = format!("{wide_prefix}HIDDEN{suffix}");
-        let (_, cursor_column) = masked_auth_token_view(&wide_token, wide_prefix.len(), 40);
-        assert_eq!(cursor_column, wide_prefix.graphemes(true).count());
-    }
-
-    #[test]
-    fn masked_auth_render_keeps_narrow_caret_visible() {
-        let token = "abcdefghSECRET-MIDDLEwxyz";
-        let cursor = "abcdefghSECRET".len();
-        let area = Rect::new(0, 0, 9, 3);
-        let theme = Theme::current();
-        let mut buffer = Buffer::empty(area);
-        render_auth_input_box(area, &mut buffer, &theme, token, cursor);
-        assert!((0..area.width).any(|x| {
-            buffer
-                .cell((x, 1))
-                .is_some_and(|c| c.bg == theme.text_primary)
-        }));
     }
 
     fn make_entry(id: &str, summary: &str, repo_name: &str) -> SessionPickerEntry {
@@ -2696,31 +1377,20 @@ mod tests {
     }
 
     fn render_params<'a>(
-        auth_state: &'a AuthState,
         trust_state: &'a TrustState,
         session_picker: Option<&'a [SessionPickerEntry]>,
     ) -> WelcomeRenderParams<'a> {
         WelcomeRenderParams {
             prompt_focus: WelcomePromptFocus::Unfocused,
-            auth_state,
             trust_state,
-            consent_state: &ConsentState::Done,
-            consent_hover_link: None,
-            login_label: None,
-            auth_code_input: "",
-            auth_code_cursor_byte: 0,
-            clipboard_delivery: None,
-            show_raw_url: false,
             tip: None,
             model_name: "test",
             model_notice: None,
             flags: &[],
             selected: None,
             team_name: None,
-            has_access: true,
             has_claude_import: false,
             mouse_pos: None,
-            is_zdr_blocked: false,
             session_picker,
             session_picker_loading: false,
             compact: false,
@@ -2732,19 +1402,11 @@ mod tests {
             session_picker_content_loading: false,
             session_picker_entries_query: None,
             welcome_tick: 0,
-            gate: None,
-            subscription_tier: None,
             session_picker_grouped: false,
             session_picker_source_filter: crate::views::session_picker::SourceFilter::default(),
             session_picker_pending_delete: false,
             chat_mode: false,
             cwd: std::path::Path::new("/repo"),
-            credit_balance: None,
-            auto_topup: None,
-            usage_visible: true,
-            changelog_bullets: &[],
-            changelog_has_full_notes: false,
-            privacy_banner: false,
             #[cfg(feature = "local-workspace")]
             workspace_mode: WelcomeWorkspaceMode::Sandbox,
             #[cfg(feature = "local-workspace")]
@@ -2767,7 +1429,6 @@ mod tests {
     fn foreign_resume_tip_names_each_tool_and_age() {
         use xai_grok_foreign_sessions::ForeignSessionTool;
 
-        let auth = AuthState::Done;
         let trust = TrustState::Done;
         for (tool, label) in [
             (ForeignSessionTool::Claude, "Claude Code"),
@@ -2779,7 +1440,7 @@ mod tests {
                 native_id: "native-id".into(),
                 age: std::time::Duration::from_secs(125),
             };
-            let mut params = render_params(&auth, &trust, None);
+            let mut params = render_params(&trust, None);
             params.foreign_resume_hint = Some(&hint);
             let text = render_done_text(&params);
             assert!(text.contains(&format!("Coming from {label}?")), "{text}");
@@ -2819,40 +1480,15 @@ mod tests {
     }
 
     #[test]
-    fn authenticating_welcome_returns_paired_overlay_clear() {
-        let _guard = crate::terminal::image::set_protocol_for_test(
-            crate::terminal::image::GraphicsProtocol::Kitty,
-        );
-        crate::terminal::overlay::reset_owner();
-        seed_static_owner(81);
-        let auth_state = AuthState::Authenticating {
-            request_seq: 1,
-            handle: None,
-            auth_url: None,
-            mode: AuthMode::Command,
-        };
-        let trust_state = TrustState::Done;
-        let params = render_params(&auth_state, &trust_state, None);
-        let area = Rect::new(0, 0, 100, 40);
-        let mut buf = Buffer::empty(area);
-        let mut prompt = PromptWidget::new();
-        let mut picker = PickerState::default();
-
-        let result = render_welcome(area, &mut buf, &params, &mut prompt, &mut picker);
-        assert_promptless_clear(result, 81);
-    }
-
-    #[test]
     fn picker_welcome_returns_paired_overlay_clear() {
         let _guard = crate::terminal::image::set_protocol_for_test(
             crate::terminal::image::GraphicsProtocol::Kitty,
         );
         crate::terminal::overlay::reset_owner();
         seed_static_owner(82);
-        let auth_state = AuthState::Done;
         let trust_state = TrustState::Done;
         let sessions = [make_entry("session-1", "summary", "repo")];
-        let params = render_params(&auth_state, &trust_state, Some(&sessions));
+        let params = render_params(&trust_state, Some(&sessions));
         let area = Rect::new(0, 0, 100, 40);
         let mut buf = Buffer::empty(area);
         let mut prompt = PromptWidget::new();
@@ -3171,105 +1807,6 @@ mod tests {
     }
 
     #[test]
-    fn changelog_hidden_on_short_terminal() {
-        let area = Rect::new(0, 0, 80, 15);
-        let layout = WelcomeLayout::compute(WelcomeLayoutInput {
-            content_area: area,
-            menu_height: 4,
-            changelog_height: 5,
-            ..Default::default()
-        });
-        assert_eq!(layout.changelog.height, 0);
-    }
-
-    #[test]
-    fn changelog_shown_on_tall_terminal() {
-        let area = Rect::new(0, 0, 80, 50);
-        let layout = WelcomeLayout::compute(WelcomeLayoutInput {
-            content_area: area,
-            menu_height: 4,
-            changelog_height: 5,
-            ..Default::default()
-        });
-        assert_eq!(layout.changelog.height, 5);
-    }
-
-    #[test]
-    fn changelog_hidden_when_compact() {
-        let area = Rect::new(0, 0, 80, 60);
-        let layout = WelcomeLayout::compute(WelcomeLayoutInput {
-            content_area: area,
-            menu_height: 4,
-            changelog_height: 5,
-            compact: true,
-            prompt_compact: true,
-            ..Default::default()
-        });
-        assert_eq!(layout.changelog.height, 0);
-    }
-
-    #[test]
-    fn changelog_hidden_when_zero_requested() {
-        let area = Rect::new(0, 0, 80, 60);
-        let layout = WelcomeLayout::compute(WelcomeLayoutInput {
-            content_area: area,
-            menu_height: 4,
-            ..Default::default()
-        });
-        assert_eq!(layout.changelog.height, 0);
-    }
-
-    #[test]
-    fn changelog_boundary_exact_fit() {
-        // No logo at h < 22. fixed_above = 0 + 1 + 0 + 0 = 1. fixed_below = 0 (tip) + 0 (tip_gap) + 3
-        // (prompt) + 1 (ver_gap) + 1 (ver) = 5. min_without_changelog = 1 + 4 (menu) + 1 (flex) + 5 = 11.
-        // changelog slot = 1 (gap) + 5 (height) = 6. Threshold = 11 + 6 = 17.
-        let just_fits = Rect::new(0, 0, 80, 17);
-        let layout = WelcomeLayout::compute(WelcomeLayoutInput {
-            content_area: just_fits,
-            menu_height: 4,
-            changelog_height: 5,
-            ..Default::default()
-        });
-        assert_eq!(layout.changelog.height, 5);
-
-        let too_short = Rect::new(0, 0, 80, 16);
-        let layout = WelcomeLayout::compute(WelcomeLayoutInput {
-            content_area: too_short,
-            menu_height: 4,
-            changelog_height: 5,
-            ..Default::default()
-        });
-        assert_eq!(layout.changelog.height, 0);
-    }
-
-    #[test]
-    fn changelog_hidden_when_tip_steals_space() {
-        // Use narrow width to avoid hero box path, keeping stacked layout.
-        // With tip_height=2: fixed_below(2) = 8. min = 1 + 4 + 1 + 8 = 14.
-        // Threshold = 14 + 6 = 20. At h=19 the tip pushes changelog out.
-        let with_tip = Rect::new(0, 0, 60, 19);
-        let layout = WelcomeLayout::compute(WelcomeLayoutInput {
-            content_area: with_tip,
-            menu_height: 4,
-            tip_height: 2,
-            changelog_height: 5,
-            ..Default::default()
-        });
-        assert_eq!(layout.changelog.height, 0);
-
-        // Same size without tip: threshold = 17 <= 19, changelog fits.
-        let without_tip = Rect::new(0, 0, 60, 19);
-        let layout = WelcomeLayout::compute(WelcomeLayoutInput {
-            content_area: without_tip,
-            menu_height: 4,
-            changelog_height: 5,
-            ..Default::default()
-        });
-        assert_eq!(layout.changelog.height, 5);
-    }
-
-    #[test]
     fn hero_box_active_on_wide_tall_terminal() {
         // 90 cols, 50 rows: meets the minimum for the hero box.
         let area = Rect::new(0, 0, 90, 50);
@@ -3491,9 +2028,8 @@ mod tests {
     /// End to end: the draft measured in `render_welcome` is what sizes the box, not a hand-fed `prompt_height`.
     #[test]
     fn render_welcome_sizes_the_composer_from_the_draft() {
-        let auth = AuthState::Done;
         let trust = TrustState::Done;
-        let params = render_params(&auth, &trust, None);
+        let params = render_params(&trust, None);
         let area = Rect::new(0, 0, 100, 40);
         let mut picker = PickerState::default();
 
@@ -3516,24 +2052,6 @@ mod tests {
         );
     }
 
-    /// Logout keeps the home draft and lands on the login screen, which must show the whole draft rather than one scrolled row.
-    #[test]
-    fn login_screen_sizes_the_composer_from_the_kept_draft() {
-        let auth = AuthState::Pending { error: None };
-        let trust = TrustState::Done;
-        let params = render_params(&auth, &trust, None);
-        let area = Rect::new(0, 0, 100, 40);
-        let mut picker = PickerState::default();
-        let mut prompt = PromptWidget::new();
-        prompt.set_text("alpha-one\nbravo-two\ncharlie-three");
-        let mut buf = Buffer::empty(area);
-        let _ = render_welcome(area, &mut buf, &params, &mut prompt, &mut picker);
-        let text = buffer_text(&buf);
-        for token in ["alpha-one", "bravo-two", "charlie-three"] {
-            assert!(text.contains(token), "{token} missing:\n{text}");
-        }
-    }
-
     /// Rows of the painted buffer that hold braille logo art.
     fn painted_logo_rows(buf: &Buffer) -> u16 {
         let area = buf.area;
@@ -3553,9 +2071,8 @@ mod tests {
     /// End to end: a draft that steps the logo tier down paints the compact art, not the full art clipped into fewer rows.
     #[test]
     fn render_welcome_paints_the_logo_tier_the_draft_leaves_room_for() {
-        let auth = AuthState::Done;
         let trust = TrustState::Done;
-        let params = render_params(&auth, &trust, None);
+        let params = render_params(&trust, None);
         // 60 cols keeps the stacked layout; the top bar and margins take 3 rows, so 29 rows give the 26-row content area
         // whose full logo fits beside an 11-row draft but not the 13-row cap
         let area = Rect::new(0, 0, 60, 29);
@@ -3756,43 +2273,16 @@ mod tests {
     }
 
     #[test]
-    fn hero_box_with_changelog() {
-        // With no announcement, the changelog renders inside the box (info slot), not in a separate area below it
+    fn hero_box_keeps_one_bottom_pad_below_actions() {
         let area = Rect::new(0, 0, 100, 50);
         let layout = WelcomeLayout::compute(WelcomeLayoutInput {
             content_area: area,
-            menu_height: 3,
-            changelog_height: 5,
-            ..Default::default()
-        });
-        assert!(layout.has_hero_box());
-        assert_eq!(layout.changelog.height, 0);
-        assert_eq!(layout.hero_info.height, 5);
-        // The subtitle is hidden when the info slot is shown.
-        assert_eq!(layout.hero_subtitle.height, 0);
-        assert!(layout.hero_info.y > layout.hero_version.y);
-    }
-
-    #[test]
-    fn hero_box_keeps_one_bottom_pad_below_actions() {
-        // With a changelog the subtitle is hidden, but there's still exactly one padding row between the actions and the bottom border
-        // (menu=4 + info=3 fills the inner, so the menu reaches the pad.)
-        let area = Rect::new(0, 0, 100, 50);
-        let no_info = WelcomeLayout::compute(WelcomeLayoutInput {
-            content_area: area,
             menu_height: 4,
             ..Default::default()
         });
-        let with_info = WelcomeLayout::compute(WelcomeLayoutInput {
-            content_area: area,
-            menu_height: 4,
-            changelog_height: 3,
-            ..Default::default()
-        });
-        assert_eq!(no_info.hero_subtitle.height, 1);
-        assert_eq!(with_info.hero_subtitle.height, 0);
-        let menu_bottom = with_info.hero_menu.y + with_info.hero_menu.height;
-        let border_bottom = with_info.hero_box.y + with_info.hero_box.height - 1;
+        assert_eq!(layout.hero_subtitle.height, 1);
+        let menu_bottom = layout.hero_menu.y + layout.hero_menu.height;
+        let border_bottom = layout.hero_box.y + layout.hero_box.height - 1;
         assert_eq!(
             border_bottom - menu_bottom,
             1,
@@ -3813,235 +2303,5 @@ mod tests {
             out.push('\n');
         }
         out
-    }
-
-    #[test]
-    fn extract_user_code_parses_verification_url() {
-        assert_eq!(
-            extract_user_code("https://accounts.x.ai/oauth2/device?user_code=ABCD-EFGH"),
-            Some("ABCD-EFGH"),
-        );
-        // Trailing params after the code are ignored.
-        assert_eq!(
-            extract_user_code("https://x.ai/oauth2/device?user_code=WXYZ-1234&foo=bar"),
-            Some("WXYZ-1234"),
-        );
-        // A param whose name merely ends in `user_code` must not be matched.
-        assert_eq!(
-            extract_user_code("https://x.ai/d?foo_user_code=BAD&user_code=GOOD"),
-            Some("GOOD"),
-        );
-        // No code param, empty code, and unexpected characters all yield None.
-        assert_eq!(extract_user_code("https://x.ai/oauth2/device"), None);
-        assert_eq!(extract_user_code("https://x.ai/d?user_code="), None);
-        assert_eq!(extract_user_code("https://x.ai/d?user_code=AB%20CD"), None);
-    }
-
-    #[test]
-    fn device_auth_arm_shows_url_and_no_paste_box() {
-        let area = Rect::new(0, 0, 80, 40);
-        let mut buf = Buffer::empty(area);
-        let theme = Theme::current();
-        let url = "https://accounts.x.ai/oauth2/device?user_code=ABCD-EFGH";
-
-        let (copy_rect, fallback_rect) = render_welcome_authenticating(
-            area,
-            &mut buf,
-            &theme,
-            logo_line_count(area.height),
-            Some(url),
-            AuthMode::Device,
-            "", // auth_code_input — unused in device mode
-            0,
-            None,  // clipboard_delivery
-            false, // show_raw_url
-        );
-
-        let text = buffer_text(&buf);
-        assert!(
-            text.contains("Approve in your browser"),
-            "device arm must show the approval header, got:\n{text}"
-        );
-        // Device code shown for the browser-match check (anti-phishing).
-        assert!(
-            text.contains("ABCD-EFGH"),
-            "device arm must show the device code, got:\n{text}"
-        );
-        assert!(
-            text.contains("Make sure your browser shows this code"),
-            "device arm must show the code caption, got:\n{text}"
-        );
-        // The click-to-copy line is present
-        assert!(
-            text.contains("to copy"),
-            "device arm must show the copy-URL affordance, got:\n{text}"
-        );
-        // No manual-paste box in device mode
-        assert!(
-            !text.contains("Paste your token"),
-            "device arm must NOT render the token paste box, got:\n{text}"
-        );
-        // Copy and fallback links are clickable
-        assert!(
-            copy_rect.is_some(),
-            "device arm must expose a copy hit-rect"
-        );
-        assert!(
-            fallback_rect.is_some(),
-            "device arm must expose a show-full-URL hit-rect"
-        );
-    }
-
-    #[test]
-    fn device_auth_arm_raw_url_mode_shows_full_url() {
-        let area = Rect::new(0, 0, 80, 40);
-        let mut buf = Buffer::empty(area);
-        let theme = Theme::current();
-        let url = "https://accounts.x.ai/oauth2/device?user_code=WXYZ-1234";
-
-        render_welcome_authenticating(
-            area,
-            &mut buf,
-            &theme,
-            logo_line_count(area.height),
-            Some(url),
-            AuthMode::Device,
-            "",
-            0,
-            None,
-            true, // show_raw_url
-        );
-
-        let text = buffer_text(&buf);
-        assert!(
-            text.contains("WXYZ-1234"),
-            "raw URL mode must render the full URL including the user code, got:\n{text}"
-        );
-    }
-
-    #[test]
-    fn raw_url_mode_centers_url_that_fits_on_one_line() {
-        let area = Rect::new(0, 0, 80, 40);
-        let mut buf = Buffer::empty(area);
-        let theme = Theme::current();
-        let url = "https://accounts.x.ai/oauth2/device?user_code=WXYZ-1234";
-
-        render_welcome_authenticating(
-            area,
-            &mut buf,
-            &theme,
-            logo_line_count(area.height),
-            Some(url),
-            AuthMode::Device,
-            "",
-            0,
-            None,
-            true, // show_raw_url
-        );
-
-        let text = buffer_text(&buf);
-        let url_line = text
-            .lines()
-            .find(|l| l.contains("https://"))
-            .expect("raw URL mode must render the URL");
-        // Whole URL on one line, not wrapped.
-        assert!(url_line.contains(url), "URL must be intact: {url_line:?}");
-        // Centered: leading pad within 1 cell of trailing pad (integer split).
-        let lead = url_line.len() - url_line.trim_start().len();
-        let trail = url_line.len() - url_line.trim_end().len();
-        assert!(
-            lead > 0 && lead.abs_diff(trail) <= 1,
-            "URL must be horizontally centered, lead={lead} trail={trail}:\n{text}"
-        );
-    }
-
-    #[test]
-    fn raw_url_mode_uses_full_width_for_long_urls() {
-        let area = Rect::new(0, 0, 40, 40);
-        let mut buf = Buffer::empty(area);
-        let theme = Theme::current();
-        // 40-col terminal; a URL longer than one row must wrap at the exact screen edge with no leading spaces so copy-paste stays intact
-        let url = "https://accounts.x.ai/oauth2/device?user_code=WXYZ-1234&extra=0123456789";
-
-        render_welcome_authenticating(
-            area,
-            &mut buf,
-            &theme,
-            logo_line_count(area.height),
-            Some(url),
-            AuthMode::Device,
-            "",
-            0,
-            None,
-            true, // show_raw_url
-        );
-
-        let text = buffer_text(&buf);
-        let mut lines = text.lines();
-        let first = lines
-            .by_ref()
-            .find(|l| l.contains("https://"))
-            .expect("raw URL mode must render the URL");
-        let second = lines.next().expect("URL must wrap to a second row");
-        // The first row is flush against both edges (full width); the remainder starts at column 0 on the next row
-        assert_eq!(
-            first,
-            url.get(..40).unwrap_or(url),
-            "long URL row must span the full terminal width:\n{text}"
-        );
-        assert!(
-            url.get(40..).is_some_and(|rest| second.starts_with(rest)),
-            "wrapped remainder must start at column 0:\n{text}"
-        );
-    }
-
-    #[test]
-    fn command_auth_arm_shows_url_and_waiting() {
-        let area = Rect::new(0, 0, 80, 40);
-        let mut buf = Buffer::empty(area);
-        let theme = Theme::current();
-        let url = "https://accounts.x.ai/oauth2/authorize?client_id=grok";
-
-        let (copy_rect, fallback_rect) = render_welcome_authenticating(
-            area,
-            &mut buf,
-            &theme,
-            logo_line_count(area.height),
-            Some(url),
-            AuthMode::Command,
-            "", // auth_code_input — unused
-            0,
-            None,  // clipboard_delivery
-            false, // show_raw_url
-        );
-
-        let text = buffer_text(&buf);
-        assert!(
-            text.contains("A browser window will open"),
-            "command arm must show the auth header, got:\n{text}"
-        );
-        assert!(
-            text.contains("Waiting for login to complete"),
-            "command arm must show the waiting status, got:\n{text}"
-        );
-        // No device code; that's device-flow only
-        assert!(
-            !text.contains("Make sure your browser shows this code"),
-            "command arm must NOT show the device-code caption, got:\n{text}"
-        );
-        // No manual-paste box in command mode
-        assert!(
-            !text.contains("Paste your token"),
-            "command arm must NOT render the token paste box, got:\n{text}"
-        );
-        // Copy and fallback links are clickable
-        assert!(
-            copy_rect.is_some(),
-            "command arm must expose a copy hit-rect"
-        );
-        assert!(
-            fallback_rect.is_some(),
-            "command arm must expose a show-full-URL hit-rect"
-        );
     }
 }

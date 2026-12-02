@@ -135,8 +135,6 @@ pub struct ConnectFlags {
     /// Session-scoped `--laziness-debug-log <path>` override. Observation-only (no nudges). Prototype and eval use
     /// only; not persisted to config.toml.
     pub laziness_debug_log: Option<std::path::PathBuf>,
-    /// Storage mode override.
-    pub storage_mode: Option<String>,
     /// Whether this client will draw a status row, advertised as `x.ai/statusLine` so the agent can skip an unpainted payload.
     pub status_line: bool,
     /// Client identifier for ACP Initialize metadata.
@@ -195,7 +193,7 @@ pub async fn connect(cancel: &CancellationToken, flags: ConnectFlags) -> Result<
                 disable_web_search: flags.disable_web_search,
                 todo_gate: flags.todo_gate,
                 laziness_debug_log: flags.laziness_debug_log.as_deref(),
-                storage_mode: flags.storage_mode.as_deref(),
+                storage_mode: None,
             },
         );
     }
@@ -359,9 +357,6 @@ fn unsupported_leader_flags(flags: &ConnectFlags) -> Vec<&'static str> {
     }
     if flags.disable_web_search {
         out.push("--disable-web-search");
-    }
-    if flags.storage_mode.is_some() {
-        out.push("--storage-mode");
     }
     if flags.no_subagents {
         out.push("--no-subagents");
@@ -914,15 +909,13 @@ mod tests {
             memory_enabled_override: Some(true),
             memory_override_flag: Some("--experimental-memory"),
             disable_web_search: true,
-            storage_mode: Some("writeback".into()),
             no_subagents: true,
             ..Default::default()
         };
         let detected = unsupported_leader_flags(&flags);
-        assert_eq!(detected.len(), 4);
+        assert_eq!(detected.len(), 3);
         assert!(detected.contains(&"--experimental-memory"));
         assert!(detected.contains(&"--disable-web-search"));
-        assert!(detected.contains(&"--storage-mode"));
         assert!(detected.contains(&"--no-subagents"));
     }
     #[test]

@@ -36,8 +36,6 @@ mod tests {
             let ctx = crate::slash::command::AppCtx {
                 models: &models,
                 cwd: std::path::Path::new("."),
-                billing_surface_visible: true,
-                usage_command_visible: true,
                 workflows_available: available,
                 saved_workflows: &[],
                 workflow_runs: &[],
@@ -55,8 +53,6 @@ mod tests {
             models: &models,
             session_id: None,
             screen_mode: crate::app::ScreenMode::Minimal,
-            billing_surface_visible: true,
-            usage_command_visible: true,
             pager_state: PagerLocalSnapshot::default(),
         };
         assert!(matches!(

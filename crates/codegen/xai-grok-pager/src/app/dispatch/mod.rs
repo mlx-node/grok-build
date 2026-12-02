@@ -8,8 +8,6 @@
 //! - This makes dispatch fully testable without tokio or a terminal.
 //!
 //! Imports in this tree use at most one `super::` hop (absolute `crate::` paths otherwise); tests/ shares a fixture prelude via `use super::*;`.
-mod auth;
-mod billing;
 mod cta;
 mod ctx;
 mod dashboard;
@@ -17,6 +15,7 @@ pub(crate) mod external_editor;
 mod import_claude;
 mod interject;
 mod jump;
+mod mcp;
 mod modes;
 pub(crate) mod notes;
 mod permissions;
@@ -31,11 +30,8 @@ mod status;
 mod task_result;
 mod transcript;
 mod turn;
-pub(crate) use auth::scrollback_has_recent_disk_full;
-pub(in crate::app) use auth::scrollback_has_recent_error_banner;
-pub(crate) use billing::{
-    CREDIT_LIMIT_RETRY_OPTION_ID, UPSELL_URL_PAYG, UPSELL_URL_UPGRADE, is_credit_limit_error,
-};
+pub(crate) use prompt::scrollback_has_recent_disk_full;
+pub(in crate::app) use prompt::scrollback_has_recent_error_banner;
 #[cfg(test)]
 pub(crate) use ctx::{SwitchCause, switch_to_agent};
 pub(crate) use dashboard::{DashboardStopReadiness, dashboard_stop_readiness};

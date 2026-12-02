@@ -15,7 +15,8 @@ use super::acp_command::{AcpSlashCommand, SkillMeta};
 use super::command::{CommandProvenance, SlashCommand, WorkflowChoice};
 use super::mode_support::ModeSupport;
 
-/// Shell ACP names the pager never offers (unified `/hooks` / `/plugins` UI, plus `/help`).
+/// Shell ACP names the pager never offers (unified `/hooks` / `/plugins` UI, `/help`,
+/// and retired xAI commands `/login`, `/logout`, and `/privacy`).
 /// These must stay covered by [`xai_grok_shell::session::PAGER_COMMAND_KEYS`].
 /// A skill of the same name is then advertised already qualified instead of being dropped here when the matching shell gate is off.
 pub(crate) const BLOCKED_ACP_NAMES: &[&str] = &[
@@ -25,6 +26,9 @@ pub(crate) const BLOCKED_ACP_NAMES: &[&str] = &[
     "hooks-remove",
     "hooks-trust",
     "hooks-untrust",
+    "login",
+    "logout",
+    "privacy",
     "reload-plugins",
 ];
 
@@ -122,10 +126,6 @@ pub struct CommandRegistry {
     /// They stay resolvable for dispatch via [`Self::get_for_dispatch`]: a fully-typed invocation still executes.
     /// Registry-level analogue of the per-command `SlashCommand::visible()` gate (the `/gboom` mechanism) for state the command object cannot see.
     menu_hidden: HashSet<String>,
-    /// Commands denied for this user, e.g. `/usage` tier-restricted on the free / X Basic tiers. Kept separate from
-    /// `hidden` so the per-command `set_*_visible` setters can never un-hide a restricted command. The deny list always
-    /// wins over every other visibility gate.
-    restricted: HashSet<String>,
     /// Names of tools the connected agent has advertised. Fail-closed. Otherwise the user could submit `/loop` from the
     /// home screen and start a session whose model can't actually run it.
     available_tools: Option<HashSet<String>>,
@@ -161,7 +161,6 @@ impl CommandRegistry {
             triggers: Vec::new(),
             hidden,
             menu_hidden,
-            restricted: HashSet::new(),
             available_tools: None,
             saved_workflows: Vec::new(),
             skipped_acp_names: Vec::new(),
@@ -195,7 +194,6 @@ impl CommandRegistry {
             .get(key)
             .and_then(|idx| self.commands.get(*idx))
             .filter(|cmd| !self.hidden.contains(cmd.name()))
-            .filter(|cmd| !self.restricted_match(cmd))
             .filter(|cmd| self.tools_satisfied(cmd))
     }
 
@@ -205,58 +203,6 @@ impl CommandRegistry {
             .iter()
             .find(|cmd| cmd.name() == key || cmd.aliases().contains(&key))
             .map_or(ModeSupport::Both, |cmd| cmd.mode_support())
-    }
-
-    /// Normalize a deny-list entry: trim, strip one leading `/`, lowercase.
-    /// Lets callers write `usage`, `/usage`, or `Usage` interchangeably.
-    fn normalize_deny_name(name: &str) -> String {
-        name.trim().trim_start_matches('/').to_lowercase()
-    }
-
-    /// True when the command's canonical name or any alias is on the deny list.
-    fn restricted_match(&self, cmd: &Arc<dyn SlashCommand>) -> bool {
-        if self.restricted.is_empty() {
-            return false;
-        }
-        self.restricted.contains(&cmd.name().to_lowercase())
-            || cmd
-                .aliases()
-                .iter()
-                .any(|a| self.restricted.contains(&a.to_lowercase()))
-    }
-
-    /// Replace the restricted-command deny list. Invoking one shows the SuperGrok upsell instead of executing.
-    pub fn set_restricted_commands(&mut self, names: &[String]) {
-        self.restricted = names
-            .iter()
-            .map(|n| Self::normalize_deny_name(n))
-            .filter(|n| !n.is_empty())
-            .collect();
-        self.rebuild_triggers();
-    }
-
-    /// Deliberately scans `commands` instead of `key_to_index`: a restricted command can still be missing from the key
-    /// map for *other* reasons. (`tools_satisfied` drops tool-gated commands until the toolset handshake lands.) A
-    /// typed invocation must upsell even then.
-    pub fn is_restricted(&self, key: &str) -> bool {
-        if self.restricted.is_empty() {
-            return false;
-        }
-        let key = Self::normalize_deny_name(key);
-        self.commands
-            .iter()
-            .filter(|cmd| self.restricted_match(cmd))
-            .any(|cmd| {
-                cmd.name().to_lowercase() == key
-                    || cmd.aliases().iter().any(|a| a.to_lowercase() == key)
-            })
-    }
-
-    /// Current deny list (normalized). Used to mirror the gate onto child registries (subagent views), same as the `set_*_visible` gates.
-    pub fn restricted_commands(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.restricted.iter().cloned().collect();
-        names.sort();
-        names
     }
 
     /// True when `cmd.required_tools()` is empty, or the toolset is known and every required tool is in the advertised set.
@@ -793,124 +739,6 @@ mod tests {
     }
 
     #[test]
-    fn restricted_commands_hide_and_restore() {
-        let usage: Arc<dyn SlashCommand> = Arc::new(DummyCommand {
-            name: "usage",
-            aliases: &[],
-        });
-        let other: Arc<dyn SlashCommand> = Arc::new(DummyCommand {
-            name: "exit",
-            aliases: &[],
-        });
-        let mut registry = CommandRegistry::new(vec![usage, other]);
-        assert!(registry.get("usage").is_some());
-
-        registry.set_restricted_commands(&["usage".to_string()]);
-        // Execution is blocked
-        assert!(registry.get("usage").is_none());
-        // The command stays listed (dropdown/completion discoverability); invoking shows the upsell instead
-        assert!(registry.triggers().iter().any(|t| t.canonical == "usage"));
-        // Other commands unaffected.
-        assert!(registry.get("exit").is_some());
-        assert_eq!(registry.restricted_commands(), vec!["usage"]);
-
-        // Clearing the deny list restores execution.
-        registry.set_restricted_commands(&[]);
-        assert!(registry.get("usage").is_some());
-        assert!(registry.restricted_commands().is_empty());
-    }
-
-    #[test]
-    fn restricted_entries_are_normalized() {
-        let usage: Arc<dyn SlashCommand> = Arc::new(DummyCommand {
-            name: "usage",
-            aliases: &[],
-        });
-        let mut registry = CommandRegistry::new(vec![usage]);
-
-        // Leading slash, whitespace, and case are all tolerated; empty entries are dropped rather than denying the "" name
-        registry.set_restricted_commands(&[" /Usage ".to_string(), String::new(), "/".to_string()]);
-        assert!(registry.get("usage").is_none());
-        assert_eq!(registry.restricted_commands(), vec!["usage"]);
-    }
-
-    /// `is_restricted` scans the command list (not `key_to_index`, which can be missing tool-gated commands pre-handshake).
-    /// It resolves aliases and never matches unknown names.
-    #[test]
-    fn is_restricted_resolves_names_and_aliases() {
-        let usage: Arc<dyn SlashCommand> = Arc::new(DummyCommand {
-            name: "usage",
-            aliases: &["cost"],
-        });
-        let mut registry = CommandRegistry::new(vec![usage]);
-        assert!(!registry.is_restricted("usage"), "empty deny list");
-
-        registry.set_restricted_commands(&["usage".to_string()]);
-        assert!(registry.get("usage").is_none(), "hidden from get()");
-        assert!(registry.is_restricted("usage"));
-        assert!(registry.is_restricted("cost"), "alias resolves");
-        assert!(registry.is_restricted("/Usage"), "normalized lookup");
-        assert!(!registry.is_restricted("frobnicate"), "unknown name");
-    }
-
-    #[test]
-    fn restricted_matches_aliases_both_ways() {
-        let cmd: Arc<dyn SlashCommand> = Arc::new(DummyCommand {
-            name: "exit",
-            aliases: &["quit"],
-        });
-        let mut registry = CommandRegistry::new(vec![cmd]);
-
-        // Denying an alias hides the command entirely (canonical too).
-        registry.set_restricted_commands(&["quit".to_string()]);
-        assert!(registry.get("exit").is_none());
-        assert!(registry.get("quit").is_none());
-
-        // Denying the canonical name also hides alias lookups.
-        registry.set_restricted_commands(&["exit".to_string()]);
-        assert!(registry.get("exit").is_none());
-        assert!(registry.get("quit").is_none());
-    }
-
-    #[test]
-    fn restricted_wins_over_visible_setters() {
-        let share: Arc<dyn SlashCommand> = Arc::new(DummyCommand {
-            name: "share",
-            aliases: &[],
-        });
-        let mut registry = CommandRegistry::new(vec![share]);
-
-        registry.set_restricted_commands(&["share".to_string()]);
-        // A later `set_share_visible(true)` must NOT resurrect a restricted command; deny wins over every visibility gate
-        registry.set_share_visible(true);
-        assert!(registry.get("share").is_none());
-    }
-
-    #[test]
-    fn restricted_applies_to_acp_commands() {
-        let builtin: Arc<dyn SlashCommand> = Arc::new(DummyCommand {
-            name: "exit",
-            aliases: &[],
-        });
-        let mut registry = CommandRegistry::new(vec![builtin]);
-        registry.set_acp_commands(&[agent_client_protocol::AvailableCommand::new(
-            "flush".to_string(),
-            "Flush memory".to_string(),
-        )]);
-        assert!(registry.get("flush").is_some());
-
-        registry.set_restricted_commands(&["flush".to_string()]);
-        assert!(registry.get("flush").is_none());
-
-        // Deny list survives an ACP catalog resync.
-        registry.set_acp_commands(&[agent_client_protocol::AvailableCommand::new(
-            "flush".to_string(),
-            "Flush memory".to_string(),
-        )]);
-        assert!(registry.get("flush").is_none());
-    }
-
-    #[test]
     fn memory_commands_follow_shell_catalog() {
         for name in SHELL_GATED_COMMANDS {
             let builtin: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name, aliases: &[] });
@@ -1304,7 +1132,7 @@ mod tests {
     }
 
     /// `get_for_dispatch` only bypasses the menu-only hide.
-    /// Hard-hidden (feature-gated), tier-restricted, and tool-gated commands stay unresolvable for dispatch, exactly like `get()`.
+    /// Hard-hidden (feature-gated) and tool-gated commands stay unresolvable for dispatch, exactly like `get()`.
     #[test]
     fn get_for_dispatch_respects_hard_gates() {
         // Hard-hidden by name (e.g. /dashboard default).
@@ -1312,27 +1140,17 @@ mod tests {
             name: "dashboard",
             aliases: &[],
         });
-        // Tier-restricted.
-        let usage: Arc<dyn SlashCommand> = Arc::new(DummyCommand {
-            name: "usage",
-            aliases: &[],
-        });
         // Tool-gated (toolset unknown, fail-closed)
         let gated: Arc<dyn SlashCommand> = Arc::new(ToolGatedCommand {
             name: "loop",
             required: &["scheduler_create"],
         });
-        let mut reg = CommandRegistry::new(vec![dashboard, usage, gated]);
+        let mut reg = CommandRegistry::new(vec![dashboard, gated]);
         reg.set_dashboard_visible(false);
-        reg.set_restricted_commands(&["usage".to_string()]);
 
         assert!(
             reg.get_for_dispatch("dashboard").is_none(),
             "hard-hidden stays hard"
-        );
-        assert!(
-            reg.get_for_dispatch("usage").is_none(),
-            "restricted stays blocked (upsell path owns it)"
         );
         assert!(
             reg.get_for_dispatch("loop").is_none(),
@@ -1364,5 +1182,87 @@ mod tests {
         // Out-of-range returns None (boundary and far-out)
         assert!(registry.commands_by_index(2).is_none());
         assert!(registry.commands_by_index(usize::MAX).is_none());
+    }
+
+    #[test]
+    fn retired_login_logout_and_privacy_are_blocked_bare_but_allow_qualified_skills() {
+        let mut registry = CommandRegistry::new(crate::slash::commands::builtin_commands());
+        assert!(registry.get("login").is_none());
+        assert!(registry.get("logout").is_none());
+        assert!(registry.get("privacy").is_none());
+        assert!(registry.get_for_dispatch("login").is_none());
+        assert!(registry.get_for_dispatch("logout").is_none());
+        assert!(registry.get_for_dispatch("privacy").is_none());
+        assert!(
+            !registry.triggers().iter().any(|t| matches!(
+                t.canonical.as_str(),
+                "login" | "logout" | "privacy"
+            )),
+            "retired xAI commands must stay hidden from autocomplete triggers"
+        );
+
+        let bare_login = acp_skill(
+            "login",
+            serde_json::json!({
+                "path": "/plugins/acme/skills/login/SKILL.md",
+                "scope": "plugin",
+                "pluginName": "acme",
+            }),
+        );
+        let bare_logout = acp_skill(
+            "logout",
+            serde_json::json!({
+                "path": "/plugins/acme/skills/logout/SKILL.md",
+                "scope": "plugin",
+                "pluginName": "acme",
+            }),
+        );
+        let bare_privacy = acp_skill(
+            "privacy",
+            serde_json::json!({
+                "path": "/plugins/acme/skills/privacy/SKILL.md",
+                "scope": "plugin",
+                "pluginName": "acme",
+            }),
+        );
+        let qualified_login = acp_skill(
+            "acme:login",
+            serde_json::json!({
+                "path": "/plugins/acme/skills/login/SKILL.md",
+                "scope": "plugin",
+                "pluginName": "acme",
+                "bareName": "login",
+                "qualifiedName": "acme:login",
+            }),
+        );
+        let qualified_privacy = acp_skill(
+            "acme:privacy",
+            serde_json::json!({
+                "path": "/plugins/acme/skills/privacy/SKILL.md",
+                "scope": "plugin",
+                "pluginName": "acme",
+                "bareName": "privacy",
+                "qualifiedName": "acme:privacy",
+            }),
+        );
+        registry.set_acp_commands(&[
+            bare_login,
+            bare_logout,
+            bare_privacy,
+            qualified_login,
+            qualified_privacy,
+        ]);
+
+        assert!(registry.get("login").is_none());
+        assert!(registry.get("logout").is_none());
+        assert!(registry.get("privacy").is_none());
+        assert!(
+            registry.get("acme:login").is_some(),
+            "qualified skill /acme:login must remain available"
+        );
+        assert!(
+            registry.get("acme:privacy").is_some(),
+            "qualified skill /acme:privacy must remain available"
+        );
     }
 }

@@ -6,7 +6,6 @@ fn expect_agent(app: &AppView, id: AgentId) -> &AgentView {
     };
     agent
 }
-use crate::app::dispatch::session::lifecycle::dispatch_accept_consent;
 /// Simulate a release-stamped build so folder-trust is active (a local/dev build auto-trusts and persists nothing).
 /// Mirrors this module's raw env idiom.
 fn simulate_release_build() {
@@ -76,7 +75,7 @@ fn session_created_sets_session_id() {
         }),
         &mut app,
     );
-    assert_eq!(effects.len(), 6);
+    assert_eq!(effects.len(), 5);
     assert!(matches!(
         effects.first(),
         Some(Effect::FetchPromptHistory { session_id, .. }) if session_id == "new-session-123"
@@ -95,10 +94,6 @@ fn session_created_sets_session_id() {
     ));
     assert!(matches!(
         effects.get(4),
-        Some(Effect::FetchBilling { silent: true, .. })
-    ));
-    assert!(matches!(
-        effects.get(5),
         Some(Effect::RegisterActiveSession { .. })
     ));
     assert!(
@@ -305,11 +300,6 @@ fn worktree_session_created_sets_session_and_cwd() {
         effects
             .iter()
             .any(|e| matches!(e, Effect::FetchSessionAgentName { .. }))
-    );
-    assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::FetchBilling { silent: true, .. }))
     );
     assert!(
         effects
@@ -1232,9 +1222,9 @@ fn deferred_model_switch_applied_on_worktree_session_created() {
     )));
 }
 /// The session-startup gate requires BOTH auth AND trust resolved.
-/// Trust is gated AFTER auth, so either one pending defers session creation.
+/// Pending folder trust defers session creation.
 #[test]
-fn session_startup_allowed_requires_auth_and_trust() {
+fn session_startup_allowed_requires_trust() {
     let mut app = test_app();
     assert!(app.session_startup_allowed());
     app.trust_state = TrustState::Pending {
@@ -1245,183 +1235,9 @@ fn session_startup_allowed_requires_auth_and_trust() {
         "pending trust must block session startup",
     );
     app.trust_state = TrustState::Done;
-    app.auth_state = AuthState::Pending { error: None };
-    assert!(
-        !app.session_startup_allowed(),
-        "pending auth must block session startup",
-    );
-    app.trust_state = TrustState::Pending {
-        workspace: PathBuf::from("/x"),
-    };
-    assert!(
-        !app.session_startup_allowed(),
-        "both pending must block session startup",
-    );
-}
-fn painted_notice(id: &str, version: i32) -> crate::app::consent::ConsentState {
-    use crate::app::consent::{ConsentLegibility, ConsentNotice, ConsentSegment, ConsentState};
-    ConsentState::Pending {
-        notice: ConsentNotice {
-            id: id.to_string(),
-            version,
-            title: "Updated terms".to_string(),
-            segments: vec![ConsentSegment::Text("Review them.".to_string())],
-            links: Vec::new(),
-            accept_label: "Got it".to_string(),
-        },
-        legibility: ConsentLegibility::Painted,
-        painted_at: Some(std::time::Instant::now()),
-    }
-}
-/// An unanswered notice must not let a buffered `a` reach the composer.
-#[test]
-fn session_startup_and_typeahead_require_consent() {
-    let mut app = test_app();
     assert!(app.session_startup_allowed());
-    assert!(app.ready_for_startup_typeahead());
-    app.consent_state = painted_notice("tos-2026", 1);
-    assert!(
-        !app.session_startup_allowed(),
-        "a pending notice must block session startup",
-    );
-    assert!(
-        !app.ready_for_startup_typeahead(),
-        "keys typed before the notice must not be replayed into it",
-    );
 }
-/// An acceptance must never cover text that did not reach the screen, so the renderer's verdict gates the dispatch, not just the key.
-#[test]
-fn accept_is_refused_until_the_notice_paints() {
-    use crate::app::consent::{ConsentLegibility, ConsentState};
-    let mut app = test_app();
-    app.consent_state = painted_notice("tos-2026", 1);
-    if let ConsentState::Pending { legibility, .. } = &mut app.consent_state {
-        *legibility = ConsentLegibility::Illegible;
-    }
-    let effects = dispatch_accept_consent(&mut app);
-    assert!(effects.is_empty());
-    assert!(
-        matches!(app.consent_state, ConsentState::Pending { .. }),
-        "an unread notice must stay pending",
-    );
-}
-#[test]
-fn accepting_records_the_answer_and_replays_deferred_startup() {
-    use crate::app::consent::ConsentState;
-    let mut app = test_app();
-    app.account_email = Some("user@example.com".to_string());
-    app.consent_state = painted_notice("tos-2026", 3);
-    app.deferred_startup.session =
-        Some(crate::app::session_startup::DeferredSessionStartup::Load {
-            session_id: "deferred-session".into(),
-            session_cwd: None,
-            chat_kind: false,
-        });
-    let effects = dispatch_accept_consent(&mut app);
-    assert!(matches!(app.consent_state, ConsentState::Done));
-    assert_eq!(
-        app.consent_answered,
-        Some(("tos-2026".to_string(), 3)),
-        "the answer must hold for this run even if the write is slow",
-    );
-    assert!(effects.iter().any(|e| matches!(
-        e,
-        Effect::PersistConsentAnswer { account, notice_id, version, acked }
-            if account.as_deref() == Some("user@example.com")
-                && notice_id == "tos-2026"
-                && *version == 3
-                && !acked
-    )));
-    assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::RecordConsentUpstream { .. })),
-    );
-    assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::LoadSession { .. })),
-        "deferred startup must replay once the notice is answered",
-    );
-    assert!(app.deferred_startup.session.is_none());
-}
-/// An api key carries no email, so an answer written under it would be filed against nobody.
-/// It would also overwrite the answer of whoever signed in on this machine, so both writes have to skip it.
-#[test]
-fn an_api_key_run_writes_no_answer_on_either_path() {
-    let mut app = test_app();
-    app.account_email = None;
-    app.consent_state = painted_notice("tos-2026", 3);
-    let accepted = dispatch_accept_consent(&mut app);
-    assert!(
-        !accepted
-            .iter()
-            .any(|e| matches!(e, Effect::PersistConsentAnswer { .. })),
-        "an answer under no account belongs to nobody",
-    );
-    assert!(
-        accepted
-            .iter()
-            .any(|e| matches!(e, Effect::RecordConsentUpstream { .. })),
-        "the acceptance still has to reach the server",
-    );
-    let acked = dispatch(
-        Action::TaskComplete(TaskResult::ConsentRecorded {
-            notice_id: "tos-2026".to_string(),
-            version: 3,
-        }),
-        &mut app,
-    );
-    assert!(
-        !acked
-            .iter()
-            .any(|e| matches!(e, Effect::PersistConsentAnswer { .. })),
-        "the server ack must not write the answer the accept path refused to",
-    );
-}
-/// The index a click or a number key carries is only worth anything if it reaches the right url.
-#[serial_test::serial(GROK_TEST_OPEN_URL_FILE)]
-#[test]
-fn a_consent_link_opens_the_url_its_label_stands_for() {
-    use crate::app::consent::{ConsentSegment, ConsentState};
-    let url_file =
-        std::env::temp_dir().join(format!("grok-consent-open-{}.txt", std::process::id()));
-    let _ = std::fs::remove_file(&url_file);
-    unsafe { std::env::set_var("GROK_TEST_OPEN_URL_FILE", &url_file) };
-    let opened = || std::fs::read_to_string(&url_file).unwrap_or_default();
-    let mut app = test_app();
-    app.consent_state = painted_notice("tos-2026", 3);
-    if let ConsentState::Pending { notice, .. } = &mut app.consent_state {
-        notice.segments = vec![
-            ConsentSegment::Link {
-                index: 0,
-                label: "Terms".to_string(),
-            },
-            ConsentSegment::Link {
-                index: 1,
-                label: "Acceptable Use Policy".to_string(),
-            },
-        ];
-        notice.links = vec![
-            "https://x.ai/legal/tos".to_string(),
-            "https://x.ai/legal/aup".to_string(),
-        ];
-    }
-    dispatch(Action::OpenConsentLink(1), &mut app);
-    assert!(
-        opened().lines().any(|l| l == "https://x.ai/legal/aup"),
-        "the second link must open the second url; got {:?}",
-        opened(),
-    );
-    let _ = std::fs::write(&url_file, "");
-    dispatch(Action::OpenConsentLink(9), &mut app);
-    app.consent_state = ConsentState::Done;
-    dispatch(Action::OpenConsentLink(0), &mut app);
-    assert!(opened().trim().is_empty(), "got {:?}", opened());
-    unsafe { std::env::remove_var("GROK_TEST_OPEN_URL_FILE") };
-    let _ = std::fs::remove_file(&url_file);
-}
-/// Accepting the trust question (its `finish_trust` tail) resolves trust and replays the deferred startup when auth is already done.
+/// Accepting the trust question (its `finish_trust` tail) resolves trust and replays the deferred startup.
 /// (Declining quits instead; see `welcome_trust_decline_keys_quit` in `app_view`.)
 #[test]
 fn finish_trust_resolves_and_replays_startup() {
@@ -1573,106 +1389,6 @@ fn trust_gate_outcome_maps_every_case() {
     for (resolution, agent, want) in cases {
         assert_eq!(want, trust_gate_outcome(resolution, agent));
     }
-}
-/// When BOTH auth and trust are pending, `AuthComplete` must NOT replay the deferred startup.
-/// The trust question renders next, and its answer drains it.
-/// Verifies the symmetric two-gate ordering.
-#[test]
-fn auth_complete_defers_startup_until_trust_resolved() {
-    let mut app = test_app();
-    app.auth_state = AuthState::Authenticating {
-        request_seq: 1,
-        handle: None,
-        auth_url: None,
-        mode: AuthMode::Pending,
-    };
-    app.trust_state = TrustState::Pending {
-        workspace: PathBuf::from("/x"),
-    };
-    app.deferred_startup.session =
-        Some(crate::app::session_startup::DeferredSessionStartup::Load {
-            session_id: "deferred-session".into(),
-            session_cwd: None,
-            chat_kind: false,
-        });
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::AuthComplete {
-            request_seq: 1,
-            meta: None,
-        }),
-        &mut app,
-    );
-    assert!(matches!(app.auth_state, AuthState::Done));
-    assert!(
-        matches!(app.trust_state, TrustState::Pending { .. }),
-        "trust stays pending after auth completes",
-    );
-    assert!(
-        app.deferred_startup.session.is_some(),
-        "startup must remain deferred while trust is pending",
-    );
-    assert!(
-        !effects
-            .iter()
-            .any(|e| matches!(e, Effect::LoadSession { .. })),
-        "no session may load before trust is answered",
-    );
-    let effects = finish_trust(&mut app);
-    assert!(app.deferred_startup.session.is_none());
-    assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::LoadSession { .. })),
-        "trust answer must replay the deferred startup",
-    );
-}
-/// Symmetric to the above: trust answered FIRST while auth is still pending exercises `finish_trust`'s `else` (deferred) branch.
-/// It must NOT drain; the later `AuthComplete` (the last gate) drains.
-#[test]
-fn trust_answered_first_defers_startup_until_auth_completes() {
-    let mut app = test_app();
-    app.auth_state = AuthState::Authenticating {
-        request_seq: 1,
-        handle: None,
-        auth_url: None,
-        mode: AuthMode::Pending,
-    };
-    app.trust_state = TrustState::Pending {
-        workspace: PathBuf::from("/x"),
-    };
-    app.deferred_startup.session =
-        Some(crate::app::session_startup::DeferredSessionStartup::Load {
-            session_id: "deferred-session".into(),
-            session_cwd: None,
-            chat_kind: false,
-        });
-    let effects = finish_trust(&mut app);
-    assert!(matches!(app.trust_state, TrustState::Done));
-    assert!(
-        app.deferred_startup.session.is_some(),
-        "startup stays deferred while auth is still pending",
-    );
-    assert!(
-        !effects
-            .iter()
-            .any(|e| matches!(e, Effect::LoadSession { .. })),
-        "no session may load before auth completes",
-    );
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::AuthComplete {
-            request_seq: 1,
-            meta: None,
-        }),
-        &mut app,
-    );
-    assert!(matches!(app.auth_state, AuthState::Done));
-    assert!(app.deferred_startup.session.is_none());
-    assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::LoadSession { .. })),
-        "auth completion replays the deferred startup",
-    );
 }
 /// Regression: the global `Ctrl+N` `NewSession` bypasses the welcome interceptor but must NOT create a session while `TrustState::Pending`.
 /// The dispatch chokepoint stashes it, and it replays exactly once when trust resolves.
@@ -1936,100 +1652,6 @@ fn gated_worktree_with_none_companions_preserves_stashed_label_and_ref() {
     assert!(app.deferred_startup.worktree_label.is_none());
     assert!(app.deferred_startup.session.is_none());
     assert!(!app.deferred_startup.worktree);
-}
-/// `/login` from inside a session must move to the welcome screen and stash the agent view for restoration.
-/// The welcome screen is the only view that renders the auth flow / external-provider URL.
-/// Regression: "external auth provider /login does nothing mid-session".
-#[test]
-fn login_mid_session_switches_to_welcome_and_stashes_view() {
-    let mut app = test_app_with_agent();
-    assert_eq!(app.active_view, ActiveView::Agent(AgentId(0)));
-    let effects = dispatch(Action::Login, &mut app);
-    assert_eq!(app.active_view, ActiveView::Welcome);
-    assert_eq!(app.auth_return_view, Some(ActiveView::Agent(AgentId(0))));
-    assert!(matches!(app.auth_state, AuthState::Authenticating { .. }));
-    assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::Authenticate { .. })),
-        "must still kick off the auth flow",
-    );
-}
-/// After a successful mid-session re-auth, the stale `ReAuthRequired` prompt (pushed when the 401 surfaced) is stripped.
-/// The user returns to a clean session.
-#[test]
-fn auth_complete_strips_reauth_prompt_after_mid_session_login() {
-    use crate::scrollback::block::RenderBlock;
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    app.agents
-        .get_mut(&id)
-        .unwrap()
-        .scrollback
-        .push_block(RenderBlock::session_event(SessionEvent::ReAuthRequired));
-    dispatch(Action::Login, &mut app);
-    let seq = authenticating_seq(&app);
-    dispatch(
-        Action::TaskComplete(TaskResult::AuthComplete {
-            request_seq: seq,
-            meta: None,
-        }),
-        &mut app,
-    );
-    assert_eq!(app.active_view, ActiveView::Agent(id));
-    let sb = &expect_agent(&app, id).scrollback;
-    let has_reauth = (0..sb.len()).any(|i| {
-        matches!(
-            sb.entry(i).map(|e| &e.block),
-            Some(RenderBlock::SessionEvent(ev)) if matches!(ev.event, SessionEvent::ReAuthRequired)
-        )
-    });
-    assert!(
-        !has_reauth,
-        "re-auth prompt must be stripped after successful re-auth"
-    );
-}
-/// After a successful mid-session re-auth, the prompt that failed on the expired login is auto-resubmitted so the user doesn't have to retype it.
-#[test]
-fn auth_complete_retries_stashed_prompt_after_mid_session_login() {
-    use crate::scrollback::block::RenderBlock;
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    {
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent
-            .scrollback
-            .push_block(RenderBlock::session_event(SessionEvent::ReAuthRequired));
-        agent.reauth_stashed_prompt = Some(crate::app::agent::InFlightPrompt {
-            text: "retry me".into(),
-            images: Vec::new(),
-            scrollback_entry: crate::scrollback::EntryId::new(0),
-            combined_scrollback_entries: Vec::new(),
-            chip_elements: Vec::new(),
-        });
-    }
-    dispatch(Action::Login, &mut app);
-    let seq = authenticating_seq(&app);
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::AuthComplete {
-            request_seq: seq,
-            meta: None,
-        }),
-        &mut app,
-    );
-    assert_eq!(app.active_view, ActiveView::Agent(id));
-    let agent = &expect_agent(&app, id);
-    assert!(
-        agent.reauth_stashed_prompt.is_none(),
-        "stashed prompt must be consumed on re-auth"
-    );
-    assert!(
-        effects.iter().any(|e| matches!(
-            e,
-            Effect::SendPrompt { text, .. } if text == "retry me"
-        )),
-        "the stashed prompt must be auto-resubmitted, got: {effects:?}"
-    );
 }
 #[test]
 fn dispatch_new_session_answered_with_persist_never_updates_mode_and_emits_effect() {
@@ -3045,7 +2667,6 @@ fn dashboard_stop_with_peek_open_moves_selection_and_peek_down_one() {
             crate::views::dashboard::WorkspaceRowInputs::default(),
             None,
             false,
-            None,
         );
     };
     render(&mut app);

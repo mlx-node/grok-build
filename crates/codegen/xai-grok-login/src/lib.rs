@@ -104,106 +104,24 @@ pub mod refresh {
         async fn refresh(&self, reason: RefreshReason) -> RefreshOutcome;
     }
 }
-pub use refresh::DiagnosticUploader;
 
 pub mod storage {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     use crate::model::AuthStore;
-
-    pub fn auth_json_path(dir: &Path) -> PathBuf {
-        dir.join("auth.json")
-    }
 
     pub fn read_auth_json(_path: &Path) -> anyhow::Result<AuthStore> {
         Ok(AuthStore::new())
     }
-
-    pub fn read_api_key(_dir: &Path) -> Option<String> {
-        None
-    }
-
-    pub fn store_api_key(_dir: &Path, _key: &str) -> anyhow::Result<()> {
-        anyhow::bail!("persistent API key storage is disabled; set XAI_API_KEY in the environment")
-    }
-
-    pub fn clear_api_key(_dir: &Path) -> anyhow::Result<()> {
-        anyhow::bail!("persistent API key storage is disabled; unset XAI_API_KEY in the environment")
-    }
 }
-pub use storage::{auth_json_path, clear_api_key, read_api_key, read_auth_json, store_api_key};
-
-pub mod pre_tui {
-    use crate::config::GrokComConfig;
-    use crate::model::GrokAuth;
-
-    #[derive(Debug)]
-    pub enum PreTuiLoginOutcome {
-        SignedIn(Box<GrokAuth>),
-        Skipped,
-    }
-
-    pub async fn maybe_run_pre_tui_external_login(
-        _config: &GrokComConfig,
-        _proxy_base_url: String,
-        _force_login: bool,
-        _is_tty: bool,
-    ) -> anyhow::Result<PreTuiLoginOutcome> {
-        Ok(PreTuiLoginOutcome::Skipped)
-    }
-}
-pub use pre_tui::{PreTuiLoginOutcome, maybe_run_pre_tui_external_login};
-
-pub mod single_flight {
-    use tokio::sync::{mpsc, oneshot};
-
-    use crate::flow::AuthUrlInfo;
-
-    #[derive(Debug)]
-    pub enum SubmitCodeError {
-        NoPendingAttempt,
-        SendFailed(String),
-    }
-
-    pub struct AttemptChannels;
-
-    impl AttemptChannels {
-        pub fn new(_code_tx: mpsc::Sender<String>, _url_rx: oneshot::Receiver<AuthUrlInfo>) -> Self {
-            Self
-        }
-    }
-
-    #[derive(Default)]
-    pub struct AuthSingleFlight;
-
-    impl AuthSingleFlight {
-        pub fn cancel(&self) {}
-
-        pub fn cancel_for_client_seq(&self, _seq: u64) {}
-
-        pub fn submit_code(&self, _code: String) -> Result<(), SubmitCodeError> {
-            Err(SubmitCodeError::NoPendingAttempt)
-        }
-
-        pub fn take_url_rx(&self) -> Option<oneshot::Receiver<AuthUrlInfo>> {
-            None
-        }
-    }
-}
+pub use storage::read_auth_json;
 
 pub mod flow {
     use std::sync::Arc;
 
-    use crate::auth_method::has_xai_api_key_env;
     use crate::config::GrokComConfig;
     use crate::manager::AuthManager;
     use crate::model::GrokAuth;
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum LoginTransportOverride {
-        None,
-        ForceLoopback,
-    }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum AuthUrlMode {
@@ -212,44 +130,10 @@ pub mod flow {
         ExternalProvider,
     }
 
-    impl AuthUrlMode {
-        pub fn is_external_provider(self) -> bool {
-            matches!(self, Self::ExternalProvider)
-        }
-
-        pub fn as_wire_str(self) -> &'static str {
-            match self {
-                Self::Loopback => "loopback",
-                Self::DeviceCode => "device_code",
-                Self::ExternalProvider => "external_provider",
-            }
-        }
-    }
-
     #[derive(Debug, Clone)]
     pub struct AuthUrlInfo {
         pub url: String,
         pub mode: AuthUrlMode,
-    }
-
-    #[derive(Debug, Clone)]
-    pub struct LogoutResult {
-        pub was_logged_in: bool,
-        pub email: Option<String>,
-        pub api_key_still_set: bool,
-    }
-
-    pub fn perform_logout<F: FnOnce()>(
-        _auth_manager: &AuthManager,
-        _scope: Option<&str>,
-        on_clear: F,
-    ) -> anyhow::Result<LogoutResult> {
-        on_clear();
-        Ok(LogoutResult {
-            was_logged_in: false,
-            email: None,
-            api_key_still_set: has_xai_api_key_env(),
-        })
     }
 
     pub async fn try_ensure_fresh_auth(
@@ -289,26 +173,10 @@ pub mod flow {
     ) -> anyhow::Result<Option<GrokAuth>> {
         Ok(None)
     }
-
-    pub async fn run_cli_login<F>(
-        _config: GrokComConfig,
-        _config_device_flow: Option<bool>,
-        _proxy_base_url: String,
-        _oauth: bool,
-        _device_auth: bool,
-        _devbox: bool,
-        _on_event: F,
-    ) -> anyhow::Result<bool>
-    where
-        F: FnMut(&str),
-    {
-        anyhow::bail!("Account login is disabled in the local MLX build.")
-    }
 }
 pub use flow::{
-    AuthUrlInfo, AuthUrlMode, LoginTransportOverride, LogoutResult, ensure_authenticated,
-    ensure_authenticated_or_noninteractive, mint_session_noninteractive, perform_logout,
-    run_cli_login, try_ensure_fresh_auth, try_noninteractive_auth_no_mint,
+    AuthUrlInfo, AuthUrlMode, ensure_authenticated, ensure_authenticated_or_noninteractive,
+    mint_session_noninteractive, try_ensure_fresh_auth, try_noninteractive_auth_no_mint,
 };
 
 pub mod attribution {

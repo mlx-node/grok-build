@@ -46,8 +46,6 @@ mod tests {
         CommandExecCtx {
             models,
             session_id,
-            billing_surface_visible: true,
-            usage_command_visible: true,
             screen_mode,
             pager_state: PagerLocalSnapshot::default(),
         }

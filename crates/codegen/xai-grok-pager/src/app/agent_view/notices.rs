@@ -22,6 +22,17 @@ impl AgentView {
         self.toast = Some((crate::glyphs::sanitize_toast_message(msg).into_owned(), 90));
     }
 
+    /// Surface guidance for a retired slash command refused before consuming a draft or changing a queue row.
+    /// Fullscreen shows a toast (without interleaving into a live stream); minimal appends a system line (no toast slot).
+    pub(crate) fn show_retired_command_notice(&mut self, msg: &str) {
+        if self.is_minimal_mode() {
+            self.scrollback
+                .push_block(crate::scrollback::block::RenderBlock::system(msg));
+        } else {
+            self.show_toast(msg);
+        }
+    }
+
     /// Show an ephemeral tip in the banner row above the prompt, gated by the app-level per-session `seen_counts` map (`AppView::tip_seen_counts`).
     /// Returns true when the tip was newly shown (and the per-session count incremented in place, never persisted to disk).
     /// No-op while the row cannot paint (a [`Self::ephemeral_tip_renderable`] refusal), so counts, TTL, and telemetry never burn on an invisible tip.
@@ -75,7 +86,6 @@ impl AgentView {
     /// Their TTL burns only while the row can paint, so an occluder pauses them rather than expiring them off-screen.
     pub(crate) fn ephemeral_tip_needs_tick(&self) -> bool {
         self.ephemeral_tip.is_active()
-            && !self.privacy_banner.active
             && (!self.ephemeral_tip.active_is_ambient() || self.ephemeral_tip_can_render())
     }
 
@@ -107,8 +117,6 @@ impl AgentView {
         let occluded = !self.permission_queue.is_empty()
             || self.question_view.is_some()
             || self.active_modal.is_some()
-            // The privacy upsell banner owns the slot until acted on, a session-long occluder like the session announcement banner
-            || self.privacy_banner.active
             // Subagent fullscreen takeover: draw early-returns into draw_subagent_fullscreen and never paints the parent banner
             || self.active_subagent.is_some()
             // Fullscreen viewers render after the banner paints: image/video/block dim the whole region down to the shortcuts row (banner included)

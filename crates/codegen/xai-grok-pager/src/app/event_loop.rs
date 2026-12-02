@@ -3,9 +3,7 @@
 //! A thin `tokio::select!` loop. All input routing, rendering, and state management is delegated to [`AppView`].
 //! The event loop only handles IO: terminal events, the ACP channel, spawned task results, animation ticks, and hot-reloadable config changes.
 use super::actions::{Action, Effect, TaskResult};
-use super::app_view::{
-    ActiveView, AppView, AuthState, InputOutcome, PasteProvenance, TrustState,
-};
+use super::app_view::{ActiveView, AppView, InputOutcome, PasteProvenance, TrustState};
 use super::session_load_barrier::{
     AcpDrainArm, SessionLoadAcpTick, SessionLoadBarrier, session_load_agent_id,
 };
@@ -27,9 +25,7 @@ use xai_acp_lib::{AcpClientMessage, acp_send};
 /// One deferred draw runs after the size stabilizes instead.
 /// Whether authenticated interactive startup should create the unused home session.
 pub(crate) fn should_create_home_on_authenticated_startup(app: &AppView) -> bool {
-    matches!(app.active_view, ActiveView::Welcome)
-        && app.session_startup_allowed()
-        && !app.is_access_blocked()
+    matches!(app.active_view, ActiveView::Welcome) && app.session_startup_allowed()
 }
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(16);
 /// A resize queues a forced status-line re-run, and the script is told the width the debounced draw recorded.
@@ -353,27 +349,6 @@ fn seed_trust_state(
         TrustResolution::NeedsPrompt => TrustState::Pending { workspace: key },
         TrustResolution::Decided(_) => TrustState::Done,
     };
-}
-/// Must run before the first render, or the startup-intent block opens a session behind the gate and the first frame shows the normal welcome.
-pub(crate) fn seed_consent_state_from_gate(
-    app: &mut AppView,
-    gate: Option<&xai_grok_shell::util::config::ConsentGate>,
-) {
-    use crate::app::consent::{ConsentInputs, consent_verdict};
-    let stored = xai_grok_shell::config::load_from_disk()
-        .ok()
-        .map(|root| xai_grok_shell::util::config::load_config_from_toml(&root).consent)
-        .unwrap_or_default();
-    app.consent_state = consent_verdict(&ConsentInputs {
-        gate,
-        answered_this_run: app
-            .consent_answered
-            .as_ref()
-            .map(|(id, version)| (id.as_str(), *version)),
-        answers: &stored.answers,
-        account: app.account_email.as_deref(),
-        minimal: app.screen_mode.is_minimal(),
-    });
 }
 /// Pause terminal input and wait up to `timeout` for the reader to acknowledge.
 /// Returns with the pause still asserted; the handoff owner resumes the reader.
@@ -1020,11 +995,9 @@ fn run_pending_mode_switch(
         }
     }
 }
-/// Minimal mode opens an empty session after the welcome branch (now, or post-auth via the deferred drain), so that session create ends startup.
+/// Minimal mode opens an empty session after the welcome branch (now, or post-trust via the deferred drain), so that session create ends startup.
 fn minimal_will_open_session(term_state: &TerminalState, app: &AppView) -> bool {
-    term_state.screen_mode.is_minimal()
-        && matches!(app.active_view, ActiveView::Welcome)
-        && !app.is_zdr_blocked()
+    term_state.screen_mode.is_minimal() && matches!(app.active_view, ActiveView::Welcome)
 }
 /// Run the main event loop until quit.
 /// Returns a [`RunResult`] with optional exit info (for the resume hint) and a flag for restarting the binary to pick up a downloaded update.
@@ -1153,46 +1126,16 @@ pub(crate) async fn run(
             tracing::warn!("{flag} is only supported in headless mode (-p); ignored in TUI");
         }
     }
-    tracing::info!(
-        cli_restore_code = args.restore_code,
-        mapped_restore_code = ?app.restore_code,
-        worktree = ?args.worktree,
-        resume = ?args.resume_session,
-        "RESTORE_CODE_DEBUG: CLI args mapped"
-    );
     app.cli_model_override = args
         .model
         .as_deref()
         .map(agent_client_protocol::ModelId::new);
     app.cli_effort_token = args.reasoning_effort.clone();
-    app.auth_use_oauth = args.oauth;
     app.show_resolved_model = remote_settings
         .as_ref()
         .and_then(|s| s.show_resolved_model)
         .unwrap_or(true);
     app.sharing_enabled = false;
-    app.privacy_notice_rollout = xai_grok_config::env_bool("GROK_PRIVACY_NOTICE_ROLLOUT")
-        .or_else(|| {
-            remote_settings
-                .as_ref()
-                .and_then(|s| s.privacy_notice_rollout)
-        })
-        .unwrap_or(false);
-    app.privacy_banner_reshow_days = std::env::var("GROK_PRIVACY_BANNER_RESHOW_DAYS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .or_else(|| {
-            remote_settings
-                .as_ref()
-                .and_then(|s| s.privacy_banner_reshow_days)
-        });
-    app.privacy_banner_acked = xai_grok_shell::config::load_from_disk()
-        .ok()
-        .and_then(|root| {
-            xai_grok_shell::util::config::load_config_from_toml(&root)
-                .privacy
-                .privacy_banner_acked
-        });
     app.plugin_cta_enabled = xai_grok_config::env_bool("GROK_PLUGIN_CTA")
         .or_else(|| remote_settings.as_ref().and_then(|s| s.plugin_cta))
         .unwrap_or(false);
@@ -1226,74 +1169,17 @@ pub(crate) async fn run(
         .unwrap_or(true);
     app.cancel_rewind_enabled = connection.cancel_rewind_enabled;
     apply_session_recap_available(&mut app, connection.session_recap_available);
-    app.auth_methods = connection.auth_methods.clone();
-    let force_login = args.force_login && !connection.auth_methods.is_empty();
-    let needs_interactive_login = connection.needs_login || force_login;
-    if needs_interactive_login {
-        app.welcome_prompt_focused = false;
-        if connection.needs_login {
-            app.login_label = connection.login_label;
-            app.login_method_id = connection.login_method_id;
-            app.auth_start_mode = match connection.auth_start_mode {
-                crate::acp::AuthStartMode::Pending => super::app_view::AuthMode::Pending,
-                crate::acp::AuthStartMode::Command => super::app_view::AuthMode::Command,
-            };
-        } else {
-            let grok_com = connection
-                .auth_methods
-                .iter()
-                .find(|m| m.id().0.as_ref() == "grok.com");
-            if let Some(method) = grok_com {
-                app.login_label = Some(method.name().to_string());
-                app.login_method_id = Some(method.id().clone());
-                let is_provider = method
-                    .meta()
-                    .as_ref()
-                    .and_then(|v| v.get("external_provider"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                app.auth_start_mode = if is_provider {
-                    super::app_view::AuthMode::Command
-                } else {
-                    super::app_view::AuthMode::Pending
-                };
-            } else if let Some(first) = connection.auth_methods.first() {
-                app.login_label = Some(first.name().to_string());
-                app.login_method_id = Some(first.id().clone());
-                app.auth_start_mode = super::app_view::AuthMode::Pending;
-            }
-        }
-        tracing::info!(
-            method_id = ?app.login_method_id,
-            methods_empty = connection.auth_methods.is_empty(),
-            "auto-triggering login at startup"
+    if connection.needs_login {
+        anyhow::bail!(
+            "No credentials configured for this endpoint. \
+             Set XAI_API_KEY or add api_key/env_key in config.toml."
         );
     }
-    let mut post_render_effects = if needs_interactive_login {
-        if connection.auth_methods.is_empty() {
-            app.auth_state = super::app_view::AuthState::Pending {
-                error: Some(
-                    xai_grok_shell::agent::auth_method::PREFERRED_API_KEY_UNAVAILABLE.to_string(),
-                ),
-            };
-            vec![]
-        } else {
-            dispatch::dispatch(Action::Login, &mut app)
-        }
-    } else {
-        vec![]
-    };
-    app.has_external_auth_provider =
-        crate::slash::commands::usage::detect_external_auth_provider(&app.auth_methods);
+    app.auth_methods = connection.auth_methods.clone();
     if let Some(meta) = connection.auth_meta.as_ref() {
         match serde_json::from_value::<xai_grok_login::AuthMeta>(meta.clone()) {
             Ok(auth_meta) => {
                 app.apply_auth_meta(&auth_meta);
-                if app.needs_team_capability_hydration() {
-                    post_render_effects.push(Effect::HydrateTeamCapability {
-                        identity: app.auth_identity(),
-                    });
-                }
             }
             Err(e) => tracing::warn!("failed to deserialize auth_meta: {e}"),
         }
@@ -1301,22 +1187,10 @@ pub(crate) async fn run(
         app.is_api_key_auth = app.auth_methods.iter().any(|m| {
             m.id().0.as_ref() == xai_grok_shell::agent::auth_method::XAI_API_KEY_METHOD_ID
         });
-        if !app.consumer_account() {
-            app.usage_visible = false;
-            app.sync_billing_surface_to_agents();
-        }
     }
     crate::views::dock::set_enabled(crate::app::resolve_dock_enabled(
         remote_settings.as_ref().and_then(|s| s.dock_enabled),
     ));
-    if app.gate.is_none()
-        && let Some(rs) = remote_settings.as_ref()
-    {
-        app.gate = AppView::gate_from_settings(rs);
-    }
-    if let Some(gate) = app.gate.take() {
-        post_render_effects.extend(app.impose_gate(gate));
-    }
     let requirements = xai_grok_shell::config::load_merged_requirements();
     let user_config = xai_grok_shell::config::load_from_disk().ok();
     let managed_config = xai_grok_shell::config::load_managed_config().ok();
@@ -1345,20 +1219,11 @@ pub(crate) async fn run(
             app.escape_writer.clone(),
         );
     }
-    app.zdr_access_enabled = xai_grok_shell::util::config::resolve_zdr_access_enabled(
-        requirements.as_ref(),
-        user_config.as_ref(),
-        managed_config.as_ref(),
-        remote_settings.as_ref(),
-    );
     app.subagent_model_inheritance = crate::settings::FeatureOverrideState::from_layers(
         xai_grok_shell::agent::config::Feature::SubagentModelInheritance,
         config_layers.as_ref(),
         remote_settings.as_ref(),
     );
-    app.subscription_watch_interval_secs = remote_settings
-        .as_ref()
-        .and_then(|rs| rs.subscription_watch_interval_secs);
     crate::appearance::cache::set_show_thinking_blocks(
         xai_grok_shell::util::config::resolve_show_thinking_blocks(
             requirements.as_ref(),
@@ -1386,12 +1251,6 @@ pub(crate) async fn run(
         )
         .value,
     );
-    app.usage_billing_redirect_url = remote_settings
-        .as_ref()
-        .and_then(|s| s.usage_billing_redirect_url.clone());
-    if app.is_access_blocked() {
-        app.welcome_prompt_focused = false;
-    }
     {
         use xai_grok_shell::util::config::{resolve_slash_command_tags, resolve_tips};
         let remote_tips = remote_settings.as_ref().and_then(|s| s.tips.as_deref());
@@ -1567,12 +1426,6 @@ pub(crate) async fn run(
     crate::terminal::xtversion::probe_at_startup();
     let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<TimedInputEvent>();
     seed_trust_state(&mut app, remote_settings.as_ref());
-    seed_consent_state_from_gate(
-        &mut app,
-        remote_settings
-            .as_ref()
-            .and_then(|s| s.consent_gate.as_ref()),
-    );
     let mut startup_typeahead = std::mem::take(&mut term_state.startup_typeahead);
     if app.ready_for_startup_typeahead() {
         replay_startup_typeahead(&input_tx, &mut startup_typeahead);
@@ -1599,8 +1452,6 @@ pub(crate) async fn run(
     let mut animation_tick_at: Option<Instant> = None;
     let ack_deadlines = crate::app::prompt_ack::PromptAckDeadlines::from_process_env();
     let mut cursor_color_on_wire = crate::theme::cursor_color_escape();
-    const BILLING_POLL_INTERVAL: Duration = Duration::from_secs(30);
-    let mut billing_poll_at: Option<Instant> = None;
     let mut status_line_refresh_interval: Option<Duration> =
         if super::status_line::draws_a_row(&app.current_ui.status_line) {
             app.status_line_refresh_interval()
@@ -1609,14 +1460,6 @@ pub(crate) async fn run(
         };
     let mut status_line_refresh_at: Option<Instant> =
         status_line_refresh_interval.map(|interval| Instant::now() + interval);
-    const GATE_POLL_INTERVAL: Duration = Duration::from_secs(30);
-    let mut gate_poll_at: Option<Instant> = None;
-    let mut subscription_watch_at: Option<Instant> = if app.subscription_watch_wanted() {
-        app.subscription_watch_interval()
-            .map(|iv| Instant::now() + iv)
-    } else {
-        None
-    };
     const DASHBOARD_POLL_INTERVAL: Duration = Duration::from_secs(1);
     let mut dashboard_poll_at: Option<Instant> = Some(Instant::now());
     const RECAP_POLL_INTERVAL: Duration = Duration::from_secs(20);
@@ -1625,26 +1468,6 @@ pub(crate) async fn run(
     let mut suspend_retry_after: Option<Instant> = None;
     let mut suspend_wait_reports = SuspendWaitReports::default();
     presenter.request_presentation(&mut app, terminal, false);
-    if matches!(app.auth_state, AuthState::Done) {
-        if app.usage_visible {
-            let effs = vec![super::actions::Effect::FetchAppBilling { nonce: 0 }];
-            if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
-                return Ok(finish_run(&mut app));
-            }
-        }
-        let effs = vec![super::actions::Effect::FetchChangelog];
-        if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
-            return Ok(finish_run(&mut app));
-        }
-        if !app.has_access() {
-            gate_poll_at = Some(Instant::now() + GATE_POLL_INTERVAL);
-        }
-    }
-    if !post_render_effects.is_empty()
-        && process_effects(post_render_effects, &mut tasks, &mut app, &progress_tx)
-    {
-        return Ok(finish_run(&mut app));
-    }
     use crate::app::session_startup::MaterializedStartup;
     let startup_action = match &materialized {
         MaterializedStartup::Resume {
@@ -1743,14 +1566,12 @@ pub(crate) async fn run(
     if let Some(initial_prompt) = args.initial_prompt() {
         if !app.session_startup_allowed() {
             app.deferred_startup.prompt = Some(initial_prompt.to_string());
-        } else if !app.is_zdr_blocked() {
+        } else {
             let effs = dispatch::dispatch_initial_prompt(&mut app, initial_prompt.to_string());
             if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
                 return Ok(finish_run(&mut app));
             }
             presenter.request_presentation(&mut app, terminal, false);
-        } else {
-            app.finish_startup(xai_grok_telemetry::startup::StartupOutcome::Ok);
         }
     }
     if std::env::var("GROK_OPEN_DASHBOARD_AT_STARTUP").as_deref() == Ok("1") {
@@ -1831,10 +1652,6 @@ pub(crate) async fn run(
                 &mut animation_tick_at,
                 tick_interval,
                 &mut resize_debounce_at,
-                &mut billing_poll_at,
-                BILLING_POLL_INTERVAL,
-                &mut gate_poll_at,
-                GATE_POLL_INTERVAL,
                 &mut presenter,
             );
         }
@@ -1891,12 +1708,6 @@ pub(crate) async fn run(
         } else if dashboard_poll_at.is_none() {
             dashboard_poll_at = Some(Instant::now());
         }
-        if subscription_watch_at.is_none()
-            && app.subscription_watch_wanted()
-            && let Some(iv) = app.subscription_watch_interval()
-        {
-            subscription_watch_at = Some(Instant::now() + iv);
-        }
         let animation_tick = async {
             match animation_tick_at {
                 Some(at) => sleep_until(at).await,
@@ -1939,26 +1750,8 @@ pub(crate) async fn run(
                 None => std::future::pending().await,
             }
         };
-        let billing_poll = async {
-            match billing_poll_at {
-                Some(at) => sleep_until(at).await,
-                None => std::future::pending().await,
-            }
-        };
         let status_line_refresh = async {
             match status_line_refresh_at {
-                Some(at) => sleep_until(at).await,
-                None => std::future::pending().await,
-            }
-        };
-        let gate_poll = async {
-            match gate_poll_at {
-                Some(at) => sleep_until(at).await,
-                None => std::future::pending().await,
-            }
-        };
-        let subscription_watch = async {
-            match subscription_watch_at {
                 Some(at) => sleep_until(at).await,
                 None => std::future::pending().await,
             }
@@ -2223,10 +2016,6 @@ pub(crate) async fn run(
                             &mut animation_tick_at,
                             tick_interval,
                             &mut resize_debounce_at,
-                            &mut billing_poll_at,
-                            BILLING_POLL_INTERVAL,
-                            &mut gate_poll_at,
-                            GATE_POLL_INTERVAL,
                             &mut presenter,
                         );
                     }
@@ -2307,42 +2096,6 @@ pub(crate) async fn run(
             // Only opens the gate; the next loop-top attempt owns the blocking handoff so no select arm performs it inline
             _ = suspend_retry => {
                 suspend_retry_after = None;
-            }
-
-            _ = billing_poll => {
-                billing_poll_at = None;
-                if let ActiveView::Agent(id) = app.active_view {
-                    let effs = vec![Effect::FetchBilling {
-                        agent_id: id,
-                        silent: true,
-                        nonce: Default::default(),
-                    }];
-                    if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
-                        break;
-                    }
-                }
-                if app.billing_poll_wanted {
-                    billing_poll_at = Some(Instant::now() + BILLING_POLL_INTERVAL);
-                }
-            }
-
-            _ = gate_poll => {
-                gate_poll_at = None;
-                let effs = vec![Effect::RefreshGate];
-                if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
-                    break;
-                }
-                if !app.has_access() {
-                    gate_poll_at = Some(Instant::now() + GATE_POLL_INTERVAL);
-                }
-            }
-
-            _ = subscription_watch => {
-                subscription_watch_at = None;
-                let effs = app.fire_subscription_check("watch");
-                if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
-                    break;
-                }
             }
 
             _ = dashboard_poll => {
@@ -2828,30 +2581,15 @@ fn should_pregenerate_away_recap(app: &AppView) -> bool {
         .is_some_and(crate::app::agent_view::AgentView::is_eligible_for_auto_recap)
 }
 /// Bookkeeping shared by the JoinSet arm and the deferred SessionLoaded drain.
-/// A deferred load that sets `billing_poll_wanted` must arm the poll here; waiting for an unrelated later event would stall billing/gate timers.
 fn after_task_complete_dispatch(
     app: &AppView,
     animation_tick_at: &mut Option<Instant>,
     tick_interval: Duration,
     resize_debounce_at: &mut Option<Instant>,
-    billing_poll_at: &mut Option<Instant>,
-    billing_poll_interval: Duration,
-    gate_poll_at: &mut Option<Instant>,
-    gate_poll_interval: Duration,
     presenter: &mut Presenter,
 ) {
     schedule_tick(animation_tick_at, app, tick_interval);
     *resize_debounce_at = None;
-    if app.billing_poll_wanted && billing_poll_at.is_none() {
-        *billing_poll_at = Some(Instant::now() + billing_poll_interval);
-    } else if !app.billing_poll_wanted {
-        *billing_poll_at = None;
-    }
-    if !app.has_access() && gate_poll_at.is_none() {
-        *gate_poll_at = Some(Instant::now() + gate_poll_interval);
-    } else if app.has_access() {
-        *gate_poll_at = None;
-    }
     presenter.request(false);
 }
 /// Schedule the next animation tick when demanded and none is pending.
@@ -3028,10 +2766,6 @@ async fn drain_and_process(
                 {
                     crate::clipboard::prewarm_image_probe();
                 }
-                let effs = app.fire_subscription_check("focus");
-                if process_effects(effs, tasks, app, progress_tx) {
-                    return true;
-                }
                 match app.active_view {
                     ActiveView::Agent(id) => {
                         if let Some(agent) = app.agents.get_mut(&id)
@@ -3057,8 +2791,7 @@ async fn drain_and_process(
                         }
                     }
                     ActiveView::Welcome => {
-                        if matches!(app.auth_state, AuthState::Done) && !app.welcome_prompt_focused
-                        {
+                        if !app.welcome_prompt_focused {
                             app.welcome_prompt_focused = true;
                             needs_draw = true;
                             had_non_resize_change = true;
@@ -3645,27 +3378,7 @@ fn process_effects(
         else {
             continue;
         };
-        let (quit, meta) = effects::execute(eff, tasks, &app.acp_tx, &app.cwd, &flags, progress_tx);
-        if let Some((seq, abort_handle)) = meta.auth_abort_handle
-            && let super::app_view::AuthState::Authenticating {
-                request_seq,
-                handle,
-                ..
-            } = &mut app.auth_state
-            && *request_seq == seq
-        {
-            *handle = Some(abort_handle);
-        }
-        if let Some((seq, abort_handle)) = meta.auth_url_poll_handle {
-            let still_current = matches!(
-                &app.auth_state,
-                super::app_view::AuthState::Authenticating { request_seq, .. }
-                    if *request_seq == seq
-            );
-            if still_current {
-                app.auth_url_poll_handle = Some((seq, abort_handle));
-            }
-        }
+        let quit = effects::execute(eff, tasks, &app.acp_tx, &app.cwd, &flags, progress_tx);
         if quit {
             return true;
         }

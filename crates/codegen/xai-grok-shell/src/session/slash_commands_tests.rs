@@ -799,28 +799,28 @@ fn pager_blocked_shell_command_skill_is_advertised_qualified() {
 
 #[test]
 fn plugin_skill_colliding_with_pager_builtin_is_advertised_qualified() {
-    let mut skill = make_scoped_skill("login", SkillScope::Plugin);
+    let mut skill = make_scoped_skill("theme", SkillScope::Plugin);
     skill.plugin_name = Some("acme".into());
     let commands = available_commands(&[skill], all_gated(), &[]);
 
     assert!(
-        !commands.iter().any(|c| c.name == "login"),
-        "colliding skill must not take the bare name (pager owns /login)"
+        !commands.iter().any(|c| c.name == "theme"),
+        "colliding skill must not take the bare name (pager owns /theme)"
     );
     let cmd = commands
         .iter()
-        .find(|c| c.name == "acme:login")
-        .expect("plugin skill stays reachable as /acme:login");
+        .find(|c| c.name == "acme:theme")
+        .expect("plugin skill stays reachable as /acme:theme");
     let meta = cmd.meta.as_ref().expect("skill meta");
     assert_eq!(meta.get("scope").and_then(|v| v.as_str()), Some("plugin"));
-    assert_eq!(meta.get("bareName").and_then(|v| v.as_str()), Some("login"));
+    assert_eq!(meta.get("bareName").and_then(|v| v.as_str()), Some("theme"));
     assert_eq!(
         meta.get("pluginName").and_then(|v| v.as_str()),
         Some("acme")
     );
     assert_eq!(
         meta.get("qualifiedName").and_then(|v| v.as_str()),
-        Some("acme:login")
+        Some("acme:theme")
     );
 }
 
@@ -1104,12 +1104,12 @@ fn make_plugin_skill(name: &str, plugin: &str) -> SkillInfo {
 }
 
 #[test]
-fn plugin_login_skill_resolves_by_qualified_name_only() {
-    let skills = vec![make_plugin_skill("login", "acme")];
+fn plugin_theme_skill_resolves_by_qualified_name_only() {
+    let skills = vec![make_plugin_skill("theme", "acme")];
 
     assert!(
         resolve(
-            vec![text_block("/login")],
+            vec![text_block("/theme")],
             &skills,
             all_gated(),
             SkillSlashRewrite::default(),
@@ -1119,7 +1119,7 @@ fn plugin_login_skill_resolves_by_qualified_name_only() {
     );
 
     let outcome = resolve(
-        vec![text_block("/acme:login now")],
+        vec![text_block("/acme:theme now")],
         &skills,
         all_gated(),
         SkillSlashRewrite::default(),
@@ -1127,15 +1127,20 @@ fn plugin_login_skill_resolves_by_qualified_name_only() {
     )
     .unwrap_err();
     let skill = first_skill(outcome);
-    assert_eq!(skill.name, "acme:login");
+    assert_eq!(skill.name, "acme:theme");
     assert_eq!(skill.args, "now");
     assert_eq!(skill.plugin_name.as_deref(), Some("acme"));
 }
 
 #[test]
 fn inspect_reserved_names_exclude_gated_shell_builtins() {
+    assert!(super::is_reserved_slash_name("theme"));
+    assert!(super::is_reserved_slash_name("Theme"));
     assert!(super::is_reserved_slash_name("login"));
     assert!(super::is_reserved_slash_name("Login"));
+    assert!(super::is_reserved_slash_name("logout"));
+    assert!(super::is_reserved_slash_name("privacy"));
+    assert!(super::is_reserved_slash_name("Privacy"));
     assert!(super::is_reserved_slash_name("delete"));
     assert!(super::is_reserved_slash_name("compact"));
     assert!(super::is_reserved_slash_name("hooks-add"));
@@ -1145,23 +1150,53 @@ fn inspect_reserved_names_exclude_gated_shell_builtins() {
 }
 
 #[test]
+fn plugin_login_skill_stays_qualified_because_login_is_reserved() {
+    let mut skill = make_scoped_skill("login", SkillScope::Plugin);
+    skill.plugin_name = Some("acme".into());
+    let commands = available_commands(&[skill], all_gated(), &[]);
+    assert!(
+        !commands.iter().any(|c| c.name == "login"),
+        "retired /login stays reserved so skills cannot claim bare /login"
+    );
+    assert!(
+        commands.iter().any(|c| c.name == "acme:login"),
+        "qualified plugin skill /acme:login remains advertised"
+    );
+}
+
+#[test]
+fn plugin_privacy_skill_stays_qualified_because_privacy_is_reserved() {
+    let mut skill = make_scoped_skill("privacy", SkillScope::Plugin);
+    skill.plugin_name = Some("acme".into());
+    let commands = available_commands(&[skill], all_gated(), &[]);
+    assert!(
+        !commands.iter().any(|c| c.name == "privacy"),
+        "retired /privacy stays reserved so skills cannot claim bare /privacy"
+    );
+    assert!(
+        commands.iter().any(|c| c.name == "acme:privacy"),
+        "qualified plugin skill /acme:privacy remains advertised"
+    );
+}
+
+#[test]
 fn mixed_case_pager_collision_is_advertised_qualified_lowercase() {
-    let skills = vec![make_scoped_skill("Login", SkillScope::Local)];
+    let skills = vec![make_scoped_skill("Theme", SkillScope::Local)];
     let commands = available_commands(&skills, all_gated(), &[]);
     let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
     assert!(
-        !names.contains(&"Login") && !names.contains(&"login"),
+        !names.contains(&"Theme") && !names.contains(&"theme"),
         "mixed-case colliding skill must not take the bare name, got {names:?}"
     );
     let cmd = commands
         .iter()
-        .find(|c| c.name == "local:login")
+        .find(|c| c.name == "local:theme")
         .expect("pager folds ACP names; advertised form must be lowercase qualified");
     let meta = cmd.meta.as_ref().expect("skill meta");
-    assert_eq!(meta.get("bareName").and_then(|v| v.as_str()), Some("Login"));
+    assert_eq!(meta.get("bareName").and_then(|v| v.as_str()), Some("Theme"));
     assert_eq!(
         meta.get("qualifiedName").and_then(|v| v.as_str()),
-        Some("local:login")
+        Some("local:theme")
     );
 }
 
@@ -1249,13 +1284,13 @@ fn same_qualified_name_differing_only_by_case_is_withheld() {
 
 #[test]
 fn mixed_case_workflow_does_not_take_reserved_name() {
-    let workflows = vec![listing("Login"), listing("Review")];
+    let workflows = vec![listing("Theme"), listing("Review")];
     let names: Vec<String> = available_commands(&[], all_gated(), &workflows)
         .into_iter()
         .map(|c| c.name)
         .collect();
     assert!(
-        !names.iter().any(|n| n.eq_ignore_ascii_case("login")),
+        !names.iter().any(|n| n.eq_ignore_ascii_case("theme")),
         "{names:?}"
     );
     assert!(names.iter().any(|n| n == "Review"), "{names:?}");

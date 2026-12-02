@@ -61,8 +61,6 @@ impl AgentView {
         let ctx = crate::slash::command::AppCtx {
             models,
             cwd,
-            billing_surface_visible: slash_controller.billing_surface_visible(),
-            usage_command_visible: slash_controller.usage_command_visible(),
             workflows_available: slash_controller.workflows_available(),
             saved_workflows: slash_controller.registry().saved_workflows(),
             workflow_runs: slash_controller.workflow_runs(),
@@ -2344,14 +2342,7 @@ impl AgentView {
                     );
                 }
             } else if let modal::ActiveModal::UsageInfo { state } = active_modal {
-                crate::views::usage_modal::render_usage_modal(
-                    buf,
-                    area,
-                    state,
-                    self.credit_balance.as_ref(),
-                    compact,
-                    &theme,
-                );
+                crate::views::usage_modal::render_usage_modal(buf, area, state, compact, &theme);
             } else if let modal::ActiveModal::MemoryBrowser { state: mem_state } = active_modal {
                 crate::views::memory_modal::render_memory_modal(buf, area, mem_state, compact);
             } else if let modal::ActiveModal::Settings {

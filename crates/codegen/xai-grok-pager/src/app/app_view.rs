@@ -5,7 +5,6 @@
 use super::ScreenMode;
 use crate::acp::model_state::ModelState;
 use crate::actions::{ActionId, ActionRegistry, When};
-use crate::app::consent::ConsentState;
 use crate::appearance::AppearanceConfig;
 use crate::input::KeyboardNormalizer;
 use crate::input::key::KeyShortcut;
@@ -285,42 +284,8 @@ pub struct CardDetail {
     pub tool_call_count: usize,
     pub first_prompt_preview: String,
 }
-/// Authentication state for the welcome screen.
-///
-/// Drives the login flow UI and input routing on the welcome screen.
-#[derive(Debug)]
-pub enum AuthState {
-    /// No login required (API key, cached token, or already authenticated).
-    Done,
-    /// Login required: show login menu on welcome screen.
-    /// `error` is set after a failed auth attempt so the user sees what went wrong.
-    Pending { error: Option<String> },
-    /// Auth flow is in progress.
-    Authenticating {
-        /// Sequence number for this auth attempt (stale results are ignored).
-        request_seq: u64,
-        /// Abort handle for the in-flight Authenticate task.
-        handle: Option<tokio::task::AbortHandle>,
-        /// Auth URL from the provider (populated by AuthUrlReady).
-        auth_url: Option<String>,
-        /// How the auth flow presents itself to the user.
-        mode: AuthMode,
-    },
-}
-/// How the auth flow presents itself to the user.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AuthMode {
-    /// Mode not yet determined (waiting for auth URL response).
-    Pending,
-    /// Browser opened automatically by external provider.
-    Command,
-    /// Manual: user must visit URL and paste token.
-    Loopback,
-    /// RFC 8628 device flow: device code and copyable URL, no paste box.
-    Device,
-}
 /// Folder-trust state for the welcome screen.
-/// Mirrors [`AuthState`]: a welcome sub-state that drives the "Do you trust the contents of this directory?" question.
+/// Drives the "Do you trust the contents of this directory?" question.
 /// When the feature flag is off `decide` returns trusted, so this is always [`TrustState::Done`].
 #[derive(Debug)]
 pub enum TrustState {
@@ -430,19 +395,6 @@ fn parse_esc_ttl(raw: Option<String>) -> Duration {
         .map(|ms| Duration::from_millis(ms.min(ESC_DOUBLE_PRESS_TEST_MS)))
         .unwrap_or(PendingAction::ESC_DOUBLE_PRESS_TTL)
 }
-/// Slash commands unavailable on the free and X Basic subscription tiers.
-/// To restrict another command for these tiers, add its canonical name (no leading `/`) here.
-/// Matching covers aliases automatically via [`crate::slash::registry::CommandRegistry::set_restricted_commands`].
-pub(crate) const TIER_RESTRICTED_COMMANDS: &[&str] = &["usage", "imagine", "imagine-video"];
-/// Whether a subscription-tier display name is a tier with restricted commands: the free tier and X Basic.
-/// Free covers no subscription (`None`) or an explicit "Free"; X Basic covers CCP display name "X Basic" with JWT claim fallback "x_basic".
-/// The pager's *cosmetic* slash-command gate treats an absent tier (`None`) as restricted (it recovers live on the next settings update).
-fn is_restricted_tier(tier: Option<&str>) -> bool {
-    match tier {
-        None => true,
-        Some(t) => xai_grok_shell::tier::is_restricted_tier_name(t),
-    }
-}
 /// True for API-key labels from shell/CCP: `"ApiKey"`, `"API Key"`, `"api_key"`.
 pub(crate) fn is_api_key_label(s: &str) -> bool {
     s.trim().to_ascii_lowercase().replace([' ', '_', '-'], "") == "apikey"
@@ -455,38 +407,11 @@ pub struct ScreenModeRelaunch {
     /// Active session to reopen via `--resume`.
     pub session_id: String,
 }
-/// The coding-data write in flight. Its reply owns the banner ack; it holds the rollback a failure reverts to.
-/// `opted_in` is independent of `coding_data_retention_opt_out`, which is optimistic and which auth-meta refreshes rewrite mid-flight.
-/// `rollback_to_opted_in` starts from that mirror when idle and is inherited when this write replaces a pending one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PendingCodingDataWrite {
-    /// The choice the write carries.
-    pub opted_in: bool,
-    /// What a failure reverts to: the click-time mirror (possibly the unconfirmed fail-safe default), overwritten by an auth-meta refresh or a superseded write's success.
-    /// Replies are not ordered by server commit, so a late older success can still overwrite a newer value here.
-    pub rollback_to_opted_in: bool,
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AuthIdentity {
-    pub email: Option<String>,
-    pub team_id: Option<String>,
-    pub team_principal: bool,
-}
-impl AuthIdentity {
-    /// An absent email never matches: two users without one would otherwise compare equal.
-    pub fn matches(&self, other: &AuthIdentity) -> bool {
-        self.email.is_some() && self == other
-    }
-}
 /// Root view component: owns all application state.
 pub struct AppView {
     /// Taken by whichever path reaches a usable session (or interactive idle) first.
     pub pending_startup: Option<xai_grok_telemetry::startup::PendingStartup>,
     pub active_view: ActiveView,
-    /// View to return to after a mid-session login flow completes or is cancelled.
-    /// `Some` only while a `/login` (or 401-triggered re-auth) initiated from an active session is in progress.
-    /// `None` at startup so the normal login-then-load flow is preserved.
-    pub auth_return_view: Option<ActiveView>,
     pub agents: IndexMap<AgentId, AgentView>,
     /// Monotonically increasing counter for agent ID allocation.
     /// IDs are never reused after `shift_remove`, to avoid collisions.
@@ -545,12 +470,6 @@ pub struct AppView {
     pub scroll_debug_hud: crate::views::scroll_debug_hud::ScrollDebugHud,
     /// Release-safe FPS HUD (`/debug fps`; `GROK_FPS` env on release builds, where the dev overlay is compiled out); see the module doc.
     pub fps_hud: crate::views::fps_hud::FpsHud,
-    /// Cached changelog markdown (for `/release-notes`).
-    /// Populated by `FetchChangelog` at startup; `None` until the fetch completes.
-    pub changelog_markdown: Option<String>,
-    /// Cached changelog bullets (for welcome screen).
-    /// Populated by `FetchChangelog` at startup; empty until the fetch completes.
-    pub changelog_bullets: Vec<String>,
     /// Resolved tip list from config layers.
     pub tips: Vec<String>,
     /// Selected tip for the current launch/session.
@@ -567,28 +486,10 @@ pub struct AppView {
     /// `None` keeps the default xAI Official source.
     pub plugin_cta_marketplace: Option<String>,
     pub workspace_dashboard_enabled: bool,
-    /// Consumer billing surface (credit fetches / warnings). False for team and API-key auth.
-    /// `/usage` itself stays available for session token/cost unless [`Self::has_external_auth_provider`].
-    pub usage_visible: bool,
-    /// External `auth_provider_command` deployment.
-    /// No grok.com billing session exists; `/usage` and credit UI stay off.
-    pub has_external_auth_provider: bool,
-    /// `AuthMeta::backend_billed`: the agent's backend handles billing itself.
-    pub backend_billed: bool,
-    /// Slash commands denied for the current subscription tier ([`TIER_RESTRICTED_COMMANDS`] on the free / X Basic tier, empty otherwise).
-    /// Recomputed by [`Self::apply_tier_restrictions`] and fanned out to every slash registry (welcome prompt, agents, dashboard).
-    /// Deny wins over all other visibility gates.
-    pub tier_restricted_commands: Vec<String>,
     /// Whether the pager is connected via a leader (leader mode).
     /// The Agent Dashboard entry points (`/dashboard`, `Ctrl+\`, `grok dashboard`, the startup hook) are gated on this flag.
     /// They are only meaningful when a leader is coordinating a fleet of sessions.
     pub leader_mode: bool,
-    /// App-level credit balance used to show the usage warning on the welcome screen before any agent session exists.
-    pub credit_balance: Option<crate::views::credit_bar::CreditBalance>,
-    /// App-level auto top-up rule paired with `credit_balance` for the warning.
-    pub auto_topup: Option<crate::views::credit_bar::AutoTopupInfo>,
-    /// Periodic billing poll requested (credits >= 99%).
-    pub billing_poll_wanted: bool,
     /// Leader-mode session roster (FleetView dashboard).
     /// Populated from `x.ai/sessions/list` polls and `x.ai/sessions/changed` broadcasts.
     /// Empty in non-leader mode, which gates roster rendering.
@@ -668,9 +569,6 @@ pub struct AppView {
     pub welcome_menu_index: Option<usize>,
     /// Hit-test rects for welcome menu items (populated during render).
     pub welcome_menu_rects: Vec<ratatui::layout::Rect>,
-    /// Whether the welcome menu currently includes a "Changelog" row (above Quit).
-    /// Set during render; the input handler uses it to size the menu and map the extra row to the release-notes action.
-    pub welcome_show_changelog_action: bool,
     /// Hit-test rect for the import-claude banner on the welcome screen.
     pub welcome_import_banner_rect: Option<ratatui::layout::Rect>,
     /// Last known mouse position (column, row), updated on every Mouse event.
@@ -685,28 +583,6 @@ pub struct AppView {
     pub(super) last_cache_evict_at: Option<Instant>,
     /// Hit-test rect for welcome prompt input (populated during render).
     pub welcome_prompt_rect: Option<ratatui::layout::Rect>,
-    /// Hit-test rect for the auth URL (click-to-open during Authenticating).
-    pub welcome_auth_url_rect: Option<ratatui::layout::Rect>,
-    /// Whether the mouse pointer was last over the auth URL (for OSC 22 cursor shape).
-    pub welcome_on_auth_url: bool,
-    /// Mouse last over the changelog block (drives hover color and redraws).
-    pub welcome_on_changelog_cta: bool,
-    /// Hit-test rect for the "show full URL" fallback link.
-    pub welcome_auth_fallback_rect: Option<ratatui::layout::Rect>,
-    /// Hit-test rect for the "[Refresh]" button on the paywall tier line.
-    pub welcome_refresh_rect: Option<ratatui::layout::Rect>,
-    /// Hit-test rect for the gate URL link on the paywall CTA.
-    pub welcome_gate_url_rect: Option<ratatui::layout::Rect>,
-    /// Rewritten by every welcome frame, so a resize leaves no stale click target.
-    pub welcome_consent_link_rects: Vec<(usize, ratatui::layout::Rect)>,
-    /// Consent link the mouse is over, so every run of a wrapped link brightens together.
-    pub welcome_consent_hover_link: Option<usize>,
-    /// The disk write is a spawned task, so a settings refresh that lands first would otherwise re-show a notice the user has already accepted.
-    pub consent_answered: Option<(String, i32)>,
-    pub welcome_privacy_banner_opt_in_rect: Option<ratatui::layout::Rect>,
-    pub welcome_privacy_banner_opt_out_rect: Option<ratatui::layout::Rect>,
-    pub welcome_privacy_banner_terms_rect: Option<ratatui::layout::Rect>,
-    pub welcome_privacy_banner_policy_rect: Option<ratatui::layout::Rect>,
     /// Hit-test rects for the welcome workspace-mode picker.
     #[cfg(feature = "local-workspace")]
     pub welcome_workspace_mode_rects: crate::views::welcome::WorkspaceModeHitRects,
@@ -722,14 +598,6 @@ pub struct AppView {
     /// (`/new`, `/home` in minimal) cannot take the notice down with it; the `unified_log` event is
     /// written against the originating session when the notice is raised.
     pub pending_image_notices: Vec<String>,
-    /// Sticky hover flag for the privacy banner buttons (redraw on enter/leave).
-    pub welcome_on_privacy_banner: bool,
-    /// Hit-test rect for the clickable changelog info block (opens release notes).
-    pub welcome_changelog_cta_rect: Option<ratatui::layout::Rect>,
-    /// Show the raw auth URL with mouse capture disabled for manual copy.
-    pub auth_show_raw_url: bool,
-    /// We turned capture off for native select and owe a restore on leave.
-    pub native_select_hold: bool,
     /// Fetched session list for the session picker (None means not yet fetched).
     pub session_picker_entries: Option<Vec<SessionPickerEntry>>,
     /// Whether the session list is currently being fetched.
@@ -888,65 +756,17 @@ pub struct AppView {
     /// Initially populated from `InitializeResponse.meta.availableCommands` (AlwaysOn builtins only).
     /// Subsequent sessions thus start with the full command catalog immediately.
     pub bootstrap_acp_commands: Vec<agent_client_protocol::AvailableCommand>,
-    /// Auth methods from the ACP connection (preserved for re-login after logout).
+    /// Auth methods from the ACP connection.
     pub auth_methods: Vec<acp::AuthMethod>,
-    /// Authentication state for the welcome screen login flow.
-    pub auth_state: AuthState,
-    /// Set by `/logout` until the shell answers, while `auth_state` still reads `Done`
-    pub logout_pending: bool,
     /// Folder-trust state for the welcome screen.
-    /// Mirrors [`AppView::auth_state`]: when `Pending`, the welcome screen shows the trust question.
-    /// Session creation is deferred (gated after auth) until it is answered.
+    /// When `Pending`, the welcome screen shows the trust question and defers session creation until answered.
     pub trust_state: TrustState,
-    /// Resolves before folder trust: the account-level answer gates the workspace-level one.
-    pub consent_state: crate::app::consent::ConsentState,
-    /// Scopes the consent answer, the only identity the pager has for it.
-    pub account_email: Option<String>,
-    /// Login button label from `AuthMethod.name` (e.g., "grok.com", "Acme Corp").
-    pub login_label: Option<String>,
-    /// The auth method ID to use for login.
-    pub login_method_id: Option<acp::AuthMethodId>,
-    /// Initial auth mode hint from method metadata.
-    pub auth_start_mode: AuthMode,
-    /// Text buffer for manual auth token paste (loopback mode).
-    pub(crate) auth_code_input: LineEditor,
-    /// Monotonically increasing sequence number for auth requests.
-    pub next_auth_request_seq: u64,
-    /// Abort handle for the in-flight `PollAuthUrl` task (with its request_seq).
-    /// Aborted alongside the Authenticate task in single-flight re-login.
-    pub auth_url_poll_handle: Option<(u64, tokio::task::AbortHandle)>,
     /// Every session/chat/worktree/prompt action deferred behind startup gates.
     pub deferred_startup: crate::app::session_startup::DeferredStartupActions,
-    /// Whether deferred welcome-screen login should force OAuth.
-    pub auth_use_oauth: bool,
-    /// Delivery state from the last clipboard copy during auth.
-    pub auth_clipboard_delivery: Option<crate::clipboard::ClipboardDelivery>,
-    /// Generation of the current auth copy feedback and its clear timer.
-    pub auth_clipboard_feedback_generation: u64,
-    /// Team id from the token: the team principal's id, or a personal account's billing team.
+    /// Team id from auth metadata.
     pub team_id: Option<String>,
-    /// The credential is a team principal, so `/user` can resolve `can_administer_team`. A personal account never resolves it.
-    pub is_team_principal: bool,
     /// Team name from auth (displayed in the shortcuts bar).
     pub team_name: Option<String>,
-    /// Whether the user's team has enterprise Zero Data Retention enabled.
-    pub is_zdr: bool,
-    /// Team role from auth (e.g. "Admin", "Member").
-    pub team_role: Option<String>,
-    /// Advisory `canAdministerTeam` from auth meta. `None` is unknown, never false.
-    pub can_administer_team: Option<bool>,
-    /// Whether the user has opted out of coding data retention.
-    pub coding_data_retention_opt_out: bool,
-    /// Remote settings `privacy_notice_rollout` (cohort on for this user).
-    pub privacy_notice_rollout: bool,
-    /// Remote `privacy_banner_reshow_days`. None or 0 means never re-show after ack.
-    pub privacy_banner_reshow_days: Option<u64>,
-    /// Local `[privacy].privacy_banner_acked` (RFC 3339 UTC).
-    pub privacy_banner_acked: Option<String>,
-    pub coding_data_pending_write: Option<PendingCodingDataWrite>,
-    /// Newest `SetCodingDataSharing` write. Bumped per dispatch and echoed on the `TaskResult`.
-    /// Only the newest result directly sets the mirror; an older success may update the pending rollback, which does not establish commit order.
-    pub coding_data_write_seq: u64,
     /// Persisted `[cli].show_tips` mirror. `None` means no override (default `true`).
     pub show_tips: Option<bool>,
     /// Persisted `[cli].auto_update` mirror. `None` means no override (default `true`).
@@ -956,27 +776,6 @@ pub struct AppView {
     pub ask_user_question_timeout_enabled: Option<bool>,
     /// `[features].subagent_model_inheritance` as the settings modal shows it: the saved user key plus the tiers seeded at startup.
     pub subagent_model_inheritance: crate::settings::FeatureOverrideState,
-    /// Whether ZDR users are allowed to use the product.
-    /// Server-controlled via RemoteSettings (remote settings). Default `false` (blocked) during beta.
-    pub zdr_access_enabled: bool,
-    /// When set, `/usage` shows a link to this URL instead of fetching billing data from the backend.
-    /// Server-controlled via RemoteSettings (remote settings `grok_build_usage_redirect_url`, targeted at personal-team users).
-    /// `None` (default) fetches usage from the backend.
-    pub usage_billing_redirect_url: Option<String>,
-    /// Access gate from `grok_build_access_gate`. `Some` means blocked.
-    pub gate: Option<xai_grok_login::GateInfo>,
-    /// User-friendly subscription tier name (e.g. "SuperGrok", "Free").
-    pub subscription_tier: Option<String>,
-    /// When the pager started auto-checking subscriptions (for 10-min timeout).
-    pub paywall_check_started: Option<std::time::Instant>,
-    /// Debounce stamp for watch/focus subscription checks (see [`super::subscription`]).
-    pub last_subscription_check_at: Option<std::time::Instant>,
-    /// Server override (seconds) for the subscription-watch cadence.
-    pub subscription_watch_interval_secs: Option<u64>,
-    /// A stale-source gate held out of `gate` while a live check verifies it (see [`super::subscription`]).
-    pub pending_gate_verification: Option<xai_grok_login::GateInfo>,
-    /// Generation stamp of the current gate verification.
-    pub gate_verify_gen: u64,
     /// Whether a leader reconnect is in progress (blocks prompt submission).
     pub reconnect_pending: bool,
     /// Structured startup warnings collected from the terminal diagnostics engine at launch.
@@ -1025,20 +824,6 @@ pub struct AppView {
     /// What this build may do. Tests set it; everything else takes [`Distribution::current`].
     pub distribution: xai_grok_config::Distribution,
 }
-/// Reshow window elapsed? None or 0 means never. Unparseable ack fails open (show).
-fn privacy_banner_reshow_elapsed(acked_at: &str, reshow_days: Option<u64>) -> bool {
-    let Some(days) = reshow_days.filter(|d| *d > 0) else {
-        return false;
-    };
-    let Ok(acked) = chrono::DateTime::parse_from_rfc3339(acked_at) else {
-        return true;
-    };
-    let acked_utc = acked.with_timezone(&chrono::Utc);
-    let Some(next) = acked_utc.checked_add_signed(chrono::Duration::days(days as i64)) else {
-        return false;
-    };
-    chrono::Utc::now() >= next
-}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UnconsumedInputScope {
     All,
@@ -1065,172 +850,29 @@ impl AppView {
         self.picker_generation_counter += 1;
         self.picker_generation_counter
     }
-    pub fn is_zdr_blocked(&self) -> bool {
-        self.is_zdr && !self.zdr_access_enabled
-    }
-    /// User is not gated (no gate from remote settings or subscription fallback).
-    pub fn has_access(&self) -> bool {
-        self.gate.is_none()
-    }
-    /// True when the user should not see the prompt (gate, subscription, or ZDR).
-    pub fn is_access_blocked(&self) -> bool {
-        !self.has_access() || self.is_zdr_blocked()
-    }
-    /// A cached team credential from before `canAdministerTeam` reads unknown and nothing refetches `/user` at startup; a personal account (which also carries a `team_id`) reads unknown on every call and is not asked.
-    pub fn needs_team_capability_hydration(&self) -> bool {
-        self.is_team_principal
-            && self.can_administer_team.is_none()
-            && !self.is_api_key_auth
-            && self.account_email.is_some()
-    }
-    pub fn auth_identity(&self) -> AuthIdentity {
-        AuthIdentity {
-            email: self.account_email.clone(),
-            team_id: self.team_id.clone(),
-            team_principal: self.is_team_principal,
-        }
-    }
-    /// Why `coding_data_sharing` is locked for this user (`None` means editable).
-    pub fn coding_data_sharing_lock(&self) -> Option<crate::settings::CodingDataSharingLock> {
-        if self.is_zdr {
-            Some(crate::settings::CodingDataSharingLock::Zdr)
-        } else if self.can_administer_team == Some(false) {
-            Some(crate::settings::CodingDataSharingLock::TeamManaged)
-        } else {
-            None
-        }
-    }
-    /// Choice carried by the coding-data write in flight, if any.
-    pub fn coding_data_pending_opted_in(&self) -> Option<bool> {
-        self.coding_data_pending_write.map(|w| w.opted_in)
-    }
-    /// Welcome privacy banner visibility gates.
-    pub fn privacy_banner_should_show(&self) -> bool {
-        if self.screen_mode.is_minimal() {
-            return false;
-        }
-        if !self.privacy_notice_rollout {
-            return false;
-        }
-        if self.coding_data_sharing_lock().is_some()
-            || (self.is_team_principal && self.can_administer_team.is_none())
-        {
-            return false;
-        }
-        if self.coding_data_pending_write.is_some() {
-            return false;
-        }
-        if !self.coding_data_retention_opt_out {
-            return false;
-        }
-        if !matches!(self.auth_state, AuthState::Done)
-            || !self.has_access()
-            || self.is_zdr_blocked()
-            || !matches!(self.trust_state, TrustState::Done)
-        {
-            return false;
-        }
-        match self.privacy_banner_acked.as_deref() {
-            None => true,
-            Some(acked_at) => {
-                privacy_banner_reshow_elapsed(acked_at, self.privacy_banner_reshow_days)
-            }
-        }
-    }
-    /// Whether deferred session-startup actions may run: both auth AND folder trust must be resolved.
-    /// Mirrors the auth gate at the session-creating startup sites.
-    /// Trust is gated AFTER auth so a pending trust question defers session creation until answered.
+    /// Whether deferred session-startup actions may run: folder trust must be resolved.
     pub fn session_startup_allowed(&self) -> bool {
-        matches!(self.auth_state, AuthState::Done)
-            && matches!(self.trust_state, TrustState::Done)
-            && matches!(self.consent_state, ConsentState::Done)
+        matches!(self.trust_state, TrustState::Done)
     }
     /// Every startup screen that consumes raw keystrokes must be resolved so the composer is the active consumer.
     /// When this is false at launch the captured prompt is dropped rather than replayed (see `event_loop::run`).
     /// A prompt starting with "n" thus cannot answer the folder-trust question and quit.
     pub fn ready_for_startup_typeahead(&self) -> bool {
-        matches!(self.auth_state, AuthState::Done)
-            && self.has_access()
-            && !self.is_zdr_blocked()
-            && matches!(self.trust_state, TrustState::Done)
-            && matches!(self.consent_state, ConsentState::Done)
-    }
-    /// Extract `GateInfo` from `RemoteSettings`.
-    pub fn gate_from_settings(
-        rs: &xai_grok_shell::util::config::RemoteSettings,
-    ) -> Option<xai_grok_login::GateInfo> {
-        let msg = rs.gate_message.as_ref()?;
-        if msg.is_empty() {
-            return None;
-        }
-        Some(xai_grok_login::GateInfo {
-            message: msg.clone(),
-            url: rs.gate_url.clone(),
-            label: rs.gate_label.clone(),
-        })
+        matches!(self.trust_state, TrustState::Done)
     }
     /// Apply typed auth metadata from the shell.
     pub fn apply_auth_meta(&mut self, meta: &xai_grok_login::AuthMeta) {
-        self.pending_gate_verification = None;
-        let was_gated = self.gate.is_some();
-        self.account_email = meta.email.clone();
         self.team_id = meta.team_id.clone();
-        self.is_team_principal = meta.is_team_principal;
         self.team_name = meta.team_name.clone();
-        self.is_zdr = meta.is_zdr;
-        self.team_role = meta.team_role.clone();
-        if let Some(pending) = self.coding_data_pending_write.as_mut() {
-            pending.rollback_to_opted_in = !meta.coding_data_retention_opt_out;
-        }
-        self.can_administer_team = meta.can_administer_team;
-        self.coding_data_retention_opt_out = meta.coding_data_retention_opt_out;
-        self.gate = meta.gate.clone();
-        if was_gated && self.gate.is_none() {
-            self.paywall_check_started = None;
-        }
-        self.subscription_tier = meta.subscription_tier.clone();
-        self.backend_billed = meta.backend_billed;
         self.is_api_key_auth = meta.auth_mode.as_deref().is_some_and(is_api_key_label)
             || meta
                 .subscription_tier
                 .as_deref()
                 .is_some_and(is_api_key_label);
-        self.usage_visible = self.team_name.is_none() && self.consumer_account();
-        self.sync_billing_surface_to_agents();
-        self.apply_tier_restrictions();
         if let Some(show) = meta.show_resolved_model {
             self.show_resolved_model = show;
         }
         super::dispatch::refresh_open_settings_modals(self);
-    }
-    /// Mirror the billing and `/usage` gates onto every slash surface (agents, welcome, dashboard dispatch / peek-reply).
-    pub(crate) fn sync_billing_surface_to_agents(&mut self) {
-        let billing = self.usage_visible;
-        let usage_cmd = !self.has_external_auth_provider;
-        for agent in self.agents.values_mut() {
-            agent.set_billing_surface_visible(billing);
-            agent.set_usage_command_visible(usage_cmd);
-        }
-        self.welcome_prompt
-            .slash_controller
-            .set_billing_surface_visible(billing);
-        self.welcome_prompt
-            .slash_controller
-            .set_usage_command_visible(usage_cmd);
-        if let Some(dash) = self.dashboard.as_mut() {
-            dash.dispatch
-                .slash_controller
-                .set_billing_surface_visible(billing);
-            dash.dispatch
-                .slash_controller
-                .set_usage_command_visible(usage_cmd);
-            dash.peek_reply
-                .slash_controller
-                .set_billing_surface_visible(billing);
-            dash.peek_reply
-                .slash_controller
-                .set_usage_command_visible(usage_cmd);
-        }
     }
     /// Create a new AppView with the given ACP connection details.
     pub fn new(
@@ -1249,7 +891,6 @@ impl AppView {
         Self {
             pending_startup: None,
             active_view: ActiveView::Welcome,
-            auth_return_view: None,
             agents: IndexMap::new(),
             next_agent_id: 0,
             models,
@@ -1279,8 +920,6 @@ impl AppView {
             tracing_rx: None,
             scroll_debug_hud: crate::views::scroll_debug_hud::ScrollDebugHud::new(),
             fps_hud: crate::views::fps_hud::FpsHud::new(),
-            changelog_markdown: None,
-            changelog_bullets: Vec::new(),
             tips: Vec::new(),
             tip: None,
             welcome_prompt,
@@ -1297,25 +936,11 @@ impl AppView {
             minimal_state: crate::minimal_api::MinimalState::default(),
             welcome_menu_index: None,
             welcome_menu_rects: Vec::new(),
-            welcome_show_changelog_action: false,
             welcome_import_banner_rect: None,
             last_mouse_pos: None,
             last_scroll_pos: None,
             last_cache_evict_at: None,
             welcome_prompt_rect: None,
-            welcome_auth_url_rect: None,
-            welcome_on_auth_url: false,
-            welcome_on_changelog_cta: false,
-            welcome_auth_fallback_rect: None,
-            welcome_refresh_rect: None,
-            welcome_gate_url_rect: None,
-            welcome_consent_link_rects: Vec::new(),
-            welcome_consent_hover_link: None,
-            consent_answered: None,
-            welcome_privacy_banner_opt_in_rect: None,
-            welcome_privacy_banner_opt_out_rect: None,
-            welcome_privacy_banner_terms_rect: None,
-            welcome_privacy_banner_policy_rect: None,
             #[cfg(feature = "local-workspace")]
             welcome_workspace_mode_rects: Default::default(),
             #[cfg(feature = "local-workspace")]
@@ -1323,10 +948,6 @@ impl AppView {
             welcome_toast: None,
             dispatch_depth: 0,
             pending_image_notices: Vec::new(),
-            welcome_on_privacy_banner: false,
-            welcome_changelog_cta_rect: None,
-            auth_show_raw_url: false,
-            native_select_hold: false,
             session_picker_entries: None,
             session_picker_loading: false,
             session_picker_state: crate::views::picker::PickerState::with_mode(
@@ -1392,48 +1013,16 @@ impl AppView {
             agent_override: None,
             bootstrap_acp_commands,
             auth_methods: Vec::new(),
-            auth_state: AuthState::Done,
-            logout_pending: false,
             trust_state: TrustState::Done,
-            consent_state: crate::app::consent::ConsentState::Done,
-            account_email: None,
-            login_label: None,
-            login_method_id: None,
-            auth_start_mode: AuthMode::Pending,
-            auth_code_input: LineEditor::default(),
-            next_auth_request_seq: 1,
-            auth_url_poll_handle: None,
             deferred_startup: Default::default(),
-            auth_use_oauth: false,
-            auth_clipboard_delivery: None,
-            auth_clipboard_feedback_generation: 0,
             team_id: None,
-            is_team_principal: false,
             team_name: None,
-            is_zdr: false,
-            team_role: None,
-            can_administer_team: None,
-            coding_data_retention_opt_out: true,
-            privacy_notice_rollout: false,
-            privacy_banner_reshow_days: None,
-            privacy_banner_acked: None,
-            coding_data_pending_write: None,
-            coding_data_write_seq: 0,
             show_tips: None,
             auto_update: None,
             ask_user_question_timeout_enabled: None,
             subagent_model_inheritance: crate::settings::FeatureOverrideState::new(
                 xai_grok_shell::agent::config::Feature::SubagentModelInheritance,
             ),
-            zdr_access_enabled: false,
-            usage_billing_redirect_url: None,
-            gate: None,
-            subscription_tier: None,
-            paywall_check_started: None,
-            last_subscription_check_at: None,
-            subscription_watch_interval_secs: None,
-            pending_gate_verification: None,
-            gate_verify_gen: 0,
             reconnect_pending: false,
             startup_warnings: Vec::new(),
             is_api_key_auth: false,
@@ -1451,14 +1040,7 @@ impl AppView {
             plugin_cta_enabled: false,
             plugin_cta_marketplace: None,
             workspace_dashboard_enabled: false,
-            usage_visible: true,
-            has_external_auth_provider: false,
-            backend_billed: false,
-            tier_restricted_commands: Vec::new(),
             leader_mode: false,
-            credit_balance: None,
-            auto_topup: None,
-            billing_poll_wanted: false,
             leader_roster: Vec::new(),
             dashboard_local_sessions: Vec::new(),
             dashboard_sessions_loading: false,
@@ -1499,34 +1081,6 @@ impl AppView {
         if let Some(dashboard) = self.dashboard.as_mut() {
             dashboard.set_auto_mode_available(available);
         }
-    }
-    /// Recompute the tier-restricted slash commands from the current auth state.
-    /// Sync the deny list into every slash surface (welcome prompt, all agents, dashboard) so restricted commands hide/show in lockstep.
-    /// A mid-session upgrade thus lifts the restrictions without a restart.
-    pub fn apply_tier_restrictions(&mut self) {
-        let restricted = self.team_name.is_none()
-            && self.consumer_account()
-            && is_restricted_tier(self.subscription_tier.as_deref());
-        let names: Vec<String> = if restricted {
-            TIER_RESTRICTED_COMMANDS
-                .iter()
-                .map(|n| (*n).to_string())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        for agent in self.agents.values_mut() {
-            agent.set_restricted_commands(&names);
-        }
-        self.welcome_prompt.set_restricted_commands(&names);
-        if let Some(dashboard) = self.dashboard.as_mut() {
-            dashboard.set_restricted_commands(&names);
-        }
-        self.tier_restricted_commands = names;
-    }
-    /// A personal subscription login. API keys, external auth providers, and backend-billed accounts carry no subscription tier
-    pub(super) fn consumer_account(&self) -> bool {
-        !self.backend_billed && !self.is_api_key_auth && !self.has_external_auth_provider
     }
     /// The agent tab on screen.
     /// Always the root agent, even when a subagent view is focused within the tab.
@@ -2020,8 +1574,6 @@ impl AppView {
             }
             return InputOutcome::Changed;
         }
-        let zdr_blocked = self.is_zdr_blocked();
-        let has_access = self.has_access();
         let has_foreign_resume = self.foreign_resume_hint().is_some();
         let sp_loading = crate::views::session_picker::loading_spinner_active(
             self.session_picker_entries.as_deref(),
@@ -2036,46 +1588,16 @@ impl AppView {
                 ev,
                 &mut WelcomeInputCtx {
                     registry: &self.registry,
-                    auth_state: &self.auth_state,
                     trust_state: &self.trust_state,
-                    consent_state: &self.consent_state,
-                    consent_link_rects: &self.welcome_consent_link_rects,
-                    consent_hover_link: &mut self.welcome_consent_hover_link,
-                    arrived_at,
                     cwd: &self.cwd,
-                    mid_session_login: self.auth_return_view.is_some(),
-                    auth_code_input: &mut self.auth_code_input,
                     prompt: &mut self.welcome_prompt,
                     prompt_focused: &mut self.welcome_prompt_focused,
                     new_worktree_dialog: &mut self.new_worktree_dialog,
                     menu_index: &mut self.welcome_menu_index,
                     menu_rects: &self.welcome_menu_rects,
-                    menu_count: if zdr_blocked {
-                        2
-                    } else {
-                        3 + if self.has_claude_import { 1 } else { 0 }
-                            + if self.welcome_show_changelog_action {
-                                1
-                            } else {
-                                0
-                            }
-                    },
+                    menu_count: 3 + if self.has_claude_import { 1 } else { 0 },
                     prompt_rect: self.welcome_prompt_rect.as_ref(),
                     import_banner_rect: self.welcome_import_banner_rect.as_ref(),
-                    auth_url_rect: self.welcome_auth_url_rect.as_ref(),
-                    auth_fallback_rect: self.welcome_auth_fallback_rect.as_ref(),
-                    refresh_rect: self.welcome_refresh_rect.as_ref(),
-                    gate_url_rect: self.welcome_gate_url_rect.as_ref(),
-                    privacy_banner_opt_in_rect: self.welcome_privacy_banner_opt_in_rect.as_ref(),
-                    privacy_banner_opt_out_rect: self.welcome_privacy_banner_opt_out_rect.as_ref(),
-                    privacy_banner_terms_rect: self.welcome_privacy_banner_terms_rect.as_ref(),
-                    privacy_banner_policy_rect: self.welcome_privacy_banner_policy_rect.as_ref(),
-                    on_privacy_banner: &mut self.welcome_on_privacy_banner,
-                    changelog_cta_rect: self.welcome_changelog_cta_rect.as_ref(),
-                    on_changelog_cta: &mut self.welcome_on_changelog_cta,
-                    show_raw_url: &mut self.auth_show_raw_url,
-                    has_access,
-                    is_zdr_blocked: zdr_blocked,
                     sp_entries: &mut self.session_picker_entries,
                     sp_loading,
                     sp_state: &mut self.session_picker_state,
@@ -2085,8 +1607,6 @@ impl AppView {
                     has_claude_import: self.has_claude_import,
                     import_claude_modal: &mut self.import_claude_modal,
                     welcome_doc_viewer: &mut self.welcome_doc_viewer,
-                    changelog_markdown: &self.changelog_markdown,
-                    show_changelog_action: self.welcome_show_changelog_action,
                     has_foreign_resume,
                     cwd_has_git_ancestor: self.cwd_has_git_ancestor,
                     session_picker_grouped: self.session_picker_grouped,
@@ -2657,21 +2177,11 @@ use crate::views::session_picker::{
 struct WelcomeInputCtx<'a> {
     /// The welcome screen looks up `ActionId::OpenSessions` here, so it opens the session picker on the same key the agent screen uses.
     registry: &'a crate::actions::ActionRegistry,
-    auth_state: &'a AuthState,
     /// Folder-trust state.
-    /// When `Pending` (and auth is `Done`), the trust question intercepts keys and swallows the rest so no session starts.
+    /// When `Pending`, the trust question intercepts keys and swallows the rest so no session starts.
     trust_state: &'a TrustState,
-    consent_state: &'a ConsentState,
-    consent_link_rects: &'a [(usize, ratatui::layout::Rect)],
-    consent_hover_link: &'a mut Option<usize>,
-    /// When this event reached the process, so a key typed before the notice painted is no answer.
-    arrived_at: Instant,
     /// Live working directory (tracks `Effect::SetWorkingDir`), used to pin the current repo's group to the top of the session picker.
     cwd: &'a std::path::Path,
-    /// `true` when the welcome screen is showing only to host a login flow that was started from inside a session.
-    /// Esc / `q` then cancel the login and return to the session rather than quitting the app.
-    mid_session_login: bool,
-    auth_code_input: &'a mut LineEditor,
     prompt: &'a mut PromptWidget,
     prompt_focused: &'a mut bool,
     new_worktree_dialog: &'a mut Option<NewWorktreeDialogState>,
@@ -2680,23 +2190,6 @@ struct WelcomeInputCtx<'a> {
     menu_count: usize,
     prompt_rect: Option<&'a ratatui::layout::Rect>,
     import_banner_rect: Option<&'a ratatui::layout::Rect>,
-    auth_url_rect: Option<&'a ratatui::layout::Rect>,
-    auth_fallback_rect: Option<&'a ratatui::layout::Rect>,
-    refresh_rect: Option<&'a ratatui::layout::Rect>,
-    gate_url_rect: Option<&'a ratatui::layout::Rect>,
-    privacy_banner_opt_in_rect: Option<&'a ratatui::layout::Rect>,
-    privacy_banner_opt_out_rect: Option<&'a ratatui::layout::Rect>,
-    privacy_banner_terms_rect: Option<&'a ratatui::layout::Rect>,
-    privacy_banner_policy_rect: Option<&'a ratatui::layout::Rect>,
-    /// Sticky hover flag for the privacy banner buttons (redraw on enter/leave/crossing so they brighten/dim).
-    on_privacy_banner: &'a mut bool,
-    /// Hit-test rect for the clickable changelog info block (opens release notes).
-    changelog_cta_rect: Option<&'a ratatui::layout::Rect>,
-    /// Sticky hover flag for the changelog block (redraw on enter/leave).
-    on_changelog_cta: &'a mut bool,
-    show_raw_url: &'a mut bool,
-    has_access: bool,
-    is_zdr_blocked: bool,
     sp_entries: &'a mut Option<Vec<SessionPickerEntry>>,
     /// Mirrors the render's `session_picker_loading` param: the spinner-only picker still owns input (Esc must dismiss it, not hit the hidden menu).
     sp_loading: bool,
@@ -2709,9 +2202,6 @@ struct WelcomeInputCtx<'a> {
     has_claude_import: bool,
     import_claude_modal: &'a mut Option<crate::views::import_claude_modal::ImportClaudeModalState>,
     welcome_doc_viewer: &'a mut Option<crate::views::modal::ActiveModal>,
-    changelog_markdown: &'a Option<String>,
-    /// Whether the welcome menu currently includes a "Changelog" row (above Quit), so index-to-action mapping accounts for it.
-    show_changelog_action: bool,
     /// A recent foreign session is available to resume.
     has_foreign_resume: bool,
     cwd_has_git_ancestor: bool,
@@ -2834,28 +2324,7 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
             NewWorktreeDialogOutcome::Unchanged => return InputOutcome::Unchanged,
         }
     }
-    if matches!(ctx.auth_state, AuthState::Done)
-        && ctx.has_access
-        && !ctx.is_zdr_blocked
-        && matches!(ctx.consent_state, ConsentState::Pending { .. })
-    {
-        return crate::app::consent::handle_answer(
-            ev,
-            &mut crate::app::consent::ConsentInputCtx {
-                state: ctx.consent_state,
-                arrived_at: ctx.arrived_at,
-                menu_rects: ctx.menu_rects,
-                link_rects: ctx.consent_link_rects,
-                menu_index: ctx.menu_index,
-                hover_link: ctx.consent_hover_link,
-            },
-        );
-    }
-    if matches!(ctx.auth_state, AuthState::Done)
-        && ctx.has_access
-        && !ctx.is_zdr_blocked
-        && matches!(ctx.trust_state, TrustState::Pending { .. })
-    {
+    if matches!(ctx.trust_state, TrustState::Pending { .. }) {
         if let Event::Key(key) = ev {
             if key.kind == KeyEventKind::Release {
                 return InputOutcome::Unchanged;
@@ -2894,11 +2363,7 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
         return InputOutcome::Unchanged;
     }
     #[cfg(feature = "local-workspace")]
-    if *ctx.workspace_mode_ack_pending
-        && matches!(ctx.auth_state, AuthState::Done)
-        && ctx.has_access
-        && !ctx.is_zdr_blocked
-    {
+    if *ctx.workspace_mode_ack_pending {
         if let Event::Key(key) = ev {
             if key.kind == KeyEventKind::Release {
                 return InputOutcome::Unchanged;
@@ -2933,9 +2398,6 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
     #[cfg(feature = "local-workspace")]
     if crate::views::welcome::workspace_mode::picker_interactive(
         ctx.chat_mode,
-        ctx.has_access,
-        matches!(ctx.auth_state, AuthState::Done),
-        ctx.is_zdr_blocked,
         ctx.session_picker_open,
         ctx.workspace_mode_startup_locked,
     ) {
@@ -2971,7 +2433,7 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
             return InputOutcome::Changed;
         }
     }
-    if (ctx.sp_entries.is_some() || ctx.sp_loading) && matches!(ctx.auth_state, AuthState::Done) {
+    if ctx.sp_entries.is_some() || ctx.sp_loading {
         use crate::views::picker::{PickerConfig, PickerOutcome, handle_picker_input};
         let source_filter = *ctx.sp_source_filter;
         let current_repo =
@@ -3220,30 +2682,11 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
         if key.kind == KeyEventKind::Release {
             return InputOutcome::Unchanged;
         }
-        if ctx.is_zdr_blocked && matches!(ctx.auth_state, AuthState::Done) {
-            return handle_menu_shortcuts(
-                key,
-                ctx.menu_index,
-                &['l', 'q'],
-                dispatch_zdr_menu_action,
-            );
-        }
-        if !ctx.has_access && matches!(ctx.auth_state, AuthState::Done) {
-            return handle_menu_shortcuts(
-                key,
-                ctx.menu_index,
-                &['g', 'l', 'q'],
-                dispatch_access_gate_menu_action,
-            );
-        }
-        if (crate::input::key::is_paste_key(key) || crate::input::key::is_inline_paste_key(key))
-            && matches!(ctx.auth_state, AuthState::Done)
-        {
+        if crate::input::key::is_paste_key(key) || crate::input::key::is_inline_paste_key(key) {
             *ctx.prompt_focused = true;
             return InputOutcome::ActionThenForward(Action::LeaveHome);
         }
-        if matches!(ctx.auth_state, AuthState::Done)
-            && key!(Enter).matches(key)
+        if key!(Enter).matches(key)
             && key.modifiers.is_empty()
             && (*ctx.prompt_focused || ctx.menu_index.is_none())
         {
@@ -3253,35 +2696,33 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
             }
             return InputOutcome::Action(Action::SendPrompt(text));
         }
-        if matches!(ctx.auth_state, AuthState::Done) {
-            if key!('w', CONTROL).matches(key) && ctx.cwd_has_git_ancestor {
-                return InputOutcome::Action(Action::OpenNewWorktreeDialog);
-            }
-            if ctx.registry.matches_id(ActionId::OpenSessions, key) {
-                return InputOutcome::Action(Action::FetchSessionList);
-            }
-            if ctx.registry.matches_id(ActionId::CommandPalette, key)
-                && !crate::input::key::is_text_input_key(key)
-            {
-                return InputOutcome::ActionThenForward(Action::LeaveHome);
-            }
-            if ctx.has_foreign_resume && key!('u', CONTROL).matches(key) {
-                return InputOutcome::Action(Action::ResumeForeignSession);
-            }
-            if ctx.has_claude_import && key!('i', CONTROL).matches(key) {
-                return InputOutcome::Action(Action::ImportClaudeSettings);
-            }
-            if ctx.has_claude_import && key!('I', CONTROL | SHIFT).matches(key) {
-                return InputOutcome::Action(Action::DismissClaudeImport);
-            }
+        if key!('w', CONTROL).matches(key) && ctx.cwd_has_git_ancestor {
+            return InputOutcome::Action(Action::OpenNewWorktreeDialog);
         }
-        if matches!(ctx.auth_state, AuthState::Done) && key!('n', CONTROL).matches(key) {
-            return InputOutcome::Action(Action::NewSession);
+        if ctx.registry.matches_id(ActionId::OpenSessions, key) {
+            return InputOutcome::Action(Action::FetchSessionList);
         }
-        if matches!(ctx.auth_state, AuthState::Done) && crate::input::key::is_shift_tab(key) {
+        if ctx.registry.matches_id(ActionId::CommandPalette, key)
+            && !crate::input::key::is_text_input_key(key)
+        {
             return InputOutcome::ActionThenForward(Action::LeaveHome);
         }
-        if matches!(ctx.auth_state, AuthState::Done) && crate::input::key::is_text_input_key(key) {
+        if ctx.has_foreign_resume && key!('u', CONTROL).matches(key) {
+            return InputOutcome::Action(Action::ResumeForeignSession);
+        }
+        if ctx.has_claude_import && key!('i', CONTROL).matches(key) {
+            return InputOutcome::Action(Action::ImportClaudeSettings);
+        }
+        if ctx.has_claude_import && key!('I', CONTROL | SHIFT).matches(key) {
+            return InputOutcome::Action(Action::DismissClaudeImport);
+        }
+        if key!('n', CONTROL).matches(key) {
+            return InputOutcome::Action(Action::NewSession);
+        }
+        if crate::input::key::is_shift_tab(key) {
+            return InputOutcome::ActionThenForward(Action::LeaveHome);
+        }
+        if crate::input::key::is_text_input_key(key) {
             *ctx.prompt_focused = true;
             *ctx.menu_index = None;
             return InputOutcome::ActionThenForward(Action::LeaveHome);
@@ -3303,121 +2744,23 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
                 }
             }
         }
-        if !*ctx.prompt_focused && matches!(ctx.auth_state, AuthState::Done) {
+        if !*ctx.prompt_focused {
             if let Some(outcome) = handle_menu_nav(key, ctx.menu_index, ctx.menu_count) {
                 return outcome;
             }
             if key!(Enter).matches(key)
                 && let Some(idx) = *ctx.menu_index
             {
-                return dispatch_menu_action(
-                    idx,
-                    ctx.has_claude_import,
-                    ctx.show_changelog_action,
-                    ctx.changelog_markdown.as_deref(),
-                );
+                return dispatch_menu_action(idx, ctx.has_claude_import);
             }
         }
-        match ctx.auth_state {
-            AuthState::Done => {
-                if key!('c', CONTROL).matches(key) || key!('d', CONTROL).matches(key) {
-                    return InputOutcome::Action(Action::Quit);
-                }
-            }
-            AuthState::Pending { .. } => {
-                if key!('q').matches(key)
-                    || key!('c', CONTROL).matches(key)
-                    || key!('d', CONTROL).matches(key)
-                {
-                    if ctx.mid_session_login {
-                        return InputOutcome::Action(Action::CancelLogin);
-                    }
-                    return InputOutcome::Action(Action::QuitConfirmed);
-                }
-                if key!('l').matches(key) || key!(Enter).matches(key) {
-                    return InputOutcome::Action(Action::Login);
-                }
-            }
-            AuthState::Authenticating { .. } if *ctx.show_raw_url => {
-                if key!('q', CONTROL).matches(key) || key!('c', CONTROL).matches(key) {
-                    return InputOutcome::Action(Action::HideRawAuthUrl);
-                }
-                return InputOutcome::Unchanged;
-            }
-            AuthState::Authenticating {
-                mode: AuthMode::Loopback,
-                ..
-            } => {
-                if key!(Esc).matches(key)
-                    || key!('q', CONTROL).matches(key)
-                    || key!('c', CONTROL).matches(key)
-                {
-                    if ctx.mid_session_login {
-                        return InputOutcome::Action(Action::CancelLogin);
-                    }
-                    return InputOutcome::Action(Action::QuitConfirmed);
-                }
-                if key!(Enter).matches(key) {
-                    let trimmed = ctx.auth_code_input.text().trim().to_string();
-                    if !trimmed.is_empty() {
-                        return InputOutcome::Action(Action::SubmitAuthCode(trimmed));
-                    }
-                    return InputOutcome::Unchanged;
-                }
-                let outcome = if crate::input::key::is_paste_key(key) {
-                    let Some(text) = crate::clipboard::system_clipboard_get() else {
-                        return InputOutcome::Unchanged;
-                    };
-                    ctx.auth_code_input.insert_paste(&text)
-                } else if key.modifiers.intersects(
-                    crossterm::event::KeyModifiers::CONTROL
-                        | crossterm::event::KeyModifiers::ALT
-                        | crossterm::event::KeyModifiers::SUPER,
-                ) && !crate::input::key::is_altgr(key.modifiers)
-                {
-                    return InputOutcome::Changed;
-                } else {
-                    ctx.auth_code_input
-                        .handle_key_with_insert_policy(key, |character| !character.is_control())
-                };
-                return match outcome {
-                    LineEditOutcome::TextChanged
-                    | LineEditOutcome::CursorChanged
-                    | LineEditOutcome::HandledNoChange => InputOutcome::Changed,
-                    LineEditOutcome::Unhandled => InputOutcome::Unchanged,
-                };
-            }
-            AuthState::Authenticating { .. } => {
-                if key!(Esc).matches(key)
-                    || key!('q', CONTROL).matches(key)
-                    || key!('c', CONTROL).matches(key)
-                {
-                    if ctx.mid_session_login {
-                        return InputOutcome::Action(Action::CancelLogin);
-                    }
-                    return InputOutcome::Action(Action::QuitConfirmed);
-                }
-            }
+        if key!('c', CONTROL).matches(key) || key!('d', CONTROL).matches(key) {
+            return InputOutcome::Action(Action::Quit);
         }
     }
-    if let Event::Paste(text) = ev {
-        match ctx.auth_state {
-            AuthState::Done => {
-                if !ctx.has_access || ctx.is_zdr_blocked {
-                    return InputOutcome::Unchanged;
-                }
-                *ctx.prompt_focused = true;
-                return InputOutcome::ActionThenForward(Action::LeaveHome);
-            }
-            AuthState::Authenticating {
-                mode: AuthMode::Loopback,
-                ..
-            } => {
-                let _ = ctx.auth_code_input.insert_paste(text);
-                return InputOutcome::Changed;
-            }
-            _ => {}
-        }
+    if matches!(ev, Event::Paste(_)) {
+        *ctx.prompt_focused = true;
+        return InputOutcome::ActionThenForward(Action::LeaveHome);
     }
     if matches!(ev, Event::Resize(_, _)) {
         return InputOutcome::Changed;
@@ -3432,15 +2775,6 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
                         && mouse.row >= rect.y
                         && mouse.row < rect.y + rect.height
                     {
-                        if matches!(ctx.auth_state, AuthState::Pending { .. }) {
-                            return dispatch_pending_menu_action(i);
-                        }
-                        if ctx.is_zdr_blocked {
-                            return dispatch_zdr_menu_action(i);
-                        }
-                        if !ctx.has_access {
-                            return dispatch_access_gate_menu_action(i);
-                        }
                         if ctx.has_claude_import
                             && i == 0
                             && mouse.column >= rect.x + rect.width.saturating_sub(4)
@@ -3448,71 +2782,10 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
                         {
                             return InputOutcome::Action(Action::DismissClaudeImport);
                         }
-                        return dispatch_menu_action(
-                            i,
-                            ctx.has_claude_import,
-                            ctx.show_changelog_action,
-                            ctx.changelog_markdown.as_deref(),
-                        );
+                        return dispatch_menu_action(i, ctx.has_claude_import);
                     }
                 }
-                if let Some(rect) = ctx.refresh_rect
-                    && rect.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
-                {
-                    return InputOutcome::Action(Action::CheckSubscription);
-                }
-                if let Some(rect) = ctx.gate_url_rect
-                    && rect.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
-                {
-                    return InputOutcome::Action(Action::OpenSupergrokUrl);
-                }
-                if let Some(rect) = ctx.privacy_banner_opt_in_rect
-                    && rect.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
-                {
-                    return InputOutcome::Action(Action::PrivacyBannerOptIn);
-                }
-                if let Some(rect) = ctx.privacy_banner_opt_out_rect
-                    && rect.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
-                {
-                    return InputOutcome::Action(Action::PrivacyBannerOptOut);
-                }
-                if let Some(rect) = ctx.privacy_banner_terms_rect
-                    && rect.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
-                {
-                    return InputOutcome::Action(Action::OpenUrl(
-                        crate::views::privacy_banner::PRIVACY_BANNER_TERMS_URL.to_string(),
-                    ));
-                }
-                if let Some(rect) = ctx.privacy_banner_policy_rect
-                    && rect.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
-                {
-                    return InputOutcome::Action(Action::OpenUrl(
-                        crate::views::privacy_banner::PRIVACY_BANNER_POLICY_URL.to_string(),
-                    ));
-                }
-                if let Some(rect) = ctx.changelog_cta_rect
-                    && rect.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
-                    && let Some(md) = ctx.changelog_markdown.as_deref()
-                {
-                    return InputOutcome::Action(Action::ShowReleaseNotes {
-                        title: "Release Notes".to_string(),
-                        content: md.trim().to_string(),
-                    });
-                }
-                if let Some(rect) = ctx.auth_url_rect
-                    && matches!(ctx.auth_state, AuthState::Authenticating { .. })
-                    && rect.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
-                {
-                    return InputOutcome::Action(Action::CopyAuthUrl);
-                }
-                if let Some(rect) = ctx.auth_fallback_rect
-                    && matches!(ctx.auth_state, AuthState::Authenticating { .. })
-                    && rect.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
-                {
-                    return InputOutcome::Action(Action::ShowRawAuthUrl);
-                }
                 if let Some(rect) = ctx.import_banner_rect
-                    && matches!(ctx.auth_state, AuthState::Done)
                     && mouse.column >= rect.x
                     && mouse.column < rect.x + rect.width
                     && mouse.row >= rect.y
@@ -3521,7 +2794,6 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
                     return InputOutcome::Action(Action::ImportClaudeSettings);
                 }
                 if let Some(rect) = ctx.prompt_rect
-                    && matches!(ctx.auth_state, AuthState::Done)
                     && mouse.column >= rect.x
                     && mouse.column < rect.x + rect.width
                     && mouse.row >= rect.y
@@ -3550,14 +2822,9 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
                 if ctx.has_claude_import && new_index == Some(0) {
                     return InputOutcome::Changed;
                 }
-                let pos = ratatui::layout::Position::new(mouse.column, mouse.row);
-                let over_cta = ctx.changelog_cta_rect.is_some_and(|r| r.contains(pos));
-                if over_cta != *ctx.on_changelog_cta {
-                    *ctx.on_changelog_cta = over_cta;
-                    return InputOutcome::Changed;
-                }
                 #[cfg(feature = "local-workspace")]
                 {
+                    let pos = ratatui::layout::Position::new(mouse.column, mouse.row);
                     let over_ws = ctx
                         .workspace_mode_rects
                         .row
@@ -3570,57 +2837,9 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
                         return InputOutcome::Changed;
                     }
                 }
-                let over_banner = ctx
-                    .privacy_banner_opt_in_rect
-                    .is_some_and(|r| r.contains(pos))
-                    || ctx
-                        .privacy_banner_opt_out_rect
-                        .is_some_and(|r| r.contains(pos))
-                    || ctx
-                        .privacy_banner_terms_rect
-                        .is_some_and(|r| r.contains(pos))
-                    || ctx
-                        .privacy_banner_policy_rect
-                        .is_some_and(|r| r.contains(pos));
-                if over_banner || *ctx.on_privacy_banner {
-                    *ctx.on_privacy_banner = over_banner;
-                    return InputOutcome::Changed;
-                }
-                if matches!(ctx.auth_state, AuthState::Authenticating { .. })
-                    && ctx.auth_url_rect.is_some()
-                {
-                    return InputOutcome::Changed;
-                }
             }
             _ => {}
         }
-    }
-    InputOutcome::Unchanged
-}
-/// Handle Up/Down arrow key cycling through a menu of `count` items.
-fn is_quit_signal(key: &crossterm::event::KeyEvent) -> bool {
-    key!('c', CONTROL).matches(key) || key!('d', CONTROL).matches(key)
-}
-/// `shortcuts[i]` triggers `menu_dispatch(i)`.
-fn handle_menu_shortcuts(
-    key: &crossterm::event::KeyEvent,
-    menu_index: &mut Option<usize>,
-    shortcuts: &[char],
-    menu_dispatch: fn(usize) -> InputOutcome,
-) -> InputOutcome {
-    if is_quit_signal(key) {
-        return InputOutcome::Action(Action::Quit);
-    }
-    for (i, &ch) in shortcuts.iter().enumerate() {
-        if key.code == KeyCode::Char(ch) {
-            return menu_dispatch(i);
-        }
-    }
-    if key!(Enter).matches(key) {
-        return menu_dispatch(menu_index.unwrap_or(0));
-    }
-    if let Some(outcome) = handle_menu_nav(key, menu_index, shortcuts.len()) {
-        return outcome;
     }
     InputOutcome::Unchanged
 }
@@ -3647,51 +2866,13 @@ fn handle_menu_nav(
         _ => None,
     }
 }
-/// Dispatch an action for a welcome menu item when not yet authenticated.
-/// Menu layout: item 0 is Login, item 1 is Quit.
-fn dispatch_pending_menu_action(index: usize) -> InputOutcome {
-    match index {
-        0 => InputOutcome::Action(Action::Login),
-        1 => InputOutcome::Action(Action::Quit),
-        _ => InputOutcome::Unchanged,
-    }
-}
-/// Dispatch an action for a welcome menu item when ZDR-blocked.
-/// Menu layout: item 0 is Switch account, item 1 is Quit.
-fn dispatch_zdr_menu_action(index: usize) -> InputOutcome {
-    match index {
-        0 => InputOutcome::Action(Action::SwitchAccount),
-        1 => InputOutcome::Action(Action::Quit),
-        _ => InputOutcome::Unchanged,
-    }
-}
-/// Menu actions when user is access-gated: item 0 is Subscribe CTA, item 1 is Logout, item 2 is Quit.
-/// "Refresh" (ctrl-r) is handled as a direct key shortcut, not a menu item.
-fn dispatch_access_gate_menu_action(index: usize) -> InputOutcome {
-    match index {
-        0 => InputOutcome::Action(Action::OpenSupergrokUrl),
-        1 => InputOutcome::Action(Action::Logout),
-        2 => InputOutcome::Action(Action::Quit),
-        _ => InputOutcome::Unchanged,
-    }
-}
 /// Dispatch an action for a welcome menu item by index.
-/// Menu order: `[Import]`, New worktree, Resume session, `[Changelog]`, Quit.
-/// `show_changelog_action` is true when the Changelog row is rendered; release notes open only once `changelog_md` is available.
-fn dispatch_menu_action(
-    index: usize,
-    has_claude_import: bool,
-    show_changelog_action: bool,
-    changelog_md: Option<&str>,
-) -> InputOutcome {
+/// Menu order: `[Import]`, New worktree, Resume session, Quit.
+fn dispatch_menu_action(index: usize, has_claude_import: bool) -> InputOutcome {
     let base = if has_claude_import { 1 } else { 0 };
     let worktree_idx = base;
     let resume_idx = base + 1;
-    let (changelog_idx, quit_idx) = if show_changelog_action {
-        (Some(base + 2), base + 3)
-    } else {
-        (None, base + 2)
-    };
+    let quit_idx = base + 2;
     if has_claude_import && index == 0 {
         return InputOutcome::Action(Action::ImportClaudeSettings);
     }
@@ -3700,15 +2881,6 @@ fn dispatch_menu_action(
     }
     if index == resume_idx {
         return InputOutcome::Action(Action::FetchSessionList);
-    }
-    if Some(index) == changelog_idx {
-        if let Some(md) = changelog_md {
-            return InputOutcome::Action(Action::ShowReleaseNotes {
-                title: "Release Notes".to_string(),
-                content: md.trim().to_string(),
-            });
-        }
-        return InputOutcome::Unchanged;
     }
     if index == quit_idx {
         return InputOutcome::Action(Action::Quit);
@@ -3822,35 +2994,6 @@ impl AppView {
         }
         Some(InputOutcome::Changed)
     }
-    /// Release capture while a native-select surface is on screen so the terminal owns drag-select.
-    /// Restore only if we took the hold: a user who already had `/toggle-mouse-reporting` off must stay off.
-    fn sync_native_selection_mouse(&mut self) {
-        if self.screen_mode.is_minimal() {
-            return;
-        }
-        let want_off = self.auth_show_raw_url
-            && matches!(self.active_view, ActiveView::Welcome)
-            && matches!(self.auth_state, AuthState::Authenticating { .. });
-        let capture_on = super::MOUSE_CAPTURE_ENABLED.load(std::sync::atomic::Ordering::Acquire);
-        if want_off && capture_on {
-            self.native_select_hold = true;
-            xai_grok_shell::util::with_locked_stderr(|stderr| {
-                let _ = crossterm::execute!(stderr, crossterm::event::DisableMouseCapture);
-            });
-            #[cfg(windows)]
-            super::win_native_selection::enable_native_selection();
-            super::MOUSE_CAPTURE_ENABLED.store(false, std::sync::atomic::Ordering::Release);
-        } else if !want_off && self.native_select_hold {
-            self.native_select_hold = false;
-            xai_grok_shell::util::with_locked_stderr(|stderr| {
-                let _ = crossterm::execute!(stderr, crossterm::event::EnableMouseCapture);
-            });
-            super::MOUSE_CAPTURE_ENABLED.store(true, std::sync::atomic::Ordering::Release);
-            for agent in self.agents.values_mut() {
-                agent.set_sticky_toast_recursive(None);
-            }
-        }
-    }
     /// Render the current view to the terminal.
     pub fn draw(&mut self, terminal: &mut PagerTerminal) {
         self.draw_inner(terminal);
@@ -3864,23 +3007,6 @@ impl AppView {
             }
             return;
         }
-        if self.welcome_on_auth_url
-            && !matches!(
-                (&self.active_view, &self.auth_state),
-                (ActiveView::Welcome, AuthState::Authenticating { .. })
-            )
-        {
-            self.welcome_on_auth_url = false;
-            if crate::terminal::terminal_context()
-                .hyperlink_capabilities()
-                .osc22_cursor
-            {
-                xai_grok_shell::util::with_locked_stderr(|stderr| {
-                    let _ = crossterm::execute!(stderr, crate::terminal::SetDefaultCursor);
-                });
-            }
-        }
-        self.sync_native_selection_mouse();
         if let ActiveView::Agent(id) = self.active_view
             && let Some(agent) = self.agents.get_mut(&id)
         {
@@ -3889,14 +3015,10 @@ impl AppView {
         self.maybe_trigger_small_screen_tip();
         self.maybe_trigger_ssh_wrap_tip();
         let compact = self.appearance.prompt.compact;
-        let zdr_blocked_for_draw = self.is_zdr_blocked();
-        let has_access = self.has_access();
-        let privacy_banner = self.privacy_banner_should_show();
         let scroll_debug_panel = self.scroll_debug_panel();
         let dev_fps_rows = self.dev_fps_rows();
         let fps_overlay = self.fps_hud.overlay(dev_fps_rows);
         let foreign_resume_hint = self.foreign_resume_hint().cloned();
-        let privacy_banner_agent = self.privacy_banner_should_show();
         let agent_mouse_pos = self.last_mouse_pos;
         let status_line_frame = self.status_line_frame();
         let welcome_mode = self.home_session().map(|home| {
@@ -4019,25 +3141,15 @@ impl AppView {
                                     WelcomePromptFocus::Unfocused
                                 },
                                 cwd: &self.cwd,
-                                auth_state: &self.auth_state,
                                 trust_state: &self.trust_state,
-                                consent_state: &self.consent_state,
-                                consent_hover_link: self.welcome_consent_hover_link,
-                                login_label: self.login_label.as_deref(),
-                                auth_code_input: self.auth_code_input.text(),
-                                auth_code_cursor_byte: self.auth_code_input.cursor_byte(),
-                                clipboard_delivery: self.auth_clipboard_delivery,
-                                show_raw_url: self.auth_show_raw_url,
                                 tip,
                                 model_name: &model_name,
                                 model_notice: model_notice.as_ref(),
                                 flags: &flags_vec,
                                 selected: self.welcome_menu_index,
                                 team_name: self.team_name.as_deref(),
-                                has_access,
                                 has_claude_import: self.has_claude_import,
                                 mouse_pos: self.last_mouse_pos,
-                                is_zdr_blocked: zdr_blocked_for_draw,
                                 session_picker: self.session_picker_entries.as_deref(),
                                 session_picker_loading:
                                     crate::views::session_picker::loading_spinner_active(
@@ -4058,21 +3170,13 @@ impl AppView {
                                     .session_picker_entries_query
                                     .as_deref(),
                                 welcome_tick: self.welcome_tick,
-                                gate: self.gate.as_ref(),
-                                subscription_tier: self.subscription_tier.as_deref(),
                                 session_picker_grouped: self.session_picker_grouped,
                                 session_picker_source_filter: self.session_picker_source_filter,
                                 session_picker_pending_delete: self
                                     .session_picker_pending_delete
                                     .is_some(),
                                 chat_mode: self.chat_mode,
-                                credit_balance: self.credit_balance.as_ref(),
-                                auto_topup: self.auto_topup.as_ref(),
-                                usage_visible: self.usage_visible,
                                 is_api_key_auth: self.is_api_key_auth,
-                                changelog_bullets: &self.changelog_bullets,
-                                changelog_has_full_notes: self.changelog_markdown.is_some(),
-                                privacy_banner,
                                 #[cfg(feature = "local-workspace")]
                                 workspace_mode: self.welcome_workspace_mode,
                                 #[cfg(feature = "local-workspace")]
@@ -4089,34 +3193,12 @@ impl AppView {
                                 &mut self.session_picker_state,
                             );
                             self.welcome_menu_rects = result.menu_rects;
-                            self.welcome_show_changelog_action = result.changelog_action_present;
                             self.welcome_prompt_rect = result.prompt_rect;
                             self.welcome_import_banner_rect = result.import_banner_rect;
-                            self.welcome_auth_url_rect = result.auth_url_rect;
-                            self.welcome_auth_fallback_rect = result.auth_fallback_rect;
-                            self.welcome_refresh_rect = result.refresh_rect;
-                            self.welcome_gate_url_rect = result.gate_url_rect;
-                            self.welcome_consent_link_rects = result.consent_link_rects;
-                            if self.welcome_consent_link_rects.is_empty() {
-                                self.welcome_consent_hover_link = None;
-                            }
-                            record_consent_paint(
-                                &mut self.consent_state,
-                                result.consent_legibility,
-                            );
-                            self.welcome_privacy_banner_opt_in_rect =
-                                result.privacy_banner_opt_in_rect;
-                            self.welcome_privacy_banner_opt_out_rect =
-                                result.privacy_banner_opt_out_rect;
-                            self.welcome_privacy_banner_terms_rect =
-                                result.privacy_banner_terms_rect;
-                            self.welcome_privacy_banner_policy_rect =
-                                result.privacy_banner_policy_rect;
                             #[cfg(feature = "local-workspace")]
                             {
                                 self.welcome_workspace_mode_rects = result.workspace_mode_rects;
                             }
-                            self.welcome_changelog_cta_rect = result.changelog_cta_rect;
                             if let Some((ref msg, _)) = self.welcome_toast {
                                 crate::views::welcome::paint_welcome_toast(
                                     f.buffer_mut(),
@@ -4187,38 +3269,7 @@ impl AppView {
                                 } else {
                                     result.cursor_pos
                                 };
-                            let on_url = self.welcome_auth_url_rect.as_ref().is_some_and(|r| {
-                                matches!(self.auth_state, AuthState::Authenticating { .. })
-                                    && self.last_mouse_pos.is_some_and(|(mx, my)| {
-                                        mx >= r.x
-                                            && mx < r.x + r.width
-                                            && my >= r.y
-                                            && my < r.y + r.height
-                                    })
-                            });
-                            let mut post_flush = result.post_flush_escapes;
-                            if crate::terminal::terminal_context()
-                                .hyperlink_capabilities()
-                                .osc22_cursor
-                                && on_url != self.welcome_on_auth_url
-                            {
-                                use crossterm::Command;
-                                let mut buf = String::new();
-                                if on_url {
-                                    let _ = crate::terminal::SetPointerCursor.write_ansi(&mut buf);
-                                } else {
-                                    let _ = crate::terminal::SetDefaultCursor.write_ansi(&mut buf);
-                                }
-                                match post_flush.as_mut() {
-                                    Some(existing) => existing.append_plain(&buf),
-                                    None => {
-                                        post_flush =
-                                            Some(crate::terminal::overlay::PostFlush::plain(buf));
-                                    }
-                                }
-                            }
-                            self.welcome_on_auth_url = on_url;
-                            return (cursor, post_flush);
+                            return (cursor, result.post_flush_escapes);
                         }
                         ActiveView::Agent(id) => {
                             let overlay_focused = false;
@@ -4254,14 +3305,10 @@ impl AppView {
                                 d.restore_peek_viewport(agents);
                             }
                             if let Some(agent) = agents.get_mut(&id) {
-                                let privacy_banner = privacy_banner_agent;
-                                let show_session_tip = !privacy_banner
-                                    && self.tip.is_some()
-                                    && agent.should_show_tip();
+                                let show_session_tip =
+                                    self.tip.is_some() && agent.should_show_tip();
                                 let has_mode_banner = agent.mode_switch_banner.is_some();
-                                let banner_height = if privacy_banner {
-                                    crate::views::privacy_banner::MIN_HEIGHT
-                                } else if has_mode_banner {
+                                let banner_height = if has_mode_banner {
                                     1
                                 } else if show_session_tip {
                                     1
@@ -4277,7 +3324,6 @@ impl AppView {
                                     overlay_focused,
                                     crate::app::agent_view::BannerSlotParams {
                                         height: banner_height,
-                                        privacy_banner,
                                         mouse_pos: agent_mouse_pos,
                                         tip: if show_session_tip {
                                             self.tip.as_deref()
@@ -4376,7 +3422,6 @@ impl AppView {
                                     workspace_rows.inputs(),
                                     self.dashboard_session_picker.as_mut(),
                                     self.dashboard_sessions_loading,
-                                    self.credit_balance.as_ref(),
                                 );
                                 let (popup_cursor, popup_post_flush, drawn_popup_agent) =
                                     if let Some(agent_id) = dashboard.attached_agent {
@@ -4500,28 +3545,6 @@ impl AppView {
                 tracing::debug!(evicted, "scrollback.evicted_offscreen_render_caches");
             }
         }
-    }
-}
-/// The renderer is the only thing that knows whether the body fitted, and accept is gated on that.
-fn record_consent_paint(
-    state: &mut ConsentState,
-    reported: Option<crate::app::consent::ConsentLegibility>,
-) {
-    let ConsentState::Pending {
-        legibility,
-        painted_at,
-        ..
-    } = state
-    else {
-        return;
-    };
-    let Some(painted) = reported else {
-        *legibility = crate::app::consent::ConsentLegibility::Illegible;
-        return;
-    };
-    *legibility = painted;
-    if painted_at.is_none() {
-        *painted_at = Some(Instant::now());
     }
 }
 impl AppView {

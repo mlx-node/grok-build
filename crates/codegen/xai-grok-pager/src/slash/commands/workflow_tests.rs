@@ -31,8 +31,6 @@ fn app_ctx<'a>(
     AppCtx {
         models,
         cwd: std::path::Path::new("."),
-        billing_surface_visible: true,
-        usage_command_visible: true,
         workflows_available: true,
         saved_workflows,
         workflow_runs: &[],
@@ -46,8 +44,6 @@ fn exec_ctx(models: &ModelState, screen_mode: ScreenMode) -> CommandExecCtx<'_> 
         models,
         session_id: None,
         screen_mode,
-        billing_surface_visible: true,
-        usage_command_visible: true,
         pager_state: PagerLocalSnapshot::default(),
     }
 }
@@ -59,8 +55,6 @@ fn hidden_until_shell_advertises_workflow_support() {
         let ctx = AppCtx {
             models: &models,
             cwd: std::path::Path::new("."),
-            billing_surface_visible: true,
-            usage_command_visible: true,
             workflows_available: available,
             saved_workflows: &[],
             workflow_runs: &[],
@@ -108,8 +102,6 @@ fn takes_args_so_placeholder_and_ops_surface() {
     let ctx = AppCtx {
         models: &models,
         cwd: std::path::Path::new("."),
-        billing_surface_visible: true,
-        usage_command_visible: true,
         workflows_available: true,
         saved_workflows: &[],
         workflow_runs: &[],
@@ -139,8 +131,6 @@ fn suggest_args_lists_saved_workflows_then_ops() {
     let ctx = AppCtx {
         models: &models,
         cwd: std::path::Path::new("."),
-        billing_surface_visible: true,
-        usage_command_visible: true,
         workflows_available: true,
         saved_workflows: &saved,
         workflow_runs: &[],
@@ -178,8 +168,6 @@ fn launch_name_suggests_budget_and_effort_flags() {
     let ctx = AppCtx {
         models: &models,
         cwd: std::path::Path::new("."),
-        billing_surface_visible: true,
-        usage_command_visible: true,
         workflows_available: true,
         saved_workflows: &saved,
         workflow_runs: &[],
@@ -423,8 +411,6 @@ fn manage_op_suggests_stoppable_run_names() {
     let ctx = AppCtx {
         models: &models,
         cwd: std::path::Path::new("."),
-        billing_surface_visible: true,
-        usage_command_visible: true,
         workflows_available: true,
         saved_workflows: &[],
         workflow_runs: &runs,
@@ -486,8 +472,6 @@ fn resume_lists_budget_limited_and_save_skips_builtins() {
     let ctx = AppCtx {
         models: &models,
         cwd: std::path::Path::new("."),
-        billing_surface_visible: true,
-        usage_command_visible: true,
         workflows_available: true,
         saved_workflows: &catalog,
         workflow_runs: &runs,
@@ -525,8 +509,6 @@ fn resume_lists_budget_limited_and_save_skips_builtins() {
     let numbered_ctx = AppCtx {
         models: &models,
         cwd: std::path::Path::new("."),
-        billing_surface_visible: true,
-        usage_command_visible: true,
         workflows_available: true,
         saved_workflows: &catalog,
         workflow_runs: &numbered,

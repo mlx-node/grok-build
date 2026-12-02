@@ -18,28 +18,6 @@ pub enum Command {
     Doctor(crate::doctor_cmd::DoctorArgs),
     /// Manage running leader processes
     Leader(LeaderMgmtArgs),
-    /// Sign out and clear cached credentials
-    Logout,
-    /// Sign in to Grok
-    Login {
-        /// Ignored (kept for backwards compatibility). OAuth2 is now the only auth method.
-        #[arg(long, hide = true)]
-        legacy: bool,
-        /// Use Grok OAuth via auth.x.ai.
-        #[arg(long = "oauth", alias = "oidc", conflicts_with_all = ["device_auth"])]
-        oauth: bool,
-        /// Use device-code authentication for headless/remote environments.
-        #[arg(
-            long = "device-auth",
-            visible_alias = "device-code",
-            conflicts_with_all = ["oauth"]
-        )]
-        device_auth: bool,
-        /// Authenticate for remote development environments (hidden).
-        /// Field is always present so match arms stay feature-unification-safe; clap registers `--devbox` only when that feature is enabled (`arg(skip)` otherwise → always false).
-        #[arg(skip)]
-        devbox: bool,
-    },
     /// Manage MCP server configurations
     Mcp(crate::mcp_cmd::McpArgs),
     /// Manage plugins and marketplace sources
@@ -79,6 +57,18 @@ See README.md in the agent home for more information.
     /// Reserved compatibility subcommand; updates are managed by mlx-node
     #[command(hide = true)]
     Update {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+        _args: Vec<String>,
+    },
+    /// Reserved compatibility subcommand; xAI account login is not supported
+    #[command(hide = true)]
+    Login {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+        _args: Vec<String>,
+    },
+    /// Reserved compatibility subcommand; xAI account logout is not supported
+    #[command(hide = true)]
+    Logout {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
         _args: Vec<String>,
     },
@@ -152,13 +142,6 @@ pub enum LeaderMgmtCommand {
 /// Arguments for the `agent` subcommand.
 #[derive(Debug, clap::Args, Clone)]
 pub struct AgentArgs {
-    /// Run authentication before starting the agent
-    #[arg(
-        long = "reauth",
-        visible_alias = "--reauthenticate",
-        default_value = "false"
-    )]
-    pub reauthenticate: bool,
     /// Model ID to use
     #[arg(short = 'm', long = "model", value_name = "MODEL")]
     pub model: Option<String>,
@@ -597,9 +580,6 @@ pub struct PagerArgs {
     /// Sandbox profile for filesystem and network access.
     #[arg(long, env = "GROK_SANDBOX", value_name = "PROFILE")]
     pub sandbox: Option<String>,
-    /// Session storage mode: local or writeback.
-    #[arg(long = "storage-mode", value_name = "MODE", hide = true)]
-    pub storage_mode: Option<String>,
     /// Override the client identifier sent to the agent.
     #[arg(long = "client-identifier", value_name = "ID", hide = true)]
     pub client_identifier: Option<String>,
@@ -642,12 +622,6 @@ pub struct PagerArgs {
     /// Write sampling events to ~/.grok/logs/sampling.jsonl.
     #[arg(long = "log-sampling", env = "GROK_LOG_SAMPLING", hide = true)]
     pub log_sampling: bool,
-    /// Show the login screen even when credentials are already available.
-    #[arg(long = "force-login", hide = true)]
-    pub force_login: bool,
-    /// Use OAuth when the welcome screen starts authentication.
-    #[arg(long = "oauth")]
-    pub oauth: bool,
     /// Connect to a shared leader process.
     #[arg(long, conflicts_with = "no_leader", hide = true)]
     pub leader: bool,
@@ -1286,8 +1260,8 @@ mod tests {
     }
     #[test]
     fn subcommand_takes_precedence_over_positional_prompt() {
-        let args = PagerArgs::try_parse_from(["grok", "logout"]).expect("subcommand parses");
-        assert!(matches!(args.command, Some(Command::Logout)));
+        let args = PagerArgs::try_parse_from(["grok", "models"]).expect("subcommand parses");
+        assert!(matches!(args.command, Some(Command::Models)));
         assert!(args.prompt.is_none());
     }
     #[test]
@@ -1377,5 +1351,32 @@ mod tests {
             panic!("expected agent subcommand");
         };
         assert_eq!(agent.reasoning_effort.as_deref(), Some("max"));
+    }
+    #[test]
+    fn restore_code_requires_resume_and_parses() {
+        assert!(
+            PagerArgs::try_parse_from(["grok", "--restore-code"]).is_err(),
+            "--restore-code must require --resume"
+        );
+        let without = PagerArgs::try_parse_from(["grok", "--resume", "sess-1"])
+            .expect("--resume without --restore-code parses");
+        assert!(!without.restore_code);
+
+        let with_flag =
+            PagerArgs::try_parse_from(["grok", "--resume", "sess-1", "--restore-code"])
+                .expect("--resume --restore-code parses");
+        assert!(with_flag.restore_code);
+        assert_eq!(with_flag.resume_session.as_deref(), Some("sess-1"));
+
+        let with_worktree = PagerArgs::try_parse_from([
+            "grok",
+            "-r",
+            "sess-1",
+            "--worktree",
+            "--restore-code",
+        ])
+        .expect("-r --worktree --restore-code parses");
+        assert!(with_worktree.restore_code);
+        assert!(with_worktree.worktree.is_some());
     }
 }

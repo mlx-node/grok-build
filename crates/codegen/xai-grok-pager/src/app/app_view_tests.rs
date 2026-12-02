@@ -77,7 +77,6 @@ pub(crate) fn test_app() -> AppView {
     AppView {
         pending_startup: None,
         active_view: ActiveView::Welcome,
-        auth_return_view: None,
         agents: indexmap::IndexMap::new(),
         next_agent_id: 0,
         models: ModelState::default(),
@@ -103,8 +102,6 @@ pub(crate) fn test_app() -> AppView {
         escape_writer: crate::render::draw::EscapeWriter::disconnected(),
         deferred_notification: None,
         tracing_rx: None,
-        changelog_markdown: None,
-        changelog_bullets: Vec::new(),
         tips: Vec::new(),
         tip: None,
         cli_model_override: None,
@@ -149,51 +146,16 @@ pub(crate) fn test_app() -> AppView {
         agent_override: None,
         bootstrap_acp_commands: Vec::new(),
         auth_methods: Vec::new(),
-        auth_state: AuthState::Done,
-        logout_pending: false,
         trust_state: TrustState::Done,
-        consent_state: crate::app::consent::ConsentState::Done,
-        account_email: None,
-        welcome_consent_link_rects: Vec::new(),
-        welcome_consent_hover_link: None,
-        consent_answered: None,
-        login_label: None,
-        login_method_id: None,
-        auth_start_mode: AuthMode::Pending,
-        auth_code_input: LineEditor::default(),
-        next_auth_request_seq: 1,
-        auth_url_poll_handle: None,
         deferred_startup: Default::default(),
-        auth_use_oauth: false,
-        auth_clipboard_delivery: None,
-        auth_clipboard_feedback_generation: 0,
         team_id: None,
-        is_team_principal: false,
         team_name: None,
-        is_zdr: false,
-        team_role: None,
-        can_administer_team: None,
-        coding_data_retention_opt_out: true,
-        privacy_notice_rollout: false,
-        privacy_banner_reshow_days: None,
-        privacy_banner_acked: None,
-        coding_data_pending_write: None,
-        coding_data_write_seq: 0,
         show_tips: None,
         auto_update: None,
         ask_user_question_timeout_enabled: None,
         subagent_model_inheritance: crate::settings::FeatureOverrideState::new(
             xai_grok_shell::agent::config::Feature::SubagentModelInheritance,
         ),
-        zdr_access_enabled: false,
-        usage_billing_redirect_url: None,
-        gate: None,
-        subscription_tier: None,
-        paywall_check_started: None,
-        last_subscription_check_at: None,
-        subscription_watch_interval_secs: None,
-        pending_gate_verification: None,
-        gate_verify_gen: 0,
         scroll_debug_hud: crate::views::scroll_debug_hud::ScrollDebugHud::new(),
         fps_hud: crate::views::fps_hud::FpsHud::new(),
         welcome_prompt: crate::views::prompt_widget::PromptWidget::new(),
@@ -207,22 +169,11 @@ pub(crate) fn test_app() -> AppView {
         welcome_tip_typing_dismissed: false,
         welcome_menu_index: None,
         welcome_menu_rects: Vec::new(),
-        welcome_show_changelog_action: false,
         welcome_import_banner_rect: None,
         last_mouse_pos: None,
         last_scroll_pos: None,
         last_cache_evict_at: None,
         welcome_prompt_rect: None,
-        welcome_auth_url_rect: None,
-        welcome_on_auth_url: false,
-        welcome_on_changelog_cta: false,
-        welcome_auth_fallback_rect: None,
-        welcome_refresh_rect: None,
-        welcome_gate_url_rect: None,
-        welcome_privacy_banner_opt_in_rect: None,
-        welcome_privacy_banner_opt_out_rect: None,
-        welcome_privacy_banner_terms_rect: None,
-        welcome_privacy_banner_policy_rect: None,
         #[cfg(feature = "local-workspace")]
         welcome_workspace_mode_rects: Default::default(),
         #[cfg(feature = "local-workspace")]
@@ -230,10 +181,6 @@ pub(crate) fn test_app() -> AppView {
         welcome_toast: None,
         dispatch_depth: 0,
         pending_image_notices: Vec::new(),
-        welcome_on_privacy_banner: false,
-        welcome_changelog_cta_rect: None,
-        auth_show_raw_url: false,
-        native_select_hold: false,
         session_picker_entries: None,
         session_picker_loading: false,
         session_picker_state: crate::views::picker::PickerState::with_mode(
@@ -279,14 +226,7 @@ pub(crate) fn test_app() -> AppView {
         plugin_cta_enabled: false,
         plugin_cta_marketplace: None,
         workspace_dashboard_enabled: false,
-        usage_visible: true,
-        has_external_auth_provider: false,
-        backend_billed: false,
-        tier_restricted_commands: Vec::new(),
         leader_mode: true,
-        credit_balance: None,
-        auto_topup: None,
-        billing_poll_wanted: false,
         leader_roster: Vec::new(),
         dashboard_local_sessions: Vec::new(),
         dashboard_sessions_loading: false,
@@ -328,9 +268,8 @@ pub(crate) fn test_app_with_agent() -> AppView {
             loading_replay: false,
             restore_degree: None,
             rate_limited: false,
+            quota_exhausted: false,
             model_incompatible: false,
-            credit_limit_blocked: false,
-            free_usage_blocked: false,
             available_commands: Vec::new(),
             available_commands_generation: 0,
             available_tools: None,
@@ -535,9 +474,8 @@ fn idle_child_view(app: &AppView, id_n: usize, sid: &str) -> Box<AgentView> {
         loading_replay: false,
         restore_degree: None,
         rate_limited: false,
+        quota_exhausted: false,
         model_incompatible: false,
-        credit_limit_blocked: false,
-        free_usage_blocked: false,
         available_commands: Vec::new(),
         available_commands_generation: 0,
         available_tools: None,
@@ -907,65 +845,6 @@ fn needs_animation_gates_mode_switch_banner_countdown() {
         !app.needs_animation(),
         "expired mode banner must stop requesting ticks"
     );
-}
-/// Privacy banner freezes tip TTL and must not arm needs_animation for a tip that is not counting down (session-long metronome heat).
-#[test]
-fn ephemeral_tip_frozen_under_privacy_banner_does_not_request_animation_or_burn_ttl() {
-    use std::collections::HashMap;
-    let mut app = test_app_with_agent();
-    let id = super::super::agent::AgentId(0);
-    {
-        let agent = app.agents.get_mut(&id).unwrap();
-        let _ = agent.ephemeral_tip.show(
-            crate::tips::EphemeralTip::new("t", ratatui::text::Line::from("TIP")),
-            &mut HashMap::new(),
-        );
-        agent.privacy_banner.active = true;
-    }
-    let before = app
-        .agents
-        .get(&id)
-        .unwrap_or_else(|| panic!("missing map entry"))
-        .ephemeral_tip
-        .ticks_remaining()
-        .expect("tip active");
-    assert!(
-        !app.agents
-            .get(&id)
-            .unwrap_or_else(|| panic!("missing map entry"))
-            .ephemeral_tip_needs_tick(),
-        "privacy banner must freeze tip tick policy"
-    );
-    assert!(
-        !app.needs_animation(),
-        "frozen tip under privacy banner must not arm the metronome on an idle agent"
-    );
-    for _ in 0..10 {
-        app.tick();
-    }
-    assert_eq!(
-        app.agents
-            .get(&id)
-            .unwrap_or_else(|| panic!("missing map entry"))
-            .ephemeral_tip
-            .ticks_remaining(),
-        Some(before),
-        "TTL must not burn while privacy banner occludes"
-    );
-    app.agents.get_mut(&id).unwrap().privacy_banner.active = false;
-    assert!(
-        app.needs_animation(),
-        "unfreezing must re-arm tip countdown ticks"
-    );
-    app.tick();
-    let after = app
-        .agents
-        .get(&id)
-        .unwrap_or_else(|| panic!("missing map entry"))
-        .ephemeral_tip
-        .ticks_remaining()
-        .expect("tip still active");
-    assert!(after < before, "TTL must resume when privacy banner clears");
 }
 /// The word-select tip's long TTL is bounded by prompt divergence: ANY prompt change since the tip was shown (typed here; the snapshot guard covers paste/drop identically) refuses the chord immediately and retires the tip on the next tick, so Ctrl+Y goes back to yank.
 #[test]
@@ -1981,223 +1860,6 @@ fn resize_event_closes_tip_show_gate_until_redraw() {
     assert_eq!(counts.get("t_seen"), Some(&2));
 }
 #[test]
-fn external_auth_provider_keeps_billing_off_after_auth_meta() {
-    let mut app = test_app();
-    app.has_external_auth_provider = true;
-    app.usage_visible = false;
-    app.apply_auth_meta(&xai_grok_login::AuthMeta::default());
-    assert!(!app.usage_visible);
-    assert!(app.tier_restricted_commands.is_empty());
-    assert!(
-        !app.welcome_prompt
-            .slash_controller
-            .registry()
-            .is_restricted("usage")
-    );
-    assert!(!app.welcome_prompt.slash_controller.usage_command_visible());
-}
-#[test]
-fn apply_auth_meta_disables_billing_surface_for_team_users() {
-    let mut app = test_app();
-    assert!(app.usage_visible);
-    let meta = xai_grok_login::AuthMeta {
-        team_id: Some("team-uuid".into()),
-        team_name: Some("Acme Corp".into()),
-        ..Default::default()
-    };
-    app.apply_auth_meta(&meta);
-    assert!(!app.usage_visible);
-    assert_eq!(app.team_id.as_deref(), Some("team-uuid"));
-    assert!(
-        !app.welcome_prompt
-            .slash_controller
-            .billing_surface_visible()
-    );
-}
-#[test]
-fn apply_auth_meta_enables_billing_surface_for_personal_users() {
-    let mut app = test_app();
-    app.usage_visible = false;
-    let meta = xai_grok_login::AuthMeta::default();
-    app.apply_auth_meta(&meta);
-    assert!(app.usage_visible);
-}
-#[test]
-fn apply_auth_meta_clears_api_key_flag_and_restores_billing_on_personal_login() {
-    let mut app = test_app();
-    app.is_api_key_auth = true;
-    app.usage_visible = false;
-    app.apply_auth_meta(&xai_grok_login::AuthMeta::default());
-    assert!(!app.is_api_key_auth);
-    assert!(app.usage_visible);
-}
-#[test]
-fn apply_auth_meta_api_key_skips_tier_gate() {
-    let mut app = test_app();
-    advertise_media_tools(&mut app);
-    app.apply_auth_meta(&xai_grok_login::AuthMeta {
-        auth_mode: Some("ApiKey".into()),
-        subscription_tier: Some("API Key".into()),
-        ..Default::default()
-    });
-    assert!(app.is_api_key_auth);
-    assert!(!app.usage_visible);
-    assert!(app.tier_restricted_commands.is_empty());
-    assert_tier_restricted_commands_present(&app);
-    let mut app = test_app();
-    app.apply_auth_meta(&xai_grok_login::AuthMeta {
-        subscription_tier: Some("api_key".into()),
-        ..Default::default()
-    });
-    assert!(app.is_api_key_auth);
-    assert!(app.tier_restricted_commands.is_empty());
-    app.apply_auth_meta(&xai_grok_login::AuthMeta {
-        auth_mode: Some("Oidc".into()),
-        subscription_tier: Some("Free".into()),
-        ..Default::default()
-    });
-    assert!(!app.is_api_key_auth);
-    assert!(app.usage_visible);
-    assert!(!app.tier_restricted_commands.is_empty());
-}
-fn expected_tier_restricted_commands() -> Vec<String> {
-    TIER_RESTRICTED_COMMANDS
-        .iter()
-        .map(|n| (*n).to_string())
-        .collect()
-}
-/// The present/absent assertions must exercise the deny list, not incidental fail-closed hiding:
-/// `/imagine`, `/imagine-video` are `required_tools()`-gated, so advertise their tools (otherwise the registry fail-closes them).
-fn advertise_media_tools(app: &mut AppView) {
-    app.welcome_prompt
-        .slash_controller
-        .registry_mut()
-        .set_available_tools(
-            ["image_gen", "image_to_video"]
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
-        );
-}
-fn assert_tier_restricted_commands_absent(app: &AppView) {
-    let reg = app.welcome_prompt.slash_controller.registry();
-    for name in TIER_RESTRICTED_COMMANDS {
-        assert!(
-            reg.get(name).is_none(),
-            "/{name} must be denied on a restricted tier"
-        );
-    }
-    assert!(reg.get("cost").is_none(), "/cost alias must be denied");
-}
-fn assert_tier_restricted_commands_present(app: &AppView) {
-    let reg = app.welcome_prompt.slash_controller.registry();
-    for name in TIER_RESTRICTED_COMMANDS {
-        assert!(
-            reg.get(name).is_some(),
-            "/{name} must be available when not tier-restricted (tools advertised)"
-        );
-    }
-}
-#[test]
-fn apply_auth_meta_restricts_usage_for_free_tier() {
-    let mut app = test_app();
-    advertise_media_tools(&mut app);
-    app.apply_auth_meta(&xai_grok_login::AuthMeta::default());
-    assert_eq!(
-        app.tier_restricted_commands,
-        expected_tier_restricted_commands()
-    );
-    assert_tier_restricted_commands_absent(&app);
-    assert!(app.usage_visible);
-}
-#[test]
-fn apply_auth_meta_restricts_usage_for_x_basic_tier() {
-    let mut app = test_app();
-    advertise_media_tools(&mut app);
-    let meta = xai_grok_login::AuthMeta {
-        subscription_tier: Some("X Basic".into()),
-        ..Default::default()
-    };
-    app.apply_auth_meta(&meta);
-    assert_eq!(
-        app.tier_restricted_commands,
-        expected_tier_restricted_commands()
-    );
-    assert_tier_restricted_commands_absent(&app);
-}
-#[test]
-fn apply_auth_meta_lifts_restrictions_for_paid_tiers_and_teams() {
-    let mut app = test_app();
-    advertise_media_tools(&mut app);
-    let meta = xai_grok_login::AuthMeta {
-        subscription_tier: Some("SuperGrok".into()),
-        ..Default::default()
-    };
-    app.apply_auth_meta(&meta);
-    assert!(app.tier_restricted_commands.is_empty());
-    assert_tier_restricted_commands_present(&app);
-    let mut app = test_app();
-    advertise_media_tools(&mut app);
-    app.apply_auth_meta(&xai_grok_login::AuthMeta::default());
-    assert!(!app.tier_restricted_commands.is_empty());
-    app.subscription_tier = Some("SuperGrok".into());
-    app.apply_tier_restrictions();
-    assert!(app.tier_restricted_commands.is_empty());
-    assert_tier_restricted_commands_present(&app);
-    let mut app = test_app();
-    let meta = xai_grok_login::AuthMeta {
-        team_id: Some("team-uuid".into()),
-        team_name: Some("Acme Corp".into()),
-        ..Default::default()
-    };
-    app.apply_auth_meta(&meta);
-    assert!(app.tier_restricted_commands.is_empty());
-}
-#[test]
-fn is_restricted_tier_classification() {
-    assert!(is_restricted_tier(None));
-    assert!(is_restricted_tier(Some("")));
-    assert!(is_restricted_tier(Some("Free")));
-    assert!(is_restricted_tier(Some("X Basic")));
-    assert!(is_restricted_tier(Some("x_basic")));
-    assert!(!is_restricted_tier(Some("SuperGrok")));
-    assert!(!is_restricted_tier(Some("SuperGrok Heavy")));
-    assert!(!is_restricted_tier(Some("X Premium")));
-    assert!(!is_restricted_tier(Some("X Premium+")));
-    assert!(!is_restricted_tier(Some("SomeFutureTier")));
-}
-#[test]
-fn apply_auth_meta_clears_gate_on_subscription() {
-    let mut app = test_app();
-    app.gate = Some(xai_grok_login::GateInfo {
-        message: "Subscribe to use Grok Build".into(),
-        url: Some("https://grok.com/supergrok?referrer=grok-build".into()),
-        label: None,
-    });
-    assert!(app.is_access_blocked());
-    let meta = xai_grok_login::AuthMeta::default();
-    app.apply_auth_meta(&meta);
-    assert!(app.gate.is_none());
-    assert!(app.has_access());
-}
-#[test]
-fn apply_auth_meta_gate_unchanged_when_still_gated() {
-    let mut app = test_app();
-    let gate = xai_grok_login::GateInfo {
-        message: "Subscribe".into(),
-        url: None,
-        label: None,
-    };
-    app.gate = Some(gate.clone());
-    let meta = xai_grok_login::AuthMeta {
-        gate: Some(gate),
-        ..Default::default()
-    };
-    app.apply_auth_meta(&meta);
-    assert!(app.gate.is_some());
-    assert!(app.is_access_blocked());
-}
-#[test]
 fn welcome_ctrl_q_requires_confirmation() {
     let mut app = test_app();
     let outcome = app.handle_input(&key_event(KeyCode::Char('q'), KeyModifiers::CONTROL));
@@ -2766,272 +2428,6 @@ fn welcome_trust_decline_keys_quit() {
     let outcome = app.handle_input(&key_event(KeyCode::Char('y'), KeyModifiers::NONE));
     assert!(matches!(outcome, InputOutcome::Action(Action::TrustFolder)));
 }
-/// A notice already on screen, with both menu rows and both of its links painted.
-fn consent_pending_app() -> AppView {
-    use crate::app::consent::{ConsentLegibility, ConsentNotice, ConsentSegment};
-    use ratatui::layout::Rect;
-    let mut app = test_app();
-    app.trust_state = TrustState::Pending {
-        workspace: std::path::PathBuf::from("/tmp/x"),
-    };
-    app.consent_state = crate::app::consent::ConsentState::Pending {
-        notice: ConsentNotice {
-            id: "notice".to_string(),
-            version: 1,
-            title: "Title".to_string(),
-            segments: vec![
-                ConsentSegment::Link {
-                    index: 0,
-                    label: "Terms".to_string(),
-                },
-                ConsentSegment::Link {
-                    index: 1,
-                    label: "AUP".to_string(),
-                },
-            ],
-            links: vec![
-                "https://x.ai/legal/tos".to_string(),
-                "https://x.ai/legal/aup".to_string(),
-            ],
-            accept_label: "Accept".to_string(),
-        },
-        legibility: ConsentLegibility::Painted,
-        painted_at: Some(std::time::Instant::now()),
-    };
-    app.welcome_menu_rects = vec![Rect::new(10, 20, 30, 1), Rect::new(10, 21, 30, 1)];
-    app.welcome_consent_link_rects =
-        vec![(0, Rect::new(5, 12, 5, 1)), (1, Rect::new(20, 12, 6, 1))];
-    app
-}
-/// Accept is `a` alone.
-/// `y` belongs to the trust question one screen later, Enter may be buffered, and the rest have no meaning here.
-#[test]
-fn welcome_consent_answers_only_to_its_own_keys() {
-    for code in [
-        KeyCode::Char('y'),
-        KeyCode::Char('n'),
-        KeyCode::Esc,
-        KeyCode::Enter,
-        KeyCode::Char(' '),
-        KeyCode::Tab,
-    ] {
-        let mut app = consent_pending_app();
-        let outcome = app.handle_input(&key_event(code, KeyModifiers::NONE));
-        assert!(
-            matches!(outcome, InputOutcome::Unchanged),
-            "{code:?} must not answer the notice, got {outcome:?}",
-        );
-    }
-    let mut app = consent_pending_app();
-    assert!(matches!(
-        app.handle_input(&key_event(KeyCode::Char('a'), KeyModifiers::NONE)),
-        InputOutcome::Action(Action::AcceptConsent)
-    ));
-    let mut app = consent_pending_app();
-    assert!(matches!(app.handle_input(&ctrl_c()), InputOutcome::Changed));
-    assert!(
-        app.pending_action.is_some(),
-        "the first Ctrl+C must arm the confirmation"
-    );
-    let mut app = consent_pending_app();
-    assert!(
-        matches!(
-            app.handle_input(&key_event(KeyCode::Char('q'), KeyModifiers::NONE)),
-            InputOutcome::Action(Action::Quit)
-        ),
-        "the screen offers Quit, so the key has to work",
-    );
-}
-/// Every event from before the notice painted was aimed at the screen it replaced, and acting on one would quit and take the composer's text with it.
-/// Ctrl+C is the exception, because nothing else on this screen handles it.
-#[test]
-fn welcome_consent_ignores_everything_from_before_the_paint() {
-    use crate::app::consent::ConsentState;
-    let unpainted = || {
-        let mut app = consent_pending_app();
-        if let ConsentState::Pending { painted_at, .. } = &mut app.consent_state {
-            *painted_at = None;
-        }
-        app
-    };
-    let mut app = consent_pending_app();
-    let painted = match &app.consent_state {
-        ConsentState::Pending { painted_at, .. } => painted_at.expect("painted"),
-        ConsentState::Done => unreachable!(),
-    };
-    let outcome = app.handle_input_at_with_paste_provenance(
-        &key_event(KeyCode::Char('a'), KeyModifiers::NONE),
-        painted - std::time::Duration::from_millis(1),
-        crate::app::app_view::PasteProvenance::Terminal,
-    );
-    assert!(
-        matches!(outcome, InputOutcome::Unchanged),
-        "a key that predates the notice was aimed at the composer, got {outcome:?}",
-    );
-    for ev in [
-        left_mouse(MouseEventKind::Down(MouseButton::Left), 12, 20),
-        key_event(KeyCode::Char('q'), KeyModifiers::NONE),
-    ] {
-        assert!(matches!(
-            unpainted().handle_input(&ev),
-            InputOutcome::Unchanged
-        ));
-    }
-    let mut app = unpainted();
-    assert!(matches!(app.handle_input(&ctrl_c()), InputOutcome::Changed));
-    assert!(
-        app.pending_action.is_some(),
-        "a notice that never painted must still be escapable",
-    );
-}
-#[test]
-fn welcome_consent_answers_and_links_are_reachable_by_key_and_click() {
-    let click = |col, row| left_mouse(MouseEventKind::Down(MouseButton::Left), col, row);
-    let mut app = consent_pending_app();
-    assert!(matches!(
-        app.handle_input(&click(12, 20)),
-        InputOutcome::Action(Action::AcceptConsent)
-    ));
-    let mut app = consent_pending_app();
-    assert!(matches!(
-        app.handle_input(&click(12, 21)),
-        InputOutcome::Action(Action::Quit)
-    ));
-    let mut app = consent_pending_app();
-    assert!(matches!(
-        app.handle_input(&click(21, 12)),
-        InputOutcome::Action(Action::OpenConsentLink(1))
-    ));
-    let mut app = consent_pending_app();
-    assert!(matches!(
-        app.handle_input(&key_event(KeyCode::Char('2'), KeyModifiers::NONE)),
-        InputOutcome::Action(Action::OpenConsentLink(1))
-    ));
-    for code in [KeyCode::Char('0'), KeyCode::Char('3')] {
-        let mut app = consent_pending_app();
-        assert!(
-            matches!(
-                app.handle_input(&key_event(code, KeyModifiers::NONE)),
-                InputOutcome::Unchanged
-            ),
-            "{code:?} addresses no link",
-        );
-    }
-}
-/// What the renderer reports is the only thing standing between a click and an acceptance.
-/// The three answers it can give have to land in the state exactly.
-#[test]
-fn consent_paint_records_what_the_renderer_reported() {
-    use crate::app::consent::{ConsentLegibility, ConsentNotice, ConsentState};
-    let pending = || ConsentState::Pending {
-        notice: ConsentNotice {
-            id: "notice".to_string(),
-            version: 1,
-            title: "Title".to_string(),
-            segments: Vec::new(),
-            links: Vec::new(),
-            accept_label: "Accept".to_string(),
-        },
-        legibility: ConsentLegibility::Illegible,
-        painted_at: None,
-    };
-    let mut state = pending();
-    record_consent_paint(&mut state, Some(ConsentLegibility::Illegible));
-    let ConsentState::Pending {
-        painted_at,
-        legibility,
-        ..
-    } = &state
-    else {
-        panic!("expected pending");
-    };
-    assert!(painted_at.is_some(), "an illegible paint is still a paint");
-    assert_eq!(*legibility, ConsentLegibility::Illegible);
-    let mut state = pending();
-    record_consent_paint(&mut state, Some(ConsentLegibility::Painted));
-    record_consent_paint(&mut state, None);
-    let ConsentState::Pending {
-        painted_at,
-        legibility,
-        ..
-    } = &state
-    else {
-        panic!("expected pending");
-    };
-    assert_eq!(
-        *legibility,
-        ConsentLegibility::Illegible,
-        "a frame that did not paint the notice cannot leave it acceptable",
-    );
-    assert!(painted_at.is_some(), "the first paint still happened");
-}
-/// An unreadable notice still has to take `q`, so the paint stamp cannot wait for legibility.
-#[test]
-fn welcome_consent_quit_works_while_the_body_is_unreadable() {
-    use crate::app::consent::{ConsentLegibility, ConsentState};
-    let mut app = consent_pending_app();
-    if let ConsentState::Pending { legibility, .. } = &mut app.consent_state {
-        *legibility = ConsentLegibility::Illegible;
-    }
-    app.welcome_menu_rects.truncate(1);
-    assert!(matches!(
-        app.handle_input(&key_event(KeyCode::Char('q'), KeyModifiers::NONE)),
-        InputOutcome::Action(Action::Quit)
-    ));
-    let mut app = consent_pending_app();
-    if let ConsentState::Pending { legibility, .. } = &mut app.consent_state {
-        *legibility = ConsentLegibility::Illegible;
-    }
-    for ev in [
-        key_event(KeyCode::Char('1'), KeyModifiers::NONE),
-        left_mouse(MouseEventKind::Down(MouseButton::Left), 6, 12),
-    ] {
-        assert!(matches!(app.handle_input(&ev), InputOutcome::Unchanged));
-    }
-    let mut app = consent_pending_app();
-    if let ConsentState::Pending { legibility, .. } = &mut app.consent_state {
-        *legibility = ConsentLegibility::Illegible;
-    }
-    assert!(matches!(
-        app.handle_input(&left_mouse(MouseEventKind::Down(MouseButton::Left), 12, 20)),
-        InputOutcome::Action(Action::Quit)
-    ));
-}
-#[test]
-fn welcome_consent_hover_tracks_the_menu_row_and_the_link() {
-    let mut app = consent_pending_app();
-    app.welcome_menu_rects.truncate(1);
-    let moved = |col, row| left_mouse(MouseEventKind::Moved, col, row);
-    assert!(matches!(
-        app.handle_input(&moved(12, 20)),
-        InputOutcome::Changed
-    ));
-    assert_eq!(app.welcome_menu_index, Some(0));
-    assert!(matches!(
-        app.handle_input(&moved(30, 20)),
-        InputOutcome::Unchanged
-    ));
-    assert!(matches!(
-        app.handle_input(&moved(6, 12)),
-        InputOutcome::Changed
-    ));
-    assert_eq!(app.welcome_consent_hover_link, Some(0));
-    assert_eq!(app.welcome_menu_index, None);
-    assert!(matches!(
-        app.handle_input(&moved(21, 12)),
-        InputOutcome::Changed
-    ));
-    assert_eq!(app.welcome_consent_hover_link, Some(1));
-    assert!(matches!(
-        app.handle_input(&moved(0, 0)),
-        InputOutcome::Changed
-    ));
-    assert_eq!(app.welcome_consent_hover_link, None);
-    assert!(matches!(
-        app.handle_input(&moved(1, 0)),
-        InputOutcome::Unchanged
-    ));
-}
 #[test]
 fn welcome_ctrl_c_requires_confirmation() {
     let mut app = test_app();
@@ -3072,87 +2468,35 @@ fn welcome_ctrl_d_requires_confirmation() {
     );
 }
 #[test]
-fn menu_action_indices_without_changelog() {
+fn menu_action_indices() {
     assert!(matches!(
-        dispatch_menu_action(0, false, false, None),
+        dispatch_menu_action(0, false),
         InputOutcome::Action(Action::OpenNewWorktreeDialog)
     ));
     assert!(matches!(
-        dispatch_menu_action(1, false, false, None),
+        dispatch_menu_action(1, false),
         InputOutcome::Action(Action::FetchSessionList)
     ));
     assert!(matches!(
-        dispatch_menu_action(2, false, false, None),
+        dispatch_menu_action(2, false),
         InputOutcome::Action(Action::Quit)
     ));
-}
-#[test]
-fn menu_action_changelog_sits_above_quit() {
-    let md = Some("# notes");
     assert!(matches!(
-        dispatch_menu_action(1, false, true, md),
-        InputOutcome::Action(Action::FetchSessionList)
-    ));
-    assert!(matches!(
-        dispatch_menu_action(2, false, true, md),
-        InputOutcome::Action(Action::ShowReleaseNotes { .. })
-    ));
-    assert!(matches!(
-        dispatch_menu_action(3, false, true, md),
-        InputOutcome::Action(Action::Quit)
-    ));
-}
-#[test]
-fn menu_action_changelog_before_fetch_is_noop() {
-    assert!(matches!(
-        dispatch_menu_action(2, false, true, None),
-        InputOutcome::Unchanged
-    ));
-}
-#[test]
-fn menu_action_indices_with_import_and_changelog() {
-    let md = Some("# notes");
-    assert!(matches!(
-        dispatch_menu_action(0, true, true, md),
+        dispatch_menu_action(0, true),
         InputOutcome::Action(Action::ImportClaudeSettings)
     ));
     assert!(matches!(
-        dispatch_menu_action(1, true, true, md),
+        dispatch_menu_action(1, true),
         InputOutcome::Action(Action::OpenNewWorktreeDialog)
     ));
     assert!(matches!(
-        dispatch_menu_action(2, true, true, md),
+        dispatch_menu_action(2, true),
         InputOutcome::Action(Action::FetchSessionList)
     ));
     assert!(matches!(
-        dispatch_menu_action(3, true, true, md),
-        InputOutcome::Action(Action::ShowReleaseNotes { .. })
-    ));
-    assert!(matches!(
-        dispatch_menu_action(4, true, true, md),
+        dispatch_menu_action(3, true),
         InputOutcome::Action(Action::Quit)
     ));
-}
-#[test]
-fn welcome_pending_ctrl_c_quits_instantly() {
-    let mut app = test_app();
-    app.auth_state = AuthState::Pending { error: None };
-    let outcome = app.handle_input(&ctrl_c());
-    assert!(matches!(outcome, InputOutcome::Action(Action::Quit)));
-    assert!(app.pending_action.is_none());
-}
-#[test]
-fn welcome_authenticating_ctrl_c_quits_instantly() {
-    let mut app = test_app();
-    app.auth_state = AuthState::Authenticating {
-        request_seq: 1,
-        handle: None,
-        auth_url: None,
-        mode: AuthMode::Command,
-    };
-    let outcome = app.handle_input(&ctrl_c());
-    assert!(matches!(outcome, InputOutcome::Action(Action::Quit)));
-    assert!(app.pending_action.is_none());
 }
 #[test]
 fn page_keys_from_prompt_page_conversation_without_mutating_prompt() {
@@ -4689,33 +4033,8 @@ fn prompt_focused_bare_text_chars_promote_no_action() {
     }
 }
 #[test]
-fn welcome_pending_l_triggers_login() {
-    let mut app = test_app();
-    app.auth_state = AuthState::Pending { error: None };
-    app.welcome_prompt_focused = false;
-    let outcome = app.handle_input(&key_event(KeyCode::Char('l'), KeyModifiers::NONE));
-    assert!(matches!(outcome, InputOutcome::Action(Action::Login)));
-}
-#[test]
-fn welcome_pending_enter_triggers_login() {
-    let mut app = test_app();
-    app.auth_state = AuthState::Pending { error: None };
-    app.welcome_prompt_focused = false;
-    let outcome = app.handle_input(&key_event(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(matches!(outcome, InputOutcome::Action(Action::Login)));
-}
-#[test]
-fn welcome_pending_n_is_unchanged() {
-    let mut app = test_app();
-    app.auth_state = AuthState::Pending { error: None };
-    app.welcome_prompt_focused = false;
-    let outcome = app.handle_input(&key_event(KeyCode::Char('n'), KeyModifiers::NONE));
-    assert!(matches!(outcome, InputOutcome::Unchanged));
-}
-#[test]
 fn welcome_done_n_leaves_home() {
     let mut app = test_app();
-    app.auth_state = AuthState::Done;
     let outcome = app.handle_input(&key_event(KeyCode::Char('n'), KeyModifiers::NONE));
     assert!(matches!(
         outcome,
@@ -4727,7 +4046,6 @@ fn welcome_done_n_leaves_home() {
 fn welcome_done_ctrl_p_leaves_home() {
     for focused in [true, false] {
         let mut app = test_app();
-        app.auth_state = AuthState::Done;
         app.welcome_prompt_focused = focused;
         let outcome = app.handle_input(&key_event(KeyCode::Char('p'), KeyModifiers::CONTROL));
         assert!(
@@ -4740,7 +4058,6 @@ fn welcome_done_ctrl_p_leaves_home() {
 #[test]
 fn welcome_done_ctrl_w_opens_new_worktree_dialog() {
     let mut app = test_app();
-    app.auth_state = AuthState::Done;
     app.cwd_has_git_ancestor = true;
     let outcome = app.handle_input(&key_event(KeyCode::Char('w'), KeyModifiers::CONTROL));
     assert!(matches!(
@@ -4758,7 +4075,6 @@ fn welcome_paste_chords_leave_home() {
     ];
     for (mods, focused) in chords.iter().flat_map(|m| [(*m, true), (*m, false)]) {
         let mut app = test_app();
-        app.auth_state = AuthState::Done;
         app.welcome_prompt_focused = focused;
         let outcome = app.handle_input(&key_event(KeyCode::Char('v'), mods));
         assert!(
@@ -4771,7 +4087,6 @@ fn welcome_paste_chords_leave_home() {
 #[test]
 fn worktree_dialog_enter_creates_worktree_session() {
     let mut app = test_app();
-    app.auth_state = AuthState::Done;
     app.new_worktree_dialog = Some(NewWorktreeDialogState::new());
     let outcome = app.handle_input(&key_event(KeyCode::Enter, KeyModifiers::NONE));
     assert!(matches!(
@@ -4787,7 +4102,6 @@ fn worktree_dialog_enter_creates_worktree_session() {
 #[test]
 fn worktree_dialog_modified_enter_is_ignored() {
     let mut app = test_app();
-    app.auth_state = AuthState::Done;
     app.new_worktree_dialog = Some(NewWorktreeDialogState::new());
     let outcome = app.handle_input(&key_event(KeyCode::Enter, KeyModifiers::CONTROL));
     assert!(matches!(outcome, InputOutcome::Unchanged));
@@ -4799,7 +4113,6 @@ fn worktree_dialog_modified_enter_is_ignored() {
 #[test]
 fn worktree_dialog_enter_threads_label() {
     let mut app = test_app();
-    app.auth_state = AuthState::Done;
     app.new_worktree_dialog = Some(NewWorktreeDialogState::new());
     for c in "wolves".chars() {
         app.handle_input(&key_event(KeyCode::Char(c), KeyModifiers::NONE));
@@ -4818,7 +4131,6 @@ fn worktree_dialog_enter_threads_label() {
 #[test]
 fn worktree_dialog_esc_closes() {
     let mut app = test_app();
-    app.auth_state = AuthState::Done;
     app.new_worktree_dialog = Some(NewWorktreeDialogState::new());
     let outcome = app.handle_input(&key_event(KeyCode::Esc, KeyModifiers::NONE));
     assert!(matches!(outcome, InputOutcome::Changed));
@@ -4827,7 +4139,6 @@ fn worktree_dialog_esc_closes() {
 #[test]
 fn worktree_dialog_typing_updates_label() {
     let mut app = test_app();
-    app.auth_state = AuthState::Done;
     app.new_worktree_dialog = Some(NewWorktreeDialogState::new());
     let outcome = app.handle_input(&key_event(KeyCode::Char('h'), KeyModifiers::NONE));
     assert!(matches!(outcome, InputOutcome::Changed));
@@ -4839,7 +4150,6 @@ fn worktree_dialog_typing_updates_label() {
 #[test]
 fn worktree_dialog_backspace_removes_char() {
     let mut app = test_app();
-    app.auth_state = AuthState::Done;
     let mut dialog = NewWorktreeDialogState::new();
     dialog.set_label("test");
     app.new_worktree_dialog = Some(dialog);
@@ -4850,7 +4160,6 @@ fn worktree_dialog_backspace_removes_char() {
 #[test]
 fn worktree_dialog_enforces_byte_cap_for_typing_and_middle_paste() {
     let mut app = test_app();
-    app.auth_state = AuthState::Done;
     let mut dialog = NewWorktreeDialogState::new();
     dialog.set_label("a".repeat(98));
     let _ = dialog.set_cursor_byte(1);
@@ -4872,7 +4181,6 @@ fn worktree_dialog_enforces_byte_cap_for_typing_and_middle_paste() {
 #[test]
 fn worktree_dialog_paste_is_scoped_away_from_welcome_prompt() {
     let mut app = test_app();
-    app.auth_state = AuthState::Done;
     let mut dialog = NewWorktreeDialogState::new();
     dialog.set_label("ab");
     let _ = dialog.set_cursor_byte(1);
@@ -4881,229 +4189,6 @@ fn worktree_dialog_paste_is_scoped_away_from_welcome_prompt() {
     assert!(matches!(outcome, InputOutcome::Changed));
     assert_eq!(app.new_worktree_dialog.as_ref().unwrap().label(), "a中b");
     assert!(app.welcome_prompt.text().is_empty());
-}
-#[test]
-fn authenticating_loopback_esc_quits() {
-    let mut app = test_app();
-    app.auth_state = AuthState::Authenticating {
-        request_seq: 1,
-        handle: None,
-        auth_url: None,
-        mode: AuthMode::Loopback,
-    };
-    let outcome = app.handle_input(&key_event(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(matches!(outcome, InputOutcome::Action(Action::Quit)));
-}
-#[test]
-fn authenticating_command_esc_quits() {
-    let mut app = test_app();
-    app.auth_state = AuthState::Authenticating {
-        request_seq: 1,
-        handle: None,
-        auth_url: None,
-        mode: AuthMode::Command,
-    };
-    let outcome = app.handle_input(&key_event(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(matches!(outcome, InputOutcome::Action(Action::Quit)));
-}
-/// Regression (user report): 'q' must type into the auth-code input, not quit.
-#[test]
-fn authenticating_loopback_q_types_into_code_input() {
-    let mut app = test_app();
-    app.auth_state = AuthState::Authenticating {
-        request_seq: 1,
-        handle: None,
-        auth_url: None,
-        mode: AuthMode::Loopback,
-    };
-    let outcome = app.handle_input(&key_event(KeyCode::Char('q'), KeyModifiers::NONE));
-    assert!(
-        matches!(outcome, InputOutcome::Changed),
-        "typing 'q' must edit the auth code input, got {outcome:?}"
-    );
-    assert_eq!(app.auth_code_input.text(), "q");
-}
-/// Users reflex-type the displayed device code; bare 'q' must not abort.
-#[test]
-fn authenticating_device_and_command_q_does_not_quit() {
-    for mode in [AuthMode::Device, AuthMode::Command] {
-        let mut app = test_app();
-        app.auth_state = AuthState::Authenticating {
-            request_seq: 1,
-            handle: None,
-            auth_url: None,
-            mode,
-        };
-        let outcome = app.handle_input(&key_event(KeyCode::Char('q'), KeyModifiers::NONE));
-        assert!(
-            matches!(outcome, InputOutcome::Unchanged),
-            "bare 'q' must not quit during {mode:?} auth, got {outcome:?}"
-        );
-    }
-}
-/// Advertised cancel keys must survive the bare-'q' removal.
-#[test]
-fn authenticating_advertised_cancel_keys_still_quit() {
-    for mode in [AuthMode::Loopback, AuthMode::Device, AuthMode::Command] {
-        for (code, mods) in [
-            (KeyCode::Char('q'), KeyModifiers::CONTROL),
-            (KeyCode::Char('c'), KeyModifiers::CONTROL),
-            (KeyCode::Esc, KeyModifiers::NONE),
-        ] {
-            let mut app = test_app();
-            app.auth_state = AuthState::Authenticating {
-                request_seq: 1,
-                handle: None,
-                auth_url: None,
-                mode,
-            };
-            let outcome = app.handle_input(&key_event(code, mods));
-            assert!(
-                matches!(outcome, InputOutcome::Action(Action::Quit)),
-                "{code:?}+{mods:?} must still quit during {mode:?} auth, got {outcome:?}"
-            );
-        }
-    }
-}
-#[test]
-fn authenticating_loopback_char_mutates_input() {
-    let mut app = test_app();
-    app.auth_state = AuthState::Authenticating {
-        request_seq: 1,
-        handle: None,
-        auth_url: None,
-        mode: AuthMode::Loopback,
-    };
-    let outcome = app.handle_input(&key_event(KeyCode::Char('a'), KeyModifiers::NONE));
-    assert!(matches!(outcome, InputOutcome::Changed));
-    assert_eq!(app.auth_code_input.text(), "a");
-}
-#[test]
-fn authenticating_loopback_readline_control_chords_are_ignored() {
-    for code in [KeyCode::Char('u'), KeyCode::Char('d')] {
-        let mut app = test_app();
-        app.auth_state = AuthState::Authenticating {
-            request_seq: 1,
-            handle: None,
-            auth_url: None,
-            mode: AuthMode::Loopback,
-        };
-        app.auth_code_input.set_text("token");
-        let outcome = app.handle_input(&key_event(code, KeyModifiers::CONTROL));
-        assert!(matches!(outcome, InputOutcome::Changed));
-        assert_eq!(app.auth_code_input.text(), "token");
-    }
-}
-#[cfg(target_os = "windows")]
-#[test]
-fn authenticating_loopback_altgr_char_mutates_input() {
-    let mut app = test_app();
-    app.auth_state = AuthState::Authenticating {
-        request_seq: 1,
-        handle: None,
-        auth_url: None,
-        mode: AuthMode::Loopback,
-    };
-    let outcome = app.handle_input(&key_event(
-        KeyCode::Char('@'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT,
-    ));
-    assert!(matches!(outcome, InputOutcome::Changed));
-    assert_eq!(app.auth_code_input.text(), "@");
-}
-#[test]
-fn authenticating_loopback_backspace_removes_char() {
-    let mut app = test_app();
-    app.auth_state = AuthState::Authenticating {
-        request_seq: 1,
-        handle: None,
-        auth_url: None,
-        mode: AuthMode::Loopback,
-    };
-    app.auth_code_input.set_text("ab");
-    let outcome = app.handle_input(&key_event(KeyCode::Backspace, KeyModifiers::NONE));
-    assert!(matches!(outcome, InputOutcome::Changed));
-    assert_eq!(app.auth_code_input.text(), "a");
-}
-#[test]
-fn authenticating_loopback_paste_appends_text() {
-    let mut app = test_app();
-    app.auth_state = AuthState::Authenticating {
-        request_seq: 1,
-        handle: None,
-        auth_url: None,
-        mode: AuthMode::Loopback,
-    };
-    app.auth_code_input.set_text("tok");
-    let outcome = app.handle_input(&Event::Paste("en_value".to_string()));
-    assert!(matches!(outcome, InputOutcome::Changed));
-    assert_eq!(app.auth_code_input.text(), "token_value");
-}
-#[test]
-fn authenticating_loopback_cursor_edit_and_paste_stay_scoped() {
-    let mut app = test_app();
-    app.auth_state = AuthState::Authenticating {
-        request_seq: 1,
-        handle: None,
-        auth_url: None,
-        mode: AuthMode::Loopback,
-    };
-    app.auth_code_input.set_text("ab");
-    let _ = app.handle_input(&key_event(KeyCode::Left, KeyModifiers::NONE));
-    let _ = app.handle_input(&Event::Paste("中\r\n".to_owned()));
-    assert_eq!(app.auth_code_input.text(), "a中b");
-    assert!(app.welcome_prompt.text().is_empty());
-    let _ = app.handle_input(&key_event(KeyCode::Delete, KeyModifiers::NONE));
-    assert_eq!(app.auth_code_input.text(), "a中");
-}
-#[test]
-fn authenticating_loopback_uses_canonical_super_v_paste() {
-    let mut app = test_app();
-    app.auth_state = AuthState::Authenticating {
-        request_seq: 1,
-        handle: None,
-        auth_url: None,
-        mode: AuthMode::Loopback,
-    };
-    crate::clipboard::set_clipboard_probe_hook(crate::clipboard::ClipboardProbeHook::no_raster(
-        Some("secret\r\n"),
-    ));
-    let outcome = app.handle_input(&key_event(KeyCode::Char('v'), KeyModifiers::SUPER));
-    crate::clipboard::clear_clipboard_probe_hook();
-    assert!(matches!(outcome, InputOutcome::Changed));
-    assert_eq!(app.auth_code_input.text(), "secret");
-    assert!(app.welcome_prompt.text().is_empty());
-}
-#[test]
-fn authenticating_loopback_enter_empty_is_noop() {
-    let mut app = test_app();
-    app.auth_state = AuthState::Authenticating {
-        request_seq: 1,
-        handle: None,
-        auth_url: None,
-        mode: AuthMode::Loopback,
-    };
-    app.auth_code_input.set_text("   ");
-    let outcome = app.handle_input(&key_event(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(matches!(outcome, InputOutcome::Unchanged));
-}
-#[test]
-fn authenticating_loopback_enter_with_content_submits() {
-    let mut app = test_app();
-    app.auth_state = AuthState::Authenticating {
-        request_seq: 1,
-        handle: None,
-        auth_url: None,
-        mode: AuthMode::Loopback,
-    };
-    app.auth_code_input.set_text(" token123 ");
-    let outcome = app.handle_input(&key_event(KeyCode::Enter, KeyModifiers::NONE));
-    match outcome {
-        InputOutcome::Action(Action::SubmitAuthCode(code)) => {
-            assert_eq!(code, "token123");
-        }
-        other => panic!("expected SubmitAuthCode, got {:?}", other),
-    }
 }
 /// A bare `Moved` after a press means the release was lost: the press must end, never promote into a selection.
 #[test]
@@ -5564,31 +4649,6 @@ fn scroll_event_does_not_stash_when_blocking_modal_open() {
     );
 }
 #[test]
-fn welcome_privacy_banner_hover_triggers_redraw() {
-    let mut app = test_app();
-    app.active_view = ActiveView::Welcome;
-    app.welcome_privacy_banner_opt_in_rect = Some(ratatui::layout::Rect::new(50, 10, 8, 1));
-    app.welcome_privacy_banner_opt_out_rect = Some(ratatui::layout::Rect::new(25, 10, 24, 1));
-    app.welcome_privacy_banner_terms_rect = Some(ratatui::layout::Rect::new(7, 11, 5, 1));
-    app.welcome_privacy_banner_policy_rect = Some(ratatui::layout::Rect::new(17, 11, 14, 1));
-    let over = left_mouse(MouseEventKind::Moved, 52, 10);
-    assert!(matches!(app.handle_input(&over), InputOutcome::Changed));
-    assert!(app.welcome_on_privacy_banner);
-    let cross = left_mouse(MouseEventKind::Moved, 30, 10);
-    assert!(matches!(app.handle_input(&cross), InputOutcome::Changed));
-    assert!(app.welcome_on_privacy_banner);
-    let over_legal = left_mouse(MouseEventKind::Moved, 10, 11);
-    assert!(matches!(
-        app.handle_input(&over_legal),
-        InputOutcome::Changed
-    ));
-    assert!(app.welcome_on_privacy_banner);
-    let leave = left_mouse(MouseEventKind::Moved, 5, 5);
-    assert!(matches!(app.handle_input(&leave), InputOutcome::Changed));
-    assert!(!app.welcome_on_privacy_banner);
-    assert!(matches!(app.handle_input(&leave), InputOutcome::Unchanged));
-}
-#[test]
 fn welcome_doc_viewer_is_scroll_blocking_and_wheel_scrolls_content() {
     let mut app = test_app();
     app.active_view = ActiveView::Welcome;
@@ -5694,13 +4754,7 @@ fn dashboard_usage_modal_is_scroll_blocking() {
     let mut d = crate::views::dashboard::DashboardState::new();
     d.usage_modal = Some(Box::new(UsageInfoModalState::new(
         UsageInfoTab::UsageLimit,
-        UsageInfoContext {
-            session_id: None,
-            usage_visible: true,
-            chat_kind: false,
-            billing_redirect_url: None,
-            subscription_tier: None,
-        },
+        UsageInfoContext { session_id: None },
     )));
     app.dashboard = Some(d);
     assert!(
@@ -5981,7 +5035,6 @@ fn dashboard_picker_esc_after_search_click_restores_the_selection() {
         },
         Some(surface),
         false,
-        None,
     );
     let overlay = theme.selection_overlay();
     let row_text = |y: u16| {
@@ -7645,7 +6698,6 @@ fn welcome_ctrl_e_cycles_workspace_mode() {
     let mut app = test_app();
     app.chat_mode = true;
     app.active_view = ActiveView::Welcome;
-    app.auth_state = AuthState::Done;
     app.trust_state = TrustState::Done;
     assert_eq!(app.welcome_workspace_mode, WelcomeWorkspaceMode::Sandbox);
     let key = Event::Key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
@@ -7665,7 +6717,6 @@ fn welcome_ack_cancel_clears_history_bypass() {
     let mut app = test_app();
     app.chat_mode = true;
     app.active_view = ActiveView::Welcome;
-    app.auth_state = AuthState::Done;
     app.trust_state = TrustState::Done;
     app.welcome_local_workspace_ack_pending = true;
     app.welcome_workspace_mode = WelcomeWorkspaceMode::LocalWorkspace;
@@ -7690,7 +6741,6 @@ fn welcome_workspace_click_selects_mode() {
     let mut app = test_app();
     app.chat_mode = true;
     app.active_view = ActiveView::Welcome;
-    app.auth_state = AuthState::Done;
     app.trust_state = TrustState::Done;
     app.welcome_workspace_mode_rects = WorkspaceModeHitRects {
         options: [
@@ -7719,7 +6769,6 @@ fn welcome_workspace_locked_ignores_cycle_and_click() {
     let mut app = test_app();
     app.chat_mode = true;
     app.active_view = ActiveView::Welcome;
-    app.auth_state = AuthState::Done;
     app.trust_state = TrustState::Done;
     app.local_workspace_startup_locked = true;
     app.welcome_workspace_mode = WelcomeWorkspaceMode::LocalWorkspace;
@@ -7759,7 +6808,6 @@ fn welcome_ctrl_e_ignored_while_history_picker_open() {
     let mut app = test_app();
     app.chat_mode = true;
     app.active_view = ActiveView::Welcome;
-    app.auth_state = AuthState::Done;
     app.trust_state = TrustState::Done;
     app.session_picker_entries = Some(vec![]);
     app.session_picker_state.set_query("keep-me");
@@ -7773,49 +6821,6 @@ fn welcome_ctrl_e_ignored_while_history_picker_open() {
     );
     assert_eq!(app.session_picker_state.query(), "keep-me");
     let _ = WelcomeWorkspaceMode::Sandbox;
-}
-#[cfg(feature = "local-workspace")]
-#[test]
-fn welcome_ctrl_e_ignored_while_authenticating() {
-    use crate::views::welcome::WelcomeWorkspaceMode;
-    let mut app = test_app();
-    app.chat_mode = true;
-    app.active_view = ActiveView::Welcome;
-    app.auth_state = AuthState::Authenticating {
-        request_seq: 1,
-        handle: None,
-        auth_url: None,
-        mode: AuthMode::Command,
-    };
-    app.trust_state = TrustState::Done;
-    assert_eq!(app.welcome_workspace_mode, WelcomeWorkspaceMode::Sandbox);
-    let key = Event::Key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
-    let _ = app.handle_input(&key);
-    assert_eq!(
-        app.welcome_workspace_mode,
-        WelcomeWorkspaceMode::Sandbox,
-        "Ctrl+E must not cycle mode before auth is Done"
-    );
-}
-#[cfg(feature = "local-workspace")]
-#[test]
-fn welcome_ctrl_e_ignored_when_zdr_blocked() {
-    use crate::views::welcome::WelcomeWorkspaceMode;
-    let mut app = test_app();
-    app.chat_mode = true;
-    app.active_view = ActiveView::Welcome;
-    app.auth_state = AuthState::Done;
-    app.trust_state = TrustState::Done;
-    app.is_zdr = true;
-    app.zdr_access_enabled = false;
-    assert_eq!(app.welcome_workspace_mode, WelcomeWorkspaceMode::Sandbox);
-    let key = Event::Key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
-    let _ = app.handle_input(&key);
-    assert_eq!(
-        app.welcome_workspace_mode,
-        WelcomeWorkspaceMode::Sandbox,
-        "Ctrl+E must not cycle mode on ZDR-blocked welcome"
-    );
 }
 /// Outside leader mode the dashboard attaches a session as a popup, not an overlay. Its header's `[Dashboard]` must
 /// dismiss the popup, not toggle the whole dashboard closed (`OpenDashboard` from the dashboard view exits it); and since

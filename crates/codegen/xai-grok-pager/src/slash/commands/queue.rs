@@ -38,8 +38,6 @@ mod tests {
             models,
             session_id: sid,
             screen_mode: crate::app::ScreenMode::Minimal,
-            billing_surface_visible: true,
-            usage_command_visible: true,
             pager_state: PagerLocalSnapshot::default(),
         };
         match (QueueCommand.run(&mut ctx, ""), sid.is_some()) {

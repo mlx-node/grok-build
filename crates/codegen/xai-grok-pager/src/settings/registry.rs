@@ -306,23 +306,6 @@ impl FeatureOverrideState {
     }
 }
 
-/// Why `coding_data_sharing` cannot be changed in the settings modal.
-/// Computed by `AppView::coding_data_sharing_lock`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CodingDataSharingLock {
-    Zdr,
-    TeamManaged,
-}
-
-impl CodingDataSharingLock {
-    pub fn reason(self) -> &'static str {
-        match self {
-            Self::Zdr => "Your team has Zero Data Retention.",
-            Self::TeamManaged => "Managed by your team admin.",
-        }
-    }
-}
-
 /// Snapshot of pager-local state captured when the modal opens.
 /// Used by `current_value_for` to render against LIVE state rather than the on-disk `UiConfig`.
 /// Refreshed by `refresh_open_settings_modals` after every mutation.
@@ -340,12 +323,6 @@ pub struct PagerLocalSnapshot {
     /// `(display_name, ModelId)` pairs from the active session's catalog.
     /// Cloned into the snapshot so the modal's validator and resolver are self-contained (the modal outlives the borrow on `app.agents`).
     pub available_models: Vec<(String, acp::ModelId)>,
-    /// Whether the user has opted OUT of coding data sharing. Lives in auth metadata (no `UiConfig` field). The mapping
-    /// is inverted: `opt_out == false` renders as the canonical "opt-in". The snapshot default is `true` (opted out) to
-    /// match the safer consumer default.
-    pub coding_data_sharing_opt_out: bool,
-    /// Why `coding_data_sharing` cannot be changed here (`None` means editable).
-    pub coding_data_sharing_lock: Option<CodingDataSharingLock>,
     /// Whether plan mode is active.
     /// Uses effective state (`pending.unwrap_or(active)`) so rapid toggles don't double-send.
     /// Refreshed on all mutation paths including ACP `CurrentModeUpdate`.
@@ -380,8 +357,6 @@ impl Default for PagerLocalSnapshot {
             auto_mode: false,
             current_model_name: None,
             available_models: Vec::new(),
-            coding_data_sharing_opt_out: true,
-            coding_data_sharing_lock: None,
             plan_mode_active: false,
             show_tips: None,
             auto_update: None,
@@ -710,12 +685,6 @@ pub fn current_value_for(
         )),
         // max_thoughts_width: `u16` widened to `i64`.
         "max_thoughts_width" => Some(SettingValue::Int(ui.max_thoughts_width as i64)),
-        // coding_data_sharing: inverts the `_opt_out` bool.
-        "coding_data_sharing" => Some(SettingValue::Enum(if pager.coding_data_sharing_opt_out {
-            "opt-out"
-        } else {
-            "opt-in"
-        })),
         // plan_mode: canonical via `PlanModeKind::from_bool().as_canonical()`.
         "plan_mode" => Some(SettingValue::Enum(
             crate::app::actions::PlanModeKind::from_bool(pager.plan_mode_active).as_canonical(),
@@ -742,11 +711,6 @@ pub fn current_value_for(
 
         _ => None,
     }
-}
-
-/// Consent chooser: no docs tip, and no `d` reset inside the chooser (hint or key).
-pub fn is_consent_chooser(key: &str) -> bool {
-    key == "coding_data_sharing"
 }
 
 /// Default value for `key`, derived from the registry metadata.
@@ -973,17 +937,6 @@ mod tests {
                     assert_eq!(
                         *default, ui.max_thoughts_width as i64,
                         "max_thoughts_width default drifts from UiConfig::default()",
-                    );
-                }
-                // coding_data_sharing: no UiConfig field; the default is pinned against auth metadata (opt_out=true reads as "opt-out")
-                ("coding_data_sharing", SettingKind::Enum { default, .. }) => {
-                    let expected = "opt-out";
-                    assert_eq!(
-                        *default, expected,
-                        "coding_data_sharing registry default must be 'opt-out' — \
-                         the on-disk source of truth is `AuthEntry::coding_data_retention_opt_out: \
-                         bool` (defaults to `true`, i.e. user has opted out until they \
-                         explicitly share or the server opts them in)",
                     );
                 }
                 // CLI batch: fields live on CliConfig, not UiConfig.

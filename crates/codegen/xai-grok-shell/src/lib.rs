@@ -14,7 +14,6 @@ pub(crate) use xai_grok_telemetry::unified_log;
 pub use xai_tracing_macros::{teprintln, timed, tprintln};
 pub mod agent;
 pub mod auth {
-    pub use crate::agent::init::run_cli_logout;
     pub use xai_grok_login::*;
 }
 pub mod builtin;

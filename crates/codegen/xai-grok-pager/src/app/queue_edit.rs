@@ -149,7 +149,9 @@ impl AgentView {
                             InputOutcome::Changed
                         }
                     };
-                    self.set_active_pane(pending_target, true);
+                    if !matches!(self.prompt_mode, PromptMode::EditingQueued { .. }) {
+                        self.set_active_pane(pending_target, true);
+                    }
                     return outcome;
                 }
                 EditConfirmResult::Discard => {
@@ -331,16 +333,35 @@ impl AgentView {
         server_id: Option<String>,
         drain: bool,
     ) -> InputOutcome {
+        // Refuse retired xAI commands (`/login`, `/logout`, `/privacy`) before closing edit mode
+        // so draft text, cursor, attachments, and any server edit hold remain intact.
+        // Uses raw composer text (so leading image chips keep literal prompt semantics) and skips
+        // unchanged rows so already-accepted literal rows (e.g. from `/plan /privacy ...`) save cleanly.
+        if let PromptMode::EditingQueued {
+            kind:
+                crate::app::agent::QueueEntryKind::Prompt
+                | crate::app::agent::QueueEntryKind::Command,
+            ref original,
+            ..
+        } = self.prompt_mode
+            && self.prompt.text() != original
+            && let Some(message) =
+                crate::slash::retired_local_command_message_for_input(self.prompt.text())
+        {
+            self.show_retired_command_notice(message);
+            return InputOutcome::Changed;
+        }
         // A pager builtin left in the row would reach the model verbatim as a literal `/…` string:
         // the agent's resolve() reserves pager-owned names without handling them.
         // Only a `Prompt` row in normal composer mode qualifies; bash and remember rows stay text.
-        if matches!(
-            self.prompt_mode,
-            PromptMode::EditingQueued {
-                kind: crate::app::agent::QueueEntryKind::Prompt,
-                ..
-            }
-        ) && self.prompt_input_mode == PromptInputMode::Normal
+        if self.prompt_input_mode == PromptInputMode::Normal
+            && matches!(
+                self.prompt_mode,
+                PromptMode::EditingQueued {
+                    kind: crate::app::agent::QueueEntryKind::Prompt,
+                    ..
+                }
+            )
             && crate::slash::is_complete_builtin_invocation(
                 self.prompt.text(),
                 self.prompt.slash_controller.registry(),
@@ -477,8 +498,20 @@ impl AgentView {
         server_id: Option<String>,
         kind: crate::app::agent::QueueEntryKind,
     ) -> InputOutcome {
-        let text = self.prompt.text().trim().to_string();
+        let raw_text = self.prompt.text();
+        let text = raw_text.trim().to_string();
         if text.is_empty() {
+            return InputOutcome::Changed;
+        }
+        let text_changed = match &self.prompt_mode {
+            PromptMode::EditingQueued { original, .. } => raw_text != original,
+            _ => true,
+        };
+        if text_changed
+            && kind != crate::app::agent::QueueEntryKind::BashCommand
+            && let Some(message) = crate::slash::retired_local_command_message_for_input(&text)
+        {
+            self.show_retired_command_notice(message);
             return InputOutcome::Changed;
         }
         if !self.session.state.is_turn_running() {
@@ -2323,5 +2356,359 @@ mod tests {
         );
         assert_eq!(nth(&agent.shared_queue, 0).text, "server one");
         assert!(matches!(agent.prompt_mode, PromptMode::Normal));
+    }
+
+    #[test]
+    fn running_turn_edit_interject_rejects_retired_commands_and_allows_qualified_skills() {
+        for (cmd, expected) in [
+            ("/login", crate::slash::RETIRED_ACCOUNT_COMMAND_MESSAGE),
+            (
+                "/Login --device-code",
+                crate::slash::RETIRED_ACCOUNT_COMMAND_MESSAGE,
+            ),
+            ("/logout", crate::slash::RETIRED_ACCOUNT_COMMAND_MESSAGE),
+            ("/privacy", crate::slash::RETIRED_PRIVACY_COMMAND_MESSAGE),
+        ] {
+            // Local row mid-turn edit + Send now: original row preserved, not sent, guidance shown.
+            let mut local_agent = enter_edit_local_row();
+            local_agent.prompt.set_text(cmd);
+            let outcome = local_agent.handle_prompt_key_for_test(&force_interject_key());
+            assert!(
+                matches!(outcome, InputOutcome::Changed),
+                "local edit-interject for {cmd} must refuse without emitting an action, got {outcome:?}"
+            );
+            assert_eq!(
+                front_nth(&local_agent.session.pending_prompts, 0).text,
+                "local one",
+                "original local queued row must survive"
+            );
+            assert!(
+                matches!(local_agent.prompt_mode, PromptMode::EditingQueued { .. }),
+                "refused edit-interject stays in edit mode so user can revise or Esc"
+            );
+            assert_eq!(
+                local_agent.toast.as_ref().map(|(m, _)| m.as_str()),
+                Some(expected)
+            );
+
+            // Server row mid-turn edit + Send now: original server row untouched, no QueueInterjectShared.
+            let mut server_agent = make_running_agent();
+            let registry = non_vscode_registry();
+            let ids = server_agent.queue.entry_ids();
+            server_agent.queue.list_state.select_by_id(*nth(&ids, 0));
+            let _ = server_agent.handle_queue_key(&edit_key(), &registry);
+            server_agent.prompt.set_text(cmd);
+
+            let outcome = server_agent.handle_prompt_key_for_test(&force_interject_key());
+            assert!(
+                matches!(outcome, InputOutcome::Changed),
+                "server edit-interject for {cmd} must refuse without emitting QueueInterjectShared, got {outcome:?}"
+            );
+            assert_eq!(nth(&server_agent.shared_queue, 0).text, "server one");
+            assert_eq!(
+                server_agent.toast.as_ref().map(|(m, _)| m.as_str()),
+                Some(expected)
+            );
+        }
+
+        // Qualified skill names must still be allowed on both local and server edit-interject.
+        for qualified in ["/acme:login now", "/acme:privacy"] {
+            let mut local_agent = enter_edit_local_row();
+            local_agent.prompt.set_text(qualified);
+            let outcome = local_agent.handle_prompt_key_for_test(&force_interject_key());
+            match outcome {
+                InputOutcome::Action(Action::Interject { text, .. }) => {
+                    assert_eq!(text, qualified);
+                }
+                other => panic!("expected Interject for {qualified}, got {other:?}"),
+            }
+
+            let mut server_agent = make_running_agent();
+            let registry = non_vscode_registry();
+            let ids = server_agent.queue.entry_ids();
+            server_agent.queue.list_state.select_by_id(*nth(&ids, 0));
+            let _ = server_agent.handle_queue_key(&edit_key(), &registry);
+            server_agent.prompt.set_text(qualified);
+            let outcome = server_agent.handle_prompt_key_for_test(&force_interject_key());
+            match outcome {
+                InputOutcome::Action(Action::QueueInterjectShared { new_text, .. }) => {
+                    assert_eq!(new_text.as_deref(), Some(qualified));
+                }
+                other => panic!("expected QueueInterjectShared for {qualified}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn running_turn_edit_enter_refuses_retired_commands_in_place_and_allows_qualified_skills() {
+        for (cmd, expected) in [
+            ("/login", crate::slash::RETIRED_ACCOUNT_COMMAND_MESSAGE),
+            ("/logout", crate::slash::RETIRED_ACCOUNT_COMMAND_MESSAGE),
+            ("/privacy", crate::slash::RETIRED_PRIVACY_COMMAND_MESSAGE),
+            (
+                "/PRIVACY opt-out",
+                crate::slash::RETIRED_PRIVACY_COMMAND_MESSAGE,
+            ),
+        ] {
+            // Local prompt row with an attached image: Enter refuses before closing edit mode,
+            // preserving draft text, cursor, attachment, and the original queued row.
+            let mut local_agent = enter_edit_local_row();
+            local_agent.prompt.set_text(cmd);
+            local_agent.prompt.set_cursor(cmd.len());
+            local_agent
+                .prompt
+                .images
+                .push(crate::prompt_images::from_clipboard_data(
+                    &crate::clipboard::ImageData {
+                        data: vec![1, 2, 3],
+                        mime_type: "image/png".into(),
+                    },
+                ));
+            let outcome = local_agent.handle_prompt_key_for_test(&enter_key());
+            assert!(
+                matches!(outcome, InputOutcome::Changed),
+                "Enter with {cmd} must refuse in place, got {outcome:?}"
+            );
+            assert!(
+                matches!(local_agent.prompt_mode, PromptMode::EditingQueued { .. }),
+                "edit mode must stay open for {cmd}"
+            );
+            assert_eq!(local_agent.prompt.text(), cmd);
+            assert_eq!(local_agent.prompt.cursor(), cmd.len());
+            assert_eq!(local_agent.prompt.images.len(), 1);
+            assert_eq!(
+                local_agent.toast.as_ref().map(|(m, _)| m.as_str()),
+                Some(expected)
+            );
+            assert_eq!(
+                front_nth(&local_agent.session.pending_prompts, 0).text,
+                "local one",
+                "Enter with {cmd} must not overwrite the original queued row"
+            );
+
+            // Command-kind queued row edited into a retired command also refuses in place.
+            let mut cmd_agent = make_running_agent();
+            let registry = non_vscode_registry();
+            cmd_agent.session.pending_prompts.clear();
+            cmd_agent.session.enqueue_command("/compact".into());
+            cmd_agent.sync_queue_pane();
+            let ids = cmd_agent.queue.entry_ids();
+            cmd_agent.queue.list_state.select_by_id(*ids.last().unwrap());
+            let _ = cmd_agent.handle_queue_key(&edit_key(), &registry);
+            cmd_agent.prompt.set_text(cmd);
+            let outcome = cmd_agent.handle_prompt_key_for_test(&enter_key());
+            assert!(
+                matches!(outcome, InputOutcome::Changed),
+                "command row edited to {cmd} must refuse in place, got {outcome:?}"
+            );
+            assert!(matches!(
+                cmd_agent.prompt_mode,
+                PromptMode::EditingQueued { .. }
+            ));
+            assert_eq!(cmd_agent.prompt.text(), cmd);
+            assert_eq!(
+                cmd_agent.toast.as_ref().map(|(m, _)| m.as_str()),
+                Some(expected)
+            );
+            assert_eq!(
+                front_nth(&cmd_agent.session.pending_prompts, 0).text,
+                "/compact",
+                "original command row must not be overwritten by {cmd}"
+            );
+
+            // Server row edited into a retired command refuses in place and keeps its edit hold.
+            let mut server_agent = make_running_agent();
+            let ids = server_agent.queue.entry_ids();
+            server_agent.queue.list_state.select_by_id(*nth(&ids, 0));
+            let _ = server_agent.handle_queue_key(&edit_key(), &registry);
+            server_agent.pending_effects.clear();
+            server_agent.prompt.set_text(cmd);
+            let outcome = server_agent.handle_prompt_key_for_test(&enter_key());
+            assert!(
+                matches!(outcome, InputOutcome::Changed),
+                "server row edited to {cmd} must refuse in place, got {outcome:?}"
+            );
+            assert!(matches!(
+                server_agent.prompt_mode,
+                PromptMode::EditingQueued { .. }
+            ));
+            assert_eq!(server_agent.prompt.text(), cmd);
+            assert!(
+                !server_agent
+                    .pending_effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::QueueReleaseEdit { .. })),
+                "refused server edit must keep its edit hold while edit mode stays open"
+            );
+            assert_eq!(nth(&server_agent.shared_queue, 0).text, "server one");
+        }
+
+        // Qualified skills still save into the queued row cleanly on Enter.
+        for qualified in ["/acme:login now", "/acme:privacy"] {
+            let mut local_agent = enter_edit_local_row();
+            local_agent.prompt.set_text(qualified);
+            let outcome = local_agent.handle_prompt_key_for_test(&enter_key());
+            assert!(
+                matches!(outcome, InputOutcome::Action(Action::DrainQueue)),
+                "qualified {qualified} must save into local row, got {outcome:?}"
+            );
+            assert_eq!(
+                front_nth(&local_agent.session.pending_prompts, 0).text,
+                qualified
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_row_edit_in_bash_composer_mode_refuses_retired_command_in_place() {
+        let mut agent = make_running_agent();
+        let registry = non_vscode_registry();
+        let ids = agent.queue.entry_ids();
+        agent.queue.list_state.select_by_id(*nth(&ids, 0));
+        let _ = agent.handle_queue_key(&edit_key(), &registry);
+        agent.pending_effects.clear();
+        agent.prompt.set_text("");
+        let _ = agent.handle_prompt_key_for_test(&KeyEvent::new(
+            KeyCode::Char('!'),
+            KeyModifiers::NONE,
+        ));
+        assert_eq!(
+            agent.prompt_input_mode,
+            crate::app::agent_view::PromptInputMode::Bash
+        );
+        agent.prompt.set_text("/privacy");
+
+        for key in [enter_key(), force_interject_key()] {
+            let outcome = agent.handle_prompt_key_for_test(&key);
+            assert!(
+                matches!(outcome, InputOutcome::Changed),
+                "expected in-place refusal for {key:?}, got {outcome:?}"
+            );
+            assert!(matches!(agent.prompt_mode, PromptMode::EditingQueued { .. }));
+            assert_eq!(agent.prompt.text(), "/privacy");
+            assert!(
+                !agent
+                    .pending_effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::QueueReleaseEdit { .. })),
+                "refusal must keep the server edit hold open"
+            );
+            assert_eq!(
+                agent.toast.as_ref().map(|(m, _)| m.as_str()),
+                Some(crate::slash::RETIRED_PRIVACY_COMMAND_MESSAGE)
+            );
+            assert_eq!(nth(&agent.shared_queue, 0).text, "server one");
+        }
+    }
+
+    #[test]
+    fn queue_edit_preserves_image_first_and_untouched_literal_rows() {
+        let registry = non_vscode_registry();
+
+        // 1. Leading image chip before `/privacy ...` saves cleanly as a literal prompt.
+        let mut img_agent = enter_edit_local_row();
+        img_agent.prompt.set_text("[Image #1] /privacy should explain data retention");
+        let outcome = img_agent.handle_prompt_key_for_test(&enter_key());
+        assert!(
+            matches!(outcome, InputOutcome::Action(Action::DrainQueue)),
+            "image-first prompt edit must save cleanly, got {outcome:?}"
+        );
+        assert!(matches!(img_agent.prompt_mode, PromptMode::Normal));
+
+        // 2. Untouched local literal row saves via Enter & idle Send now (incl. releasing hook hold)
+        // and interjects mid-turn without getting hijacked into a refused command.
+        for key in [enter_key(), force_interject_key()] {
+            let mut idle_local = make_running_agent();
+            idle_local.session.state = crate::app::agent::AgentState::Idle;
+            idle_local.session.pending_prompts.clear();
+            idle_local
+                .session
+                .enqueue_prompt("/PRIVACY should explain retention".into());
+            let row_id = idle_local.session.pending_prompts.front().unwrap().id;
+            idle_local.session.hook_block_hold = true;
+            idle_local.session.blocked_prompt = Some(crate::app::agent::BlockedPromptContext {
+                row_id,
+                hook_name: None,
+                reason: Some("hook".into()),
+                was_combined: false,
+            });
+            idle_local.sync_queue_pane();
+            idle_local.queue.list_state.select_by_id(row_id);
+            let _ = idle_local.handle_queue_key(&edit_key(), &registry);
+            let outcome = idle_local.handle_prompt_key_for_test(&key);
+            assert!(
+                matches!(outcome, InputOutcome::Action(Action::DrainQueue)),
+                "untouched local literal row save ({key:?}) must take normal save path, got {outcome:?}"
+            );
+            assert!(!idle_local.session.hook_block_hold);
+            assert!(idle_local.session.blocked_prompt.is_none());
+            assert_eq!(
+                front_nth(&idle_local.session.pending_prompts, 0).text,
+                "/PRIVACY should explain retention"
+            );
+        }
+
+        let mut local = make_running_agent();
+        local.session.pending_prompts.clear();
+        local
+            .session
+            .enqueue_prompt("/privacy should explain data retention".into());
+        local.sync_queue_pane();
+        let ids = local.queue.entry_ids();
+        local.queue.list_state.select_by_id(*ids.last().unwrap());
+        let _ = local.handle_queue_key(&edit_key(), &registry);
+        let outcome = local.handle_prompt_key_for_test(&force_interject_key());
+        assert!(
+            matches!(
+                outcome,
+                InputOutcome::Action(Action::Interject { ref text, .. })
+                    if text == "/privacy should explain data retention"
+            ),
+            "untouched local literal row must interject cleanly, got {outcome:?}"
+        );
+
+        // 3. Untouched shared literal row: Enter/idle Send now route via normal QueueEditShared;
+        // mid-turn Send now keeps explicit `new_text: Some(editor_text)` even if another client
+        // concurrently changed the server row while the editor was open.
+        for key in [enter_key(), force_interject_key()] {
+            let mut idle_shared = make_running_agent();
+            idle_shared.session.state = crate::app::agent::AgentState::Idle;
+            idle_shared.shared_queue[0].text = "/PRIVACY should explain retention".into();
+            idle_shared.sync_queue_pane();
+            let ids = idle_shared.queue.entry_ids();
+            idle_shared.queue.list_state.select_by_id(*nth(&ids, 0));
+            let _ = idle_shared.handle_queue_key(&edit_key(), &registry);
+            let outcome = idle_shared.handle_prompt_key_for_test(&key);
+            assert!(
+                matches!(
+                    outcome,
+                    InputOutcome::Action(Action::QueueEditShared { ref new_text, .. })
+                        if new_text == "/PRIVACY should explain retention"
+                ),
+                "untouched shared literal row save ({key:?}) must emit QueueEditShared, got {outcome:?}"
+            );
+        }
+
+        let mut shared = make_running_agent();
+        shared.shared_queue[0].text = "/privacy should explain data retention".into();
+        shared.sync_queue_pane();
+        let ids = shared.queue.entry_ids();
+        shared.queue.list_state.select_by_id(*nth(&ids, 0));
+        let _ = shared.handle_queue_key(&edit_key(), &registry);
+        // Simulate another client concurrently editing the row while our editor is open.
+        shared.shared_queue[0].text = "unseen concurrent edit from peer".into();
+        shared.shared_queue[0].version += 1;
+        shared.sync_queue_pane();
+        let outcome = shared.handle_prompt_key_for_test(&force_interject_key());
+        assert!(
+            matches!(
+                outcome,
+                InputOutcome::Action(Action::QueueInterjectShared {
+                    new_text: Some(ref text),
+                    ..
+                }) if text == "/privacy should explain data retention"
+            ),
+            "untouched shared row Send now must carry explicit editor text, got {outcome:?}"
+        );
     }
 }

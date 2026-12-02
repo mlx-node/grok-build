@@ -57,8 +57,6 @@ pub(crate) fn render_dashboard(
     // When true and there's nothing to show yet, the empty body reads "Loading sessions…" instead of the "no agents yet" hint
     // That way a fresh open doesn't flash an empty-looking screen
     dashboard_sessions_loading: bool,
-    // App-level billing mirror the `/usage` modal renders its allowance from
-    credit_balance: Option<&crate::views::credit_bar::CreditBalance>,
 ) -> Option<(u16, u16)> {
     state.workspace_membership_mode = workspace_dashboard_enabled;
     state.clear_chrome_hit_areas();
@@ -342,7 +340,6 @@ pub(crate) fn render_dashboard(
             buf,
             area,
             modal,
-            credit_balance,
             /* compact */ false,
             &theme,
         );

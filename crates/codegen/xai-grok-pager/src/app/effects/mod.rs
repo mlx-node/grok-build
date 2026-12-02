@@ -14,9 +14,10 @@ pub(super) use helpers::{
     parse_session_load_running_prompt_id, parse_session_memory_mode,
 };
 pub(crate) use helpers::{
-    EffectMeta, RestoreProgressMsg, SessionFlags, acp_send_bounded, compact_error,
+    RestoreProgressMsg, SessionFlags, acp_send_bounded, compact_error,
     is_disk_full_error, parse_worktree_restore_payload, parse_worktree_strategy_summary,
-    persist_permission_mode_and_notify, persist_setting, sanitize_user_error,
+    persist_permission_mode_and_notify, persist_setting, prompt_response_task_result,
+    sanitize_user_error,
 };
 #[cfg(feature = "local-workspace")]
 pub(crate) use helpers::reject_non_fs_only_advertised_tools;
@@ -42,7 +43,6 @@ use crate::views::usage_modal::SessionInfoField;
 use actions::PermissionModePersist;
 use agent::AgentId;
 use crate::unified_log as ulog;
-use xai_grok_shell::sampling::error::http_status_from_error;
 use xai_grok_shell::sampling::types::{
     CONTEXT_WINDOW_META_KEY, context_window_meta_value,
 };
@@ -115,8 +115,7 @@ pub(crate) fn execute(
     cwd: &Path,
     session_flags: &SessionFlags,
     progress_tx: &tokio::sync::mpsc::UnboundedSender<RestoreProgressMsg>,
-) -> (bool, EffectMeta) {
-    let mut meta = EffectMeta::default();
+) -> bool {
     let effect_is_send_now = matches!(effect, Effect::SendPromptNow { .. });
     match effect {
         Effect::RegisterActiveSession { session_id, cwd } => {
@@ -137,7 +136,7 @@ pub(crate) fn execute(
         }
         Effect::Quit => {
             ulog::info("pager quit", None, None);
-            return (true, meta);
+            return true;
         }
         Effect::ResetMouseReporting => {}
         Effect::SetWorkingDir { path } => {
@@ -154,67 +153,6 @@ pub(crate) fn execute(
                         outcome,
                     }
                 });
-        }
-        Effect::ScheduleClearAuthCopyFeedback { generation } => {
-            tasks
-                .spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    TaskResult::AuthCopyFeedbackTimeout {
-                        generation,
-                    }
-                });
-        }
-        Effect::Logout => {
-            let tx = acp_tx.clone();
-            tasks
-                .spawn(async move {
-                    send_logout(&tx).await;
-                    TaskResult::LogoutComplete
-                });
-        }
-        Effect::CancelAuth { request_seq } => {
-            let tx = acp_tx.clone();
-            tasks.spawn(async move { send_auth_cancel(&tx, request_seq).await });
-        }
-        Effect::CheckSubscription { verify } => {
-            let tx = acp_tx.clone();
-            tasks.spawn(async move { send_check_subscription(&tx, verify).await });
-        }
-        Effect::HydrateTeamCapability { identity } => {
-            let tx = acp_tx.clone();
-            tasks
-                .spawn(async move { send_hydrate_team_capability(&tx, identity).await });
-        }
-        Effect::CreditLimitRecheck { agent_id } => {
-            let tx = acp_tx.clone();
-            tasks.spawn(async move { send_credit_limit_recheck(&tx, agent_id).await });
-        }
-        Effect::SchedulePaywallCheck => {
-            tasks
-                .spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                    TaskResult::PaywallCheckTick
-                });
-        }
-        Effect::ScheduleGateVerifyTimeout { generation } => {
-            tasks
-                .spawn(async move {
-                    tokio::time::sleep(crate::app::subscription::GATE_VERIFY_TIMEOUT)
-                        .await;
-                    TaskResult::GateVerifyTimeout {
-                        generation,
-                    }
-                });
-        }
-        Effect::SwitchAccount { request_seq, method_id, use_oauth } => {
-            let tx = acp_tx.clone();
-            let abort_handle = tasks
-                .spawn(async move {
-                    send_logout(&tx).await;
-                    send_authenticate(&tx, request_seq, method_id, use_oauth, false)
-                        .await
-                });
-            meta.auth_abort_handle = Some((request_seq, abort_handle));
         }
         Effect::CreateSession {
             agent_id,
@@ -561,7 +499,7 @@ pub(crate) fn execute(
         }
         Effect::ScanForeignSessions { cwd, compat, grok_home, coordinator, seq } => {
             if coordinator.latest_seq() != seq {
-                return (false, meta);
+                return false;
             }
             let semaphore = coordinator.semaphore();
             let latest_seq = coordinator.latest_seq_handle();
@@ -1060,7 +998,7 @@ pub(crate) fn execute(
                             error: format!("{error:#}"),
                         }
                     });
-                return (false, meta);
+                return false;
             }
             let setup_started = std::time::Instant::now();
             let raw_config = xai_grok_shell::config::load_effective_config();
@@ -1285,17 +1223,12 @@ pub(crate) fn execute(
                         ),
                     );
                     log_prompt_result(&session_id, &result);
-                    let http_status = result
-                        .as_ref()
-                        .err()
-                        .and_then(http_status_from_error);
-                    TaskResult::PromptResponse {
+                    prompt_response_task_result(
                         agent_id,
-                        result: result
-                            .map_err(|e| format_acp_error(&e, is_api_key_auth)),
-                        http_status,
-                        prompt_id: Some(prompt_id),
-                    }
+                        Some(prompt_id),
+                        result,
+                        is_api_key_auth,
+                    )
                 });
         }
         Effect::ExecutePlan {
@@ -1337,17 +1270,12 @@ pub(crate) fn execute(
                         .meta(meta.as_object().cloned());
                     let result = acp_send(req, &tx).await;
                     log_prompt_result(&session_id, &result);
-                    let http_status = result
-                        .as_ref()
-                        .err()
-                        .and_then(http_status_from_error);
-                    TaskResult::PromptResponse {
+                    prompt_response_task_result(
                         agent_id,
-                        result: result
-                            .map_err(|e| format_acp_error(&e, is_api_key_auth)),
-                        http_status,
-                        prompt_id: Some(prompt_id),
-                    }
+                        Some(prompt_id),
+                        result,
+                        is_api_key_auth,
+                    )
                 });
         }
         Effect::SendPromptBlocks { agent_id, session_id, blocks, prompt_id }
@@ -1401,17 +1329,12 @@ pub(crate) fn execute(
                             blocks,
                         };
                     }
-                    let http_status = result
-                        .as_ref()
-                        .err()
-                        .and_then(http_status_from_error);
-                    TaskResult::PromptResponse {
+                    prompt_response_task_result(
                         agent_id,
-                        result: result
-                            .map_err(|e| format_acp_error(&e, is_api_key_auth)),
-                        http_status,
-                        prompt_id: Some(prompt_id),
-                    }
+                        Some(prompt_id),
+                        result,
+                        is_api_key_auth,
+                    )
                 });
         }
         Effect::SendBashCommand { agent_id, session_id, command, prompt_id } => {
@@ -1463,17 +1386,12 @@ pub(crate) fn execute(
                         ),
                     );
                     log_prompt_result(&session_id, &result);
-                    let http_status = result
-                        .as_ref()
-                        .err()
-                        .and_then(http_status_from_error);
-                    TaskResult::PromptResponse {
+                    prompt_response_task_result(
                         agent_id,
-                        result: result
-                            .map_err(|e| format_acp_error(&e, is_api_key_auth)),
-                        http_status,
-                        prompt_id: Some(prompt_id),
-                    }
+                        Some(prompt_id),
+                        result,
+                        is_api_key_auth,
+                    )
                 });
         }
         Effect::CancelTurn {
@@ -1719,17 +1637,12 @@ pub(crate) fn execute(
                         );
                     let result = acp_send(req, &tx).await;
                     log_prompt_result(&session_id, &result);
-                    let http_status = result
-                        .as_ref()
-                        .err()
-                        .and_then(http_status_from_error);
-                    TaskResult::PromptResponse {
+                    prompt_response_task_result(
                         agent_id,
-                        result: result
-                            .map_err(|e| format_acp_error(&e, is_api_key_auth)),
-                        http_status,
-                        prompt_id: Some(prompt_id),
-                    }
+                        Some(prompt_id),
+                        result,
+                        is_api_key_auth,
+                    )
                 });
         }
         Effect::Compact { agent_id, session_id } => {
@@ -2058,40 +1971,6 @@ pub(crate) fn execute(
                     }
                 });
         }
-        Effect::FetchChangelog => {
-            tasks
-                .spawn(async move {
-                    let changelog = tokio::task::spawn_blocking(|| {
-                            xai_grok_shell::util::changelog::ChangelogManager::new()
-                                .fetch()
-                        })
-                        .await
-                        .unwrap_or_else(|e| {
-                            tracing::warn!(error = %e, "changelog fetch task failed");
-                            xai_grok_shell::util::changelog::Changelog {
-                                markdown: None,
-                                entries: None,
-                            }
-                        });
-                    TaskResult::ChangelogFetched {
-                        markdown: changelog.markdown,
-                        entries: changelog.entries.unwrap_or_default(),
-                    }
-                });
-        }
-        Effect::PersistPrivacyBannerAcked { acked_at } => {
-            tasks
-                .spawn(async move {
-                    if let Err(e) = xai_grok_shell::util::config::set_privacy_banner_acked(
-                            acked_at,
-                        )
-                        .await
-                    {
-                        tracing::warn!(error = %e, "failed to persist privacy_banner_acked");
-                    }
-                    TaskResult::CancelComplete
-                });
-        }
         Effect::PersistPluginCtaDismissed { plugin_id } => {
             tasks
                 .spawn(async move {
@@ -2103,59 +1982,6 @@ pub(crate) fn execute(
                         tracing::warn!(error = %e, "couldn't persist plugin CTA dismissal");
                     }
                     TaskResult::CancelComplete
-                });
-        }
-        Effect::PersistConsentAnswer { account, notice_id, version, acked } => {
-            tasks
-                .spawn(async move {
-                    match xai_grok_shell::util::config::set_consent_answer(
-                            account,
-                            notice_id,
-                            version,
-                            acked,
-                        )
-                        .await
-                    {
-                        Ok(()) => TaskResult::CancelComplete,
-                        Err(e) if !acked => {
-                            TaskResult::ConsentPersistFailed {
-                                error: e.to_string(),
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "consent ack not persisted");
-                            TaskResult::CancelComplete
-                        }
-                    }
-                });
-        }
-        Effect::RecordConsentUpstream { notice_id, version } => {
-            let tx = acp_tx.clone();
-            tasks
-                .spawn(async move {
-                    let request = acp::ExtRequest::new(
-                        "x.ai/consent/record",
-                        serde_json::value::to_raw_value(
-                                &serde_json::json!({
-                        "noticeId": notice_id,
-                        "version": version,
-                    }),
-                            )
-                            .expect("serialize params")
-                            .into(),
-                    );
-                    match acp_send(request, &tx).await {
-                        Ok(_) => {
-                            TaskResult::ConsentRecorded {
-                                notice_id,
-                                version,
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, %notice_id, "consent record not filed");
-                            TaskResult::CancelComplete
-                        }
-                    }
                 });
         }
         Effect::PersistMemoryFullscreen { fullscreen } => {
@@ -2253,106 +2079,6 @@ pub(crate) fn execute(
                     TaskResult::FeatureOverridePersisted {
                         feature,
                         result,
-                    }
-                });
-        }
-        Effect::Authenticate {
-            request_seq,
-            method_id,
-            use_oauth,
-            force_interactive,
-        } => {
-            let tx = acp_tx.clone();
-            let abort_handle = tasks
-                .spawn(async move {
-                    send_authenticate(
-                            &tx,
-                            request_seq,
-                            method_id,
-                            use_oauth,
-                            force_interactive,
-                        )
-                        .await
-                });
-            meta.auth_abort_handle = Some((request_seq, abort_handle));
-        }
-        Effect::PollAuthUrl { request_seq } => {
-            let tx = acp_tx.clone();
-            let abort_handle = tasks
-                .spawn(async move {
-                    let mut auth_url: Option<String> = None;
-                    let mut external = false;
-                    let mut mode: Option<String> = None;
-                    for i in 0..60 {
-                        if i > 0 {
-                            tokio::time::sleep(std::time::Duration::from_millis(50))
-                                .await;
-                        }
-                        let params = serde_json::json!({});
-                        let req = acp::ExtRequest::new(
-                            "x.ai/auth/get_url",
-                            serde_json::value::to_raw_value(&params)
-                                .expect("serialize auth_url params")
-                                .into(),
-                        );
-                        if let Ok(resp) = acp_send(req, &tx).await {
-                            let v: serde_json::Value = serde_json::from_str(resp.0.get())
-                                .unwrap_or_default();
-                            external = v
-                                .get("external_provider")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            mode = v
-                                .get("mode")
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.to_string());
-                            auth_url = v
-                                .get("auth_url")
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.to_string());
-                        }
-                        if auth_url.is_some() {
-                            break;
-                        }
-                    }
-                    TaskResult::AuthUrlReady {
-                        request_seq,
-                        auth_url,
-                        external,
-                        mode,
-                    }
-                });
-            meta.auth_url_poll_handle = Some((request_seq, abort_handle));
-        }
-        Effect::SubmitAuthCode { request_seq, code } => {
-            let tx = acp_tx.clone();
-            tasks
-                .spawn(async move {
-                    let params = serde_json::json!({ "code": code });
-                    let req = acp::ExtRequest::new(
-                        "x.ai/auth/submit_code",
-                        serde_json::value::to_raw_value(&params)
-                            .expect("serialize auth code params")
-                            .into(),
-                    );
-                    match acp_send(req, &tx).await {
-                        Ok(_) => {
-                            TaskResult::AuthCodeSubmitted {
-                                request_seq,
-                            }
-                        }
-                        Err(e) => {
-                            let error = e.to_string();
-                            ulog::error(
-                                "auth failed",
-                                None,
-                                Some(serde_json::json!({"error": &error})),
-                            );
-                            TaskResult::AuthFailed {
-                                request_seq,
-                                error,
-                            }
-                        }
                     }
                 });
         }
@@ -3034,7 +2760,7 @@ pub(crate) fn execute(
                 .is_disabled()
             {
                 tracing::info!("session-start plugin auto-update disabled by managed policy");
-                return (false, meta);
+                return false;
             }
             let tx = acp_tx.clone();
             tasks
@@ -3641,67 +3367,6 @@ pub(crate) fn execute(
                     }
                 });
         }
-        Effect::SetCodingDataSharing { agent_id, opted_in, seq } => {
-            let tx = acp_tx.clone();
-            tasks
-                .spawn(async move {
-                    let request = acp::ExtRequest::new(
-                        "x.ai/privacy/setCodingDataRetention",
-                        serde_json::value::to_raw_value(
-                                &serde_json::json!({ "codingDataRetentionOptOut": !opted_in }),
-                            )
-                            .expect("serialize params")
-                            .into(),
-                    );
-                    match acp_send(request, &tx).await {
-                        Ok(resp) => {
-                            let wrapper: serde_json::Value = match serde_json::from_str(
-                                resp.0.get(),
-                            ) {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    return TaskResult::CodingDataSharingFailed {
-                                        agent_id,
-                                        error: format!("malformed response: {e}"),
-                                        seq,
-                                    };
-                                }
-                            };
-                            if let Some(err) = wrapper
-                                .get("error")
-                                .filter(|v| !v.is_null())
-                            {
-                                let msg = err
-                                    .as_str()
-                                    .map(String::from)
-                                    .unwrap_or_else(|| err.to_string());
-                                return TaskResult::CodingDataSharingFailed {
-                                    agent_id,
-                                    error: msg,
-                                    seq,
-                                };
-                            }
-                            let confirmed_opted_in = wrapper
-                                .get("codingDataRetentionOptOut")
-                                .and_then(|v| v.as_bool())
-                                .map(|opt_out| !opt_out)
-                                .unwrap_or(opted_in);
-                            TaskResult::CodingDataSharingUpdated {
-                                agent_id,
-                                opted_in: confirmed_opted_in,
-                                seq,
-                            }
-                        }
-                        Err(e) => {
-                            TaskResult::CodingDataSharingFailed {
-                                agent_id,
-                                error: format!("{e}"),
-                                seq,
-                            }
-                        }
-                    }
-                });
-        }
         Effect::ShowContextInfo { agent_id, session_id, nonce } => {
             let tx = acp_tx.clone();
             tasks
@@ -4266,118 +3931,6 @@ pub(crate) fn execute(
                     }
                 });
         }
-        Effect::FetchBilling { agent_id, silent, nonce } => {
-            let tx = acp_tx.clone();
-            tasks
-                .spawn(async move {
-                    use xai_grok_shell::extensions::billing::BillingConfigResponse;
-                    let req = acp::ExtRequest::new(
-                        "x.ai/billing",
-                        serde_json::value::to_raw_value(&serde_json::json!({}))
-                            .expect("serialize billing params")
-                            .into(),
-                    );
-                    let parsed = match acp_send(req, &tx).await {
-                        Ok(resp) => {
-                            let wrapper: serde_json::Value = serde_json::from_str(
-                                    resp.0.get(),
-                                )
-                                .unwrap_or_default();
-                            let result = wrapper.get("result").unwrap_or(&wrapper);
-                            serde_json::from_value::<
-                                BillingConfigResponse,
-                            >(result.clone())
-                        }
-                        Err(e) => {
-                            return TaskResult::BillingError {
-                                agent_id,
-                                error: sanitize_user_error(&format!("{e}")),
-                                silent,
-                                nonce,
-                            };
-                        }
-                    };
-                    let billing = match parsed {
-                        Ok(billing) => billing,
-                        Err(e) => {
-                            return TaskResult::BillingError {
-                                agent_id,
-                                error: format!("Parse error: {e}"),
-                                silent,
-                                nonce,
-                            };
-                        }
-                    };
-                    let subscription_tier = billing.subscription_tier;
-                    let balance = billing.config.map(credit_balance_from_config);
-                    let autotopup = if has_prepaid_credits(balance.as_ref()) {
-                        fetch_auto_topup_info(&tx).await
-                    } else {
-                        crate::views::credit_bar::AutoTopupFetch::Cleared
-                    };
-                    TaskResult::BillingFetched {
-                        agent_id,
-                        balance,
-                        silent,
-                        subscription_tier,
-                        autotopup,
-                        nonce,
-                    }
-                });
-        }
-        Effect::RefreshGate => {
-            tasks
-                .spawn(async move {
-                    TaskResult::GateRefreshed { settings: None }
-                });
-        }
-        Effect::FetchAppBilling { nonce } => {
-            let tx = acp_tx.clone();
-            tasks
-                .spawn(async move {
-                    use xai_grok_shell::extensions::billing::BillingConfigResponse;
-                    let req = acp::ExtRequest::new(
-                        "x.ai/billing",
-                        serde_json::value::to_raw_value(&serde_json::json!({}))
-                            .expect("serialize billing params")
-                            .into(),
-                    );
-                    let resp = match acp_send(req, &tx).await {
-                        Ok(resp) => resp,
-                        Err(e) => {
-                            return TaskResult::AppBillingError {
-                                error: sanitize_user_error(&format!("{e}")),
-                                nonce,
-                            };
-                        }
-                    };
-                    let wrapper: serde_json::Value = serde_json::from_str(resp.0.get())
-                        .unwrap_or_default();
-                    let result = wrapper.get("result").unwrap_or(&wrapper);
-                    let billing = match serde_json::from_value::<
-                        BillingConfigResponse,
-                    >(result.clone()) {
-                        Ok(billing) => billing,
-                        Err(e) => {
-                            return TaskResult::AppBillingError {
-                                error: format!("Parse error: {e}"),
-                                nonce,
-                            };
-                        }
-                    };
-                    let balance = billing.config.map(credit_balance_from_config);
-                    let autotopup = if has_prepaid_credits(balance.as_ref()) {
-                        fetch_auto_topup_info(&tx).await
-                    } else {
-                        crate::views::credit_bar::AutoTopupFetch::Cleared
-                    };
-                    TaskResult::AppBillingFetched {
-                        balance,
-                        autotopup,
-                        nonce,
-                    }
-                });
-        }
         Effect::DebounceSuggestions { agent_id, generation } => {
             tasks
                 .spawn(async move {
@@ -4491,7 +4044,7 @@ pub(crate) fn execute(
                 });
         }
     }
-    (false, meta)
+    false
 }
 /// Fetch session info from ACP via `x.ai/session/info`.
 async fn fetch_session_info(

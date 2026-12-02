@@ -163,9 +163,6 @@ impl acp::Agent for MvpAgent {
                 );
             });
         xai_grok_workspace::trust::migrate_legacy_hook_trust();
-        if !self.tier_allowed.get() {
-            self.spawn_tier_recheck();
-        }
         let mut client_type = arguments
             .meta
             .as_ref()
@@ -1149,9 +1146,6 @@ impl acp::Agent for MvpAgent {
         let mut backend_no_bridge_err: Option<acp::Error> = None;
         let method = args.method.clone();
         let result = match method.as_ref() {
-            "x.ai/getApiKey" | "x.ai/setApiKey" => {
-                crate::extensions::auth::handle(self, &args).await
-            }
             "x.ai/session/info" | "x.ai/session/close" | "x.ai/session/list"
             | "x.ai/sessions/list" => {
                 crate::agent::handlers::session::handle(self, &args).await
@@ -1210,24 +1204,11 @@ impl acp::Agent for MvpAgent {
             "x.ai/interject" => crate::extensions::interject::handle(self, &args).await,
             "x.ai/btw" => crate::extensions::btw::handle_btw(self, &args).await,
             "x.ai/recap" => crate::extensions::recap::handle(self, &args).await,
-            "x.ai/billing" => crate::extensions::billing::handle(self, &args).await,
-            "x.ai/auto-topup-rule" => {
-                crate::extensions::billing::handle(self, &args).await
-            }
-            "x.ai/privacy/setCodingDataRetention" => {
-                crate::extensions::privacy::handle(self, &args).await
-            }
-            "x.ai/consent/record" => {
-                crate::extensions::consent::handle(self, &args).await
-            }
             "x.ai/prompt_history" => {
                 crate::extensions::prompt_history::handle(self, &args).await
             }
             "x.ai/suggest" => crate::extensions::suggest::handle(self, &args).await,
             "x.ai/suggestPrompt" => crate::extensions::suggest::handle(self, &args).await,
-            s if s.starts_with("x.ai/auth/") => {
-                crate::extensions::auth::handle(self, &args).await
-            }
             s if s.starts_with("x.ai/session_summaries/") => {
                 crate::agent::handlers::session::handle(self, &args).await
             }

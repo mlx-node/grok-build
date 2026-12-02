@@ -1,4 +1,3 @@
-pub mod changelog;
 pub mod dual_clock;
 pub mod event_id;
 pub mod grok_home;
@@ -73,10 +72,10 @@ mod expand_home_tests {
 }
 /// True when `candidate` is `trusted_base` or a path under it (same scheme, host, and port).
 pub fn matches_trusted_base_url(candidate: &str, trusted_base: &str) -> bool {
-    let Ok(candidate) = reqwest::Url::parse(candidate) else {
+    let Ok(candidate) = url::Url::parse(candidate) else {
         return false;
     };
-    let Ok(trusted) = reqwest::Url::parse(trusted_base) else {
+    let Ok(trusted) = url::Url::parse(trusted_base) else {
         return false;
     };
     let trusted_path = trusted.path();
@@ -124,7 +123,7 @@ pub fn is_xai_api_bearer_url(url: &str) -> bool {
 }
 /// True for trusted first-party xAI HTTPS routes, excluding arbitrary loopback URLs.
 pub fn is_trusted_xai_https_url(url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(url) else {
+    let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
     if parsed.scheme() != "https" {
@@ -147,12 +146,12 @@ fn is_xai_api_url_impl(url: &str, require_https: bool) -> bool {
     if is_cli_chat_proxy_url(url) {
         return true;
     }
-    reqwest::Url::parse(url)
+    url::Url::parse(url)
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned))
         .is_some_and(|host| host == "x.ai" || host.ends_with(".x.ai"))
 }
-fn is_loopback_host(parsed: &reqwest::Url) -> bool {
+fn is_loopback_host(parsed: &url::Url) -> bool {
     match parsed.host() {
         Some(url::Host::Domain(host)) => host == "localhost",
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
@@ -164,7 +163,7 @@ fn is_loopback_host(parsed: &reqwest::Url) -> bool {
 /// mlx server act as a credential-less endpoint — it ignores auth, so the
 /// fork substitutes a placeholder bearer where one would be required.
 pub fn is_loopback_url(url: &str) -> bool {
-    reqwest::Url::parse(url)
+    url::Url::parse(url)
         .map(|parsed| is_loopback_host(&parsed))
         .unwrap_or(false)
 }

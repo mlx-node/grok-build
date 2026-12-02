@@ -42,8 +42,6 @@ mod tests {
             models: &models,
             session_id: None,
             screen_mode: crate::app::ScreenMode::Minimal,
-            billing_surface_visible: true,
-            usage_command_visible: true,
             pager_state: PagerLocalSnapshot::default(),
         };
         match TranscriptCommand.run(&mut ctx, "") {
@@ -60,8 +58,6 @@ mod tests {
             models: &models,
             session_id: Some(&sid),
             screen_mode: crate::app::ScreenMode::Minimal,
-            billing_surface_visible: true,
-            usage_command_visible: true,
             pager_state: PagerLocalSnapshot::default(),
         };
         assert!(matches!(

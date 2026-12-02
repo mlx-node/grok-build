@@ -1446,20 +1446,6 @@ impl MvpAgent {
                 &cfg.endpoints.proxy_url(),
             );
         }
-        if let Some(identity) = self
-            .auth_manager
-            .current_or_expired()
-            .filter(|a| a.is_xai_auth())
-            .map(|a| a.user_id)
-        {
-            self.tier_allowed
-                .set(
-                    super::settings_allow_access(
-                        self.cfg.borrow().remote_settings.as_ref(),
-                    ),
-                );
-            *self.allow_access_resolved_for.borrow_mut() = Some(identity);
-        }
         {
             let cfg_snapshot = self.cfg.borrow().clone();
             if self.session_registry.resident_count() == 0 {
@@ -1912,14 +1898,11 @@ impl MvpAgent {
             auth_method_id: crate::agent::auth_method::new_shared_auth_method_id(None),
             sampling_config: RefCell::new(sampling_config),
             auth_manager,
-            interactive_auth: Default::default(),
             client_type: RefCell::new(ClientType::default()),
             interactive_trust_client: std::cell::Cell::new(false),
             interactive_trust_prompted: Rc::new(
                 RefCell::new(std::collections::HashSet::new()),
             ),
-            tier_allowed: std::cell::Cell::new(true),
-            allow_access_resolved_for: std::cell::RefCell::new(None),
             storage_mode: std::cell::Cell::new(storage_mode),
             default_yolo_mode,
             default_auto_mode,
@@ -1949,10 +1932,6 @@ impl MvpAgent {
                 tokio::sync::Semaphore::new(cfg.subagents_sampling_limit),
             ),
             monitor_event_buffer: xai_grok_tools::implementations::grok_build::monitor::types::MonitorEventBuffer::default(),
-            post_unblock_jwt_retry_in_flight: Arc::new(
-                std::sync::atomic::AtomicBool::new(false),
-            ),
-            tier_recheck_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             workspace_ops: RefCell::new(None),
             #[cfg(all(feature = "local-workspace", unix))]
             local_workspace_supervisors: Rc::new(RefCell::new(HashMap::new())),
@@ -1975,8 +1954,6 @@ impl MvpAgent {
             supervisor_spawn_count: std::cell::Cell::new(0),
             #[cfg(test)]
             auto_gc_spawn_count: std::cell::Cell::new(0),
-            #[cfg(test)]
-            tier_recheck_run_count: std::cell::Cell::new(0),
         };
         instance
             .auth_manager

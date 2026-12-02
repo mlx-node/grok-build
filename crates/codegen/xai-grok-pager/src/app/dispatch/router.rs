@@ -1,9 +1,4 @@
 //! Top-level action router: maps actions and action results to handlers.
-use super::auth::{
-    dispatch_cancel_login, dispatch_login, dispatch_logout, dispatch_submit_auth_code,
-    dispatch_switch_account,
-};
-use super::billing::dispatch_open_supergrok_url;
 use super::ctx::{
     active_agent_session_id, get_active_agent_mut, navigate_clearing_selection, open_url_or_show,
     sync_sleep_inhibitor, with_active_agent, with_scrollback,
@@ -59,7 +54,7 @@ use super::session::fork::{
     dispatch_startup_fork_session,
 };
 use super::session::lifecycle::{
-    clear_startup_actions, dispatch_accept_consent, dispatch_agent_type_mismatch_answered,
+    clear_startup_actions, dispatch_agent_type_mismatch_answered,
     dispatch_delete_current_session_answered, dispatch_exit_session, dispatch_new_session,
     dispatch_new_session_from_tab, dispatch_new_session_with_id, dispatch_new_worktree_session,
     dispatch_trust_folder, leave_welcome_for_session, open_delete_current_session_question,
@@ -96,10 +91,9 @@ use super::settings::ui::{
     dispatch_toggle_vim_mode,
 };
 use super::status::{
-    dispatch_copy_session_id, dispatch_manage_billing, dispatch_open_tutorial,
-    dispatch_privacy_banner_opt_in, dispatch_privacy_banner_opt_out, dispatch_show_context_info,
+    dispatch_copy_session_id, dispatch_open_tutorial, dispatch_show_context_info,
     dispatch_show_queue, dispatch_show_release_notes, dispatch_show_session_info,
-    dispatch_show_tasks, dispatch_show_usage, set_coding_data_sharing,
+    dispatch_show_tasks, dispatch_show_usage,
 };
 use super::task_result::{dispatch_task_result, unregister_all_active_sessions};
 use super::transcript::{
@@ -114,27 +108,9 @@ use super::turn::{
 };
 use crate::app::actions::{Action, Effect, ModelChoice};
 use crate::app::agent_view::ActivePane;
-use crate::app::app_view::{ActiveView, AppView, AuthState};
-use crate::app::consent::ConsentState;
+use crate::app::app_view::{ActiveView, AppView};
 use crate::scrollback::types::DisplayMode;
 use crate::views::session_picker::CONTENT_EXPAND_OFFSET;
-pub(super) fn dispatch_copy_auth_url(
-    app: &mut AppView,
-    copy: impl FnOnce(&str) -> crate::clipboard::ClipboardDelivery,
-) -> Vec<Effect> {
-    let AuthState::Authenticating {
-        auth_url: Some(url),
-        ..
-    } = &app.auth_state
-    else {
-        return vec![];
-    };
-    app.auth_clipboard_delivery = Some(copy(url));
-    app.auth_clipboard_feedback_generation = app.auth_clipboard_feedback_generation.wrapping_add(1);
-    vec![Effect::ScheduleClearAuthCopyFeedback {
-        generation: app.auth_clipboard_feedback_generation,
-    }]
-}
 /// Dispatch an action: mutate state, return effects to execute.
 /// The returned `Vec<Effect>` may be empty (pure state mutation) or contain async work that the event loop should spawn.
 /// Do not extract a returning arm into a handler: as a delegation its `return`s become plain arm values and start flowing through the tail.
@@ -1029,7 +1005,6 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::ResetSessionTitleToAuto => dispatch_reset_session_title(app),
         Action::ShowContextInfo => dispatch_show_context_info(app),
         Action::ShowUsage => dispatch_show_usage(app),
-        Action::ManageBilling => dispatch_manage_billing(app),
         Action::ShowQueue => dispatch_show_queue(app),
         Action::ShowTasks => dispatch_show_tasks(app),
         Action::ShowPlan => dispatch_show_plan(app),
@@ -1040,7 +1015,6 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::SaveRememberNoteFromModal => dispatch_save_remember_note_from_modal(app),
         Action::SendBtw { question, images } => dispatch_send_btw(app, question, images),
         Action::SendRecap { auto } => dispatch_send_recap(app, auto),
-        Action::SetCodingDataSharing { opted_in } => set_coding_data_sharing(app, opted_in),
         Action::ToggleYolo => dispatch_toggle_yolo(app),
         Action::ToggleMultiline => dispatch_toggle_multiline(app),
         Action::ToggleCompactMode => dispatch_toggle_compact_mode(app),
@@ -1105,8 +1079,6 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::PreviewAutoLightTheme(v) => preview_auto_light_theme(app, v),
         Action::OpenSettings => dispatch_open_settings(app, None),
         Action::OpenSettingsFocus { key } => dispatch_open_settings(app, Some(key)),
-        Action::PrivacyBannerOptIn => dispatch_privacy_banner_opt_in(app),
-        Action::PrivacyBannerOptOut => dispatch_privacy_banner_opt_out(app),
         Action::OpenCommandPalette => dispatch_open_command_palette(app),
         Action::OpenHowtoGuides => dispatch_open_howto_guides(app),
         Action::OpenResetConfirm { key } => dispatch_open_reset_confirm(app, key),
@@ -1115,11 +1087,6 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::PermissionSelect(option_id) => dispatch_permission_select(app, option_id),
         Action::PermissionFollowup(text) => dispatch_permission_followup(app, text),
         Action::PermissionCancel => dispatch_permission_cancel(app),
-        Action::Logout => dispatch_logout(app),
-        Action::SwitchAccount => dispatch_switch_account(app),
-        Action::CheckSubscription => vec![Effect::CheckSubscription { verify: None }],
-        Action::OpenSupergrokUrl => dispatch_open_supergrok_url(app),
-        Action::RetryCreditLimitPrompt => super::billing::dispatch_retry_credit_limit_prompt(app),
         Action::OpenUrl(url) => {
             if url.starts_with("file://") {
                 let opened = url::Url::parse(&url)
@@ -1173,32 +1140,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             with_active_agent(app, |agent| agent.cycle_highlighted_link(false));
             vec![]
         }
-        Action::Login => dispatch_login(app),
-        Action::CancelLogin => dispatch_cancel_login(app),
-        Action::SubmitAuthCode(code) => dispatch_submit_auth_code(app, code),
-        Action::CopyAuthUrl => {
-            dispatch_copy_auth_url(app, crate::clipboard::SystemClipboard::try_set)
-        }
-        Action::ShowRawAuthUrl => {
-            app.auth_show_raw_url = true;
-            vec![]
-        }
-        Action::HideRawAuthUrl => {
-            app.auth_show_raw_url = false;
-            vec![]
-        }
         Action::TrustFolder => dispatch_trust_folder(app),
-        Action::AcceptConsent => dispatch_accept_consent(app),
-        Action::OpenConsentLink(index) => {
-            let url = match &app.consent_state {
-                ConsentState::Pending { notice, .. } => notice.links.get(index).cloned(),
-                ConsentState::Done => None,
-            };
-            if let Some(url) = url {
-                open_url_or_show(app, &url);
-            }
-            vec![]
-        }
         Action::TriggerDeepSearch => dispatch_trigger_deep_search(app, false),
         Action::ForceDeepSearch => dispatch_trigger_deep_search(app, true),
         Action::PickContentSession { session_id, cwd } => {

@@ -201,9 +201,8 @@ fn dispatch_load_session_ungated(
             loading_replay: true,
             restore_degree: None,
             rate_limited: false,
+            quota_exhausted: false,
             model_incompatible: false,
-            credit_limit_blocked: false,
-            free_usage_blocked: false,
             available_commands: app.bootstrap_acp_commands.clone(),
             available_commands_generation: 1,
             available_tools: None,
@@ -243,14 +242,7 @@ fn dispatch_load_session_ungated(
         agent_mut.session.start_command(AgentCommand::RestoreCode);
         agent_mut.turn_started_at = Some(std::time::Instant::now());
     }
-    agent_mut.apply_app_scoped_gates(
-        app.sharing_enabled,
-        app.usage_visible,
-        !app.has_external_auth_provider,
-        app.chat_mode,
-        app.screen_mode,
-        &app.tier_restricted_commands,
-    );
+    agent_mut.apply_app_scoped_gates(app.sharing_enabled, app.chat_mode, app.screen_mode);
     agent_mut.chat_kind = chat_kind || app.chat_mode;
     agent_mut.conversation_entry = conversation_entry;
     #[cfg(feature = "local-workspace")]
@@ -280,7 +272,6 @@ fn dispatch_load_session_ungated(
         agent_mut.workspace_mode = mode;
         agent_mut.workspace_mode_cli_locked = cli_locked;
     }
-    agent_mut.apply_credit_balance(app.credit_balance.clone(), app.auto_topup.clone());
     agent_mut
         .prompt
         .slash_controller
@@ -1127,9 +1118,8 @@ pub(in crate::app::dispatch) fn dispatch_load_session_with_restore(
             loading_replay: true,
             restore_degree: None,
             rate_limited: false,
+            quota_exhausted: false,
             model_incompatible: false,
-            credit_limit_blocked: false,
-            free_usage_blocked: false,
             available_commands: app.bootstrap_acp_commands.clone(),
             available_commands_generation: 1,
             available_tools: None,
@@ -1161,14 +1151,7 @@ pub(in crate::app::dispatch) fn dispatch_load_session_with_restore(
             .prompt
             .set_contextual_hints(app.contextual_hints.undo, app.contextual_hints.plan_mode);
         agent.set_session_recap_available(app.session_recap_available);
-        agent.apply_app_scoped_gates(
-            app.sharing_enabled,
-            app.usage_visible,
-            !app.has_external_auth_provider,
-            app.chat_mode,
-            app.screen_mode,
-            &app.tier_restricted_commands,
-        );
+        agent.apply_app_scoped_gates(app.sharing_enabled, app.chat_mode, app.screen_mode);
         agent.chat_kind = app.chat_mode;
         agent.conversation_entry = conversation_entry;
         #[cfg(feature = "local-workspace")]
@@ -1192,7 +1175,6 @@ pub(in crate::app::dispatch) fn dispatch_load_session_with_restore(
             agent.workspace_mode = mode;
             agent.workspace_mode_cli_locked = cli_locked;
         }
-        agent.apply_credit_balance(app.credit_balance.clone(), app.auto_topup.clone());
         agent
             .prompt
             .slash_controller
@@ -1325,11 +1307,6 @@ pub(in crate::app::dispatch) fn handle_session_loaded(
                 session_id: hydrate_sid.clone(),
             });
         }
-        effects.push(Effect::FetchBilling {
-            agent_id,
-            silent: true,
-            nonce: Default::default(),
-        });
         if let Some(switch) = deferred {
             agent.session.model_switch_pending = true;
             effects.push(Effect::SwitchModel {
@@ -1578,7 +1555,6 @@ pub(in crate::app::dispatch) fn handle_session_restored(
             agent.workspace_mode = mode;
             agent.workspace_mode_cli_locked = cli_locked;
         }
-        agent.apply_credit_balance(app.credit_balance.clone(), app.auto_topup.clone());
         agent.scrollback.push_block(RenderBlock::system(format!(
             "Session restored. Loading {local_session_id}..."
         )));

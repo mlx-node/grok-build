@@ -1,6 +1,4 @@
 //! Tests for the dispatch module tree: shared fixtures and per-domain test modules.
-mod auth;
-mod billing;
 mod cta_e2e;
 mod dashboard;
 mod jump;
@@ -21,10 +19,6 @@ mod status_line;
 mod task_result;
 mod transcript;
 mod turn;
-use super::billing::{
-    CreditLimitUpsellMode, credit_limit_upsell_mode, is_max_tier, open_credit_limit_upsell,
-    open_free_usage_upsell,
-};
 use super::cta::{
     CTA_MCP_ABSENT_MAX_ATTEMPTS, CTA_MCP_POLL_MAX_ATTEMPTS, cta_impression_plugin_name,
     cta_install_error_category, cta_install_relative_path, plugin_cta_phase_for,
@@ -69,9 +63,7 @@ use crate::app::actions::{
 };
 use crate::app::agent::{AgentId, AgentSession, AgentState};
 use crate::app::agent_view::{ActivePane, AgentView, PromptMode};
-use crate::app::app_view::{
-    ActiveView, AppView, AuthMode, AuthState, PendingCodingDataWrite, TrustState,
-};
+use crate::app::app_view::{ActiveView, AppView, TrustState};
 use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::{SessionEvent, ToolCallBlock};
 use crate::scrollback::state::ScrollbackState;
@@ -86,7 +78,6 @@ fn test_app() -> AppView {
     AppView {
         pending_startup: None,
         active_view: ActiveView::Welcome,
-        auth_return_view: None,
         agents: IndexMap::new(),
         next_agent_id: 0,
         models: ModelState::default(),
@@ -112,8 +103,6 @@ fn test_app() -> AppView {
         escape_writer: crate::render::draw::EscapeWriter::disconnected(),
         deferred_notification: None,
         tracing_rx: None,
-        changelog_markdown: None,
-        changelog_bullets: Vec::new(),
         tips: Vec::new(),
         tip: None,
         cli_model_override: None,
@@ -161,51 +150,16 @@ fn test_app() -> AppView {
             acp::AuthMethodId::new("grok.com"),
             "Grok".to_string(),
         ))],
-        auth_state: AuthState::Done,
-        logout_pending: false,
         trust_state: TrustState::Done,
-        consent_state: crate::app::consent::ConsentState::Done,
-        account_email: None,
-        welcome_consent_link_rects: Vec::new(),
-        welcome_consent_hover_link: None,
-        consent_answered: None,
-        login_label: None,
-        login_method_id: None,
-        auth_start_mode: AuthMode::Pending,
-        auth_code_input: Default::default(),
-        next_auth_request_seq: 1,
-        auth_url_poll_handle: None,
         deferred_startup: Default::default(),
-        auth_use_oauth: false,
-        auth_clipboard_delivery: None,
-        auth_clipboard_feedback_generation: 0,
         team_id: None,
-        is_team_principal: false,
         team_name: None,
-        is_zdr: false,
-        team_role: None,
-        can_administer_team: None,
-        coding_data_retention_opt_out: false,
-        privacy_notice_rollout: false,
-        privacy_banner_reshow_days: None,
-        privacy_banner_acked: None,
-        coding_data_pending_write: None,
-        coding_data_write_seq: 0,
         show_tips: None,
         auto_update: None,
         ask_user_question_timeout_enabled: None,
         subagent_model_inheritance: crate::settings::FeatureOverrideState::new(
             xai_grok_shell::agent::config::Feature::SubagentModelInheritance,
         ),
-        zdr_access_enabled: false,
-        usage_billing_redirect_url: None,
-        gate: None,
-        subscription_tier: None,
-        paywall_check_started: None,
-        last_subscription_check_at: None,
-        subscription_watch_interval_secs: None,
-        pending_gate_verification: None,
-        gate_verify_gen: 0,
         scroll_debug_hud: crate::views::scroll_debug_hud::ScrollDebugHud::new(),
         fps_hud: crate::views::fps_hud::FpsHud::new(),
         welcome_prompt: crate::views::prompt_widget::PromptWidget::new(),
@@ -219,23 +173,11 @@ fn test_app() -> AppView {
         welcome_tip_typing_dismissed: false,
         welcome_menu_index: None,
         welcome_menu_rects: Vec::new(),
-        welcome_show_changelog_action: false,
         welcome_import_banner_rect: None,
         last_mouse_pos: None,
         last_scroll_pos: None,
         last_cache_evict_at: None,
         welcome_prompt_rect: None,
-        welcome_auth_url_rect: None,
-        welcome_on_auth_url: false,
-        welcome_on_changelog_cta: false,
-        welcome_auth_fallback_rect: None,
-        welcome_refresh_rect: None,
-        welcome_gate_url_rect: None,
-        welcome_changelog_cta_rect: None,
-        welcome_privacy_banner_opt_in_rect: None,
-        welcome_privacy_banner_opt_out_rect: None,
-        welcome_privacy_banner_terms_rect: None,
-        welcome_privacy_banner_policy_rect: None,
         #[cfg(feature = "local-workspace")]
         welcome_workspace_mode_rects: Default::default(),
         #[cfg(feature = "local-workspace")]
@@ -243,9 +185,6 @@ fn test_app() -> AppView {
         welcome_toast: None,
         dispatch_depth: 0,
         pending_image_notices: Vec::new(),
-        welcome_on_privacy_banner: false,
-        auth_show_raw_url: false,
-        native_select_hold: false,
         session_picker_entries: None,
         session_picker_loading: false,
         session_picker_state: crate::views::picker::PickerState::with_mode(
@@ -290,14 +229,7 @@ fn test_app() -> AppView {
         plugin_cta_enabled: false,
         plugin_cta_marketplace: None,
         workspace_dashboard_enabled: false,
-        usage_visible: true,
-        has_external_auth_provider: false,
-        backend_billed: false,
-        tier_restricted_commands: Vec::new(),
         leader_mode: true,
-        credit_balance: None,
-        auto_topup: None,
-        billing_poll_wanted: false,
         leader_roster: Vec::new(),
         dashboard_local_sessions: Vec::new(),
         dashboard_sessions_loading: false,
@@ -340,9 +272,8 @@ fn make_test_agent_session(app: &AppView, id: AgentId, sid: &str) -> AgentSessio
         loading_replay: false,
         restore_degree: None,
         rate_limited: false,
+        quota_exhausted: false,
         model_incompatible: false,
-        credit_limit_blocked: false,
-        free_usage_blocked: false,
         available_commands: Vec::new(),
         available_commands_generation: 0,
         available_tools: None,
@@ -559,6 +490,7 @@ pub(super) fn end_turn() -> Action {
         agent_id: AgentId(0),
         result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
         http_status: None,
+        quota_exhausted: false,
         prompt_id: None,
     })
 }
@@ -571,13 +503,6 @@ fn plant_local_build_session(cwd: &std::path::Path, session_id: &str) -> std::pa
     std::fs::create_dir_all(&sess_dir).expect("plant session dir");
     std::fs::write(sess_dir.join("summary.json"), b"{}").expect("plant summary");
     sess_dir
-}
-/// Extract the in-flight auth request sequence, panicking if the auth state is not `Authenticating`.
-fn authenticating_seq(app: &AppView) -> u64 {
-    match app.auth_state {
-        AuthState::Authenticating { request_seq, .. } => request_seq,
-        ref other => panic!("expected Authenticating, got {other:?}"),
-    }
 }
 /// Extract text from the last system message in an agent's scrollback.
 pub(super) fn last_system_text(app: &AppView, id: AgentId) -> String {
@@ -617,9 +542,8 @@ fn insert_placeholder_agent(app: &mut AppView, id: AgentId) {
             loading_replay: false,
             restore_degree: None,
             rate_limited: false,
+            quota_exhausted: false,
             model_incompatible: false,
-            credit_limit_blocked: false,
-            free_usage_blocked: false,
             available_commands: Vec::new(),
             available_commands_generation: 0,
             available_tools: None,
@@ -780,9 +704,8 @@ fn two_agent_app_with_bg_task() -> AppView {
             loading_replay: false,
             restore_degree: None,
             rate_limited: false,
+            quota_exhausted: false,
             model_incompatible: false,
-            credit_limit_blocked: false,
-            free_usage_blocked: false,
             available_commands: Vec::new(),
             available_commands_generation: 0,
             available_tools: None,
@@ -1078,18 +1001,4 @@ fn reset_mouse_capture_enabled(on: bool) {
 }
 fn mouse_capture_is_enabled() -> bool {
     crate::app::MOUSE_CAPTURE_ENABLED.load(std::sync::atomic::Ordering::Acquire)
-}
-/// Build a minimal `CreditBalance` for billing dispatch tests.
-fn test_bal(usage_pct: f64) -> crate::views::credit_bar::CreditBalance {
-    crate::views::credit_bar::CreditBalance {
-        usage_pct,
-        effective_usage_pct: usage_pct,
-        period_end_display: None,
-        pay_as_you_go: false,
-        on_demand_cap_cents: None,
-        on_demand_used_cents: None,
-        prepaid_balance_cents: None,
-        period_type: None,
-        is_unified_billing_user: None,
-    }
 }

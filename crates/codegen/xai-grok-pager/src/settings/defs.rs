@@ -97,22 +97,6 @@ const PERMISSION_MODE_CHOICES: &[EnumChoice] = &[
 ];
 
 // Coding-data-sharing catalog. Two choices only: the pager has no `Option`/`Unset` representation for this field.
-// `supports_preview: false` because toggling fires an async ACP call that can fail. Commit on Enter only.
-
-// The setting's own description carries the full explanation, so the choices are bare labels; an empty description collapses each to a single line
-const CODING_DATA_SHARING_CHOICES: &[EnumChoice] = &[
-    EnumChoice {
-        canonical: "opt-in",
-        display: "Opt in",
-        description: "",
-    },
-    EnumChoice {
-        canonical: "opt-out",
-        display: "Opt out",
-        description: "",
-    },
-];
-
 // Plan-mode catalog. `Ask` mode is not exposed here; it is only reachable via Shift+Tab. `supports_preview: false`
 // because toggling fires an ACP request that gates tool dispatch. Commit on Enter only.
 
@@ -1015,35 +999,6 @@ pub fn default_settings() -> Vec<SettingMeta> {
             kind: SettingKind::Enum {
                 default: TextSelection::Flash.as_canonical(),
                 choices: TEXT_SELECTION_CHOICES,
-                supports_preview: false,
-            },
-            restart_required: false,
-            hidden_in_minimal: false,
-        },
-        // SHELL-owned. Do not put "telemetry" in keywords: that word is the config-file analytics toggle (Monitoring /
-        // Configuration docs).
-        SettingMeta {
-            key: "coding_data_sharing",
-            category: SettingCategory::Privacy,
-            owner: SettingOwner::Shell,
-            label: "Coding data, retention, and training",
-            description: "Opt-in to provide SpaceXAI the ability to retain and train on \
-                          coding data, e.g., prompts, traces, & metrics, for training and \
-                          debugging purposes. We may still collect simple user metrics, \
-                          e.g. how many times you use the product or a feature.",
-            keywords: &[
-                "privacy",
-                "data",
-                "sharing",
-                "coding",
-                "retention",
-                "training",
-                "opt-in",
-                "opt-out",
-            ],
-            kind: SettingKind::Enum {
-                default: "opt-out",
-                choices: CODING_DATA_SHARING_CHOICES,
                 supports_preview: false,
             },
             restart_required: false,

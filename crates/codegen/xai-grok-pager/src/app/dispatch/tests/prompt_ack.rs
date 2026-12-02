@@ -258,6 +258,7 @@ fn late_prompt_response_after_the_fail_safe_leaves_the_pane_idle() {
             result: Ok(acp::PromptResponse::new(acp::StopReason::Cancelled)
                 .meta(serde_json::json!({ "promptId": pid }).as_object().cloned())),
             http_status: None,
+            quota_exhausted: false,
             prompt_id: Some(pid),
         }),
         &mut app,

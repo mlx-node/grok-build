@@ -652,9 +652,8 @@ pub(super) fn handle_session_notification_with_origin(
                     loading_replay: false,
                     restore_degree: None,
                     rate_limited: false,
+                    quota_exhausted: false,
                     model_incompatible: false,
-                    credit_limit_blocked: false,
-                    free_usage_blocked: false,
                     bg_tasks: std::collections::BTreeMap::new(),
                     bg_tool_call_to_task: std::collections::HashMap::new(),
                     scheduled_tasks: std::collections::HashMap::new(),
@@ -676,8 +675,6 @@ pub(super) fn handle_session_notification_with_origin(
                 let mut child_view = AgentView::new(child_session, child_scrollback);
                 child_view.set_input_mode(InputMode::Vim);
                 child_view.set_sharing_enabled(agent.sharing_enabled);
-                child_view.set_billing_surface_visible(agent.billing_surface_visible);
-                child_view.set_usage_command_visible(agent.usage_command_visible);
                 child_view
                     .prompt
                     .set_screen_mode(agent.prompt.slash_controller.screen_mode());
@@ -689,12 +686,6 @@ pub(super) fn handle_session_notification_with_origin(
                     .get("recap")
                     .is_some();
                 child_view.set_session_recap_available(recap_visible);
-                let restricted = agent
-                    .prompt
-                    .slash_controller
-                    .registry()
-                    .restricted_commands();
-                child_view.set_restricted_commands(&restricted);
                 let link = crate::app::agent_view::ChildLink::unaddressable(acp::SessionId::new(
                     parent_session_id,
                 ));
@@ -1876,7 +1867,6 @@ pub(super) fn apply_retry_state(
     scrollback: &mut crate::scrollback::state::ScrollbackState,
     is_api_key_auth: bool,
 ) {
-    let mut is_credit_limit = false;
     let mut is_reauth = false;
     use xai_grok_shell::extensions::notification::RetryState;
     match retry {
@@ -1900,14 +1890,9 @@ pub(super) fn apply_retry_state(
         } => {
             session.set_retry_activity(None);
             session.rate_limited = *rate_limited;
-            is_credit_limit = super::super::dispatch::is_credit_limit_error(None, reason);
-            let is_free_usage = *rate_limited
+            session.quota_exhausted = *rate_limited
                 && xai_grok_shell::sampling::error::is_free_usage_exhausted_error(reason);
-            if is_credit_limit {
-                session.credit_limit_blocked = true;
-            } else if is_free_usage {
-                session.free_usage_blocked = true;
-            } else if !*rate_limited && is_reauthable_failure(None, reason) {
+            if !*rate_limited && is_reauthable_failure(None, reason) {
                 is_reauth = true;
                 scrollback.push_block(RenderBlock::session_event(SessionEvent::ReAuthRequired));
             } else if *rate_limited {
@@ -1934,10 +1919,7 @@ pub(super) fn apply_retry_state(
             if wire == crate::app::error_display::WireErrorType::EncryptedContentMismatch {
                 session.model_incompatible = true;
             }
-            is_credit_limit = super::super::dispatch::is_credit_limit_error(None, message);
-            if is_credit_limit {
-                session.credit_limit_blocked = true;
-            } else if is_reauthable_failure(Some(error_type.as_str()), message) {
+            if is_reauthable_failure(Some(error_type.as_str()), message) {
                 is_reauth = true;
                 scrollback.push_block(RenderBlock::session_event(SessionEvent::ReAuthRequired));
             } else if wire == crate::app::error_display::WireErrorType::DiskFull {
@@ -1964,7 +1946,7 @@ pub(super) fn apply_retry_state(
             }
         }
     }
-    if !is_credit_limit && !is_reauth {
+    if !is_reauth {
         session.in_flight_prompt = None;
     }
 }

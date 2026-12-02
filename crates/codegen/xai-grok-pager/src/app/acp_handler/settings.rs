@@ -123,28 +123,8 @@ pub(super) fn handle_settings_update(notif: &acp::ExtNotification, app: &mut App
             agent.set_sharing_enabled(false);
         }
     }
-    // Env overrides win over live updates too, mirroring the startup resolution in event_loop
-    // Otherwise the proxy's explicit `false` (sent as a kill switch) clobbers a local test override moments after launch
-    if let Some(v) = update.privacy_notice_rollout {
-        app.privacy_notice_rollout =
-            xai_grok_config::env_bool("GROK_PRIVACY_NOTICE_ROLLOUT").unwrap_or(v);
-    }
-    if let Some(v) = update.privacy_banner_reshow_days {
-        app.privacy_banner_reshow_days = Some(
-            std::env::var("GROK_PRIVACY_BANNER_RESHOW_DAYS")
-                .ok()
-                .and_then(|s| s.trim().parse().ok())
-                .unwrap_or(v),
-        );
-    }
-    // Always recompute is_api_key_auth from the tier so a later Free/SuperGrok stamp does not leave the API-key bypass or a hidden billing surface stuck
     if let Some(v) = update.subscription_tier_display {
-        let is_key = super::super::app_view::is_api_key_label(&v);
-        app.is_api_key_auth = is_key;
-        app.usage_visible = app.team_name.is_none() && app.consumer_account();
-        app.sync_billing_surface_to_agents();
-        app.subscription_tier = Some(v);
-        app.apply_tier_restrictions();
+        app.is_api_key_auth = super::super::app_view::is_api_key_label(&v);
     }
     if let Some(remote_v) = update.dock_enabled {
         crate::views::dock::set_enabled(crate::app::resolve_dock_enabled(Some(remote_v)));
@@ -187,47 +167,6 @@ pub(super) fn handle_settings_update(notif: &acp::ExtNotification, app: &mut App
             })
             .unwrap_or(remote_val);
         app.session_picker_grouped = resolved;
-    }
-    if let Some(v) = update.subscription_watch_interval_secs {
-        app.subscription_watch_interval_secs = Some(v);
-    }
-
-    // Neither condition met: don't touch the gate
-    // In particular, allow_access=Some(false) without a gate_message must NOT clear the gate
-    // (gate_from_settings returns None when gate_message is absent, which would incorrectly lift an existing gate.)
-
-    // A fresh machine has no auth at startup, so the prefetch never runs and the startup seed sees no settings
-    // Welcome only: seeding the gate behind a session would block new sessions on an unseen screen
-    if let Some(gate) = update.consent_gate.as_ref()
-        && matches!(app.consent_state, crate::app::consent::ConsentState::Done)
-        && matches!(app.active_view, crate::app::app_view::ActiveView::Welcome)
-        && app.only_unused_home_or_empty()
-    {
-        crate::app::event_loop::seed_consent_state_from_gate(app, Some(gate));
-        if matches!(
-            app.consent_state,
-            crate::app::consent::ConsentState::Pending { .. }
-        ) {
-            // The husk was created while consent still looked Done. Drop it
-            // so accept recreates after the gate, and decline does not keep it.
-            let abandoned = crate::app::dispatch::abandon_unused_home_session(app);
-            app.pending_effects.extend(abandoned);
-        }
-    }
-
-    if update.allow_access == Some(true) {
-        let effs = app.lift_gate();
-        app.pending_effects.extend(effs);
-    } else if let Some(msg) = update.gate_message.as_ref()
-        && !msg.is_empty()
-    {
-        // (An empty gate_message would only clear the gate message text, NOT access, so it does not touch the gate here.)
-        let effs = app.impose_gate(xai_grok_login::GateInfo {
-            message: msg.clone(),
-            url: update.gate_url.clone(),
-            label: update.gate_label.clone(),
-        });
-        app.pending_effects.extend(effs);
     }
 
     // Load config layers once for the tips, group_tool_verbs, and collapsed_edit_blocks resolution
@@ -420,10 +359,6 @@ pub(super) struct PagerSettingsUpdate {
     #[serde(default)]
     sharing_enabled: Option<bool>,
     #[serde(default)]
-    privacy_notice_rollout: Option<bool>,
-    #[serde(default)]
-    privacy_banner_reshow_days: Option<u64>,
-    #[serde(default)]
     dock_enabled: Option<bool>,
     #[serde(default)]
     terminal_theme_enabled: Option<bool>,
@@ -446,14 +381,6 @@ pub(super) struct PagerSettingsUpdate {
     #[serde(default)]
     campaigns: Option<Vec<xai_grok_shell::util::config::CampaignOverride>>,
     #[serde(default)]
-    gate_message: Option<String>,
-    #[serde(default)]
-    gate_url: Option<String>,
-    #[serde(default)]
-    gate_label: Option<String>,
-    #[serde(default)]
-    allow_access: Option<bool>,
-    #[serde(default)]
     subscription_tier_display: Option<String>,
     #[serde(default)]
     auto_permission_mode_enabled: Option<bool>,
@@ -468,15 +395,6 @@ pub(super) struct PagerSettingsUpdate {
     group_tool_verbs: Option<bool>,
     #[serde(default)]
     collapsed_edit_blocks: Option<bool>,
-    #[serde(default)]
-    subscription_watch_interval_secs: Option<u64>,
-    /// Tolerant for the same reason as the settings response it mirrors.
-    /// A malformed gate must not discard the tier, permission mode, and campaigns that arrive with it.
-    #[serde(
-        default,
-        deserialize_with = "xai_grok_shell::util::config::deserialize_tolerant"
-    )]
-    consent_gate: Option<xai_grok_shell::util::config::ConsentGate>,
 }
 
 /// Presence-aware value: omit gives `None` (`#[serde(default)]`), null gives `Some(None)`, and a value gives `Some(Some(_))`.
@@ -549,21 +467,6 @@ mod presence_aware_dto_tests {
             some_v.permission_mode,
             Some(Some("always-approve".into())),
             "string must be Some(Some(_))"
-        );
-    }
-
-    #[test]
-    fn malformed_consent_gate_does_not_discard_the_rest_of_the_update() {
-        let update: PagerSettingsUpdate = serde_json::from_value(serde_json::json!({
-            "consent_gate": {"version": "not-a-number"},
-            "tips": ["still applied"],
-        }))
-        .expect("a malformed gate must not fail the whole update");
-
-        assert!(update.consent_gate.is_none());
-        assert_eq!(
-            update.tips.as_deref(),
-            Some(["still applied".to_string()].as_slice()),
         );
     }
 

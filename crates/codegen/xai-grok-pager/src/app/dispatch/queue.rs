@@ -1209,15 +1209,16 @@ pub(super) fn dispatch_run_edited_queued_command(
         let slash_input = submission.text_without_image_chips();
         let command_refused =
             crate::slash::parse_invocation(slash_input.trim()).is_some_and(|invocation| {
-                registry
-                    .get_for_dispatch(invocation.token)
-                    .is_some_and(|command| {
-                        command
-                            .mode_support()
-                            .refusal(invocation.token, screen_mode)
-                            .is_some()
-                            || command.submission_refusal(invocation.args).is_some()
-                    })
+                crate::slash::retired_local_command_message(invocation.token).is_some()
+                    || registry
+                        .get_for_dispatch(invocation.token)
+                        .is_some_and(|command| {
+                            command
+                                .mode_support()
+                                .refusal(invocation.token, screen_mode)
+                                .is_some()
+                                || command.submission_refusal(invocation.args).is_some()
+                        })
             });
         if command_refused {
             EditedCommandGate::RefusedBySendPath
@@ -1477,13 +1478,9 @@ mod tests {
             kind: crate::app::agent::QueueEntryKind::Prompt,
         };
 
-        // Turn ends: must not drain "second" (user is editing it), only FetchBilling
+        // Turn ends: must not drain "second" (user is editing it)
         let effects = dispatch(end_turn(), &mut app);
-        assert_eq!(effects.len(), 1);
-        assert!(matches!(
-            effects.first(),
-            Some(Effect::FetchBilling { silent: true, .. })
-        ));
+        assert!(effects.is_empty());
         assert!(test_agent(&app, id).session.state.is_idle());
         assert_eq!(test_agent(&app, id).session.queue_len(), 2);
         assert_eq!(
@@ -1522,16 +1519,12 @@ mod tests {
             kind: crate::app::agent::QueueEntryKind::Prompt,
         };
 
-        // Turn ends: drains "second" (front, not being edited) plus FetchBilling
+        // Turn ends: drains "second" (front, not being edited)
         let effects = dispatch(end_turn(), &mut app);
-        assert_eq!(effects.len(), 2);
+        assert_eq!(effects.len(), 1);
         assert!(
             matches!(effects.first(), Some(Effect::SendPrompt { text, .. }) if text == "second")
         );
-        assert!(matches!(
-            effects.get(1),
-            Some(Effect::FetchBilling { silent: true, .. })
-        ));
         assert_eq!(test_agent(&app, id).session.queue_len(), 1);
         assert_eq!(
             test_agent(&app, id)
@@ -1798,6 +1791,58 @@ mod tests {
             "the row survives with its pre-edit text"
         );
         assert!(last_system_text(&app, id).contains("already in fullscreen"));
+    }
+
+    #[test]
+    fn run_edited_queued_command_refuses_retired_commands_keeping_running_turn_and_row() {
+        for (cmd, expected) in [
+            ("/login", crate::slash::RETIRED_ACCOUNT_COMMAND_MESSAGE),
+            ("/Login foo", crate::slash::RETIRED_ACCOUNT_COMMAND_MESSAGE),
+            ("/logout", crate::slash::RETIRED_ACCOUNT_COMMAND_MESSAGE),
+            ("/privacy", crate::slash::RETIRED_PRIVACY_COMMAND_MESSAGE),
+        ] {
+            let mut app = test_app_with_agent();
+            let id = AgentId(0);
+            app.agents.get_mut(&id).unwrap().session.state = AgentState::TurnRunning;
+            enqueue_local(&mut app, id, "original follow-up");
+            let local_id = test_agent(&app, id)
+                .session
+                .pending_prompts
+                .front()
+                .expect("queued prompt")
+                .id;
+
+            let effects = run_edited_queued_command(&mut app, local_id, None, cmd);
+            assert!(
+                effects.is_empty(),
+                "retired {cmd} on local row must emit no effects, got {effects:?}"
+            );
+            let agent = test_agent(&app, id);
+            assert!(agent.session.state.is_turn_running());
+            assert_eq!(
+                agent.session.pending_prompts.front().map(|p| p.text.as_str()),
+                Some("original follow-up"),
+                "original local row must survive retired {cmd} edit"
+            );
+            assert_eq!(last_system_text(&app, id), expected);
+
+            // Server row: must not emit QueueRemove or SendPrompt.
+            seed_shared_row(&mut app, id);
+            let effects = run_edited_queued_command(&mut app, 7, shared_target(), cmd);
+            assert!(
+                effects.is_empty(),
+                "retired {cmd} on server row must emit no QueueRemove/SendPrompt, got {effects:?}"
+            );
+            assert_eq!(test_agent(&app, id).shared_queue.len(), 1);
+            assert_eq!(
+                test_agent(&app, id)
+                    .shared_queue
+                    .first()
+                    .map(|e| e.text.as_str()),
+                Some("what is the default")
+            );
+            assert_eq!(last_system_text(&app, id), expected);
+        }
     }
 
     /// A refused edit disarms only row-owned temps; a newly pasted file is still deleted on drop.
@@ -3271,16 +3316,9 @@ mod tests {
             kind: crate::app::agent::QueueEntryKind::Prompt,
         };
 
-        // End turn for p2: must not drain p3 (being edited), only FetchBilling
+        // End turn for p2: must not drain p3 (being edited)
         let effects = dispatch(end_turn(), &mut app);
-        assert_eq!(effects.len(), 1);
-        assert!(
-            matches!(
-                effects.first(),
-                Some(Effect::FetchBilling { silent: true, .. })
-            ),
-            "drain should be blocked, only billing refresh"
-        );
+        assert!(effects.is_empty(), "drain should be blocked");
         assert_eq!(test_agent(&app, id).session.queue_len(), 2); // p3, p4
 
         // Simulate user saving edited text.

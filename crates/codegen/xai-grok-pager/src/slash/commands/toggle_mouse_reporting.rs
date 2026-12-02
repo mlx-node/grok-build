@@ -54,8 +54,6 @@ mod tests {
             models,
             session_id: None,
             screen_mode: crate::app::ScreenMode::Inline,
-            billing_surface_visible: true,
-            usage_command_visible: true,
             pager_state: crate::settings::PagerLocalSnapshot::default(),
         }
     }
@@ -92,8 +90,6 @@ mod tests {
         let ctx = AppCtx {
             models: &models,
             cwd: std::path::Path::new("."),
-            billing_surface_visible: true,
-            usage_command_visible: true,
             workflows_available: true,
             saved_workflows: &[],
             workflow_runs: &[],

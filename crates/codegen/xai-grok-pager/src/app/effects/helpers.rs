@@ -11,7 +11,7 @@ use super::agent::AgentId;
 use crate::unified_log as ulog;
 use xai_grok_shell::sampling::error::{
     RATE_LIMITED_ERROR_CODE, error_detail_from_data, error_kind_str_from_error,
-    format_rate_limited_user_message, http_status_from_error,
+    format_rate_limited_user_message, http_status_from_error, is_free_usage_exhausted_error,
 };
 use xai_grok_shell::session::ExtMethodResult;
 use xai_grok_shell::session::helpers::session_compact::{
@@ -260,9 +260,38 @@ pub(super) async fn fetch_plugin_cta_mcps(
         result,
     }
 }
+/// Whether an ACP error carries a quota-exhaustion code (`subscription:free-usage-exhausted`) on a 429 (`-32003`).
+/// Classified before [`format_acp_error`] replaces the wire code with user-facing copy.
+pub(super) fn is_quota_exhausted_acp_error(err: &acp::Error) -> bool {
+    i32::from(err.code) == RATE_LIMITED_ERROR_CODE
+        && error_data_detail(err)
+            .as_deref()
+            .is_some_and(is_free_usage_exhausted_error)
+}
+/// Build [`TaskResult::PromptResponse`], classifying HTTP status and quota exhaustion from the raw
+/// ACP error before [`format_acp_error`] rewrites it for display.
+pub(crate) fn prompt_response_task_result(
+    agent_id: AgentId,
+    prompt_id: Option<String>,
+    result: Result<acp::PromptResponse, acp::Error>,
+    is_api_key_auth: bool,
+) -> TaskResult {
+    let http_status = result.as_ref().err().and_then(http_status_from_error);
+    let quota_exhausted = result
+        .as_ref()
+        .err()
+        .is_some_and(is_quota_exhausted_acp_error);
+    TaskResult::PromptResponse {
+        agent_id,
+        result: result.map_err(|e| format_acp_error(&e, is_api_key_auth)),
+        http_status,
+        quota_exhausted,
+        prompt_id,
+    }
+}
 /// Convert an ACP error to a user-friendly string for display.
-/// Rate-limit errors render the free-usage paywall, else the server detail, else the auth-aware fallback (see [`format_rate_limited_user_message`]).
-/// The server detail is rewritten for API-key auth when the body pushes personal SuperGrok.
+/// Rate-limit errors render the quota-exhausted message, else the server detail, else the auth-aware fallback (see [`format_rate_limited_user_message`]).
+/// The server detail is rewritten for API-key auth when the body pushes personal consumer subscription copy.
 pub(super) fn format_acp_error(err: &acp::Error, is_api_key_auth: bool) -> String {
     if i32::from(err.code) == RATE_LIMITED_ERROR_CODE {
         let detail = error_data_detail(err);
@@ -712,15 +741,6 @@ pub(crate) fn reject_non_fs_only_advertised_tools(
             )
     }
 }
-/// Metadata returned from effect execution so the event loop can patch state that requires a spawned task handle (e.g., auth AbortHandle).
-#[derive(Default)]
-pub(crate) struct EffectMeta {
-    /// Auth abort handle and its request sequence.
-    /// The event loop must install this into `AppView.auth_state` if the current auth state still matches the sequence.
-    pub auth_abort_handle: Option<(u64, tokio::task::AbortHandle)>,
-    /// Auth URL poll abort handle and request sequence (installed on `AppView.auth_url_poll_handle` when the seq still matches).
-    pub auth_url_poll_handle: Option<(u64, tokio::task::AbortHandle)>,
-}
 /// Extract the first user prompt text from a session's `chat_history.jsonl`.
 ///
 /// Returns the first line of the `<user_query>` content (if present), or the first line of the raw user message text.
@@ -794,186 +814,6 @@ pub(super) fn count_chat_history_stats(history_path: &Path) -> (usize, usize) {
         }
     }
     (turn_count, tool_call_count)
-}
-pub(super) async fn send_logout(tx: &AcpAgentTx) {
-    let req = acp::ExtRequest::new(
-        "x.ai/auth/logout",
-        serde_json::value::to_raw_value(&serde_json::json!({}))
-            .expect("serialize auth/logout params")
-            .into(),
-    );
-    if let Err(e) = acp_send(req, tx).await {
-        tracing::warn!(error = %e, "logout failed");
-    }
-}
-/// Best-effort `x.ai/auth/cancel`: stops the shell's device/loopback wait so a later login is single-flight.
-/// Errors are ignored; the UI already left `Authenticating`.
-/// `request_seq` scopes the cancel to the abandoned attempt.
-pub(super) async fn send_auth_cancel(tx: &AcpAgentTx, request_seq: u64) -> TaskResult {
-    let req = acp::ExtRequest::new(
-        "x.ai/auth/cancel",
-        serde_json::value::to_raw_value(
-                &serde_json::json!({ "request_seq": request_seq }),
-            )
-            .expect("serialize auth/cancel params")
-            .into(),
-    );
-    if let Err(e) = acp_send(req, tx).await {
-        tracing::debug!(error = %e, "auth cancel ext request failed (ignored)");
-    }
-    TaskResult::AuthCancelComplete
-}
-pub(super) async fn send_check_subscription(
-    tx: &AcpAgentTx,
-    verify: Option<u64>,
-) -> TaskResult {
-    let req = acp::ExtRequest::new(
-        "x.ai/auth/check_subscription",
-        serde_json::value::to_raw_value(&serde_json::json!({}))
-            .expect("serialize check_subscription params")
-            .into(),
-    );
-    match acp_send(req, tx).await {
-        Ok(resp) => {
-            let meta = serde_json::from_str::<serde_json::Value>(resp.0.get())
-                .ok()
-                .and_then(|v| v.get("meta").cloned());
-            TaskResult::CheckSubscriptionComplete {
-                verify,
-                meta,
-            }
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "check_subscription failed");
-            crate::unified_log::warn(
-                "subscription.check.rpc_failed",
-                None,
-                Some(serde_json::json!({
-                    "verify": verify,
-                    "error": e.to_string(),
-                })),
-            );
-            TaskResult::CheckSubscriptionComplete {
-                verify,
-                meta: None,
-            }
-        }
-    }
-}
-/// Any failure answers unresolved; the next launch asks again.
-pub(super) async fn send_hydrate_team_capability(
-    tx: &AcpAgentTx,
-    identity: crate::app::app_view::AuthIdentity,
-) -> TaskResult {
-    use xai_grok_shell::extensions::auth::{
-        HydrateTeamCapabilityRequest, HydrateTeamCapabilityResponse,
-    };
-    let params = HydrateTeamCapabilityRequest {
-        email: identity.email.clone(),
-        team_id: identity.team_id.clone(),
-    };
-    let can_administer_team = match serde_json::value::to_raw_value(&params) {
-        Ok(raw) => {
-            let req = acp::ExtRequest::new(
-                "x.ai/auth/hydrate_team_capability",
-                raw.into(),
-            );
-            match acp_send(req, tx).await {
-                Ok(resp) => {
-                    match serde_json::from_str::<
-                        HydrateTeamCapabilityResponse,
-                    >(resp.0.get()) {
-                        Ok(resp) => resp.can_administer_team,
-                        Err(e) => {
-                            tracing::warn!(error = %e, "team capability hydration: bad response");
-                            None
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::debug!(error = %e, "team capability hydration failed");
-                    None
-                }
-            }
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "team capability hydration: request did not serialize");
-            None
-        }
-    };
-    TaskResult::TeamCapabilityHydrated {
-        identity,
-        can_administer_team,
-    }
-}
-/// One-shot subscription re-check for the credit-limit retry flow.
-/// Same ACP call as `send_check_subscription` but returns a `CreditLimitRecheckComplete`.
-/// The dispatch layer then decides whether to retry the stashed prompt or show the upsell.
-pub(super) async fn send_credit_limit_recheck(
-    tx: &AcpAgentTx,
-    agent_id: AgentId,
-) -> TaskResult {
-    let req = acp::ExtRequest::new(
-        "x.ai/auth/check_subscription",
-        serde_json::value::to_raw_value(&serde_json::json!({}))
-            .expect("serialize check_subscription params")
-            .into(),
-    );
-    match acp_send(req, tx).await {
-        Ok(resp) => {
-            let meta = serde_json::from_str::<serde_json::Value>(resp.0.get())
-                .ok()
-                .and_then(|v| v.get("meta").cloned());
-            TaskResult::CreditLimitRecheckComplete {
-                agent_id,
-                meta,
-            }
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "credit_limit_recheck failed");
-            TaskResult::CreditLimitRecheckComplete {
-                agent_id,
-                meta: None,
-            }
-        }
-    }
-}
-pub(super) async fn send_authenticate(
-    tx: &AcpAgentTx,
-    request_seq: u64,
-    method_id: acp::AuthMethodId,
-    use_oauth: bool,
-    force_interactive: bool,
-) -> TaskResult {
-    let mut meta = serde_json::json!({
-        "use_oauth": use_oauth,
-        "request_seq": request_seq,
-    });
-    if force_interactive && let Some(obj) = meta.as_object_mut() {
-        obj.insert("force_interactive".into(), serde_json::json!(true));
-    }
-    let req = acp::AuthenticateRequest::new(method_id).meta(meta.as_object().cloned());
-    match acp_send(req, tx).await {
-        Ok(resp) => {
-            ulog::info("auth completed", None, None);
-            TaskResult::AuthComplete {
-                request_seq,
-                meta: resp.meta.map(serde_json::Value::Object),
-            }
-        }
-        Err(e) => {
-            let error = sanitize_user_error(&e.to_string());
-            ulog::error(
-                "auth failed",
-                None,
-                Some(serde_json::json!({"error": &error})),
-            );
-            TaskResult::AuthFailed {
-                request_seq,
-                error,
-            }
-        }
-    }
 }
 /// Translate a settings-registry key and value into the matching shell helper call.
 /// Type mismatches return an error (not panic) so a spawned task doesn't crash the pager.
@@ -1540,120 +1380,6 @@ pub(super) fn persist_hint(
             }
             TaskResult::CancelComplete
         });
-}
-/// Map a billing config into a [`CreditBalance`].
-/// Prefers the newer credits-config fields (`credit_usage_percent`, `current_period`).
-/// Falls back to the deprecated `monthly_limit`/`used`/`billing_period_end`.
-pub(super) fn credit_balance_from_config(
-    c: xai_grok_shell::extensions::billing::BillingConfig,
-) -> crate::views::credit_bar::CreditBalance {
-    let limit = c.monthly_limit.map(|v| v.val).unwrap_or(0);
-    let used = c.used.map(|v| v.val).unwrap_or(0);
-    let has_credit_pct = c.credit_usage_percent.is_some();
-    let usage_pct = match c.credit_usage_percent {
-        Some(pct) => pct.clamp(0.0, 100.0),
-        None if limit > 0 => (used as f64 / limit as f64 * 100.0).min(100.0),
-        None => 0.0,
-    };
-    let period_end_display = c
-        .current_period
-        .as_ref()
-        .and_then(|p| p.end.clone())
-        .or(c.billing_period_end)
-        .and_then(|s| {
-            chrono::DateTime::parse_from_rfc3339(&s)
-                .ok()
-                .map(|dt| {
-                    dt.with_timezone(&chrono::Local).format("%B %-d, %H:%M").to_string()
-                })
-        });
-    let on_demand_val = c.on_demand_cap.map(|v| v.val).unwrap_or(0);
-    let pay_as_you_go = on_demand_val > 0;
-    let on_demand_cap_cents = if on_demand_val > 0 { Some(on_demand_val) } else { None };
-    let on_demand_used_cents = c
-        .on_demand_used
-        .map(|v| v.val)
-        .unwrap_or_else(|| (used - limit).max(0));
-    let effective_usage_pct = if on_demand_val > 0 {
-        if usage_pct >= 100.0 {
-            (on_demand_used_cents as f64 / on_demand_val as f64 * 100.0).min(100.0)
-        } else if has_credit_pct {
-            usage_pct
-        } else {
-            let total_budget = limit + on_demand_val;
-            if total_budget > 0 {
-                (used as f64 / total_budget as f64 * 100.0).min(100.0)
-            } else {
-                0.0
-            }
-        }
-    } else {
-        usage_pct
-    };
-    let period_type = c.current_period.as_ref().and_then(|p| p.period_type.clone());
-    crate::views::credit_bar::CreditBalance {
-        usage_pct,
-        effective_usage_pct,
-        period_end_display,
-        pay_as_you_go,
-        on_demand_cap_cents,
-        on_demand_used_cents: Some(on_demand_used_cents),
-        prepaid_balance_cents: c.prepaid_balance.map(|v| v.val),
-        period_type,
-        is_unified_billing_user: c.is_unified_billing_user,
-    }
-}
-/// Whether the balance carries a non-zero prepaid credit balance (signed cents).
-pub(super) fn has_prepaid_credits(
-    balance: Option<&crate::views::credit_bar::CreditBalance>,
-) -> bool {
-    balance.and_then(|b| b.prepaid_balance_cents).map(i64::abs).is_some_and(|c| c > 0)
-}
-/// Fetch the user's auto top-up rule via the `x.ai/auto-topup-rule` extension.
-/// A transport failure yields [`AutoTopupFetch::Unchanged`] so the caller keeps any cached rule rather than treating the blip as "no auto top-up".
-pub(super) async fn fetch_auto_topup_info(
-    tx: &xai_acp_lib::AcpAgentTx,
-) -> crate::views::credit_bar::AutoTopupFetch {
-    use crate::views::credit_bar::AutoTopupFetch;
-    let req = acp::ExtRequest::new(
-        "x.ai/auto-topup-rule",
-        serde_json::value::to_raw_value(&serde_json::json!({}))
-            .expect("serialize auto-topup params")
-            .into(),
-    );
-    let Ok(resp) = acp_send(req, tx).await else {
-        return AutoTopupFetch::Unchanged;
-    };
-    let wrapper: serde_json::Value = serde_json::from_str(resp.0.get())
-        .unwrap_or_default();
-    let result = wrapper.get("result").unwrap_or(&wrapper);
-    parse_auto_topup_response(result)
-}
-/// Map an `x.ai/auto-topup-rule` payload to an [`AutoTopupFetch`].
-/// A body that fails to deserialize is a fetch error (`Unchanged`, keep the cached rule), not a definitive "no rule".
-/// A malformed response therefore can't silently flip the credits warning.
-pub(super) fn parse_auto_topup_response(
-    result: &serde_json::Value,
-) -> crate::views::credit_bar::AutoTopupFetch {
-    use crate::views::credit_bar::{AutoTopupFetch, AutoTopupInfo};
-    use xai_grok_shell::extensions::billing::GetAutoTopupRuleResponse;
-    match serde_json::from_value::<GetAutoTopupRuleResponse>(result.clone()) {
-        Ok(parsed) => {
-            AutoTopupFetch::Resolved(
-                parsed
-                    .rule
-                    .map_or_else(
-                        AutoTopupInfo::disabled,
-                        |rule| AutoTopupInfo {
-                            enabled: rule.enabled,
-                            topup_amount_cents: rule.topup_amount.map(|c| c.val),
-                            max_amount_cents: rule.max_amount_per_month.map(|c| c.val),
-                        },
-                    ),
-            )
-        }
-        Err(_) => AutoTopupFetch::Unchanged,
-    }
 }
 /// A blocking flock on the shared, possibly-network `~/.grok` lock must never
 /// stall the event-loop thread (and would hang exit on `/quit`); the registry

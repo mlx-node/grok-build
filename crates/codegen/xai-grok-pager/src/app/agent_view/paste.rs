@@ -225,6 +225,12 @@ impl AgentView {
                 if !ActionRegistry::interjection_possible(self.can_send_now(), !text.is_empty()) {
                     return None;
                 }
+                if let Some(message) =
+                    crate::slash::retired_local_command_message_for_input(&text)
+                {
+                    self.show_retired_command_notice(message);
+                    return None;
+                }
                 let image_notice = self.unbound_image_placeholder_notice();
                 let images = self.prompt.drain_images();
                 self.prompt.set_text("");
@@ -449,9 +455,8 @@ pub(super) mod paste_key_tests {
                 loading_replay: false,
                 restore_degree: None,
                 rate_limited: false,
+                quota_exhausted: false,
                 model_incompatible: false,
-                credit_limit_blocked: false,
-                free_usage_blocked: false,
                 available_commands: Vec::new(),
                 available_commands_generation: 0,
                 available_tools: None,

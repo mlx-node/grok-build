@@ -142,11 +142,6 @@ pub struct AppCtx<'a> {
     pub models: &'a ModelState,
     /// Working directory of the active session (for filesystem completions).
     pub cwd: &'a std::path::Path,
-    /// Whether the consumer billing surface is visible (`AppView::usage_visible`); gates `/usage` subcommands.
-    pub billing_surface_visible: bool,
-    /// Whether `/usage` is offered and executable.
-    /// False for external-auth deployments with no grok.com billing session.
-    pub usage_command_visible: bool,
     pub workflows_available: bool,
     /// Saved or built-in workflow definitions advertised by the shell (`_meta.workflowSource`).
     /// Backs `/workflow` argument suggestions.
@@ -169,11 +164,6 @@ pub struct CommandExecCtx<'a> {
     pub models: &'a ModelState,
     pub session_id: Option<&'a acp::SessionId>,
     pub(crate) screen_mode: crate::app::ScreenMode,
-    /// Whether the consumer billing surface is visible (`AppView::usage_visible`); gates `/usage` subcommands.
-    pub billing_surface_visible: bool,
-    /// Whether `/usage` is offered and executable.
-    /// False for external-auth deployments with no grok.com billing session.
-    pub usage_command_visible: bool,
     /// Snapshot of the active agent's PAGER-owned settings, built by the dispatcher when it builds the command.
     /// Slash commands like `/multiline` read this to compute `!current` and dispatch a typed `Action::SetX(new)`.
     /// The dispatcher remains the single source of truth for the actual state mutation.

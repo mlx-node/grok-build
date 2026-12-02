@@ -43,7 +43,6 @@ fn j<'a, V: JsonKeyed + ?Sized>(v: &'a V, key: &str) -> &'a serde_json::Value {
 }
 use std::path::PathBuf;
 use actions::ProbedAttachment;
-use xai_grok_shell::extensions::billing::{BillingConfig, Cent, UsagePeriod};
 /// The invalid-params server detail survives `attach_prompt_usage` wrapping `error.data` as `{message, promptUsage}`.
 #[test]
 fn format_acp_error_reads_detail_from_wrapped_data() {
@@ -139,6 +138,71 @@ fn format_acp_error_rate_limit_surfaces_detail_or_fallback() {
             format_acp_error(&free_wrapped, false),
             FREE_USAGE_USER_MESSAGE
         );
+    assert!(
+        !FREE_USAGE_USER_MESSAGE.contains("SuperGrok")
+            && !FREE_USAGE_USER_MESSAGE.contains("grok.com/supergrok"),
+        "quota-exhausted error message must not contain SuperGrok upsell copy"
+    );
+}
+#[test]
+fn prompt_response_task_result_classifies_quota_exhaustion_before_formatting() {
+    use xai_grok_shell::sampling::error::{FREE_USAGE_USER_MESSAGE, RATE_LIMITED_ERROR_CODE};
+
+    let bare_quota = acp::Error::new(RATE_LIMITED_ERROR_CODE, "Rate limited").data(
+        "API error (status 429 Too Many Requests): \
+         subscription:free-usage-exhausted: You have used all your free usage.",
+    );
+    match prompt_response_task_result(AgentId(0), Some("p1".into()), Err(bare_quota), true) {
+        TaskResult::PromptResponse {
+            result: Err(msg),
+            quota_exhausted,
+            ..
+        } => {
+            assert!(quota_exhausted, "bare quota-exhausted 429 must set quota_exhausted");
+            assert_eq!(msg, FREE_USAGE_USER_MESSAGE);
+            assert!(!msg.contains("SuperGrok") && !msg.contains("grok.com/supergrok"));
+        }
+        other => panic!("expected PromptResponse Err, got {other:?}"),
+    }
+
+    let wrapped_quota = acp::Error::new(RATE_LIMITED_ERROR_CODE, "Rate limited").data(
+        serde_json::json!({
+            "message": "API error (status 429 Too Many Requests): \
+                subscription:free-usage-exhausted: You have used all your free usage.",
+            "promptUsage": { "inputTokens": 12, "outputTokens": 0, "numTurns": 1 }
+        }),
+    );
+    match prompt_response_task_result(AgentId(0), Some("p2".into()), Err(wrapped_quota), false) {
+        TaskResult::PromptResponse {
+            result: Err(msg),
+            quota_exhausted,
+            ..
+        } => {
+            assert!(
+                quota_exhausted,
+                "promptUsage-wrapped quota-exhausted 429 must set quota_exhausted"
+            );
+            assert_eq!(msg, FREE_USAGE_USER_MESSAGE);
+        }
+        other => panic!("expected PromptResponse Err, got {other:?}"),
+    }
+
+    let capacity = acp::Error::new(RATE_LIMITED_ERROR_CODE, "Rate limited").data(
+        "API error (status 429 Too Many Requests): The service is temporarily at capacity.",
+    );
+    match prompt_response_task_result(AgentId(0), Some("p3".into()), Err(capacity), true) {
+        TaskResult::PromptResponse {
+            result: Err(_),
+            quota_exhausted,
+            ..
+        } => {
+            assert!(
+                !quota_exhausted,
+                "transient capacity 429 must not set quota_exhausted"
+            );
+        }
+        other => panic!("expected PromptResponse Err, got {other:?}"),
+    }
 }
 /// Non-empty token ranges ride the wire block meta as `skillTokenRanges` byte pairs; the text itself is untouched.
 #[test]
@@ -339,262 +403,6 @@ fn interject_params_carry_content_when_blocks_present() {
     let content = j(&params, "content").as_array().expect("content array");
     assert_eq!(content.len(), 1);
     assert_eq!(j(nth(content, 0), "text"), "look at [Image #1]");
-}
-/// A billing config with every field unset, for use as a base in `credit_balance_from_config` tests via struct-update syntax.
-fn empty_billing_config() -> BillingConfig {
-    BillingConfig {
-        credit_usage_percent: None,
-        current_period: None,
-        monthly_limit: None,
-        used: None,
-        on_demand_cap: None,
-        on_demand_used: None,
-        prepaid_balance: None,
-        is_unified_billing_user: None,
-        billing_period_start: None,
-        billing_period_end: None,
-        history: vec![],
-    }
-}
-#[test]
-fn credit_balance_prefers_credit_usage_percent_over_limit_used() {
-    let c = BillingConfig {
-        credit_usage_percent: Some(42.0),
-        monthly_limit: Some(Cent { val: 10_000 }),
-        used: Some(Cent { val: 9_000 }),
-        ..empty_billing_config()
-    };
-    assert_eq!(credit_balance_from_config(c).usage_pct, 42.0);
-}
-#[test]
-fn credit_balance_forwards_is_unified_billing_user() {
-    let c = BillingConfig {
-        is_unified_billing_user: Some(true),
-        ..empty_billing_config()
-    };
-    assert_eq!(
-            credit_balance_from_config(c).is_unified_billing_user,
-            Some(true)
-        );
-    assert_eq!(
-            credit_balance_from_config(empty_billing_config()).is_unified_billing_user,
-            None
-        );
-}
-#[test]
-fn credit_balance_falls_back_to_limit_used_when_percent_absent() {
-    let c = BillingConfig {
-        monthly_limit: Some(Cent { val: 10_000 }),
-        used: Some(Cent { val: 2_500 }),
-        ..empty_billing_config()
-    };
-    assert_eq!(credit_balance_from_config(c).usage_pct, 25.0);
-}
-/// Match production: RFC 3339 renders as the user's local wall-clock (no zone label).
-fn expected_period_end_display(rfc3339: &str) -> String {
-    chrono::DateTime::parse_from_rfc3339(rfc3339)
-        .expect("test fixture is valid RFC 3339")
-        .with_timezone(&chrono::Local)
-        .format("%B %-d, %H:%M")
-        .to_string()
-}
-#[test]
-fn credit_balance_prefers_current_period_end_over_billing_period_end() {
-    let end = "2026-06-08T20:00:00Z";
-    let c = BillingConfig {
-        credit_usage_percent: Some(10.0),
-        current_period: Some(UsagePeriod {
-            period_type: Some("USAGE_PERIOD_TYPE_WEEKLY".into()),
-            start: Some("2026-06-01T00:00:00Z".into()),
-            end: Some(end.into()),
-        }),
-        billing_period_end: Some("2026-07-01T20:00:00Z".into()),
-        ..empty_billing_config()
-    };
-    assert_eq!(
-            credit_balance_from_config(c).period_end_display.as_deref(),
-            Some(expected_period_end_display(end).as_str())
-        );
-}
-#[test]
-fn credit_balance_period_end_uses_local_timezone() {
-    let winter = "2026-01-15T20:00:00Z";
-    let summer = "2026-07-15T20:00:00Z";
-    let winter_cfg = BillingConfig {
-        billing_period_end: Some(winter.into()),
-        ..empty_billing_config()
-    };
-    let summer_cfg = BillingConfig {
-        billing_period_end: Some(summer.into()),
-        ..empty_billing_config()
-    };
-    assert_eq!(
-            credit_balance_from_config(winter_cfg)
-                .period_end_display
-                .as_deref(),
-            Some(expected_period_end_display(winter).as_str())
-        );
-    assert_eq!(
-            credit_balance_from_config(summer_cfg)
-                .period_end_display
-                .as_deref(),
-            Some(expected_period_end_display(summer).as_str())
-        );
-    assert_ne!(
-            expected_period_end_display(winter),
-            expected_period_end_display(summer)
-        );
-}
-#[test]
-fn credit_balance_falls_back_to_billing_period_end() {
-    let end = "2026-07-01T20:00:00Z";
-    let c = BillingConfig {
-        billing_period_end: Some(end.into()),
-        ..empty_billing_config()
-    };
-    assert_eq!(
-            credit_balance_from_config(c).period_end_display.as_deref(),
-            Some(expected_period_end_display(end).as_str())
-        );
-}
-#[test]
-fn credit_balance_period_end_falls_back_when_current_period_has_no_end() {
-    let end = "2026-07-01T20:00:00Z";
-    let c = BillingConfig {
-        current_period: Some(UsagePeriod {
-            period_type: None,
-            start: Some("2026-06-01T00:00:00Z".into()),
-            end: None,
-        }),
-        billing_period_end: Some(end.into()),
-        ..empty_billing_config()
-    };
-    assert_eq!(
-            credit_balance_from_config(c).period_end_display.as_deref(),
-            Some(expected_period_end_display(end).as_str())
-        );
-}
-#[test]
-fn credit_balance_period_end_none_when_unavailable() {
-    assert!(
-            credit_balance_from_config(empty_billing_config())
-                .period_end_display
-                .is_none()
-        );
-}
-#[test]
-fn credit_balance_clamps_new_percent_above_100() {
-    let c = BillingConfig {
-        credit_usage_percent: Some(150.0),
-        ..empty_billing_config()
-    };
-    assert_eq!(credit_balance_from_config(c).usage_pct, 100.0);
-}
-#[test]
-fn credit_balance_clamps_legacy_used_above_limit() {
-    let c = BillingConfig {
-        monthly_limit: Some(Cent { val: 1_000 }),
-        used: Some(Cent { val: 2_500 }),
-        ..empty_billing_config()
-    };
-    assert_eq!(credit_balance_from_config(c).usage_pct, 100.0);
-}
-#[test]
-fn credit_balance_effective_equals_usage_when_no_on_demand() {
-    let c = BillingConfig {
-        credit_usage_percent: Some(40.0),
-        ..empty_billing_config()
-    };
-    let bal = credit_balance_from_config(c);
-    assert!(!bal.pay_as_you_go);
-    assert_eq!(bal.on_demand_cap_cents, None);
-    assert_eq!(bal.effective_usage_pct, 40.0);
-}
-#[test]
-fn credit_balance_effective_uses_on_demand_ratio_when_included_exhausted() {
-    let c = BillingConfig {
-        credit_usage_percent: Some(100.0),
-        on_demand_cap: Some(Cent { val: 5_000 }),
-        on_demand_used: Some(Cent { val: 1_000 }),
-        ..empty_billing_config()
-    };
-    let bal = credit_balance_from_config(c);
-    assert!(bal.pay_as_you_go);
-    assert_eq!(bal.usage_pct, 100.0);
-    assert_eq!(bal.effective_usage_pct, 20.0);
-    assert_eq!(bal.on_demand_cap_cents, Some(5_000));
-    assert_eq!(bal.on_demand_used_cents, Some(1_000));
-}
-#[test]
-fn parse_auto_topup_present_rule_resolves() {
-    let v = serde_json::json!({
-            "rule": {"enabled": true, "topupAmount": {"val": 2000}, "maxAmountPerMonth": {"val": 10000}}
-        });
-    match parse_auto_topup_response(&v) {
-        crate::views::credit_bar::AutoTopupFetch::Resolved(at) => {
-            assert!(at.enabled);
-            assert_eq!(at.topup_amount_cents, Some(2000));
-            assert_eq!(at.max_amount_cents, Some(10000));
-        }
-        other => panic!("expected Resolved, got {other:?}"),
-    }
-}
-#[test]
-fn parse_auto_topup_empty_body_resolves_to_disabled() {
-    for v in [serde_json::json!({}), serde_json::json!({ "rule": null })] {
-        match parse_auto_topup_response(&v) {
-            crate::views::credit_bar::AutoTopupFetch::Resolved(at) => {
-                assert!(!at.enabled);
-            }
-            other => panic!("expected Resolved(disabled), got {other:?}"),
-        }
-    }
-}
-#[test]
-fn parse_auto_topup_rule_without_enabled_is_disabled() {
-    let v = serde_json::json!({ "rule": {"topupAmount": {"val": 500}} });
-    match parse_auto_topup_response(&v) {
-        crate::views::credit_bar::AutoTopupFetch::Resolved(at) => {
-            assert!(!at.enabled);
-            assert_eq!(at.topup_amount_cents, Some(500));
-        }
-        other => panic!("expected Resolved(disabled), got {other:?}"),
-    }
-}
-#[test]
-fn parse_auto_topup_malformed_body_is_unchanged() {
-    for v in [serde_json::json!(null), serde_json::json!(42)] {
-        match parse_auto_topup_response(&v) {
-            crate::views::credit_bar::AutoTopupFetch::Unchanged => {}
-            other => panic!("expected Unchanged, got {other:?}"),
-        }
-    }
-}
-#[test]
-fn credit_balance_effective_tracks_included_for_new_shape_under_100() {
-    let c = BillingConfig {
-        credit_usage_percent: Some(95.0),
-        on_demand_cap: Some(Cent { val: 5_000 }),
-        on_demand_used: Some(Cent { val: 0 }),
-        ..empty_billing_config()
-    };
-    let bal = credit_balance_from_config(c);
-    assert!(bal.pay_as_you_go);
-    assert_eq!(bal.effective_usage_pct, 95.0);
-}
-#[test]
-fn credit_balance_effective_blends_budget_for_legacy_shape_under_100() {
-    let c = BillingConfig {
-        monthly_limit: Some(Cent { val: 10_000 }),
-        used: Some(Cent { val: 5_000 }),
-        on_demand_cap: Some(Cent { val: 10_000 }),
-        on_demand_used: Some(Cent { val: 0 }),
-        ..empty_billing_config()
-    };
-    let bal = credit_balance_from_config(c);
-    assert!(bal.pay_as_you_go);
-    assert_eq!(bal.usage_pct, 50.0);
-    assert_eq!(bal.effective_usage_pct, 25.0);
 }
 #[test]
 fn parse_worktree_restore_payload_full() {
@@ -1707,7 +1515,7 @@ async fn foreign_resume_detection_runs_as_task_result() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut tasks = JoinSet::new();
-    let (quit, _) = execute(
+    let quit = execute(
         Effect::CanonicalizeForeignResumeCwd {
             requested_cwd: PathBuf::from("/path/that/does-not-exist"),
             launch_token: 7,
@@ -1732,7 +1540,7 @@ async fn foreign_resume_detection_runs_as_task_result() {
     }
     let canonical_cwd = dunce::canonicalize(tempfile::tempdir().unwrap().path())
         .unwrap();
-    let (quit, _) = execute(
+    let quit = execute(
         Effect::DetectForeignResumeHint {
             canonical_cwd: canonical_cwd.clone(),
             compat: xai_grok_foreign_sessions::EnabledForeignSessionSources::default(),
@@ -3090,67 +2898,4 @@ fn a_failed_rewind_points_reply_names_the_failure(
         TaskResult::RewindPointsFailed { error, .. } => assert_eq!(expected, error),
         other => panic!("{other:?}"),
     }
-}
-/// Every answer the shell can give, plus a dead channel and a broken peer, comes back as `TeamCapabilityHydrated` for the identity that asked.
-/// The serialization arm is not in the table: `HydrateTeamCapabilityRequest` is two `Option<String>`s, whose `Serialize` cannot fail, so no input reaches it.
-#[tokio::test]
-async fn hydrate_team_capability_adapter_maps_every_reply_to_the_asking_identity() {
-    use std::sync::Arc;
-    use xai_acp_lib::AcpAgentMessage;
-    use xai_grok_shell::extensions::auth::HydrateTeamCapabilityResponse;
-    let identity = crate::app::app_view::AuthIdentity {
-        email: Some("a@acme.test".into()),
-        team_id: Some("team-a".into()),
-        team_principal: true,
-    };
-    type ScriptedReply = (Option<Result<&'static str, acp::Error>>, Option<bool>);
-    let replies: [ScriptedReply; 8] = [
-        (Some(Ok(r#"{"canAdministerTeam":true}"#)), Some(true)),
-        (Some(Ok(r#"{"canAdministerTeam":false}"#)), Some(false)),
-        (Some(Ok(r#"{"canAdministerTeam":null,"extra":1}"#)), None),
-        (Some(Err(acp::Error::method_not_found())), None),
-        (Some(Ok(r#"{"canAdministerTeam":"yes"}"#)), None),
-        (Some(Ok(r#"{}"#)), None),
-        (Some(Ok(r#"{"canadministerteam":true}"#)), None),
-        (None, None),
-    ];
-    for (reply, expected) in replies {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let asked = identity.clone();
-        tokio::spawn(async move {
-            let Some(AcpAgentMessage::ExtMethod(args)) = rx.recv().await else {
-                panic!("one ext request")
-            };
-            assert_eq!(args.request.method.as_ref(), "x.ai/auth/hydrate_team_capability");
-            assert_eq!(
-                    args.request.params.get(),
-                    r#"{"email":"a@acme.test","teamId":"team-a"}"#
-                );
-            if let Some(reply) = reply {
-                let response = reply
-                    .map(|body| {
-                        let raw = serde_json::value::RawValue::from_string(
-                                body.to_owned(),
-                            )
-                            .unwrap();
-                        acp::ExtResponse::new(Arc::from(raw))
-                    });
-                let _ = args.response_tx.send(response);
-            }
-        });
-        match send_hydrate_team_capability(&tx, asked).await {
-            TaskResult::TeamCapabilityHydrated {
-                identity: answered,
-                can_administer_team,
-            } => {
-                assert_eq!((answered, can_administer_team), (identity.clone(), expected))
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-    assert!(serde_json::from_str::<HydrateTeamCapabilityResponse>("{}").is_err());
-    assert!(
-            serde_json::from_str::<HydrateTeamCapabilityResponse>(r#"{"canadministerteam":true}"#)
-                .is_err()
-        );
 }

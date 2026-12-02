@@ -128,10 +128,6 @@ pub(super) fn dispatch_send_prompt_now(
         return vec![];
     };
     agent.release_hook_block_hold();
-    // Composer / queue-row / paste Send now all land here, not in dispatch_send_prompt_inner. Drop the credit-limit stash so Try Again cannot resubmit the blocked prompt after the user has moved on.
-    // dispatch_send_prompt_inner. Drop the credit-limit stash so Try Again
-    // cannot resubmit the blocked prompt after the user has moved on.
-    agent.credit_limit_stashed_prompt = None;
 
     // Mid-outage guard (mirrors the plain prompt path): the producers already consumed the payload (composer text / queue row)
     // Requeue it locally instead of firing into a dead channel and losing the message
@@ -373,5 +369,75 @@ mod tests {
             effects.as_slice(),
             [Effect::SendInterject { blocks: None, .. }]
         ));
+    }
+
+    #[test]
+    fn send_now_preserves_accepted_literal_queue_row_starting_with_retired_name() {
+        let mut app = test_app_with_agent();
+        let id = AgentId(0);
+        let row_id = {
+            let agent = app.agents.get_mut(&id).unwrap();
+            agent.session.state = crate::app::agent::AgentState::TurnRunning;
+            agent
+                .session
+                .enqueue_prompt("/privacy should explain data retention".into());
+            agent.sync_queue_pane();
+            agent.session.pending_prompts.front().unwrap().id
+        };
+        let outcome = app
+            .agents
+            .get_mut(&id)
+            .unwrap()
+            .force_interject_queue_row(row_id);
+        let crate::app::app_view::InputOutcome::Action(action) = outcome else {
+            panic!("expected Action::SendPromptNow for literal queue row, got {outcome:?}");
+        };
+        let effects = dispatch(action, &mut app);
+        assert!(
+            matches!(effects.as_slice(), [Effect::SendPromptNow { .. }]),
+            "already-accepted literal queue row must SendPromptNow cleanly, got {effects:?}"
+        );
+        assert!(app.agents.get(&id).unwrap().session.pending_prompts.is_empty());
+    }
+
+    #[test]
+    fn steer_held_queue_preserves_literal_prompt_starting_with_retired_name() {
+        let mut app = test_app_with_agent();
+        let id = AgentId(0);
+        app.agents.get_mut(&id).unwrap().session.state =
+            crate::app::agent::AgentState::TurnRunning;
+
+        // Untouched literal interject (e.g. from queue editor or plan review) preserves literal text.
+        let direct = dispatch(
+            Action::Interject {
+                text: "/privacy should explain data retention".into(),
+                images: vec![],
+            },
+            &mut app,
+        );
+        assert!(
+            matches!(
+                direct.as_slice(),
+                [Effect::SendInterject { text, .. }]
+                    if text == "/privacy should explain data retention"
+            ),
+            "literal Action::Interject must preserve text, got {direct:?}"
+        );
+
+        // Held-queue Steer flush (e.g. from `/plan /privacy should explain...`) preserves literal text.
+        let effects = dispatch_interject_from_held_queue(
+            &mut app,
+            id,
+            "/privacy should explain data retention".into(),
+            vec![],
+        );
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::SendInterject { text, .. }]
+                    if text == "/privacy should explain data retention"
+            ),
+            "held-queue interject must preserve literal text, got {effects:?}"
+        );
     }
 }

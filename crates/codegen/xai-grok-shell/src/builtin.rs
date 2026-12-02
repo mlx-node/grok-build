@@ -16,11 +16,6 @@ pub fn extract_builtin_files(grok_home: &std::path::Path) {
 
     let _ = std::fs::create_dir_all(grok_home);
 
-    // Clean up cached changelog files from previous version so /release-notes fetches fresh content for the new version
-    for stale in &["CHANGELOG.json", "CHANGELOG.md"] {
-        let _ = std::fs::remove_file(grok_home.join(stale));
-    }
-
     let display_home = xai_dirs::display_grok_home();
     for &(filename, content) in BUILTIN_FILES {
         let content = xai_dirs::rewrite_doc_paths(content, &display_home);

@@ -28,9 +28,9 @@ pub const RATE_LIMITED_USER_MESSAGE_API_KEY: &str = "You\u{2019}ve hit your team
 /// sampling-types' `parse_error_bytes` prepends the flat `code` to the flattened message, so this reaches clients embedded in error detail.
 pub const FREE_USAGE_EXHAUSTED_ERROR_CODE: &str = "subscription:free-usage-exhausted";
 
-/// User-facing free-usage exhaustion copy (paywall).
+/// User-facing quota-exhaustion copy when a 429 carries [`FREE_USAGE_EXHAUSTED_ERROR_CODE`].
 /// Promises no reset duration; the backend config drives the quota window.
-pub const FREE_USAGE_USER_MESSAGE: &str = "You\u{2019}ve reached your free Grok Build usage limit for now. Get SuperGrok for much higher limits, or try again later: https://grok.com/supergrok?referrer=grok-build";
+pub const FREE_USAGE_USER_MESSAGE: &str = "You\u{2019}ve reached the usage quota for this account. Try again later or check your billing and rate-limit settings.";
 
 /// Whether flattened server detail is free-usage-quota exhaustion (paywall), not transient throttling.
 /// Sniffs the well-known code embedded by `parse_error_bytes`.
@@ -611,6 +611,11 @@ mod tests {
     fn format_rate_limited_free_usage_uses_paywall_copy() {
         let wire = "API error (status 429 Too Many Requests): \
             subscription:free-usage-exhausted: You have used all your free usage.";
+        assert!(
+            !FREE_USAGE_USER_MESSAGE.contains("SuperGrok")
+                && !FREE_USAGE_USER_MESSAGE.contains("grok.com/supergrok"),
+            "quota-exhausted copy must stay neutral without consumer upsell"
+        );
         assert_eq!(
             format_rate_limited_user_message(Some(wire), false),
             FREE_USAGE_USER_MESSAGE

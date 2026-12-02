@@ -539,6 +539,12 @@ impl AgentView {
                     let can_send_now = self.can_send_now();
                     if !text.is_empty() {
                         if can_send_now {
+                            if let Some(message) =
+                                crate::slash::retired_local_command_message_for_input(&text)
+                            {
+                                self.show_retired_command_notice(message);
+                                return InputOutcome::Changed;
+                            }
                             // Paste-then-immediate-send: an image probe is still off-thread
                             // Stash (draft untouched) and re-issue on completion so the not-yet-attached chip isn't dropped
                             if self.paste_probe_in_flight > 0 {
@@ -1049,6 +1055,91 @@ mod shift_tab_cycle_mode_tests {
             ),
             "got {outcome:?}; prompt={:?}",
             agent.prompt.text()
+        );
+    }
+
+    #[test]
+    fn retired_slash_enter_does_not_rewrite_into_colliding_plugin_skill() {
+        let mut skill_cmd =
+            agent_client_protocol::AvailableCommand::new("acme:privacy", "Plugin privacy skill");
+        if let Some(meta) = serde_json::json!({
+            "scope": "plugin",
+            "path": "/plugins/acme/skills/privacy/SKILL.md",
+            "pluginName": "acme",
+        })
+        .as_object()
+        .cloned()
+        {
+            skill_cmd = skill_cmd.meta(meta);
+        }
+
+        let make_agent_with_skill = || {
+            let mut agent = super::test_fixtures::make_agent();
+            let models = agent.session.models.clone();
+            agent
+                .prompt
+                .sync_acp_commands(std::slice::from_ref(&skill_cmd), None, &models);
+            agent
+        };
+
+        // Exact retired `/privacy` (+ optional args) with dropdown open must NOT accept `/acme:privacy`.
+        for (typed, expect_open) in [("/privacy", true), ("/privacy opt-out", true), ("/PRIVACY", false)] {
+            let mut agent = make_agent_with_skill();
+            agent.prompt.set_text(typed);
+            agent.prompt.set_cursor("/privacy".len());
+            agent.prompt.refresh_slash(&agent.session.models);
+            assert_eq!(
+                agent.prompt.slash_open(),
+                expect_open,
+                "dropdown state for {typed}"
+            );
+            let outcome = agent
+                .handle_prompt_key_for_test(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(
+                matches!(
+                    outcome,
+                    InputOutcome::Action(Action::SendPrompt(ref text)) if text == typed
+                ),
+                "Enter on {typed} must send verbatim to local refusal, got {outcome:?}; prompt={:?}",
+                agent.prompt.text()
+            );
+        }
+
+        // Prefix `/priv` + Enter still accepts completion into `/acme:privacy `.
+        let mut agent = make_agent_with_skill();
+        agent.prompt.set_text("/priv");
+        agent.prompt.set_cursor("/priv".len());
+        agent.prompt.refresh_slash(&agent.session.models);
+        assert!(agent.prompt.slash_open());
+        let outcome =
+            agent.handle_prompt_key_for_test(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(outcome, InputOutcome::Changed));
+        assert_eq!(agent.prompt.text(), "/acme:privacy ");
+
+        // Tab on `/privacy` still completes `/acme:privacy `.
+        let mut agent = make_agent_with_skill();
+        agent.prompt.set_text("/privacy");
+        agent.prompt.set_cursor("/privacy".len());
+        agent.prompt.refresh_slash(&agent.session.models);
+        assert!(agent.prompt.slash_open());
+        let outcome =
+            agent.handle_prompt_key_for_test(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(outcome, InputOutcome::Changed));
+        assert_eq!(agent.prompt.text(), "/acme:privacy ");
+
+        // Explicit `/acme:privacy` + Enter dispatches the skill normally.
+        let mut agent = make_agent_with_skill();
+        agent.prompt.set_text("/acme:privacy");
+        agent.prompt.set_cursor("/acme:privacy".len());
+        agent.prompt.refresh_slash(&agent.session.models);
+        let outcome =
+            agent.handle_prompt_key_for_test(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            matches!(
+                outcome,
+                InputOutcome::Action(Action::SendPrompt(ref text)) if text == "/acme:privacy"
+            ),
+            "qualified /acme:privacy + Enter must dispatch skill, got {outcome:?}"
         );
     }
 
@@ -1901,5 +1992,82 @@ mod queue_recall_tests {
 
         assert_eq!(agent.active_pane, AgentPane::Prompt);
         assert_eq!(agent.prompt.text(), "an older prompt");
+    }
+
+    #[test]
+    fn send_now_rejects_retired_commands_preserving_draft_and_allows_qualified_skills() {
+        use crate::app::agent_view::test_fixtures::force_interject_key;
+
+        for (cmd, expected) in [
+            ("/login", crate::slash::RETIRED_ACCOUNT_COMMAND_MESSAGE),
+            (
+                "/Login --device-code",
+                crate::slash::RETIRED_ACCOUNT_COMMAND_MESSAGE,
+            ),
+            ("/logout", crate::slash::RETIRED_ACCOUNT_COMMAND_MESSAGE),
+            ("/privacy", crate::slash::RETIRED_PRIVACY_COMMAND_MESSAGE),
+            (
+                "/Privacy opt-out",
+                crate::slash::RETIRED_PRIVACY_COMMAND_MESSAGE,
+            ),
+        ] {
+            let mut agent = make_running_agent();
+            agent.active_pane = AgentPane::Prompt;
+            agent.prompt.set_text(cmd);
+
+            let outcome = agent.handle_prompt_key_for_test(&force_interject_key());
+            assert!(
+                matches!(outcome, InputOutcome::Changed),
+                "{cmd} Send now must not emit SendPromptNow or cancel turn, got {outcome:?}"
+            );
+            assert_eq!(
+                agent.prompt.text(),
+                cmd,
+                "{cmd} Send now must leave composer draft untouched"
+            );
+            assert!(
+                agent.session.state.is_turn_running(),
+                "{cmd} Send now must not cancel the running turn"
+            );
+            assert_eq!(
+                agent.toast.as_ref().map(|(m, _)| m.as_str()),
+                Some(expected),
+                "{cmd} Send now must surface retired-command guidance"
+            );
+        }
+
+        // Minimal mode has no toast slot: guidance must appear as a scrollback system block.
+        let mut minimal = make_running_agent();
+        minimal
+            .prompt
+            .set_screen_mode(crate::app::ScreenMode::Minimal);
+        minimal.active_pane = AgentPane::Prompt;
+        minimal.prompt.set_text("/login");
+        let outcome = minimal.handle_prompt_key_for_test(&force_interject_key());
+        assert!(matches!(outcome, InputOutcome::Changed));
+        assert_eq!(minimal.prompt.text(), "/login");
+        assert!(
+            (0..minimal.scrollback.len()).any(|idx| matches!(
+                minimal.scrollback.entry(idx).map(|e| &e.block),
+                Some(RenderBlock::System(s)) if s.text == crate::slash::RETIRED_ACCOUNT_COMMAND_MESSAGE
+            )),
+            "minimal mode Send now must push retired-command guidance to scrollback"
+        );
+
+        // Qualified skill names such as `/acme:login` and `/acme:privacy` must still Send now.
+        for qualified in ["/acme:login now", "/acme:privacy"] {
+            let mut agent = make_running_agent();
+            agent.active_pane = AgentPane::Prompt;
+            agent.prompt.set_text(qualified);
+
+            let outcome = agent.handle_prompt_key_for_test(&force_interject_key());
+            match outcome {
+                InputOutcome::Action(Action::SendPromptNow { text, .. }) => {
+                    assert_eq!(text, qualified);
+                }
+                other => panic!("expected SendPromptNow for {qualified}, got {other:?}"),
+            }
+            assert!(agent.prompt.text().is_empty());
+        }
     }
 }
