@@ -5,13 +5,14 @@
 
 #![deny(clippy::indexing_slicing)]
 
+use std::fmt;
 use std::io::Read;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
 use rustls::RootCertStore;
-use rustls::pki_types::CertificateDer;
-use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::pem::{PemObject, SectionKind};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 pub const MAX_EXTRA_CA_BUNDLE_BYTES: u64 = 1024 * 1024;
 
@@ -48,60 +49,207 @@ pub fn ensure_default_crypto_provider() {
     });
 }
 
-/// Builds a reqwest client with the grok TLS policy: the shared roots (OS store, Mozilla bundle, and any extra roots).
-/// The roots are read once per process instead of on each build.
-/// For HTTP/1.1 only, add `http1_only()` in `configure`.
+/// Client certificate chain and private key for mTLS with reqwest builders.
+#[derive(Clone)]
+pub struct ClientIdentity {
+    resolver: Arc<dyn rustls::client::ResolvesClientCert>,
+}
+
+impl fmt::Debug for ClientIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientIdentity").finish_non_exhaustive()
+    }
+}
+
+impl ClientIdentity {
+    /// Parses a PEM bundle containing at least one certificate (leaf first) and exactly one
+    /// unencrypted private key (PKCS#8, PKCS#1 RSA, or SEC1 EC), validated against the
+    /// process default rustls crypto provider.
+    pub fn from_pem(pem: &[u8]) -> Result<Self, rustls::Error> {
+        let mut certs: Vec<CertificateDer<'static>> = Vec::new();
+        let mut key: Option<PrivateKeyDer<'static>> = None;
+
+        for item in <(SectionKind, Vec<u8>)>::pem_slice_iter(pem) {
+            let (kind, data) = item.map_err(|err| {
+                rustls::Error::General(format!("invalid client identity PEM: {err}"))
+            })?;
+            match kind {
+                SectionKind::Certificate => certs.push(data.into()),
+                SectionKind::PrivateKey => {
+                    set_unique_key(&mut key, PrivateKeyDer::Pkcs8(data.into()))?;
+                }
+                SectionKind::RsaPrivateKey => {
+                    set_unique_key(&mut key, PrivateKeyDer::Pkcs1(data.into()))?;
+                }
+                SectionKind::EcPrivateKey => {
+                    set_unique_key(&mut key, PrivateKeyDer::Sec1(data.into()))?;
+                }
+                _ => {
+                    return Err(rustls::Error::General(format!(
+                        "unsupported PEM section in client identity: {kind:?}"
+                    )));
+                }
+            }
+        }
+
+        if certs.is_empty() {
+            return Err(rustls::Error::General(
+                "no certificate found in client identity PEM".into(),
+            ));
+        }
+        let key = key.ok_or_else(|| {
+            rustls::Error::General("no private key found in client identity PEM".into())
+        })?;
+
+        ensure_default_crypto_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default().ok_or_else(|| {
+            rustls::Error::General("no default rustls CryptoProvider installed".into())
+        })?;
+        let certified_key = rustls::sign::CertifiedKey::from_der(certs, key, provider)?;
+        Ok(Self {
+            resolver: Arc::new(rustls::sign::SingleCertAndKey::from(certified_key)),
+        })
+    }
+}
+
+fn set_unique_key(
+    slot: &mut Option<PrivateKeyDer<'static>>,
+    parsed: PrivateKeyDer<'static>,
+) -> Result<(), rustls::Error> {
+    if slot.replace(parsed).is_some() {
+        return Err(rustls::Error::General(
+            "multiple private keys found in client identity PEM".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// TLS options for [`build_reqwest_client_with_tls`] and
+/// [`build_blocking_reqwest_client_with_tls`].
+#[derive(Clone, Default, Debug)]
+pub struct ReqwestTlsOptions {
+    http1_only: bool,
+    client_identity: Option<ClientIdentity>,
+}
+
+impl ReqwestTlsOptions {
+    /// Restricts the client to HTTP/1.1 (both ALPN and reqwest's HTTP version preference).
+    pub fn http1_only() -> Self {
+        Self {
+            http1_only: true,
+            client_identity: None,
+        }
+    }
+
+    /// Sets whether to restrict the client to HTTP/1.1.
+    pub fn with_http1_only(mut self, http1_only: bool) -> Self {
+        self.http1_only = http1_only;
+        self
+    }
+
+    /// Attaches a client certificate identity for mutual TLS (mTLS).
+    pub fn with_client_identity(mut self, identity: ClientIdentity) -> Self {
+        self.client_identity = Some(identity);
+        self
+    }
+}
+
+/// Builds a reqwest client with the grok TLS policy: the shared roots (OS store, Mozilla bundle
+/// with trust-anchor name constraints preserved, and any extra roots), offering `h2` and
+/// `http/1.1` ALPN. The roots are read once per process instead of on each build.
+///
+/// Because this uses [`reqwest::ClientBuilder::tls_backend_preconfigured`], TLS/ALPN/identity
+/// methods called inside `configure` (such as `http1_only`, `identity`, or
+/// `add_root_certificate`) are ignored for TLS setup. Use [`build_http1_reqwest_client`] for
+/// HTTP/1.1-only clients, or [`build_reqwest_client_with_tls`] for custom [`ReqwestTlsOptions`].
 #[allow(clippy::disallowed_methods)] // the approved async build path
 pub fn build_reqwest_client(
-    configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    configure: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
 ) -> reqwest::Result<reqwest::Client> {
-    ensure_default_crypto_provider();
-    configure(reqwest::Client::builder())
-        .tls_backend_rustls()
-        .tls_certs_only(shared_reqwest_roots())
+    build_reqwest_client_with_tls(ReqwestTlsOptions::default(), configure)
+}
+
+/// Builds an HTTP/1.1-only reqwest client with the grok TLS policy (sets both `http/1.1` ALPN
+/// and reqwest's `http1_only()` preference).
+#[allow(clippy::disallowed_methods)] // the approved async HTTP/1.1 build path
+pub fn build_http1_reqwest_client(
+    configure: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+) -> reqwest::Result<reqwest::Client> {
+    build_reqwest_client_with_tls(ReqwestTlsOptions::http1_only(), configure)
+}
+
+/// Builds a reqwest client with the grok TLS policy and explicit [`ReqwestTlsOptions`].
+///
+/// Uses [`reqwest::ClientBuilder::tls_backend_preconfigured`] with a `rustls::ClientConfig`
+/// backed by the shared root store; TLS/ALPN/identity methods inside `configure` are ignored
+/// for the TLS layer, so configure HTTP/1.1 pinning and client identities via `tls`.
+#[allow(clippy::disallowed_methods)] // the approved async build path
+pub fn build_reqwest_client_with_tls(
+    tls: ReqwestTlsOptions,
+    configure: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+) -> reqwest::Result<reqwest::Client> {
+    let mut builder = configure(reqwest::Client::builder());
+    if tls.http1_only {
+        builder = builder.http1_only();
+    }
+    builder
+        .tls_backend_preconfigured(reqwest_rustls_config(&tls))
         .build()
 }
 
 /// [`build_reqwest_client`] for the blocking client type.
 #[allow(clippy::disallowed_methods)] // the approved blocking build path
 pub fn build_blocking_reqwest_client(
-    configure: impl Fn(reqwest::blocking::ClientBuilder) -> reqwest::blocking::ClientBuilder,
+    configure: impl FnOnce(reqwest::blocking::ClientBuilder) -> reqwest::blocking::ClientBuilder,
 ) -> reqwest::Result<reqwest::blocking::Client> {
-    ensure_default_crypto_provider();
-    configure(reqwest::blocking::Client::builder())
-        .tls_backend_rustls()
-        .tls_certs_only(shared_reqwest_roots())
+    build_blocking_reqwest_client_with_tls(ReqwestTlsOptions::default(), configure)
+}
+
+/// [`build_http1_reqwest_client`] for the blocking client type.
+#[allow(clippy::disallowed_methods)] // the approved blocking HTTP/1.1 build path
+pub fn build_blocking_http1_reqwest_client(
+    configure: impl FnOnce(reqwest::blocking::ClientBuilder) -> reqwest::blocking::ClientBuilder,
+) -> reqwest::Result<reqwest::blocking::Client> {
+    build_blocking_reqwest_client_with_tls(ReqwestTlsOptions::http1_only(), configure)
+}
+
+/// [`build_reqwest_client_with_tls`] for the blocking client type.
+#[allow(clippy::disallowed_methods)] // the approved blocking build path
+pub fn build_blocking_reqwest_client_with_tls(
+    tls: ReqwestTlsOptions,
+    configure: impl FnOnce(reqwest::blocking::ClientBuilder) -> reqwest::blocking::ClientBuilder,
+) -> reqwest::Result<reqwest::blocking::Client> {
+    let mut builder = configure(reqwest::blocking::Client::builder());
+    if tls.http1_only {
+        builder = builder.http1_only();
+    }
+    builder
+        .tls_backend_preconfigured(reqwest_rustls_config(&tls))
         .build()
 }
 
 #[cfg(test)]
 static NATIVE_ROOT_LOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The OS store, bundled Mozilla roots, and extra roots as reqwest certificates, parsed once per process.
-fn shared_reqwest_roots() -> impl Iterator<Item = reqwest::Certificate> {
-    static ROOTS: OnceLock<Vec<reqwest::Certificate>> = OnceLock::new();
-    ROOTS
-        .get_or_init(|| {
-            cached_native_der()
-                .iter()
-                .map(|der| der.as_ref())
-                .chain(
-                    webpki_root_certs::TLS_SERVER_ROOT_CERTS
-                        .iter()
-                        .map(|der| der.as_ref()),
-                )
-                .chain(extra_root_ders().iter().map(Vec::as_slice))
-                .filter_map(|der| {
-                    reqwest::Certificate::from_der(der)
-                        .inspect_err(|error| {
-                            tracing::warn!(error = %error, "root rejected by reqwest; skipping")
-                        })
-                        .ok()
-                })
-                .collect()
-        })
-        .iter()
-        .cloned()
+fn build_root_cert_store(
+    native_ders: &[CertificateDer<'static>],
+    extra_ders: &[Vec<u8>],
+) -> RootCertStore {
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(native_ders.iter().cloned());
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    roots.add_parsable_certificates(extra_ders.iter().cloned().map(CertificateDer::from));
+    roots
+}
+
+fn shared_root_cert_store() -> &'static Arc<RootCertStore> {
+    static ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+    ROOTS.get_or_init(|| {
+        Arc::new(build_root_cert_store(
+            cached_native_der(),
+            extra_root_ders(),
+        ))
+    })
 }
 
 /// The OS trust store certificates, read once per process.
@@ -132,14 +280,27 @@ fn cached_native_der() -> &'static [CertificateDer<'static>] {
 /// A rustls config over the process-wide roots: OS store, Mozilla bundle, extra.
 fn client_config_with_shared_roots() -> rustls::ClientConfig {
     ensure_default_crypto_provider();
-    let mut roots = RootCertStore::empty();
-    roots.add_parsable_certificates(cached_native_der().iter().cloned());
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    roots.add_parsable_certificates(extra_root_ders().iter().cloned().map(CertificateDer::from));
     // Must stay on builder(): naming a provider here would bypass the per-target choice in ensure_default_crypto_provider.
     rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
+        .with_root_certificates(Arc::clone(shared_root_cert_store()))
         .with_no_client_auth()
+}
+
+fn reqwest_rustls_config(tls: &ReqwestTlsOptions) -> rustls::ClientConfig {
+    ensure_default_crypto_provider();
+    // Must stay on builder(): naming a provider here would bypass the per-target choice in ensure_default_crypto_provider.
+    let builder = rustls::ClientConfig::builder()
+        .with_root_certificates(Arc::clone(shared_root_cert_store()));
+    let mut config = match &tls.client_identity {
+        Some(identity) => builder.with_client_cert_resolver(Arc::clone(&identity.resolver)),
+        None => builder.with_no_client_auth(),
+    };
+    config.alpn_protocols = if tls.http1_only {
+        vec![b"http/1.1".to_vec()]
+    } else {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    };
+    config
 }
 
 /// Shared rustls config for TLS outside reqwest (WebSocket, HTTP/1.1 upgrade), using the process default provider.

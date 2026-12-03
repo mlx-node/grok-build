@@ -148,7 +148,7 @@ indexmap = { version = "2", features = ["serde"] }
 infer = "0.22"
 insta = "1"
 itertools = "0.15"
-jsonschema = { version = "0.64", default-features = false }
+jsonschema = { version = "0.64", default-features = false, features = ["resolve-file", "idna"] }
 kamadak-exif = "0.6"
 libc = "0.2"
 linkify = "0.12"
@@ -236,7 +236,6 @@ vte = "0.15.0"
 wait-timeout = "0.2"
 walkdir = "2"
 webbrowser = { version = "1.0.4" }
-webpki-root-certs = "1.0"
 webpki-roots = "1.0"
 which = "8"
 wildmatch = "2"

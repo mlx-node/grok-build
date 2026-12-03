@@ -4255,6 +4255,7 @@ dependencies = [
  "email_address",
  "fancy-regex 0.20.2",
  "getrandom 0.3.4",
+ "idna",
  "itoa",
  "jsonschema-regex",
  "jsonschema-value",
@@ -9722,7 +9723,6 @@ dependencies = [
  "rustls-native-certs",
  "tempfile",
  "tracing",
- "webpki-root-certs",
  "webpki-roots",
 ]
 

@@ -3473,6 +3473,35 @@ mod structured_output_validation_tests {
         let err = validate_structured_output(&bad, r#"{"name":"alice","age":1}"#).unwrap_err();
         assert_eq!(err, "invalid output schema: boom");
     }
+    #[test]
+    fn resolves_local_file_schema_ref() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ref_path = dir.path().join("person.schema.json");
+        let ref_schema = serde_json::json!({
+            "type": "object",
+            "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+            "required": ["name", "age"],
+            "additionalProperties": false,
+        });
+        std::fs::write(&ref_path, ref_schema.to_string()).expect("write referenced schema");
+        let ref_url = url::Url::from_file_path(&ref_path).expect("file URL for referenced schema");
+        let root_schema = serde_json::json!({ "$ref": ref_url.as_str() });
+        let compiled = jsonschema::validator_for(&root_schema).map_err(|e| e.to_string());
+        assert!(
+            compiled.is_ok(),
+            "file:// $ref must compile with jsonschema resolve-file enabled: {:?}",
+            compiled.as_ref().err()
+        );
+
+        let v = validate_structured_output(&compiled, r#"{"name":"alice","age":30}"#).unwrap();
+        assert_eq!(
+            v.pointer("/name").unwrap_or(&serde_json::Value::Null),
+            "alice"
+        );
+
+        let err = validate_structured_output(&compiled, r#"{"name":"alice"}"#).unwrap_err();
+        assert!(err.starts_with("output does not match the required schema: "));
+    }
 }
 #[cfg(test)]
 mod last_sample_span_tests {

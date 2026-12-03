@@ -12,7 +12,6 @@ reqwest = { workspace = true, features = ["blocking", "rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "ring", "std"] }
 rustls-native-certs = { workspace = true }
 tracing = { workspace = true }
-webpki-root-certs = { workspace = true }
 webpki-roots = { workspace = true }
 
 [dev-dependencies]

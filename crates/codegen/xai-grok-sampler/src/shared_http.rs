@@ -121,7 +121,7 @@ fn configure_http2(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
 /// Build a `reqwest::Client` constrained to HTTP/1.1 with pooling disabled.
 /// Used as a fallback after HTTP/2 transport failures.
 fn build_http_client_http1() -> Result<reqwest::Client, reqwest::Error> {
-    xai_grok_extra_ca::build_reqwest_client(configure_http1)
+    xai_grok_extra_ca::build_http1_reqwest_client(configure_http1)
 }
 
 fn configure_http1(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
@@ -131,7 +131,6 @@ fn configure_http1(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         .unwrap_or(10);
 
     builder
-        .http1_only()
         .pool_max_idle_per_host(0)
         .pool_idle_timeout(Duration::from_secs(0))
         .connect_timeout(Duration::from_secs(connect_timeout_secs))

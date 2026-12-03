@@ -47,30 +47,29 @@ pub(crate) fn client(
     }
     identity_pem.extend_from_slice(&key_pem);
     let build = || {
-        let identity = reqwest::Identity::from_pem(&identity_pem).map_err(|error| {
-            SamplingError::MtlsConfiguration(format!(
-                "invalid mTLS client identity from certificate '{}' and key '{}': {}",
-                cert_path.display(),
-                key_path.display(),
-                error_detail(&error)
-            ))
-        })?;
+        let identity =
+            xai_grok_extra_ca::ClientIdentity::from_pem(&identity_pem).map_err(|error| {
+                SamplingError::MtlsConfiguration(format!(
+                    "invalid mTLS client identity from certificate '{}' and key '{}': {}",
+                    cert_path.display(),
+                    key_path.display(),
+                    error_detail(&error)
+                ))
+            })?;
 
-        let built = if force_http1 {
-            xai_grok_extra_ca::build_reqwest_client(|builder| {
+        let tls = xai_grok_extra_ca::ReqwestTlsOptions::default()
+            .with_http1_only(force_http1)
+            .with_client_identity(identity);
+        let built = xai_grok_extra_ca::build_reqwest_client_with_tls(tls, |builder| {
+            let builder = if force_http1 {
                 configure_http1(builder)
-                    .identity(identity.clone())
-                    .https_only(true)
-                    .redirect(reqwest::redirect::Policy::none())
-            })
-        } else {
-            xai_grok_extra_ca::build_reqwest_client(|builder| {
+            } else {
                 configure_http2(builder)
-                    .identity(identity.clone())
-                    .https_only(true)
-                    .redirect(reqwest::redirect::Policy::none())
-            })
-        };
+            };
+            builder
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+        });
         built.map_err(|error| {
             SamplingError::MtlsConfiguration(format!(
                 "failed to build mTLS HTTP client from certificate '{}' and key '{}': {}",

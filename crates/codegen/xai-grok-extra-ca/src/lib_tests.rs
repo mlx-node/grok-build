@@ -160,7 +160,7 @@ fn first_der_item_parses_der_length_forms_and_rejects_malformed() {
 fn native_trust_store_loads_once_across_many_builds() {
     for _ in 0..4 {
         build_reqwest_client(|builder| builder).expect("h2 client");
-        build_reqwest_client(|builder| builder.http1_only()).expect("http1 client");
+        build_http1_reqwest_client(|builder| builder).expect("http1 client");
     }
     assert_eq!(
         NATIVE_ROOT_LOADS.load(std::sync::atomic::Ordering::Relaxed),
@@ -208,4 +208,198 @@ fn load_fails_open_on_read_errors() {
     )
     .unwrap();
     assert!(load_extra_root_ders(ENV_GROK_EXTRA_CA_BUNDLE, &oversized).is_empty());
+}
+
+#[test]
+fn mozilla_fallback_preserves_webpki_name_constraints() {
+    let store = build_root_cert_store(&[], &[]);
+    let constrained_expected: Vec<_> = webpki_roots::TLS_SERVER_ROOTS
+        .iter()
+        .filter(|anchor| anchor.name_constraints.is_some())
+        .collect();
+    assert!(
+        !constrained_expected.is_empty(),
+        "webpki_roots must include at least one name-constrained anchor (TUBITAK .tr)"
+    );
+
+    let has_tubitak_tr = constrained_expected.iter().any(|anchor| {
+        anchor.subject.as_ref().windows(7).any(|w| w == b"TUBITAK")
+            && anchor
+                .name_constraints
+                .as_ref()
+                .is_some_and(|nc| nc.as_ref().windows(3).any(|w| w == b".tr"))
+    });
+    assert!(
+        has_tubitak_tr,
+        "expected TUBITAK .tr name-constrained root in webpki_roots"
+    );
+
+    for expected in constrained_expected {
+        let matching: Vec<_> = store
+            .roots
+            .iter()
+            .filter(|anchor| {
+                anchor.subject.as_ref() == expected.subject.as_ref()
+                    && anchor.subject_public_key_info.as_ref()
+                        == expected.subject_public_key_info.as_ref()
+            })
+            .collect();
+        assert!(
+            !matching.is_empty(),
+            "constrained webpki root missing from built RootCertStore"
+        );
+        assert!(
+            matching.iter().all(|anchor| {
+                anchor.name_constraints.as_deref() == expected.name_constraints.as_deref()
+            }),
+            "built RootCertStore must preserve exact name_constraints with no unconstrained duplicate"
+        );
+    }
+}
+
+#[test]
+fn tubitak_name_constraint_rejects_non_tr_hostname() {
+    use rustls::client::danger::ServerCertVerifier as _;
+    use rustls::pki_types::{ServerName, UnixTime};
+
+    ensure_default_crypto_provider();
+    let fallback_store = build_root_cert_store(&[], &[]);
+    let tr_constraints = fallback_store
+        .roots
+        .iter()
+        .find_map(|anchor| {
+            let nc = anchor.name_constraints.as_ref()?;
+            (anchor.subject.as_ref().windows(7).any(|w| w == b"TUBITAK")
+                && nc.as_ref().windows(3).any(|w| w == b".tr"))
+            .then(|| nc.clone())
+        })
+        .expect("Mozilla fallback store must carry the TUBITAK .tr name constraint");
+
+    let ca_key = rcgen::KeyPair::generate().expect("ca key");
+    let mut ca_params = rcgen::CertificateParams::new(vec![]).expect("ca params");
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).expect("ca cert");
+
+    let mut unconstrained_store = RootCertStore::empty();
+    unconstrained_store
+        .add(ca.der().clone())
+        .expect("add synthetic CA DER");
+    let raw_anchor = unconstrained_store
+        .roots
+        .first()
+        .expect("synthetic CA anchor")
+        .clone();
+    assert!(
+        raw_anchor.name_constraints.is_none(),
+        "raw synthetic CA DER must start without name constraints"
+    );
+
+    let mut constrained_anchor = raw_anchor;
+    constrained_anchor.name_constraints = Some(tr_constraints);
+    let constrained_store = RootCertStore {
+        roots: vec![constrained_anchor],
+    };
+
+    let allowed_key = rcgen::KeyPair::generate().expect("allowed leaf key");
+    let allowed_leaf = rcgen::CertificateParams::new(vec!["allowed.example.tr".into()])
+        .expect("allowed leaf params")
+        .signed_by(&allowed_key, &ca)
+        .expect("allowed leaf cert");
+
+    let forbidden_key = rcgen::KeyPair::generate().expect("forbidden leaf key");
+    let forbidden_leaf = rcgen::CertificateParams::new(vec!["forbidden.example.com".into()])
+        .expect("forbidden leaf params")
+        .signed_by(&forbidden_key, &ca)
+        .expect("forbidden leaf cert");
+
+    let now = UnixTime::now();
+    let allowed_name = ServerName::try_from("allowed.example.tr").expect("allowed server name");
+    let forbidden_name =
+        ServerName::try_from("forbidden.example.com").expect("forbidden server name");
+
+    let constrained_verifier =
+        rustls::client::WebPkiServerVerifier::builder(Arc::new(constrained_store))
+            .build()
+            .expect("constrained verifier");
+    constrained_verifier
+        .verify_server_cert(allowed_leaf.der(), &[], &allowed_name, &[], now)
+        .expect("constrained CA must accept allowed.example.tr");
+
+    let err = constrained_verifier
+        .verify_server_cert(forbidden_leaf.der(), &[], &forbidden_name, &[], now)
+        .expect_err("constrained CA must reject forbidden.example.com");
+    assert!(
+        matches!(
+            err,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::Other(_))
+        ),
+        "expected name constraint violation as InvalidCertificate(Other(_)), got {err:?}"
+    );
+
+    let unconstrained_verifier =
+        rustls::client::WebPkiServerVerifier::builder(Arc::new(unconstrained_store))
+            .build()
+            .expect("unconstrained verifier");
+    unconstrained_verifier
+        .verify_server_cert(forbidden_leaf.der(), &[], &forbidden_name, &[], now)
+        .expect("unconstrained CA accepts forbidden.example.com as control");
+}
+
+#[test]
+fn reqwest_rustls_config_sets_alpn_and_client_auth() {
+    let default_cfg = reqwest_rustls_config(&ReqwestTlsOptions::default());
+    assert_eq!(
+        default_cfg.alpn_protocols,
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    );
+    assert!(!default_cfg.client_auth_cert_resolver.has_certs());
+    let default_provider =
+        rustls::crypto::CryptoProvider::get_default().expect("default provider installed");
+    assert!(Arc::ptr_eq(default_cfg.crypto_provider(), default_provider));
+
+    let http1_cfg = reqwest_rustls_config(&ReqwestTlsOptions::http1_only());
+    assert_eq!(http1_cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    assert!(!http1_cfg.client_auth_cert_resolver.has_certs());
+
+    let key = rcgen::KeyPair::generate().expect("client key");
+    let cert = rcgen::CertificateParams::new(vec!["client.test".into()])
+        .expect("client params")
+        .self_signed(&key)
+        .expect("client cert");
+    let cert_pem = cert.pem();
+    let key_pem = key.serialize_pem();
+    let combined_pem = format!("{cert_pem}\n{key_pem}");
+
+    let identity =
+        ClientIdentity::from_pem(combined_pem.as_bytes()).expect("valid PEM client identity");
+    let mtls_h2_cfg =
+        reqwest_rustls_config(&ReqwestTlsOptions::default().with_client_identity(identity.clone()));
+    assert_eq!(
+        mtls_h2_cfg.alpn_protocols,
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    );
+    assert!(mtls_h2_cfg.client_auth_cert_resolver.has_certs());
+
+    let mtls_http1_cfg =
+        reqwest_rustls_config(&ReqwestTlsOptions::http1_only().with_client_identity(identity));
+    assert_eq!(mtls_http1_cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    assert!(mtls_http1_cfg.client_auth_cert_resolver.has_certs());
+
+    // Invalid, missing-key, missing-cert, multiple-keys, mismatched-key, and unexpected sections fail.
+    assert!(ClientIdentity::from_pem(b"not a pem").is_err());
+    assert!(ClientIdentity::from_pem(cert_pem.as_bytes()).is_err());
+    assert!(ClientIdentity::from_pem(key_pem.as_bytes()).is_err());
+    assert!(
+        ClientIdentity::from_pem(format!("{cert_pem}\n{key_pem}\n{key_pem}").as_bytes()).is_err()
+    );
+
+    let other_key = rcgen::KeyPair::generate().expect("other key");
+    assert!(
+        ClientIdentity::from_pem(format!("{cert_pem}\n{}", other_key.serialize_pem()).as_bytes())
+            .is_err()
+    );
+
+    let with_public_key_section =
+        format!("{combined_pem}\n-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n");
+    assert!(ClientIdentity::from_pem(with_public_key_section.as_bytes()).is_err());
 }

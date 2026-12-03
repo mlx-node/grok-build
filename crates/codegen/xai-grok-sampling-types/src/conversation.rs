@@ -408,7 +408,10 @@ impl BackendToolCallItem {
 #[serde(tag = "tool_type", rename_all = "snake_case")]
 pub enum BackendToolKind {
     /// Server-side web search (query + sources).
-    #[serde(serialize_with = "serialize_web_search_tool_call")]
+    #[serde(
+        serialize_with = "serialize_web_search_tool_call",
+        deserialize_with = "deserialize_web_search_tool_call"
+    )]
     WebSearch(rs::WebSearchToolCall),
     /// Server-side X/Twitter search (keyword, semantic, user, thread).
     XSearch(rs::CustomToolCall),
@@ -416,9 +419,63 @@ pub enum BackendToolKind {
     CodeInterpreter(rs::CodeInterpreterToolCall),
 }
 
-/// Populate legacy required `query` / `url` fields when persisting `BackendToolKind::WebSearch`
-/// so older clients (`async-openai 0.33`) can still deserialize persisted `chat_history.jsonl` rows
-/// on rollback, without mutating the in-memory struct sent back to the Responses API.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Metadata recording any `async-openai 0.33` rollback shims synthesized while persisting
+/// [`BackendToolKind::WebSearch`], so `0.43+` clients can restore the exact in-memory
+/// [`rs::WebSearchToolCall`] losslessly on reload.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct WebSearchLegacyCompat {
+    /// Original status when mapped for `0.33` rollback (`Incomplete` -> `Failed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<rs::WebSearchCallStatus>,
+    /// True when `action` was `None` and a placeholder `Search` action was written for `0.33`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    action_absent: bool,
+    /// True when `Search.query` was `None` and backfilled for `0.33`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    query_synthesized: bool,
+    /// True when `Find` or `FindInPage` `url` was `None` and backfilled with `""` for `0.33`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    url_synthesized: bool,
+}
+
+impl WebSearchLegacyCompat {
+    fn is_empty(&self) -> bool {
+        self.status.is_none()
+            && !self.action_absent
+            && !self.query_synthesized
+            && !self.url_synthesized
+    }
+}
+
+#[derive(Serialize)]
+struct PersistedWebSearchToolCallRef<'a> {
+    id: &'a str,
+    status: &'a rs::WebSearchCallStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action: &'a Option<rs::WebSearchToolCallAction>,
+    #[serde(skip_serializing_if = "WebSearchLegacyCompat::is_empty")]
+    legacy_compat: &'a WebSearchLegacyCompat,
+}
+
+#[derive(Deserialize)]
+struct PersistedWebSearchToolCall {
+    id: String,
+    status: rs::WebSearchCallStatus,
+    #[serde(default)]
+    action: Option<rs::WebSearchToolCallAction>,
+    #[serde(default)]
+    legacy_compat: WebSearchLegacyCompat,
+}
+
+/// Persist [`BackendToolKind::WebSearch`] in a form older `async-openai 0.33` clients can still
+/// deserialize on rollback (required `action`, 4-variant status without `Incomplete`, required
+/// `Search.query` and `Find`/`FindInPage` `url`), while recording any synthesized shims in
+/// `legacy_compat` so `0.43+` reloads recover the exact original struct without corrupting
+/// subsequent Responses API replay payloads.
 fn serialize_web_search_tool_call<S>(
     ws: &rs::WebSearchToolCall,
     serializer: S,
@@ -426,41 +483,122 @@ fn serialize_web_search_tool_call<S>(
 where
     S: serde::Serializer,
 {
-    match &ws.action {
+    let rs::WebSearchToolCall { id, status, action } = ws;
+    let mut compat = WebSearchLegacyCompat::default();
+
+    let persisted_status = match status {
+        rs::WebSearchCallStatus::Incomplete => {
+            compat.status = Some(rs::WebSearchCallStatus::Incomplete);
+            rs::WebSearchCallStatus::Failed
+        }
+        rs::WebSearchCallStatus::InProgress => rs::WebSearchCallStatus::InProgress,
+        rs::WebSearchCallStatus::Searching => rs::WebSearchCallStatus::Searching,
+        rs::WebSearchCallStatus::Completed => rs::WebSearchCallStatus::Completed,
+        rs::WebSearchCallStatus::Failed => rs::WebSearchCallStatus::Failed,
+    };
+
+    let patched_action: Option<Option<rs::WebSearchToolCallAction>> = match action {
+        #[allow(deprecated)]
+        None => {
+            compat.action_absent = true;
+            Some(Some(rs::WebSearchToolCallAction::Search(
+                rs::WebSearchActionSearch {
+                    query: Some(String::new()),
+                    queries: None,
+                    sources: None,
+                },
+            )))
+        }
         #[allow(deprecated)]
         Some(rs::WebSearchToolCallAction::Search(s)) if s.query.is_none() => {
-            let mut patched = ws.clone();
-            if let Some(rs::WebSearchToolCallAction::Search(ref mut s)) = patched.action {
-                let fallback = s
-                    .queries
-                    .as_deref()
-                    .map(|qs| {
-                        qs.iter()
-                            .map(String::as_str)
-                            .filter(|q| !q.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default();
-                s.query = Some(fallback);
-            }
-            patched.serialize(serializer)
+            compat.query_synthesized = true;
+            let fallback = s
+                .queries
+                .as_deref()
+                .map(|qs| {
+                    qs.iter()
+                        .map(String::as_str)
+                        .filter(|q| !q.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            let mut patched = s.clone();
+            patched.query = Some(fallback);
+            Some(Some(rs::WebSearchToolCallAction::Search(patched)))
+        }
+        Some(rs::WebSearchToolCallAction::Find(f)) if f.url.is_none() => {
+            compat.url_synthesized = true;
+            let mut patched = f.clone();
+            patched.url = Some(String::new());
+            Some(Some(rs::WebSearchToolCallAction::Find(patched)))
+        }
+        Some(rs::WebSearchToolCallAction::FindInPage(f)) if f.url.is_none() => {
+            compat.url_synthesized = true;
+            let mut patched = f.clone();
+            patched.url = Some(String::new());
+            Some(Some(rs::WebSearchToolCallAction::FindInPage(patched)))
         }
         Some(
-            rs::WebSearchToolCallAction::Find(f) | rs::WebSearchToolCallAction::FindInPage(f),
-        ) if f.url.is_none() => {
-            let mut patched = ws.clone();
-            if let Some(
-                rs::WebSearchToolCallAction::Find(ref mut f)
-                | rs::WebSearchToolCallAction::FindInPage(ref mut f),
-            ) = patched.action
-            {
-                f.url = Some(String::new());
-            }
-            patched.serialize(serializer)
-        }
-        _ => ws.serialize(serializer),
+            rs::WebSearchToolCallAction::Search(_)
+            | rs::WebSearchToolCallAction::OpenPage(_)
+            | rs::WebSearchToolCallAction::Find(_)
+            | rs::WebSearchToolCallAction::FindInPage(_),
+        ) => None,
+    };
+
+    if compat.is_empty() {
+        return ws.serialize(serializer);
     }
+
+    let persisted_action = patched_action.as_ref().unwrap_or(action);
+    PersistedWebSearchToolCallRef {
+        id: id.as_str(),
+        status: &persisted_status,
+        action: persisted_action,
+        legacy_compat: &compat,
+    }
+    .serialize(serializer)
+}
+
+/// Reload [`BackendToolKind::WebSearch`], undoing only the rollback shims explicitly recorded in
+/// `legacy_compat` while leaving legacy `0.33.1`, unpatched `0.43.0`, and real non-synthesized
+/// values intact.
+fn deserialize_web_search_tool_call<'de, D>(
+    deserializer: D,
+) -> Result<rs::WebSearchToolCall, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let PersistedWebSearchToolCall {
+        id,
+        mut status,
+        mut action,
+        legacy_compat,
+    } = PersistedWebSearchToolCall::deserialize(deserializer)?;
+
+    if let Some(original_status) = legacy_compat.status {
+        status = original_status;
+    }
+    if legacy_compat.action_absent {
+        action = None;
+    } else if legacy_compat.query_synthesized
+        && let Some(rs::WebSearchToolCallAction::Search(ref mut s)) = action
+    {
+        #[allow(deprecated)]
+        {
+            s.query = None;
+        }
+    } else if legacy_compat.url_synthesized
+        && let Some(
+            rs::WebSearchToolCallAction::Find(ref mut f)
+            | rs::WebSearchToolCallAction::FindInPage(ref mut f),
+        ) = action
+    {
+        f.url = None;
+    }
+
+    Ok(rs::WebSearchToolCall { id, status, action })
 }
 
 // ============================================================================
@@ -5224,87 +5362,642 @@ mod session_prefix_tests {
         assert_eq!(conversation_truncate_for_prompt(&conv, 0), 2);
     }
 
+    // Local mirror of `async-openai 0.33.1` (`95b52eb`) web_search types wrapped in the
+    // `ConversationItem` / `BackendToolKind` internally-tagged envelope, to verify rollback
+    // compatibility against the exact pre-0.43 schema.
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(rename_all = "snake_case")]
+    enum Legacy033WebSearchToolCallStatus {
+        InProgress,
+        Searching,
+        Completed,
+        Failed,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct Legacy033WebSearchActionSearchSource {
+        r#type: String,
+        url: String,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct Legacy033WebSearchActionSearch {
+        query: String,
+        sources: Option<Vec<Legacy033WebSearchActionSearchSource>>,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct Legacy033WebSearchActionOpenPage {
+        url: Option<String>,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct Legacy033WebSearchActionFind {
+        url: String,
+        pattern: String,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Legacy033WebSearchToolCallAction {
+        Search(Legacy033WebSearchActionSearch),
+        OpenPage(Legacy033WebSearchActionOpenPage),
+        Find(Legacy033WebSearchActionFind),
+        FindInPage(Legacy033WebSearchActionFind),
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct Legacy033WebSearchToolCall {
+        action: Legacy033WebSearchToolCallAction,
+        id: String,
+        status: Legacy033WebSearchToolCallStatus,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(tag = "tool_type", rename_all = "snake_case")]
+    enum Legacy033BackendToolKind {
+        WebSearch(Legacy033WebSearchToolCall),
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct Legacy033BackendToolCallItem {
+        kind: Legacy033BackendToolKind,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Legacy033ConversationItem {
+        BackendToolCall(Legacy033BackendToolCallItem),
+    }
+
+    fn web_search_item(ws: rs::WebSearchToolCall) -> ConversationItem {
+        ConversationItem::BackendToolCall(BackendToolCallItem {
+            kind: BackendToolKind::WebSearch(ws),
+        })
+    }
+
+    fn unwrap_web_search(item: ConversationItem) -> rs::WebSearchToolCall {
+        let ConversationItem::BackendToolCall(BackendToolCallItem {
+            kind: BackendToolKind::WebSearch(ws),
+        }) = item
+        else {
+            panic!("expected BackendToolCall(WebSearch), got {item:?}");
+        };
+        ws
+    }
+
+    fn unwrap_legacy_web_search(item: Legacy033ConversationItem) -> Legacy033WebSearchToolCall {
+        let Legacy033ConversationItem::BackendToolCall(Legacy033BackendToolCallItem {
+            kind: Legacy033BackendToolKind::WebSearch(ws),
+        }) = item;
+        ws
+    }
+
+    fn responses_request_json(item: ConversationItem) -> serde_json::Value {
+        let req = rs::CreateResponse::from(&ConversationRequest {
+            items: vec![item],
+            ..Default::default()
+        });
+        serde_json::to_value(&req).expect("serialize CreateResponse")
+    }
+
+    /// Persist `ws` via both `to_string` and `to_value`, assert `0.33.1` rollback deserialization
+    /// succeeds on both representations, assert `0.43` reload recovers `ws` identically on both
+    /// representations, and assert `CreateResponse` JSON built from reloaded items equals live.
+    fn assert_web_search_round_trip(
+        ws: &rs::WebSearchToolCall,
+    ) -> (String, serde_json::Value, Legacy033WebSearchToolCall) {
+        let live = web_search_item(ws.clone());
+        let json_str = serde_json::to_string(&live).expect("to_string BackendToolCall");
+        let json_val = serde_json::to_value(&live).expect("to_value BackendToolCall");
+
+        let legacy_from_str = unwrap_legacy_web_search(
+            serde_json::from_str::<Legacy033ConversationItem>(&json_str)
+                .expect("0.33.1 from_str must decode persisted WebSearch"),
+        );
+        let legacy_from_val = unwrap_legacy_web_search(
+            serde_json::from_value::<Legacy033ConversationItem>(json_val.clone())
+                .expect("0.33.1 from_value must decode persisted WebSearch"),
+        );
+        assert_eq!(legacy_from_str, legacy_from_val);
+
+        let reloaded_from_str: ConversationItem =
+            serde_json::from_str(&json_str).expect("0.43 from_str reload");
+        let reloaded_from_val: ConversationItem =
+            serde_json::from_value(json_val.clone()).expect("0.43 from_value reload");
+
+        assert_eq!(&unwrap_web_search(reloaded_from_str.clone()), ws);
+        assert_eq!(&unwrap_web_search(reloaded_from_val.clone()), ws);
+
+        let live_responses = responses_request_json(live);
+        assert_eq!(responses_request_json(reloaded_from_str), live_responses);
+        assert_eq!(responses_request_json(reloaded_from_val), live_responses);
+
+        (json_str, json_val, legacy_from_str)
+    }
+
     #[test]
-    fn backend_web_search_serializes_legacy_query_and_url_for_rollback_compat() {
+    fn backend_web_search_queries_only_search_round_trips_losslessly_and_is_033_compat() {
         #[allow(deprecated)]
-        let search_item = ConversationItem::BackendToolCall(BackendToolCallItem {
-            kind: BackendToolKind::WebSearch(rs::WebSearchToolCall {
+        let ws = rs::WebSearchToolCall {
+            id: "ws_1".to_string(),
+            status: rs::WebSearchCallStatus::Completed,
+            action: Some(rs::WebSearchToolCallAction::Search(
+                rs::WebSearchActionSearch {
+                    query: None,
+                    queries: Some(vec!["a".to_string(), "b".to_string()]),
+                    sources: Some(vec![]),
+                },
+            )),
+        };
+
+        let (_, json_val, legacy) = assert_web_search_round_trip(&ws);
+        assert_eq!(
+            json_val.pointer("/kind/tool_type"),
+            Some(&serde_json::json!("web_search"))
+        );
+        assert_eq!(
+            json_val.pointer("/kind/action/query"),
+            Some(&serde_json::json!("a, b"))
+        );
+        assert_eq!(
+            json_val.pointer("/kind/action/queries"),
+            Some(&serde_json::json!(["a", "b"]))
+        );
+        assert_eq!(
+            json_val.pointer("/kind/legacy_compat"),
+            Some(&serde_json::json!({ "query_synthesized": true }))
+        );
+        assert_eq!(
+            legacy,
+            Legacy033WebSearchToolCall {
                 id: "ws_1".to_string(),
+                status: Legacy033WebSearchToolCallStatus::Completed,
+                action: Legacy033WebSearchToolCallAction::Search(Legacy033WebSearchActionSearch {
+                    query: "a, b".to_string(),
+                    sources: Some(vec![]),
+                }),
+            }
+        );
+
+        let live_responses = responses_request_json(web_search_item(ws));
+        assert_eq!(live_responses.pointer("/input/0/action/query"), None);
+        assert_eq!(
+            live_responses.pointer("/input/0/action/queries"),
+            Some(&serde_json::json!(["a", "b"]))
+        );
+
+        // Queries-only Search with no non-empty queries falls back to "" for 0.33 and reloads to None.
+        #[allow(deprecated)]
+        let empty_queries_ws = rs::WebSearchToolCall {
+            id: "ws_1_empty".to_string(),
+            status: rs::WebSearchCallStatus::Completed,
+            action: Some(rs::WebSearchToolCallAction::Search(
+                rs::WebSearchActionSearch {
+                    query: None,
+                    queries: Some(vec!["".to_string()]),
+                    sources: None,
+                },
+            )),
+        };
+        let (_, _, empty_legacy) = assert_web_search_round_trip(&empty_queries_ws);
+        assert_eq!(
+            empty_legacy.action,
+            Legacy033WebSearchToolCallAction::Search(Legacy033WebSearchActionSearch {
+                query: String::new(),
+                sources: None,
+            })
+        );
+    }
+
+    #[test]
+    fn backend_web_search_url_less_find_and_find_in_page_round_trip_losslessly() {
+        let find_ws = rs::WebSearchToolCall {
+            id: "ws_find".to_string(),
+            status: rs::WebSearchCallStatus::Completed,
+            action: Some(rs::WebSearchToolCallAction::Find(rs::WebSearchActionFind {
+                url: None,
+                pattern: "needle".to_string(),
+            })),
+        };
+        let (_, find_val, find_legacy) = assert_web_search_round_trip(&find_ws);
+        assert_eq!(
+            find_val.pointer("/kind/action/url"),
+            Some(&serde_json::json!(""))
+        );
+        assert_eq!(
+            find_val.pointer("/kind/legacy_compat"),
+            Some(&serde_json::json!({ "url_synthesized": true }))
+        );
+        assert_eq!(
+            find_legacy,
+            Legacy033WebSearchToolCall {
+                id: "ws_find".to_string(),
+                status: Legacy033WebSearchToolCallStatus::Completed,
+                action: Legacy033WebSearchToolCallAction::Find(Legacy033WebSearchActionFind {
+                    url: String::new(),
+                    pattern: "needle".to_string(),
+                }),
+            }
+        );
+
+        let fip_ws = rs::WebSearchToolCall {
+            id: "ws_fip".to_string(),
+            status: rs::WebSearchCallStatus::Completed,
+            action: Some(rs::WebSearchToolCallAction::FindInPage(
+                rs::WebSearchActionFind {
+                    url: None,
+                    pattern: "haystack".to_string(),
+                },
+            )),
+        };
+        let (_, fip_val, fip_legacy) = assert_web_search_round_trip(&fip_ws);
+        assert_eq!(
+            fip_val.pointer("/kind/action/url"),
+            Some(&serde_json::json!(""))
+        );
+        assert_eq!(
+            fip_val.pointer("/kind/legacy_compat"),
+            Some(&serde_json::json!({ "url_synthesized": true }))
+        );
+        assert_eq!(
+            fip_legacy,
+            Legacy033WebSearchToolCall {
+                id: "ws_fip".to_string(),
+                status: Legacy033WebSearchToolCallStatus::Completed,
+                action: Legacy033WebSearchToolCallAction::FindInPage(
+                    Legacy033WebSearchActionFind {
+                        url: String::new(),
+                        pattern: "haystack".to_string(),
+                    }
+                ),
+            }
+        );
+    }
+
+    #[test]
+    fn backend_web_search_absent_action_and_incomplete_status_round_trip_losslessly() {
+        // action: None with InProgress
+        let no_action_ws = rs::WebSearchToolCall {
+            id: "ws_in_progress".to_string(),
+            status: rs::WebSearchCallStatus::InProgress,
+            action: None,
+        };
+        let (_, no_action_val, no_action_legacy) = assert_web_search_round_trip(&no_action_ws);
+        assert_eq!(
+            no_action_val.pointer("/kind/legacy_compat"),
+            Some(&serde_json::json!({ "action_absent": true }))
+        );
+        assert_eq!(
+            no_action_legacy,
+            Legacy033WebSearchToolCall {
+                id: "ws_in_progress".to_string(),
+                status: Legacy033WebSearchToolCallStatus::InProgress,
+                action: Legacy033WebSearchToolCallAction::Search(Legacy033WebSearchActionSearch {
+                    query: String::new(),
+                    sources: None,
+                }),
+            }
+        );
+
+        // status: Incomplete with present action
+        #[allow(deprecated)]
+        let incomplete_ws = rs::WebSearchToolCall {
+            id: "ws_incomplete".to_string(),
+            status: rs::WebSearchCallStatus::Incomplete,
+            action: Some(rs::WebSearchToolCallAction::Search(
+                rs::WebSearchActionSearch {
+                    query: Some("rust".to_string()),
+                    queries: None,
+                    sources: None,
+                },
+            )),
+        };
+        let (_, incomplete_val, incomplete_legacy) = assert_web_search_round_trip(&incomplete_ws);
+        assert_eq!(
+            incomplete_val.pointer("/kind/status"),
+            Some(&serde_json::json!("failed"))
+        );
+        assert_eq!(
+            incomplete_val.pointer("/kind/legacy_compat"),
+            Some(&serde_json::json!({ "status": "incomplete" }))
+        );
+        assert_eq!(
+            incomplete_legacy,
+            Legacy033WebSearchToolCall {
+                id: "ws_incomplete".to_string(),
+                status: Legacy033WebSearchToolCallStatus::Failed,
+                action: Legacy033WebSearchToolCallAction::Search(Legacy033WebSearchActionSearch {
+                    query: "rust".to_string(),
+                    sources: None,
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn backend_web_search_combined_incomplete_and_action_shims_round_trip_losslessly() {
+        // Incomplete + action: None
+        let inc_no_action = rs::WebSearchToolCall {
+            id: "ws_inc_none".to_string(),
+            status: rs::WebSearchCallStatus::Incomplete,
+            action: None,
+        };
+        let (_, val1, leg1) = assert_web_search_round_trip(&inc_no_action);
+        assert_eq!(
+            val1.pointer("/kind/legacy_compat"),
+            Some(&serde_json::json!({ "status": "incomplete", "action_absent": true }))
+        );
+        assert_eq!(leg1.status, Legacy033WebSearchToolCallStatus::Failed);
+        assert_eq!(
+            leg1.action,
+            Legacy033WebSearchToolCallAction::Search(Legacy033WebSearchActionSearch {
+                query: String::new(),
+                sources: None,
+            })
+        );
+
+        // Incomplete + queries-only Search
+        #[allow(deprecated)]
+        let inc_queries_only = rs::WebSearchToolCall {
+            id: "ws_inc_search".to_string(),
+            status: rs::WebSearchCallStatus::Incomplete,
+            action: Some(rs::WebSearchToolCallAction::Search(
+                rs::WebSearchActionSearch {
+                    query: None,
+                    queries: Some(vec!["alpha".to_string(), "beta".to_string()]),
+                    sources: None,
+                },
+            )),
+        };
+        let (_, val2, leg2) = assert_web_search_round_trip(&inc_queries_only);
+        assert_eq!(
+            val2.pointer("/kind/legacy_compat"),
+            Some(&serde_json::json!({ "status": "incomplete", "query_synthesized": true }))
+        );
+        assert_eq!(leg2.status, Legacy033WebSearchToolCallStatus::Failed);
+        assert_eq!(
+            leg2.action,
+            Legacy033WebSearchToolCallAction::Search(Legacy033WebSearchActionSearch {
+                query: "alpha, beta".to_string(),
+                sources: None,
+            })
+        );
+
+        // Incomplete + URL-less FindInPage
+        let inc_url_less_fip = rs::WebSearchToolCall {
+            id: "ws_inc_fip".to_string(),
+            status: rs::WebSearchCallStatus::Incomplete,
+            action: Some(rs::WebSearchToolCallAction::FindInPage(
+                rs::WebSearchActionFind {
+                    url: None,
+                    pattern: "tok".to_string(),
+                },
+            )),
+        };
+        let (_, val3, leg3) = assert_web_search_round_trip(&inc_url_less_fip);
+        assert_eq!(
+            val3.pointer("/kind/legacy_compat"),
+            Some(&serde_json::json!({ "status": "incomplete", "url_synthesized": true }))
+        );
+        assert_eq!(leg3.status, Legacy033WebSearchToolCallStatus::Failed);
+        assert_eq!(
+            leg3.action,
+            Legacy033WebSearchToolCallAction::FindInPage(Legacy033WebSearchActionFind {
+                url: String::new(),
+                pattern: "tok".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn backend_web_search_non_synthesized_values_omit_legacy_compat_and_reload_verbatim() {
+        #[allow(deprecated)]
+        let cases = [
+            // Real status: Failed
+            rs::WebSearchToolCall {
+                id: "ws_real_failed".to_string(),
+                status: rs::WebSearchCallStatus::Failed,
+                action: Some(rs::WebSearchToolCallAction::Search(
+                    rs::WebSearchActionSearch {
+                        query: Some("real query".to_string()),
+                        queries: None,
+                        sources: None,
+                    },
+                )),
+            },
+            // Real Search with both query and queries populated
+            rs::WebSearchToolCall {
+                id: "ws_both_query_and_queries".to_string(),
                 status: rs::WebSearchCallStatus::Completed,
                 action: Some(rs::WebSearchToolCallAction::Search(
                     rs::WebSearchActionSearch {
-                        query: None,
+                        query: Some("a, b".to_string()),
                         queries: Some(vec!["a".to_string(), "b".to_string()]),
-                        sources: Some(vec![]),
+                        sources: None,
                     },
                 )),
-            }),
-        });
+            },
+            // Real Search with empty string query
+            rs::WebSearchToolCall {
+                id: "ws_real_empty_query".to_string(),
+                status: rs::WebSearchCallStatus::Completed,
+                action: Some(rs::WebSearchToolCallAction::Search(
+                    rs::WebSearchActionSearch {
+                        query: Some(String::new()),
+                        queries: None,
+                        sources: None,
+                    },
+                )),
+            },
+            // Real Find with empty string url
+            rs::WebSearchToolCall {
+                id: "ws_real_empty_find_url".to_string(),
+                status: rs::WebSearchCallStatus::Completed,
+                action: Some(rs::WebSearchToolCallAction::Find(rs::WebSearchActionFind {
+                    url: Some(String::new()),
+                    pattern: "pat".to_string(),
+                })),
+            },
+            // Real FindInPage with empty string url
+            rs::WebSearchToolCall {
+                id: "ws_real_empty_fip_url".to_string(),
+                status: rs::WebSearchCallStatus::Completed,
+                action: Some(rs::WebSearchToolCallAction::FindInPage(
+                    rs::WebSearchActionFind {
+                        url: Some(String::new()),
+                        pattern: "pat".to_string(),
+                    },
+                )),
+            },
+            // OpenPage with url: None (already Option<String> in 0.33.1)
+            rs::WebSearchToolCall {
+                id: "ws_open_page_none".to_string(),
+                status: rs::WebSearchCallStatus::Completed,
+                action: Some(rs::WebSearchToolCallAction::OpenPage(
+                    rs::WebSearchActionOpenPage { url: None },
+                )),
+            },
+        ];
 
-        let json = serde_json::to_value(&search_item).expect("serialize BackendToolCall");
-        assert_eq!(json.pointer("/kind/tool_type"), Some(&serde_json::json!("web_search")));
-        assert_eq!(json.pointer("/kind/action/query"), Some(&serde_json::json!("a, b")));
-        assert_eq!(
-            json.pointer("/kind/action/queries"),
-            Some(&serde_json::json!(["a", "b"]))
-        );
-
-        let round_tripped: ConversationItem =
-            serde_json::from_value(json).expect("round-trip ConversationItem");
-        let ConversationItem::BackendToolCall(btc) = round_tripped else {
-            panic!("expected BackendToolCall");
-        };
-        let BackendToolKind::WebSearch(ws) = btc.kind else {
-            panic!("expected WebSearch");
-        };
-        let Some(rs::WebSearchToolCallAction::Search(s)) = ws.action else {
-            panic!("expected Search action");
-        };
-        #[allow(deprecated)]
-        {
-            assert_eq!(s.query.as_deref(), Some("a, b"));
+        for ws in cases {
+            let (json_str, json_val, _) = assert_web_search_round_trip(&ws);
+            assert_eq!(
+                json_val.pointer("/kind/legacy_compat"),
+                None,
+                "legacy_compat must be absent for non-synthesized case {}: {json_val}",
+                ws.id
+            );
+            assert!(
+                !json_str.contains("legacy_compat"),
+                "legacy_compat must not appear in serialized JSON for {}: {json_str}",
+                ws.id
+            );
         }
-        assert_eq!(s.queries, Some(vec!["a".to_string(), "b".to_string()]));
+    }
 
-        // Sending back to the Responses API must NOT synthesize legacy `query` on the wire.
-        let responses_req = rs::CreateResponse::from(&ConversationRequest {
-            items: vec![search_item],
-            ..Default::default()
+    #[test]
+    fn backend_web_search_deserializes_raw_033_and_unpatched_043_json() {
+        let decode_both = |raw: &serde_json::Value| -> rs::WebSearchToolCall {
+            let raw_str = serde_json::to_string(raw).expect("stringify raw fixture");
+            let from_str = unwrap_web_search(
+                serde_json::from_str::<ConversationItem>(&raw_str).expect("from_str raw fixture"),
+            );
+            let from_val = unwrap_web_search(
+                serde_json::from_value::<ConversationItem>(raw.clone())
+                    .expect("from_value raw fixture"),
+            );
+            assert_eq!(from_str, from_val);
+            from_str
+        };
+
+        // 1. Legacy 0.33.1 raw JSON (no legacy_compat, no queries)
+        let raw_033 = serde_json::json!({
+            "type": "backend_tool_call",
+            "kind": {
+                "tool_type": "web_search",
+                "id": "ws_033_raw",
+                "status": "completed",
+                "action": {
+                    "type": "search",
+                    "query": "rust async",
+                    "sources": [{"type": "url", "url": "https://rust-lang.org"}]
+                }
+            }
         });
-        let responses_json =
-            serde_json::to_value(&responses_req).expect("serialize Responses request");
+        #[allow(deprecated)]
+        let expected_033 = rs::WebSearchToolCall {
+            id: "ws_033_raw".to_string(),
+            status: rs::WebSearchCallStatus::Completed,
+            action: Some(rs::WebSearchToolCallAction::Search(
+                rs::WebSearchActionSearch {
+                    query: Some("rust async".to_string()),
+                    queries: None,
+                    sources: Some(vec![rs::WebSearchActionSearchSource {
+                        r#type: "url".to_string(),
+                        url: "https://rust-lang.org".to_string(),
+                    }]),
+                },
+            )),
+        };
+        assert_eq!(decode_both(&raw_033), expected_033);
+
+        // 2. Unpatched 0.43.0 raw JSON: missing action
+        let raw_043_no_action = serde_json::json!({
+            "type": "backend_tool_call",
+            "kind": {
+                "tool_type": "web_search",
+                "id": "ws_043_no_action",
+                "status": "in_progress"
+            }
+        });
         assert_eq!(
-            responses_json.pointer("/input/0/action/query"),
-            None,
-            "Responses API replay must keep queries-only Search untouched: {responses_json}"
-        );
-        assert_eq!(
-            responses_json.pointer("/input/0/action/queries"),
-            Some(&serde_json::json!(["a", "b"]))
+            decode_both(&raw_043_no_action),
+            rs::WebSearchToolCall {
+                id: "ws_043_no_action".to_string(),
+                status: rs::WebSearchCallStatus::InProgress,
+                action: None,
+            }
         );
 
-        // FindInPage with url: None also backfills legacy empty string url on persist.
-        let find_item = ConversationItem::BackendToolCall(BackendToolCallItem {
-            kind: BackendToolKind::WebSearch(rs::WebSearchToolCall {
-                id: "ws_2".to_string(),
+        // 3. Unpatched 0.43.0 raw JSON: "status": "incomplete" without legacy_compat
+        let raw_043_incomplete = serde_json::json!({
+            "type": "backend_tool_call",
+            "kind": {
+                "tool_type": "web_search",
+                "id": "ws_043_incomplete",
+                "status": "incomplete",
+                "action": {
+                    "type": "open_page",
+                    "url": null
+                }
+            }
+        });
+        assert_eq!(
+            decode_both(&raw_043_incomplete),
+            rs::WebSearchToolCall {
+                id: "ws_043_incomplete".to_string(),
+                status: rs::WebSearchCallStatus::Incomplete,
+                action: Some(rs::WebSearchToolCallAction::OpenPage(
+                    rs::WebSearchActionOpenPage { url: None }
+                )),
+            }
+        );
+
+        // 4. Unpatched 0.43.0 raw JSON: queries-only Search without legacy_compat
+        let raw_043_queries_only = serde_json::json!({
+            "type": "backend_tool_call",
+            "kind": {
+                "tool_type": "web_search",
+                "id": "ws_043_queries_only",
+                "status": "completed",
+                "action": {
+                    "type": "search",
+                    "queries": ["q1", "q2"],
+                    "sources": null
+                }
+            }
+        });
+        #[allow(deprecated)]
+        let expected_043_queries = rs::WebSearchToolCall {
+            id: "ws_043_queries_only".to_string(),
+            status: rs::WebSearchCallStatus::Completed,
+            action: Some(rs::WebSearchToolCallAction::Search(
+                rs::WebSearchActionSearch {
+                    query: None,
+                    queries: Some(vec!["q1".to_string(), "q2".to_string()]),
+                    sources: None,
+                },
+            )),
+        };
+        assert_eq!(decode_both(&raw_043_queries_only), expected_043_queries);
+
+        // 5. Unpatched 0.43.0 raw JSON: URL-less FindInPage without legacy_compat
+        let raw_043_find_no_url = serde_json::json!({
+            "type": "backend_tool_call",
+            "kind": {
+                "tool_type": "web_search",
+                "id": "ws_043_find_no_url",
+                "status": "completed",
+                "action": {
+                    "type": "find_in_page",
+                    "url": null,
+                    "pattern": "abc"
+                }
+            }
+        });
+        assert_eq!(
+            decode_both(&raw_043_find_no_url),
+            rs::WebSearchToolCall {
+                id: "ws_043_find_no_url".to_string(),
                 status: rs::WebSearchCallStatus::Completed,
                 action: Some(rs::WebSearchToolCallAction::FindInPage(
                     rs::WebSearchActionFind {
                         url: None,
-                        pattern: "needle".to_string(),
-                    },
+                        pattern: "abc".to_string(),
+                    }
                 )),
-            }),
-        });
-        let find_json = serde_json::to_value(&find_item).expect("serialize FindInPage");
-        assert_eq!(find_json.pointer("/kind/action/url"), Some(&serde_json::json!("")));
-        let find_rt: ConversationItem =
-            serde_json::from_value(find_json).expect("round-trip FindInPage");
-        assert!(matches!(
-            find_rt,
-            ConversationItem::BackendToolCall(BackendToolCallItem {
-                kind: BackendToolKind::WebSearch(_)
-            })
-        ));
+            }
+        );
     }
 }
