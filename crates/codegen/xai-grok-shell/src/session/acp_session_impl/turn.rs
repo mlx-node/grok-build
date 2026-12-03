@@ -25,47 +25,152 @@ enum StructuredOutputStep {
     /// No sole StructuredOutput call (absent, or co-emitted with real tools that should run this round).
     Proceed,
 }
-/// Cap for remote `--json-schema` `$ref` payloads (1 MiB) so an external reference cannot exhaust memory.
-const MAX_REMOTE_SCHEMA_BYTES: u64 = 1024 * 1024;
+/// Cap for `--json-schema` `$ref` payloads (1 MiB) so an external or local reference cannot exhaust memory.
+const MAX_SCHEMA_BYTES: u64 = 1024 * 1024;
 const REMOTE_SCHEMA_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const REMOTE_SCHEMA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+fn resolve_local_file_schema_uri(
+    parsed: &url::Url,
+    uri: &str,
+) -> Result<std::path::PathBuf, String> {
+    if parsed.scheme() != "file" {
+        return Err(format!("invalid file schema URI: {uri}"));
+    }
+    let trimmed_uri = uri.trim();
+    if trimmed_uri.contains('\\') {
+        return Err(format!("non-local file schema URI is not allowed: {uri}"));
+    }
+    // Check the raw URI before relying on `parsed.path()`, because `url::Url::parse` normalizes
+    // `file:////host/share` into `file:///host/share`, stripping the UNC-like leading slash.
+    if let Some(after_scheme) = trimmed_uri
+        .get(..5)
+        .filter(|s| s.eq_ignore_ascii_case("file:"))
+        .and_then(|_| trimmed_uri.get(5..))
+        && let Some(after_slashes) = after_scheme.strip_prefix("//")
+        && let Some(path_pos) = after_slashes.find(['/', '?', '#'])
+        && after_slashes
+            .get(path_pos..)
+            .is_some_and(|p| p.starts_with("//"))
+    {
+        return Err(format!("non-local file schema URI is not allowed: {uri}"));
+    }
+    match parsed.host_str() {
+        None | Some("") => {}
+        Some(host) if host.eq_ignore_ascii_case("localhost") => {}
+        Some(_) => {
+            return Err(format!("non-local file schema URI is not allowed: {uri}"));
+        }
+    }
+    if parsed.port().is_some() {
+        return Err(format!("file schema URI must not specify a port: {uri}"));
+    }
+    let raw_path = parsed.path();
+    if raw_path.starts_with("//") || raw_path.starts_with("/\\") || raw_path.contains('\\') {
+        return Err(format!("non-local file schema URI is not allowed: {uri}"));
+    }
+    let path = parsed
+        .to_file_path()
+        .map_err(|()| format!("invalid file schema URI: {uri}"))?;
+    let is_verbatim_disk = match path.components().next() {
+        Some(std::path::Component::Prefix(prefix)) => match prefix.kind() {
+            std::path::Prefix::Disk(_) => false,
+            std::path::Prefix::VerbatimDisk(_) => true,
+            std::path::Prefix::UNC(_, _)
+            | std::path::Prefix::VerbatimUNC(_, _)
+            | std::path::Prefix::DeviceNS(_)
+            | std::path::Prefix::Verbatim(_) => {
+                return Err(format!("non-local file schema path is not allowed: {uri}"));
+            }
+        },
+        _ => false,
+    };
+    let path_str = path.to_string_lossy();
+    if (!is_verbatim_disk && path_str.starts_with("\\\\")) || path_str.starts_with("//") {
+        return Err(format!("non-local file schema path is not allowed: {uri}"));
+    }
+    Ok(path)
+}
+
 #[derive(Debug)]
-struct StructuredOutputSchemaRetriever;
+struct StructuredOutputSchemaRetriever {
+    deadline: std::time::Instant,
+}
+
+impl StructuredOutputSchemaRetriever {
+    fn new(timeout: std::time::Duration) -> Self {
+        Self {
+            deadline: std::time::Instant::now() + timeout,
+        }
+    }
+}
 
 impl jsonschema::Retrieve for StructuredOutputSchemaRetriever {
     fn retrieve(
         &self,
         uri: &jsonschema::Uri<String>,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        use std::io::Read as _;
+
         let parsed = url::Url::parse(uri.as_str())?;
         match parsed.scheme() {
             "http" | "https" => {
-                use std::io::Read as _;
-
+                let remaining = self
+                    .deadline
+                    .saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(format!("timed out fetching remote schema: {uri}").into());
+                }
                 let client = xai_grok_extra_ca::build_blocking_reqwest_client(|b| {
-                    b.connect_timeout(REMOTE_SCHEMA_CONNECT_TIMEOUT)
-                        .timeout(REMOTE_SCHEMA_TIMEOUT)
+                    b.connect_timeout(REMOTE_SCHEMA_CONNECT_TIMEOUT.min(remaining))
+                        .timeout(remaining)
                 })?;
-                let resp = client.get(parsed.as_str()).send()?.error_for_status()?;
+                let remaining = self
+                    .deadline
+                    .saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(format!("timed out fetching remote schema: {uri}").into());
+                }
+                let resp = client
+                    .get(parsed.as_str())
+                    .timeout(remaining)
+                    .send()?
+                    .error_for_status()?;
                 let mut buf = Vec::new();
-                let read_bytes = resp
-                    .take(MAX_REMOTE_SCHEMA_BYTES + 1)
-                    .read_to_end(&mut buf)?;
-                if (read_bytes as u64) > MAX_REMOTE_SCHEMA_BYTES {
+                let read_bytes = resp.take(MAX_SCHEMA_BYTES + 1).read_to_end(&mut buf)?;
+                if std::time::Instant::now() > self.deadline {
+                    return Err(format!("timed out fetching remote schema: {uri}").into());
+                }
+                if (read_bytes as u64) > MAX_SCHEMA_BYTES {
                     return Err(format!(
-                        "remote schema at {uri} exceeds maximum size of {MAX_REMOTE_SCHEMA_BYTES} bytes"
+                        "remote schema at {uri} exceeds maximum size of {MAX_SCHEMA_BYTES} bytes"
                     )
                     .into());
                 }
                 Ok(serde_json::from_slice(&buf)?)
             }
             "file" => {
-                let path = parsed
-                    .to_file_path()
-                    .map_err(|()| format!("invalid file schema URI: {uri}"))?;
-                let bytes = std::fs::read(&path)?;
-                Ok(serde_json::from_slice(&bytes)?)
+                let path = resolve_local_file_schema_uri(&parsed, uri.as_str())?;
+                if !std::fs::metadata(&path)?.is_file() {
+                    return Err(
+                        format!("schema file URI must reference a regular file: {uri}").into(),
+                    );
+                }
+                let file = std::fs::File::open(&path)?;
+                if !file.metadata()?.is_file() {
+                    return Err(
+                        format!("schema file URI must reference a regular file: {uri}").into(),
+                    );
+                }
+                let mut buf = Vec::new();
+                let read_bytes = file.take(MAX_SCHEMA_BYTES + 1).read_to_end(&mut buf)?;
+                if (read_bytes as u64) > MAX_SCHEMA_BYTES {
+                    return Err(format!(
+                        "local schema at {uri} exceeds maximum size of {MAX_SCHEMA_BYTES} bytes"
+                    )
+                    .into());
+                }
+                Ok(serde_json::from_slice(&buf)?)
             }
             other => {
                 Err(format!("unsupported schema reference URI scheme `{other}`: {uri}").into())
@@ -80,8 +185,15 @@ impl jsonschema::Retrieve for StructuredOutputSchemaRetriever {
 fn compile_structured_output_validator(
     schema: &serde_json::Value,
 ) -> Result<jsonschema::Validator, String> {
+    compile_structured_output_validator_with_timeout(schema, REMOTE_SCHEMA_TIMEOUT)
+}
+
+fn compile_structured_output_validator_with_timeout(
+    schema: &serde_json::Value,
+    timeout: std::time::Duration,
+) -> Result<jsonschema::Validator, String> {
     jsonschema::options()
-        .with_retriever(StructuredOutputSchemaRetriever)
+        .with_retriever(StructuredOutputSchemaRetriever::new(timeout))
         .build(schema)
         .map_err(|e| format!("invalid output schema: {e}"))
 }
@@ -3510,7 +3622,9 @@ mod user_echo_broadcast_tests {
 #[cfg(test)]
 mod structured_output_validation_tests {
     use super::{
-        MAX_REMOTE_SCHEMA_BYTES, compile_structured_output_validator, validate_structured_output,
+        MAX_SCHEMA_BYTES, compile_structured_output_validator,
+        compile_structured_output_validator_with_timeout, resolve_local_file_schema_uri,
+        validate_structured_output,
     };
     fn validator() -> Result<jsonschema::Validator, String> {
         let schema = serde_json::json!({
@@ -3613,18 +3727,19 @@ mod structured_output_validation_tests {
                 body.len(),
                 body
             );
-            stream.write_all(response.as_bytes()).expect("write response");
+            stream
+                .write_all(response.as_bytes())
+                .expect("write response");
             let _ = stream.flush();
         });
 
         let root_schema = serde_json::json!({
             "$ref": format!("http://{addr}/person.schema.json")
         });
-        let compiled = tokio::task::spawn_blocking(move || {
-            compile_structured_output_validator(&root_schema)
-        })
-        .await
-        .expect("spawn_blocking must not panic");
+        let compiled =
+            tokio::task::spawn_blocking(move || compile_structured_output_validator(&root_schema))
+                .await
+                .expect("spawn_blocking must not panic");
 
         assert!(
             compiled.is_ok(),
@@ -3648,7 +3763,7 @@ mod structured_output_validation_tests {
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
-        let oversized_len = (MAX_REMOTE_SCHEMA_BYTES as usize) + 64;
+        let oversized_len = (MAX_SCHEMA_BYTES as usize) + 64;
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept connection");
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
@@ -3680,12 +3795,11 @@ mod structured_output_validation_tests {
         let root_schema = serde_json::json!({
             "$ref": format!("http://{addr}/huge.schema.json")
         });
-        let err = tokio::task::spawn_blocking(move || {
-            compile_structured_output_validator(&root_schema)
-        })
-        .await
-        .expect("spawn_blocking must not panic")
-        .unwrap_err();
+        let err =
+            tokio::task::spawn_blocking(move || compile_structured_output_validator(&root_schema))
+                .await
+                .expect("spawn_blocking must not panic")
+                .unwrap_err();
 
         server.join().expect("server thread must finish");
         assert!(
@@ -3702,6 +3816,232 @@ mod structured_output_validation_tests {
         assert!(
             err.contains("unsupported schema reference URI scheme"),
             "non-http(s)/file scheme must be rejected: {err}"
+        );
+    }
+    #[test]
+    fn resolves_local_file_uri_and_rejects_non_local_authorities() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_path = dir.path().join("person.schema.json");
+        let local_url = url::Url::from_file_path(&local_path).expect("file URL for local path");
+        let resolved = resolve_local_file_schema_uri(&local_url, local_url.as_str())
+            .expect("ordinary local file:// URI must resolve");
+        assert_eq!(resolved, local_path);
+
+        for rejected in [
+            "file://attacker.example/share/schema.json",
+            "file://127.0.0.1/share/schema.json",
+            "file:////attacker.example/share/schema.json",
+        ] {
+            let parsed = url::Url::parse(rejected).expect("parse rejected file URI");
+            let helper_err = resolve_local_file_schema_uri(&parsed, rejected).unwrap_err();
+            assert!(
+                helper_err.contains("non-local"),
+                "helper must reject `{rejected}` as non-local: {helper_err}"
+            );
+
+            let root_schema = serde_json::json!({ "$ref": rejected });
+            let compile_err = compile_structured_output_validator(&root_schema).unwrap_err();
+            assert!(
+                compile_err.contains("non-local"),
+                "validator compilation must reject `{rejected}` as non-local: {compile_err}"
+            );
+        }
+    }
+    #[test]
+    fn rejects_oversized_local_file_schema_ref() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ref_path = dir.path().join("huge.schema.json");
+        std::fs::write(&ref_path, vec![b' '; (MAX_SCHEMA_BYTES as usize) + 64])
+            .expect("write oversized schema");
+        let ref_url = url::Url::from_file_path(&ref_path).expect("file URL for oversized schema");
+        let root_schema = serde_json::json!({ "$ref": ref_url.as_str() });
+        let err = compile_structured_output_validator(&root_schema).unwrap_err();
+        assert!(
+            err.contains("exceeds maximum size"),
+            "oversized local schema must be rejected: {err}"
+        );
+    }
+    #[test]
+    fn rejects_non_regular_local_file_schema_ref() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir_url = url::Url::from_file_path(dir.path()).expect("file URL for tempdir");
+        let root_schema = serde_json::json!({ "$ref": dir_url.as_str() });
+        let err = compile_structured_output_validator(&root_schema).unwrap_err();
+        assert!(
+            err.contains("regular file"),
+            "non-regular file schema URI must be rejected: {err}"
+        );
+    }
+    #[tokio::test]
+    async fn times_out_on_slow_drip_remote_http_schema_ref() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let done = Arc::new(AtomicBool::new(false));
+        let server_done = Arc::clone(&done);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept connection");
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut req_buf = [0u8; 4096];
+            let mut received = Vec::new();
+            loop {
+                match stream.read(&mut req_buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Some(chunk) = req_buf.get(..n) {
+                            received.extend_from_slice(chunk);
+                        }
+                        if received.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 480\r\nConnection: close\r\n\r\n";
+            if stream.write_all(header.as_bytes()).is_err() || stream.flush().is_err() {
+                return;
+            }
+            // Drip 60 chunks of 8 bytes every 40ms (~2.4s total): each chunk arrives well within
+            // the 250ms total deadline, so only a true end-to-end body timeout aborts promptly.
+            for _ in 0..60 {
+                if server_done.load(Ordering::Relaxed) {
+                    break;
+                }
+                if stream.write_all(b"        ").is_err() || stream.flush().is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+        });
+
+        let root_schema = serde_json::json!({
+            "$ref": format!("http://{addr}/slow.schema.json")
+        });
+        let started = std::time::Instant::now();
+        let result = tokio::task::spawn_blocking(move || {
+            compile_structured_output_validator_with_timeout(
+                &root_schema,
+                std::time::Duration::from_millis(250),
+            )
+        })
+        .await
+        .expect("spawn_blocking must not panic");
+        let elapsed = started.elapsed();
+        done.store(true, Ordering::Relaxed);
+        server.join().expect("server thread must finish");
+
+        assert!(
+            result.is_err(),
+            "slow-drip remote schema must fail with timeout"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "slow-drip remote schema must time out promptly, took {elapsed:?}"
+        );
+    }
+    #[tokio::test]
+    async fn enforces_shared_deadline_across_transitive_remote_http_schema_refs() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener
+            .set_nonblocking(true)
+            .expect("set nonblocking listener");
+        let addr = listener.local_addr().expect("local addr");
+        let done = Arc::new(AtomicBool::new(false));
+        let server_done = Arc::clone(&done);
+        let server = std::thread::spawn(move || {
+            let mut handled = 0usize;
+            while handled < 2 && !server_done.load(Ordering::Relaxed) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                handled += 1;
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut req_buf = [0u8; 4096];
+                let mut received = Vec::new();
+                loop {
+                    match stream.read(&mut req_buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let Some(chunk) = req_buf.get(..n) {
+                                received.extend_from_slice(chunk);
+                            }
+                            if received.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&received);
+                let (delay_ms, body) = if req_str.starts_with("GET /a.schema.json ") {
+                    (
+                        220u64,
+                        serde_json::json!({
+                            "$ref": format!("http://{addr}/b.schema.json")
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (280u64, serde_json::json!({ "type": "string" }).to_string())
+                };
+                let wait_until =
+                    std::time::Instant::now() + std::time::Duration::from_millis(delay_ms);
+                while std::time::Instant::now() < wait_until && !server_done.load(Ordering::Relaxed)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if server_done.load(Ordering::Relaxed) {
+                    break;
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        // Each individual hop (220ms, 280ms) is under the 400ms total budget, so only a shared
+        // deadline across transitive `$ref` fetches fails before both complete (~500ms).
+        let root_schema = serde_json::json!({
+            "$ref": format!("http://{addr}/a.schema.json")
+        });
+        let started = std::time::Instant::now();
+        let result = tokio::task::spawn_blocking(move || {
+            compile_structured_output_validator_with_timeout(
+                &root_schema,
+                std::time::Duration::from_millis(400),
+            )
+        })
+        .await
+        .expect("spawn_blocking must not panic");
+        let elapsed = started.elapsed();
+        done.store(true, Ordering::Relaxed);
+        server.join().expect("server thread must finish");
+
+        assert!(
+            result.is_err(),
+            "transitive remote schemas exceeding shared deadline must fail"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "transitive remote schema fetch must time out promptly, took {elapsed:?}"
         );
     }
 }
