@@ -446,7 +446,13 @@ mod tests {
 
     fn sha256_hex(bytes: &[u8]) -> String {
         use sha2::{Digest, Sha256};
-        format!("{:x}", Sha256::digest(bytes))
+        use std::fmt::Write as _;
+        let digest = Sha256::digest(bytes);
+        let mut out = String::with_capacity(digest.len() * 2);
+        for b in digest {
+            let _ = write!(out, "{b:02x}");
+        }
+        out
     }
 
     fn details_contain_hashed_needle(details: &str, len: usize, digest: &str) -> bool {

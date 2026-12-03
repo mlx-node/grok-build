@@ -1054,7 +1054,13 @@ impl WorkspaceHandle {
 /// Compute SHA-256 hex digest.
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
     use sha2::Digest;
-    format!("{:x}", sha2::Sha256::digest(data))
+    use std::fmt::Write as _;
+    let digest = sha2::Sha256::digest(data);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 /// Resolve `$GROK_WORKSPACE_HOME`, the workspace-owned on-disk state root. `<grok_home>/workspace`, where `<grok_home>` honours `$GROK_HOME` and otherwise falls back to `~/.grok` (see [`xai_grok_config::grok_home`]).

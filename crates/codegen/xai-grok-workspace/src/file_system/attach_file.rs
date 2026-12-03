@@ -2,7 +2,6 @@
 use agent_client_protocol::{BlobResourceContents, EmbeddedResource, EmbeddedResourceResource};
 use base64::{Engine as _, engine::general_purpose};
 use regex::Regex;
-use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use tracing::warn;
 use xai_grok_tools::util::truncate::estimate_tokens;
@@ -17,7 +16,7 @@ mod persistence {
 const MAX_FILE_TOKENS: usize = 5_000;
 /// 8-char content hash for dedup and collision avoidance.
 fn content_hash(content: &[u8]) -> String {
-    let hex = format!("{:x}", Sha256::digest(content));
+    let hex = crate::handle::sha256_hex(content);
     hex.get(..8).unwrap_or(&hex).to_string()
 }
 #[derive(Debug, Clone, PartialEq, Eq)]

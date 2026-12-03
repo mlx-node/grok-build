@@ -58,7 +58,7 @@ pub fn resolve_description(template: &str, context: &DescriptionContext) -> Stri
     env.add_template("desc", template)
         .and_then(|()| {
             let tmpl = env.get_template("desc")?;
-            tmpl.render(context)
+            tmpl.render(minijinja::value::Serde(context))
         })
         .unwrap_or_else(|e| {
             tracing::warn!("Description template render failed, using raw template: {e}");

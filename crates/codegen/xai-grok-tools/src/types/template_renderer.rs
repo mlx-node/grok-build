@@ -80,7 +80,7 @@ fn render_with_env(
         return Ok(template.to_string());
     }
     let env = make_desc_env();
-    env.render_str(template, ctx)
+    env.render_str(template, minijinja::value::Serde(ctx))
         .map_err(|source| TemplateRenderError {
             template: template.to_string(),
             source,
@@ -374,7 +374,7 @@ impl TemplateRenderer {
             }
         }
         let env = make_desc_env();
-        env.render_str(template, base)
+        env.render_str(template, minijinja::value::Serde(base))
             .map_err(|source| TemplateRenderError {
                 template: template.to_string(),
                 source,

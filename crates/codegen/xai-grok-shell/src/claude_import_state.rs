@@ -114,7 +114,14 @@ fn compute_settings_hash(paths: &[PathBuf]) -> String {
         hasher.update(b"\x00");
     }
 
-    format!("sha256:{:x}", hasher.finalize())
+    use std::fmt::Write as _;
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity("sha256:".len() + digest.len() * 2);
+    out.push_str("sha256:");
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 /// Compute hash for global Claude settings (`~/.claude/settings*.json`, `~/.claude.json`).

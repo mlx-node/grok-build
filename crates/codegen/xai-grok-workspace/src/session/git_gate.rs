@@ -566,14 +566,23 @@ fn bound_flight_op(op: FlightOp) -> FlightOp {
     }
 }
 
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 fn bound_key_str(value: String) -> String {
     if value.len() <= MAX_KEY_STR {
         return value;
     }
     format!(
-        "sha256:{}:{:x}",
+        "sha256:{}:{}",
         value.len(),
-        Sha256::digest(value.as_bytes())
+        hex_encode(&Sha256::digest(value.as_bytes()))
     )
 }
 
@@ -592,10 +601,10 @@ fn bound_key_paths(paths: Vec<String>) -> Vec<String> {
         hasher.update(path.as_bytes());
     }
     vec![format!(
-        "sha256:{}:{}:{:x}",
+        "sha256:{}:{}:{}",
         paths.len(),
         total,
-        hasher.finalize()
+        hex_encode(&hasher.finalize())
     )]
 }
 

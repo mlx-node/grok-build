@@ -77,11 +77,20 @@ fn is_verified(path: &Path, expected_sha256: &str) -> bool {
         && sha256_hex_from_file(path, None).is_ok_and(|actual| actual == expected_sha256)
 }
 
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 fn sha256_hex(content: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(content);
-    format!("{:x}", hasher.finalize())
+    hex_encode(&hasher.finalize())
 }
 
 fn sha256_hex_from_file(path: &Path, max_bytes: Option<u64>) -> std::io::Result<String> {
@@ -104,7 +113,7 @@ fn sha256_hex_from_file(path: &Path, max_bytes: Option<u64>) -> std::io::Result<
             hasher.update(chunk);
         }
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hex_encode(&hasher.finalize()))
 }
 
 #[cfg(test)]
