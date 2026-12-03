@@ -701,48 +701,58 @@ fn is_valid_non_null_request_id(value: &serde_json::Value) -> bool {
     }
 }
 
-/// Backfills `"jsonrpc": "2.0"` on recognizable legacy JSON-RPC messages that omit
-/// the `"jsonrpc"` field.
+/// Normalizes recognizable legacy JSON-RPC envelopes before `agent-client-protocol`
+/// 5.6.1 parses them:
 ///
-/// `agent-client-protocol` 0.10.4 accepted requests, notifications, and responses
-/// without `"jsonrpc"`, whereas 5.6.1 rejects them with `-32600` (`id: null`).
-/// Messages that already carry `"jsonrpc"` (valid or invalid) are left untouched.
+/// 1. Backfills `"jsonrpc": "2.0"` on requests, notifications, and responses that omit
+///    `"jsonrpc"` (messages that already carry `"jsonrpc"`, valid or invalid, keep their
+///    value).
+/// 2. Strips a null companion `"error": null` or `"result": null` field from JSON-RPC 2.0
+///    (or newly backfilled) responses so strict 2.0 parsing does not drop legacy replies.
 fn normalize_legacy_jsonrpc_envelope(value: &mut serde_json::Value) -> bool {
     let Some(obj) = value.as_object_mut() else {
         return false;
     };
-    if obj.contains_key("jsonrpc") {
-        return false;
-    }
+    let mut normalized = false;
     let is_request_or_notification = obj.get("method").is_some_and(serde_json::Value::is_string);
-    let is_response = obj.get("id").is_some_and(is_valid_non_null_request_id)
+    let is_response = !obj.contains_key("method")
+        && obj.get("id").is_some_and(is_valid_non_null_request_id)
         && (obj.contains_key("result") || obj.contains_key("error"));
-    if is_request_or_notification || is_response {
+    if !obj.contains_key("jsonrpc") && (is_request_or_notification || is_response) {
         obj.insert(
             "jsonrpc".to_owned(),
             serde_json::Value::String("2.0".to_owned()),
         );
-        true
-    } else {
-        false
+        normalized = true;
     }
+    if is_response && obj.get("jsonrpc").and_then(serde_json::Value::as_str) == Some("2.0") {
+        if obj.contains_key("result") && obj.get("error").is_some_and(serde_json::Value::is_null) {
+            obj.remove("error");
+            normalized = true;
+        } else if obj.get("result").is_some_and(serde_json::Value::is_null)
+            && obj.get("error").is_some_and(|e| !e.is_null())
+        {
+            obj.remove("result");
+            normalized = true;
+        }
+    }
+    normalized
 }
 
-/// Intercepts a recognizable JSON-RPC 2.0 request whose `params` is a scalar
-/// (`bool`, `number`, or `string`).
+/// Intercepts recognizable JSON-RPC requests that `agent-client-protocol` 5.6.1 would
+/// reject inside `TransportFrame::parse_json` with an uncorrelated `-32600` (`id: null`):
 ///
-/// `agent-client-protocol` 5.6.1 rejects scalar `params` inside `TransportFrame::parse_json`,
-/// losing the request `id` and emitting an uncorrelated `-32600` (`id: null`). Returning a
-/// correlated `-32602` / `-32601` preserves request-ID routing and prevents leader
-/// pending-request counters from leaking.
-fn scalar_params_error_response(
+/// 1. Explicit unsupported `"jsonrpc"` version (anything other than `"2.0"` after legacy
+///    versionless backfill) -> correlated `-32600` (`Invalid Request`).
+/// 2. Scalar `params` (`bool`, `number`, or `string`) -> correlated `-32602` / `-32601`.
+///
+/// Returning a correlated error preserves request-ID routing and prevents leader
+/// pending-request counters and `session/load` live buffers from leaking.
+fn pre_sdk_request_error_response(
     role: ConnectionRole,
     value: &serde_json::Value,
 ) -> Option<serde_json::Value> {
     let obj = value.as_object()?;
-    if obj.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0") {
-        return None;
-    }
     if obj.contains_key("result") || obj.contains_key("error") {
         return None;
     }
@@ -751,6 +761,17 @@ fn scalar_params_error_response(
         return None;
     }
     let method = obj.get("method").and_then(serde_json::Value::as_str)?;
+    if obj.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0") {
+        return Some(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32600,
+                "message": "Invalid Request",
+                "data": "unsupported jsonrpc version",
+            },
+        }));
+    }
     let params = obj.get("params")?;
     if !matches!(
         params,
@@ -1125,7 +1146,7 @@ where
                     let mut normalized_line: Option<String> = None;
                     if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&line) {
                         let normalized = normalize_legacy_jsonrpc_envelope(&mut parsed);
-                        if let Some(err_resp) = scalar_params_error_response(role, &parsed) {
+                        if let Some(err_resp) = pre_sdk_request_error_response(role, &parsed) {
                             let bytes = encode_json_line(&err_resp)?;
                             match write_bytes_watching_eof(
                                 &mut outgoing_bytes,

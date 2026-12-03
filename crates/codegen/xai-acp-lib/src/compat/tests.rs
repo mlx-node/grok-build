@@ -2172,6 +2172,7 @@ fn legacy_jsonrpc_envelopes_without_jsonrpc_field_succeed_and_preserve_ids() {
         );
 
         // 1d. Explicit invalid `"jsonrpc": "1.0"` must NOT be overwritten to `"2.0"`
+        //     and must return a correlated `-32600` preserving the original request id.
         writer
             .write_all(
                 b"{\"jsonrpc\":\"1.0\",\"id\":102,\"method\":\"session/set_model\",\"params\":{\"sessionId\":\"s1\",\"modelId\":\"should-not-apply\"}}\n",
@@ -2184,7 +2185,12 @@ fn legacy_jsonrpc_envelopes_without_jsonrpc_field_succeed_and_preserve_ids() {
             .expect("read resp 102 timeout")
             .expect("read resp 102");
         let resp4: Value = serde_json::from_str(&line).expect("json 102");
+        assert_eq!(resp4.get("id"), Some(&json!(102)));
         assert_eq!(resp4.pointer("/error/code"), Some(&json!(-32600)));
+        assert_eq!(
+            resp4.pointer("/error/data"),
+            Some(&json!("unsupported jsonrpc version"))
+        );
         assert_eq!(
             *model.borrow(),
             "grok-legacy",
@@ -2353,6 +2359,292 @@ fn invalid_utf8_in_quoted_prompt_is_rejected_before_handler() {
         );
 
         drop(writer);
+        drop(agent_conn);
+    });
+}
+
+#[test]
+fn responses_with_null_companion_error_or_result_resolve_while_peer_stays_open() {
+    run_local(async {
+        // 1. ClientSideConnection: keep raw peer OPEN across all replies so EOF cannot
+        //    mask a dropped response.
+        let (c2a_client, c2a_raw) = tokio::io::duplex(64 * 1024);
+        let (a2c_raw, a2c_client) = tokio::io::duplex(64 * 1024);
+        let client = MockClient {
+            events: Rc::new(RefCell::new(Vec::new())),
+            ext_notifications: Rc::new(RefCell::new(Vec::new())),
+        };
+        let (client_conn, client_io) = acp::ClientSideConnection::new(
+            client,
+            c2a_client.compat_write(),
+            a2c_client.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+        );
+        let client_task = tokio::task::spawn_local(client_io);
+
+        let (close_client_peer_tx, close_client_peer_rx) = oneshot::channel::<()>();
+        let client_peer_task = tokio::task::spawn_local(async move {
+            let mut peer_reader = BufReader::new(c2a_raw);
+            let mut peer_writer = a2c_raw;
+            let mut peer_line = String::new();
+
+            let replies = [
+                // 1a. Legacy versionless success reply with `"error": null`
+                |id: Value| {
+                    json!({
+                        "id": id,
+                        "result": {
+                            "protocolVersion": 1,
+                            "serverCapabilities": {},
+                            "authMethods": []
+                        },
+                        "error": null
+                    })
+                },
+                // 1b. JSON-RPC 2.0 success reply with `"error": null`
+                |id: Value| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "ok": true },
+                        "error": null
+                    })
+                },
+                // 1c. Legacy versionless void success (`"result": null, "error": null`)
+                |id: Value| {
+                    json!({
+                        "id": id,
+                        "result": null,
+                        "error": null
+                    })
+                },
+                // 1d. Legacy versionless error reply with `"result": null`
+                |id: Value| {
+                    json!({
+                        "id": id,
+                        "result": null,
+                        "error": { "code": -32000, "message": "boom" }
+                    })
+                },
+                // 1e. JSON-RPC 2.0 error reply with `"result": null`
+                |id: Value| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": null,
+                        "error": { "code": -32000, "message": "boom" }
+                    })
+                },
+            ];
+
+            for build_reply in replies {
+                peer_line.clear();
+                let n = peer_reader
+                    .read_line(&mut peer_line)
+                    .await
+                    .expect("read client request");
+                assert!(n > 0, "unexpected EOF while waiting for client request");
+                let req: Value = serde_json::from_str(&peer_line).expect("parse client request");
+                let id = req.get("id").cloned().expect("request id");
+                let reply = build_reply(id);
+                peer_writer
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .expect("write reply");
+                peer_writer.flush().await.expect("flush reply");
+            }
+
+            // Keep both halves of the raw peer open until the test finishes asserting all RPCs.
+            let _ = close_client_peer_rx.await;
+            drop(peer_writer);
+            drop(peer_reader);
+        });
+
+        let init_resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_conn.initialize(acp::InitializeRequest::new(acp::ProtocolVersion::V1)),
+        )
+        .await
+        .expect("versionless success reply with error:null must resolve while peer is open")
+        .expect("versionless success reply with error:null should succeed");
+        assert_eq!(init_resp.protocol_version, acp::ProtocolVersion::V1);
+
+        let ok_v2 = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_conn.ext_method(acp::ExtRequest::new(
+                "x.ai/null_error_v2",
+                serde_json::value::to_raw_value(&json!({}))
+                    .expect("raw")
+                    .into(),
+            )),
+        )
+        .await
+        .expect("2.0 success reply with error:null must resolve while peer is open")
+        .expect("2.0 success reply with error:null should succeed");
+        let ok_v2_val: Value = serde_json::from_str(ok_v2.0.get()).expect("json ok_v2");
+        assert_eq!(ok_v2_val, json!({ "ok": true }));
+
+        let ok_null = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_conn.ext_method(acp::ExtRequest::new(
+                "x.ai/null_result_and_error",
+                serde_json::value::to_raw_value(&json!({}))
+                    .expect("raw")
+                    .into(),
+            )),
+        )
+        .await
+        .expect("versionless void reply (result:null, error:null) must resolve while peer is open")
+        .expect("versionless void reply should succeed");
+        let ok_null_val: Value = serde_json::from_str(ok_null.0.get()).expect("json ok_null");
+        assert_eq!(ok_null_val, Value::Null);
+
+        let err_legacy = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_conn.ext_method(acp::ExtRequest::new(
+                "x.ai/null_result_err_legacy",
+                serde_json::value::to_raw_value(&json!({}))
+                    .expect("raw")
+                    .into(),
+            )),
+        )
+        .await
+        .expect("versionless error reply with result:null must resolve while peer is open")
+        .expect_err("versionless error reply with result:null should return Err");
+        assert_eq!(i32::from(err_legacy.code), -32000);
+        assert_eq!(err_legacy.message, "boom");
+
+        let err_v2 = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_conn.ext_method(acp::ExtRequest::new(
+                "x.ai/null_result_err_v2",
+                serde_json::value::to_raw_value(&json!({}))
+                    .expect("raw")
+                    .into(),
+            )),
+        )
+        .await
+        .expect("2.0 error reply with result:null must resolve while peer is open")
+        .expect_err("2.0 error reply with result:null should return Err");
+        assert_eq!(i32::from(err_v2.code), -32000);
+        assert_eq!(err_v2.message, "boom");
+
+        let _ = close_client_peer_tx.send(());
+        client_peer_task.await.expect("join client peer");
+        let res = tokio::time::timeout(Duration::from_secs(5), client_task)
+            .await
+            .expect("client eof")
+            .expect("join client");
+        assert!(res.is_ok());
+        drop(client_conn);
+
+        // 2. AgentSideConnection outbound RPCs also resolve cleanly while the peer stays open.
+        let (c2a_raw, c2a_agent) = tokio::io::duplex(64 * 1024);
+        let (a2c_agent, a2c_raw) = tokio::io::duplex(64 * 1024);
+        let agent = MockAgent {
+            model: Rc::new(RefCell::new("initial".to_owned())),
+            client_conn: Rc::new(RefCell::new(None)),
+            ext_notifications: Rc::new(RefCell::new(Vec::new())),
+            init_calls: Rc::new(RefCell::new(0)),
+            init_barrier: None,
+            prompt_gate: None,
+            prompt_seen: None,
+            drop_flag: None,
+        };
+        let (agent_conn, agent_io) = acp::AgentSideConnection::new(
+            agent,
+            a2c_agent.compat_write(),
+            c2a_agent.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+        );
+        let agent_task = tokio::task::spawn_local(agent_io);
+
+        let (close_agent_peer_tx, close_agent_peer_rx) = oneshot::channel::<()>();
+        let agent_peer_task = tokio::task::spawn_local(async move {
+            let mut peer_reader = BufReader::new(a2c_raw);
+            let mut peer_writer = c2a_raw;
+            let mut peer_line = String::new();
+
+            let replies = [
+                |id: Value| {
+                    json!({
+                        "id": id,
+                        "result": { "agentSide": true },
+                        "error": null
+                    })
+                },
+                |id: Value| {
+                    json!({
+                        "id": id,
+                        "result": null,
+                        "error": { "code": -32000, "message": "boom" }
+                    })
+                },
+            ];
+
+            for build_reply in replies {
+                peer_line.clear();
+                let n = peer_reader
+                    .read_line(&mut peer_line)
+                    .await
+                    .expect("read agent outbound request");
+                assert!(n > 0, "unexpected EOF while waiting for agent request");
+                let req: Value = serde_json::from_str(&peer_line).expect("parse agent request");
+                let id = req.get("id").cloned().expect("request id");
+                let reply = build_reply(id);
+                peer_writer
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .expect("write agent reply");
+                peer_writer.flush().await.expect("flush agent reply");
+            }
+
+            let _ = close_agent_peer_rx.await;
+            drop(peer_writer);
+            drop(peer_reader);
+        });
+
+        let agent_ok = tokio::time::timeout(
+            Duration::from_secs(5),
+            agent_conn.ext_method(acp::ExtRequest::new(
+                "x.ai/agent_null_error",
+                serde_json::value::to_raw_value(&json!({}))
+                    .expect("raw")
+                    .into(),
+            )),
+        )
+        .await
+        .expect("agent outbound success with error:null must resolve while peer is open")
+        .expect("agent outbound success with error:null should succeed");
+        let agent_ok_val: Value = serde_json::from_str(agent_ok.0.get()).expect("json agent_ok");
+        assert_eq!(agent_ok_val, json!({ "agentSide": true }));
+
+        let agent_err = tokio::time::timeout(
+            Duration::from_secs(5),
+            agent_conn.ext_method(acp::ExtRequest::new(
+                "x.ai/agent_null_result",
+                serde_json::value::to_raw_value(&json!({}))
+                    .expect("raw")
+                    .into(),
+            )),
+        )
+        .await
+        .expect("agent outbound error with result:null must resolve while peer is open")
+        .expect_err("agent outbound error with result:null should return Err");
+        assert_eq!(i32::from(agent_err.code), -32000);
+        assert_eq!(agent_err.message, "boom");
+
+        let _ = close_agent_peer_tx.send(());
+        agent_peer_task.await.expect("join agent peer");
+        let res = tokio::time::timeout(Duration::from_secs(5), agent_task)
+            .await
+            .expect("agent eof")
+            .expect("join agent");
+        assert!(res.is_ok());
         drop(agent_conn);
     });
 }
