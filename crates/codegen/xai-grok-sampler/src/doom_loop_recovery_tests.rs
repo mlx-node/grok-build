@@ -8,11 +8,12 @@ fn nth<T>(xs: &[T], i: usize) -> &T {
     x
 }
 
-fn first_part<T>(content: &Option<Vec<T>>) -> &T {
+fn first_part(content: &Option<Vec<rs::ReasoningItemContent>>) -> &rs::ReasoningTextContent {
     let Some(part) = content.as_ref().and_then(|c| c.first()) else {
         panic!("expected a content part");
     };
-    part
+    let rs::ReasoningItemContent::ReasoningText(rt) = part;
+    rt
 }
 
 fn armed() -> FailedResponseCapture {
@@ -37,6 +38,7 @@ fn message_item(id: &str, text: &str) -> rs::OutputItem {
         )],
         id: id.into(),
         role: rs::AssistantRole::Assistant,
+        phase: None,
         status: rs::OutputStatus::Completed,
     })
 }
@@ -48,12 +50,13 @@ fn function_call_item(call_id: &str) -> rs::OutputItem {
         id: Some(call_id.into()),
         name: "read_file".into(),
         status: Some(rs::OutputStatus::Completed),
+        ..Default::default()
     })
 }
 
 fn reasoning_item(id: &str, content: Option<&str>, summary: Option<&str>) -> rs::ReasoningItem {
     rs::ReasoningItem {
-        id: id.into(),
+        id: Some(id.into()),
         summary: summary
             .map(|text| {
                 vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
@@ -61,7 +64,11 @@ fn reasoning_item(id: &str, content: Option<&str>, summary: Option<&str>) -> rs:
                 })]
             })
             .unwrap_or_default(),
-        content: content.map(|text| vec![rs::ReasoningTextContent { text: text.into() }]),
+        content: content.map(|text| {
+            vec![rs::ReasoningItemContent::ReasoningText(
+                rs::ReasoningTextContent { text: text.into() },
+            )]
+        }),
         encrypted_content: None,
         status: None,
     }
@@ -82,7 +89,7 @@ fn done_values_replace_deltas_without_duplication() {
     let ConversationItem::Reasoning(reasoning) = nth(&items, 0) else {
         panic!("expected reasoning item");
     };
-    assert_eq!(reasoning.id, "reasoning-1");
+    assert_eq!(reasoning.id.as_deref(), Some("reasoning-1"));
     assert_eq!(first_part(&reasoning.content).text, "full reasoning");
     let ConversationItem::Assistant(assistant) = nth(&items, 1) else {
         panic!("expected assistant item");
@@ -326,7 +333,7 @@ fn streamed_reasoning_the_wire_never_completed_replays_last() {
     let ConversationItem::Reasoning(first) = nth(&items, 0) else {
         panic!("the wire order is preserved");
     };
-    assert_eq!(first.id, "reasoning-1");
+    assert_eq!(first.id.as_deref(), Some("reasoning-1"));
     let ConversationItem::Assistant(assistant) = nth(&items, 1) else {
         panic!("expected assistant item");
     };
@@ -334,7 +341,7 @@ fn streamed_reasoning_the_wire_never_completed_replays_last() {
     let ConversationItem::Reasoning(cut) = nth(&items, 2) else {
         panic!("expected the uncompleted item from the deltas");
     };
-    assert_eq!(cut.id, "reasoning-late");
+    assert_eq!(cut.id.as_deref(), Some("reasoning-late"));
 }
 
 /// A compaction item is opaque Responses state the retry cannot carry.
@@ -387,7 +394,7 @@ fn a_terminal_turn_does_not_gain_items_from_the_deltas() {
     let ConversationItem::Reasoning(reasoning) = nth(&items, 0) else {
         panic!("expected reasoning item");
     };
-    assert_eq!(reasoning.id, "reasoning-final");
+    assert_eq!(reasoning.id.as_deref(), Some("reasoning-final"));
 }
 
 /// A final item that carried its own content keeps it: the capture only fills gaps, it never overwrites the authoritative turn.
@@ -465,10 +472,15 @@ fn a_runaway_terminal_turn_is_capped_per_channel() {
         .iter()
         .filter_map(|item| match item {
             ConversationItem::Reasoning(reasoning) => Some(
-                reasoning
-                    .content
-                    .as_ref()
-                    .map_or(0, |parts| parts.iter().map(|part| part.text.len()).sum()),
+                reasoning.content.as_ref().map_or(0, |parts| {
+                    parts
+                        .iter()
+                        .map(|part| {
+                            let rs::ReasoningItemContent::ReasoningText(rt) = part;
+                            rt.text.len()
+                        })
+                        .sum()
+                }),
             ),
             _ => None,
         })

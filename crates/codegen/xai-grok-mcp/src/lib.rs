@@ -1,14 +1,8 @@
 //! Two responsibilities:
 //!
-//! 1. **Quarantines `rmcp` 2.1 and `reqwest` 0.13.** `rmcp` 2.1 requires
-//!    `reqwest >= 0.13.2`. The rest of the workspace consumes `reqwest` 0.12
-//!    and a transitive ecosystem (`oauth2`, `xai-grok-tools`, ...) also pinned
-//!    to 0.12. Bumping every crate to 0.13 to satisfy `rmcp` triggers a cascade
-//!    and cross-version test breakage when a crate carries both versions under
-//!    a renamed `package = "reqwest"` alias.
-//!    reqwest 0.13 is now a fully private impl detail of [`servers`]; no
-//!    re-export. Consumers reach `rmcp` model types through this namespace
-//!    (`xai_grok_mcp::rmcp::*`).
+//! 1. **Isolates the `rmcp` dependency.** Consumers reach `rmcp` model types
+//!    through this namespace (`xai_grok_mcp::rmcp::*`) rather than depending on
+//!    `rmcp` directly.
 //!
 //! 2. **Owns MCP-specific integration code**:
 //!    - [`credentials`]: on-disk `$GROK_HOME/mcp_credentials.json` store and the rmcp `CredentialStore` adapter.

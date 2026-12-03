@@ -666,7 +666,8 @@ pub(crate) async fn generate_session_compact(
                             }
                             ResponseStreamEvent::ResponseFailed(failed_event) => {
                                 let event_error = failed_event.response.error.as_ref();
-                                let code = event_error.map(|e| e.code.as_str());
+                                let code = event_error
+                                    .map(|e| xai_grok_sampling_types::response_error_code_str(&e.code));
                                 let message = event_error
                                     .map(|e| e.message.as_str())
                                     .unwrap_or("unknown error");

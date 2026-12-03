@@ -399,12 +399,23 @@ enum CertVerdict {
     Other,
 }
 
+/// `rustls-platform-verifier` on Apple maps `errSecCreateChainFailed` to `UnknownIssuer`,
+/// but leaves `errSecNotTrusted` (`-67843`, returned for self-signed certs and untrusted
+/// anchors) in `CertificateError::Other` formatted as `"{trust_error}: -67843"`.
+fn is_apple_not_trusted(other: &rustls::OtherError) -> bool {
+    const ERR_SEC_NOT_TRUSTED_SUFFIX: &str = ": -67843";
+    other.to_string().ends_with(ERR_SEC_NOT_TRUSTED_SUFFIX)
+}
+
 fn certificate_error(err: &(dyn std::error::Error + 'static)) -> Option<CertVerdict> {
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(e) = cur {
         if let Some(rustls::Error::InvalidCertificate(cert)) = e.downcast_ref::<rustls::Error>() {
             return Some(match cert {
                 rustls::CertificateError::UnknownIssuer => CertVerdict::UntrustedIssuer,
+                rustls::CertificateError::Other(other) if is_apple_not_trusted(other) => {
+                    CertVerdict::UntrustedIssuer
+                }
                 _ => CertVerdict::Other,
             });
         }
@@ -605,6 +616,22 @@ mod tests {
             Some(CertVerdict::UntrustedIssuer)
         );
         assert_eq!(
+            certificate_error(&wrap(rustls::CertificateError::Other(
+                rustls::OtherError(std::sync::Arc::from(Box::<dyn std::error::Error + Send + Sync>::from(
+                    "“self signed” certificate is not trusted: -67843"
+                )))
+            ))),
+            Some(CertVerdict::UntrustedIssuer)
+        );
+        assert_eq!(
+            certificate_error(&wrap(rustls::CertificateError::Other(
+                rustls::OtherError(std::sync::Arc::from(Box::<dyn std::error::Error + Send + Sync>::from(
+                    "invalid extended key usage: -67609"
+                )))
+            ))),
+            Some(CertVerdict::Other)
+        );
+        assert_eq!(
             certificate_error(&wrap(rustls::CertificateError::Expired)),
             Some(CertVerdict::Other)
         );
@@ -660,7 +687,7 @@ mod tests {
         .with_no_client_auth()
         .with_single_cert(
             vec![cert.cert.der().clone()],
-            rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into()),
+            rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into()),
         )
         .expect("server config");
 

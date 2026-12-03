@@ -6,12 +6,12 @@ fn handshake_succeeds_against_ca_loaded_from_ssl_cert_file() {
     let ca_key = KeyPair::generate().expect("ca key");
     let mut ca_params = CertificateParams::new(vec![]).expect("ca params");
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+    let ca_cert = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).expect("ca cert");
 
     let leaf_key = KeyPair::generate().expect("leaf key");
     let leaf_params = CertificateParams::new(vec!["localhost".into()]).expect("leaf params");
     let leaf_cert = leaf_params
-        .signed_by(&leaf_key, &ca_cert, &ca_key)
+        .signed_by(&leaf_key, &ca_cert)
         .expect("leaf cert");
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -65,7 +65,7 @@ fn handshake_succeeds_against_ca_loaded_from_ssl_cert_file() {
         builder
             .timeout(std::time::Duration::from_secs(10))
             .no_proxy()
-            .tls_built_in_native_certs(false)
+            .tls_certs_only([])
     })
     .expect("test client builds");
 

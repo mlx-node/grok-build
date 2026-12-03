@@ -83,7 +83,31 @@ pub enum ConversationItem {
     BackendToolCall(BackendToolCallItem),
     /// A reasoning item from the Responses API, stored as a sibling of the assistant message so that: N parallel `tco_*` reasoning items (one per backend tool call) round-trip losslessly without last-write-wins clobbering; The interleaved order of `[reasoning, tool_call, reasoning, ..., message]` produced by the model stays byte-stable across turns. That stability is what lets the server-side prefix KV-cache hit.
     /// Wraps `rs::ReasoningItem` directly so no field is dropped on the way through.
+    #[serde(deserialize_with = "deserialize_reasoning_item")]
     Reasoning(rs::ReasoningItem),
+}
+
+/// Normalize legacy `rs::ReasoningItem` JSON persisted before `async-openai 0.43`,
+/// where `content[]` entries were untagged `{"text": "..."}` objects without
+/// `"type": "reasoning_text"`.
+fn normalize_legacy_reasoning_content(value: &mut serde_json::Value) {
+    if let Some(content) = value.get_mut("content").and_then(|c| c.as_array_mut()) {
+        for part in content {
+            if let Some(obj) = part.as_object_mut() {
+                obj.entry("type")
+                    .or_insert_with(|| serde_json::Value::String("reasoning_text".into()));
+            }
+        }
+    }
+}
+
+fn deserialize_reasoning_item<'de, D>(deserializer: D) -> Result<rs::ReasoningItem, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut value = serde_json::Value::deserialize(deserializer)?;
+    normalize_legacy_reasoning_content(&mut value);
+    serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
 /// System message content
@@ -328,14 +352,31 @@ impl BackendToolCallItem {
         match &self.kind {
             BackendToolKind::WebSearch(ws) => {
                 let action_desc = match &ws.action {
-                    rs::WebSearchToolCallAction::Search(s) => format!("search: {}", s.query),
-                    rs::WebSearchToolCallAction::OpenPage(o) => {
+                    Some(rs::WebSearchToolCallAction::Search(s)) => {
+                        #[allow(deprecated)]
+                        let query_str = s
+                            .queries
+                            .as_deref()
+                            .filter(|qs| !qs.is_empty())
+                            .map(|qs| qs.join(", "))
+                            .or_else(|| s.query.clone())
+                            .unwrap_or_else(|| "?".to_string());
+                        format!("search: {query_str}")
+                    }
+                    Some(rs::WebSearchToolCallAction::OpenPage(o)) => {
                         format!("open: {}", o.url.as_deref().unwrap_or("?"))
                     }
-                    rs::WebSearchToolCallAction::Find(f)
-                    | rs::WebSearchToolCallAction::FindInPage(f) => {
-                        format!("find \"{}\" in {}", f.pattern, f.url)
+                    Some(
+                        rs::WebSearchToolCallAction::Find(f)
+                        | rs::WebSearchToolCallAction::FindInPage(f),
+                    ) => {
+                        format!(
+                            "find \"{}\" in {}",
+                            f.pattern,
+                            f.url.as_deref().unwrap_or("?")
+                        )
                     }
+                    None => "pending".to_string(),
                 };
                 format!("[backend web_search] {action_desc}")
             }
@@ -438,7 +479,7 @@ impl ReasoningContent {
         Some(Self {
             text,
             encrypted: r.encrypted_content.as_deref().map(Arc::<str>::from),
-            id: Some(Arc::<str>::from(r.id.as_str())),
+            id: r.id.as_deref().map(Arc::<str>::from),
         })
     }
 
@@ -447,11 +488,14 @@ impl ReasoningContent {
         self.text.is_none() && self.encrypted.is_none()
     }
 
-    fn join_content(content: &Option<Vec<rs::ReasoningTextContent>>) -> Option<Arc<str>> {
+    fn join_content(content: &Option<Vec<rs::ReasoningItemContent>>) -> Option<Arc<str>> {
         let parts = content.as_ref()?;
         let joined: String = parts
             .iter()
-            .map(|p| p.text.as_str())
+            .map(|p| {
+                let rs::ReasoningItemContent::ReasoningText(rt) = p;
+                rt.text.as_str()
+            })
             .collect::<Vec<_>>()
             .join("\n");
         (!joined.is_empty()).then_some(Arc::<str>::from(joined))
@@ -1570,7 +1614,8 @@ pub fn reasoning_item_text(r: &rs::ReasoningItem) -> String {
     }
     if let Some(ref content) = r.content {
         for c in content {
-            parts.push(c.text.clone());
+            let rs::ReasoningItemContent::ReasoningText(rt) = c;
+            parts.push(rt.text.clone());
         }
     }
     parts.join("\n")
@@ -1581,7 +1626,7 @@ pub fn reasoning_item_text(r: &rs::ReasoningItem) -> String {
 /// `encrypted_content` is `None` because its only source is the Responses API itself.
 pub fn synthesized_reasoning_item(text: impl Into<String>) -> rs::ReasoningItem {
     rs::ReasoningItem {
-        id: String::new(),
+        id: Some(String::new()),
         summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
             text: text.into(),
         })],
@@ -1652,7 +1697,11 @@ pub fn upgrade_legacy_reasoning(
     // `Message` / `FunctionCall` are already on the assistant row (content / tool_calls), so skip them
     if let Some(raw_output) = obj.get("raw_output").and_then(|v| v.as_array()) {
         for entry in raw_output {
-            let Ok(item) = serde_json::from_value::<rs::OutputItem>(entry.clone()) else {
+            let mut normalized = entry.clone();
+            if normalized.get("type").and_then(|t| t.as_str()) == Some("reasoning") {
+                normalize_legacy_reasoning_content(&mut normalized);
+            }
+            let Ok(item) = serde_json::from_value::<rs::OutputItem>(normalized) else {
                 continue;
             };
             match item {
@@ -1732,7 +1781,7 @@ fn build_synthetic_reasoning(
         None => Vec::new(),
     };
     Some(rs::ReasoningItem {
-        id,
+        id: Some(id),
         summary,
         content: None,
         encrypted_content: encrypted.map(String::from),
@@ -2065,8 +2114,9 @@ pub fn transform_conversation_cwd(
                 }
                 if let Some(ref mut content) = r.content {
                     for c in content.iter_mut() {
-                        if c.text.contains(source_cwd) {
-                            c.text = c.text.replace(source_cwd, target_cwd);
+                        let rs::ReasoningItemContent::ReasoningText(rt) = c;
+                        if rt.text.contains(source_cwd) {
+                            rt.text = rt.text.replace(source_cwd, target_cwd);
                         }
                     }
                 }
@@ -2560,7 +2610,7 @@ mod tests {
         };
         assert_eq!(f.name, STRUCTURED_OUTPUT_SCHEMA_NAME);
         assert_eq!(f.strict, Some(true));
-        assert_eq!(f.schema, Some(schema.clone()));
+        assert_eq!(f.schema, schema);
 
         // Messages API: json_schema becomes output_config.format
         let msgs_req = build_messages_request(&req, false);
@@ -4447,7 +4497,7 @@ mod tests {
     fn multi_tco_reasoning_items_round_trip_as_siblings() {
         let make_reasoning = |suffix: &str, summary: &str, encrypted: Option<&str>| {
             rs::OutputItem::Reasoning(rs::ReasoningItem {
-                id: format!("rs_resp123_{suffix}"),
+                id: Some(format!("rs_resp123_{suffix}")),
                 summary: if summary.is_empty() {
                     vec![]
                 } else {
@@ -4462,7 +4512,7 @@ mod tests {
         };
         let make_tco = |suffix: &str| {
             rs::OutputItem::Reasoning(rs::ReasoningItem {
-                id: format!("tco_resp123_call-{suffix}"),
+                id: Some(format!("tco_resp123_call-{suffix}")),
                 summary: vec![],
                 content: None,
                 encrypted_content: Some(format!("enc_blob_{suffix}")),
@@ -4472,14 +4522,18 @@ mod tests {
         let make_ws = |suffix: &str, query: &str| {
             rs::OutputItem::WebSearchCall(rs::WebSearchToolCall {
                 id: format!("ws_resp123_{suffix}"),
-                status: rs::WebSearchToolCallStatus::Completed,
-                action: rs::WebSearchToolCallAction::Search(rs::WebSearchActionSearch {
-                    query: query.to_string(),
-                    sources: Some(vec![]),
-                }),
+                status: rs::WebSearchCallStatus::Completed,
+                action: Some(rs::WebSearchToolCallAction::Search(
+                    rs::WebSearchActionSearch {
+                        queries: Some(vec![query.to_string()]),
+                        sources: Some(vec![]),
+                        ..Default::default()
+                    },
+                )),
             })
         };
 
+        #[allow(deprecated)]
         let response = rs::Response {
             background: None,
             billing: None,
@@ -4521,6 +4575,11 @@ mod tests {
             top_p: None,
             truncation: None,
             usage: None,
+            prompt_cache_options: None,
+            prompt_cache_diagnostics: None,
+            moderation: None,
+            access_programs: None,
+            tool_usage: None,
         };
 
         let items = response_to_conversation_items(response);
@@ -4529,7 +4588,7 @@ mod tests {
         let reasoning_ids: Vec<&str> = items
             .iter()
             .filter_map(|i| match i {
-                ConversationItem::Reasoning(r) => Some(r.id.as_str()),
+                ConversationItem::Reasoning(r) => r.id.as_deref(),
                 _ => None,
             })
             .collect();
@@ -4561,7 +4620,7 @@ mod tests {
         let items = vec![
             ConversationItem::user("hi"),
             ConversationItem::Reasoning(rs::ReasoningItem {
-                id: "r1".to_string(),
+                id: Some("r1".to_string()),
                 summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
                     text: "thinking step 1".to_string(),
                 })],
@@ -4570,7 +4629,7 @@ mod tests {
                 status: None,
             }),
             ConversationItem::Reasoning(rs::ReasoningItem {
-                id: "r2".to_string(),
+                id: Some("r2".to_string()),
                 summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
                     text: "thinking step 2".to_string(),
                 })],
@@ -4600,7 +4659,7 @@ mod tests {
         let items = vec![
             ConversationItem::user("hi"),
             ConversationItem::Reasoning(rs::ReasoningItem {
-                id: "r1".to_string(),
+                id: Some("r1".to_string()),
                 summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
                     text: "abandoned thinking".to_string(),
                 })],
@@ -4628,11 +4687,14 @@ mod tests {
             ConversationItem::BackendToolCall(BackendToolCallItem {
                 kind: BackendToolKind::WebSearch(rs::WebSearchToolCall {
                     id: "ws_1".to_string(),
-                    status: rs::WebSearchToolCallStatus::Completed,
-                    action: rs::WebSearchToolCallAction::Search(rs::WebSearchActionSearch {
-                        query: "capybaras".to_string(),
-                        sources: Some(vec![]),
-                    }),
+                    status: rs::WebSearchCallStatus::Completed,
+                    action: Some(rs::WebSearchToolCallAction::Search(
+                        rs::WebSearchActionSearch {
+                            queries: Some(vec!["capybaras".to_string()]),
+                            sources: Some(vec![]),
+                            ..Default::default()
+                        },
+                    )),
                 }),
             }),
             ConversationItem::assistant("answer"),
@@ -4670,11 +4732,14 @@ mod tests {
         let item = ConversationItem::BackendToolCall(BackendToolCallItem {
             kind: BackendToolKind::WebSearch(rs::WebSearchToolCall {
                 id: "ws_1".to_string(),
-                status: rs::WebSearchToolCallStatus::Completed,
-                action: rs::WebSearchToolCallAction::Search(rs::WebSearchActionSearch {
-                    query: "capybaras".to_string(),
-                    sources: Some(vec![]),
-                }),
+                status: rs::WebSearchCallStatus::Completed,
+                action: Some(rs::WebSearchToolCallAction::Search(
+                    rs::WebSearchActionSearch {
+                        queries: Some(vec!["capybaras".to_string()]),
+                        sources: Some(vec![]),
+                        ..Default::default()
+                    },
+                )),
             }),
         });
 
@@ -4714,7 +4779,10 @@ mod tests {
         let Some(ConversationItem::Reasoning(r)) = siblings.first() else {
             panic!("expected Reasoning sibling, got {siblings:?}");
         };
-        assert_eq!(r.id, "rs_00000000-0000-4000-8000-000000000001");
+        assert_eq!(
+            r.id.as_deref(),
+            Some("rs_00000000-0000-4000-8000-000000000001")
+        );
         let [rs::SummaryPart::SummaryText(s)] = r.summary.as_slice() else {
             panic!("expected one summary text: {:?}", r.summary);
         };
@@ -4726,6 +4794,55 @@ mod tests {
             r.encrypted_content.as_deref(),
             Some("bIfXFNBiP8EI8F7pkKC1tgbYjvVuIctMAlCUGMii")
         );
+    }
+
+    #[test]
+    fn deserialize_legacy_untagged_reasoning_content() {
+        // Pre-async-openai-0.43 chat_history.jsonl rows persisted ReasoningItem.content entries
+        // as `{"text": "..."}` without `"type": "reasoning_text"`.
+        let legacy_json = serde_json::json!({
+            "type": "reasoning",
+            "id": "rs_legacy_001",
+            "summary": [],
+            "content": [
+                { "text": "first untagged thought" },
+                { "type": "reasoning_text", "text": "already tagged thought" }
+            ],
+            "encrypted_content": "enc_blob"
+        });
+
+        let item: ConversationItem =
+            serde_json::from_value(legacy_json).expect("legacy untagged reasoning must deserialize");
+        let ConversationItem::Reasoning(r) = item else {
+            panic!("expected ConversationItem::Reasoning");
+        };
+        assert_eq!(r.id.as_deref(), Some("rs_legacy_001"));
+        assert_eq!(r.encrypted_content.as_deref(), Some("enc_blob"));
+        assert_eq!(
+            reasoning_item_text(&r),
+            "first untagged thought\nalready tagged thought"
+        );
+
+        // Also verify legacy raw_output entries with untagged reasoning content upgrade cleanly.
+        let legacy_raw_output = serde_json::json!({
+            "type": "assistant",
+            "content": "done",
+            "raw_output": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_raw_001",
+                    "summary": [],
+                    "content": [{ "text": "raw untagged thought" }]
+                }
+            ]
+        });
+        let mut seen = std::collections::HashSet::new();
+        let siblings = upgrade_legacy_reasoning(&legacy_raw_output, &mut seen);
+        let [ConversationItem::Reasoning(raw_r)] = siblings.as_slice() else {
+            panic!("expected one upgraded reasoning sibling: {siblings:?}");
+        };
+        assert_eq!(raw_r.id.as_deref(), Some("rs_raw_001"));
+        assert_eq!(reasoning_item_text(raw_r), "raw untagged thought");
     }
 
     #[test]
@@ -4760,7 +4877,7 @@ mod tests {
         let reasoning_ids: Vec<&str> = siblings
             .iter()
             .filter_map(|s| match s {
-                ConversationItem::Reasoning(r) => Some(r.id.as_str()),
+                ConversationItem::Reasoning(r) => r.id.as_deref(),
                 _ => None,
             })
             .collect();

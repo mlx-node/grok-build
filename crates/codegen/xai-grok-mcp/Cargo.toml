@@ -3,11 +3,11 @@ license = "Apache-2.0"
 name = "xai-grok-mcp"
 version = "0.1.0"
 edition.workspace = true
-description = "MCP integration crate. Quarantines rmcp + reqwest 0.13 (rmcp 3.x requires reqwest >= 0.13.2 while the rest of the workspace uses reqwest 0.12) and owns the MCP credential store and OAuth flow orchestrator."
+description = "MCP integration crate. Isolates rmcp and owns the MCP transport, credential store, and OAuth flow orchestrator."
 authors = ["xAI"]
 
 [dependencies]
-rmcp = { version = "3.4", features = [
+rmcp = { version = "3.12", features = [
     "auth",
     "client",
     "transport-async-rw",
@@ -16,16 +16,7 @@ rmcp = { version = "3.4", features = [
 ] }
 xai-grok-extra-ca = { workspace = true }
 xai-grok-version = { workspace = true }
-# reqwest 0.13 feature set for MCP transports. Notably:
-# - `blocking` is for build-script style use (not actually used here today, but
-#   kept for future MCP transports that may need it).
-# - `query`/`form` opt-in features stay off; rmcp transports don't use them.
-reqwest = { version = "0.13", default-features = false, features = [
-    "blocking",
-    "json",
-    "rustls",
-    "stream",
-] }
+reqwest = { workspace = true }
 
 # Deps for credentials.rs + oauth.rs.
 async-trait = { workspace = true }

@@ -68,12 +68,12 @@ fn generate_tls_material() -> anyhow::Result<(rustls::ServerConfig, String)> {
     let ca_key = KeyPair::generate().context("ca key")?;
     let mut ca_params = CertificateParams::new(vec![]).context("ca params")?;
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let ca_cert = ca_params.self_signed(&ca_key).context("ca cert")?;
+    let ca_cert = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).context("ca cert")?;
 
     let leaf_key = KeyPair::generate().context("leaf key")?;
     let leaf_cert = CertificateParams::new(vec!["127.0.0.1".to_owned(), "localhost".to_owned()])
         .context("leaf params")?
-        .signed_by(&leaf_key, &ca_cert, &ca_key)
+        .signed_by(&leaf_key, &ca_cert)
         .context("leaf cert")?;
 
     // Both rustls providers are linked, so pick explicitly. Mirror xai-grok-extra-ca:

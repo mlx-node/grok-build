@@ -15,7 +15,7 @@ use futures_util::stream::{BoxStream, Stream};
 
 use xai_grok_sampling_types::{
     ConversationItem, ConversationResponse, ResponseModelMetadata, SamplingError, StopReason,
-    TokenUsage, messages as messages_types, rs,
+    TokenUsage, messages as messages_types, response_error_code_str, rs,
 };
 
 use crate::doom_loop_recovery::FailedResponseCapture;
@@ -42,6 +42,8 @@ pub(crate) fn responses_event_has_meaningful_content(event: &rs::ResponseStreamE
         | ResponseStreamEvent::ResponseQueued(_) => false,
         ResponseStreamEvent::ResponseOutputTextDelta(event) => !event.delta.is_empty(),
         ResponseStreamEvent::ResponseOutputTextDone(event) => !event.text.is_empty(),
+        ResponseStreamEvent::ResponseAudioDelta(event) => !event.delta.is_empty(),
+        ResponseStreamEvent::ResponseAudioTranscriptDelta(event) => !event.delta.is_empty(),
         ResponseStreamEvent::ResponseRefusalDelta(event) => !event.delta.is_empty(),
         ResponseStreamEvent::ResponseRefusalDone(event) => !event.refusal.is_empty(),
         ResponseStreamEvent::ResponseFunctionCallArgumentsDelta(event) => !event.delta.is_empty(),
@@ -58,6 +60,14 @@ pub(crate) fn responses_event_has_meaningful_content(event: &rs::ResponseStreamE
         ResponseStreamEvent::ResponseCodeInterpreterCallCodeDone(event) => !event.code.is_empty(),
         ResponseStreamEvent::ResponseCustomToolCallInputDelta(event) => !event.delta.is_empty(),
         ResponseStreamEvent::ResponseCustomToolCallInputDone(event) => !event.input.is_empty(),
+        ResponseStreamEvent::ResponseShellCallCommandAdded(event) => !event.command.is_empty(),
+        ResponseStreamEvent::ResponseShellCallCommandDelta(event) => !event.delta.is_empty(),
+        ResponseStreamEvent::ResponseShellCallCommandDone(event) => !event.command.is_empty(),
+        ResponseStreamEvent::ResponseShellCallOutputContentDelta(event) => {
+            event.delta.stdout.as_deref().is_some_and(|s| !s.is_empty())
+                || event.delta.stderr.as_deref().is_some_and(|s| !s.is_empty())
+        }
+        ResponseStreamEvent::ResponseShellCallOutputContentDone(event) => !event.output.is_empty(),
         ResponseStreamEvent::ResponseFailed(event) => {
             !event.response.output.is_empty()
                 || event
@@ -66,7 +76,10 @@ pub(crate) fn responses_event_has_meaningful_content(event: &rs::ResponseStreamE
                     .as_ref()
                     .is_some_and(|usage| usage.output_tokens > 0)
         }
-        ResponseStreamEvent::ResponseCompleted(_)
+        ResponseStreamEvent::CompactionCompacting(_)
+        | ResponseStreamEvent::ResponseAudioDone(_)
+        | ResponseStreamEvent::ResponseAudioTranscriptDone(_)
+        | ResponseStreamEvent::ResponseCompleted(_)
         | ResponseStreamEvent::ResponseIncomplete(_)
         | ResponseStreamEvent::ResponseOutputItemAdded(_)
         | ResponseStreamEvent::ResponseOutputItemDone(_)
@@ -160,7 +173,8 @@ fn observe_for_recovery(capture: &FailedResponseCapture, event: &rs::ResponseStr
         }
         // Frames that only name in-flight tool work
         // The item they belong to may never complete on this attempt, so the frame itself is the notice that a call was in flight
-        Event::ResponseFunctionCallArgumentsDelta(_)
+        Event::CompactionCompacting(_)
+        | Event::ResponseFunctionCallArgumentsDelta(_)
         | Event::ResponseFunctionCallArgumentsDone(_)
         | Event::ResponseCustomToolCallInputDelta(_)
         | Event::ResponseCustomToolCallInputDone(_)
@@ -182,7 +196,12 @@ fn observe_for_recovery(capture: &FailedResponseCapture, event: &rs::ResponseStr
         | Event::ResponseMCPCallCompleted(_)
         | Event::ResponseMCPCallFailed(_)
         | Event::ResponseMCPCallArgumentsDelta(_)
-        | Event::ResponseMCPCallArgumentsDone(_) => capture.record_unreplayable(),
+        | Event::ResponseMCPCallArgumentsDone(_)
+        | Event::ResponseShellCallCommandAdded(_)
+        | Event::ResponseShellCallCommandDelta(_)
+        | Event::ResponseShellCallCommandDone(_)
+        | Event::ResponseShellCallOutputContentDelta(_)
+        | Event::ResponseShellCallOutputContentDone(_) => capture.record_unreplayable(),
         _ => {}
     }
 }
@@ -441,7 +460,7 @@ pub(crate) fn stream_responses_tracked<'a>(
                     let error_message = response
                         .error
                         .as_ref()
-                        .map(|e| format!("{}: {}", e.code, e.message))
+                        .map(|e| format!("{}: {}", response_error_code_str(&e.code), e.message))
                         .unwrap_or_else(|| "Response failed with unknown error".to_string());
                     let err = SamplingError::Api {
                         status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
@@ -449,10 +468,11 @@ pub(crate) fn stream_responses_tracked<'a>(
                         model_metadata: None,
                         retry_after_secs: None,
                         should_retry: None,
-                        error_code: response
-                            .error
-                            .as_ref()
-                            .map(|e| xai_grok_sampling_types::ApiErrorCode::parse(&e.code)),
+                        error_code: response.error.as_ref().map(|e| {
+                            xai_grok_sampling_types::ApiErrorCode::parse(response_error_code_str(
+                                &e.code,
+                            ))
+                        }),
                     };
                     yield SamplingEvent::Failed {
                         request_id: request_id.clone(),
@@ -779,6 +799,7 @@ mod tests {
     }
 
     fn build_response(status: rs_types::Status) -> rs_types::Response {
+        #[allow(deprecated)]
         rs_types::Response {
             background: None,
             billing: None,
@@ -811,6 +832,11 @@ mod tests {
             top_p: None,
             truncation: None,
             usage: None,
+            prompt_cache_options: None,
+            prompt_cache_diagnostics: None,
+            moderation: None,
+            access_programs: None,
+            tool_usage: None,
         }
     }
 
@@ -820,9 +846,12 @@ mod tests {
 
     fn failed_response_with_error(message: &str) -> rs_types::Response {
         let mut r = build_response(rs_types::Status::Failed);
-        r.error = Some(rs_types::ErrorObject {
-            code: "server_error".into(),
+        r.error = Some(rs_types::ResponseError {
+            code: rs_types::ResponseErrorCode::ServerError,
             message: message.into(),
+            misalignment: None,
+            param: None,
+            r#type: None,
         });
         r
     }
@@ -1055,6 +1084,7 @@ mod tests {
                 name: "do_thing".into(),
                 id: None,
                 status: None,
+                ..Default::default()
             },
         )];
         let event =
@@ -1416,6 +1446,7 @@ mod tests {
                 name: name.into(),
                 id: None,
                 status: None,
+                ..Default::default()
             }),
         })
     }

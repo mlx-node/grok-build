@@ -1560,7 +1560,7 @@ async fn tls_server_serves_models_only_to_a_client_trusting_the_throwaway_ca() {
     let url = format!("{}/models", server.url());
 
     let untrusting = reqwest::Client::builder()
-        .use_rustls_tls()
+        .tls_backend_rustls()
         .no_proxy()
         .build()
         .expect("untrusting client");
@@ -1574,9 +1574,9 @@ async fn tls_server_serves_models_only_to_a_client_trusting_the_throwaway_ca() {
 
     let ca_pem = std::fs::read(server.ca_pem_path().expect("TLS server exposes its CA")).unwrap();
     let trusting = reqwest::Client::builder()
-        .use_rustls_tls()
+        .tls_backend_rustls()
         .no_proxy()
-        .add_root_certificate(reqwest::Certificate::from_pem(&ca_pem).unwrap())
+        .tls_certs_merge([reqwest::Certificate::from_pem(&ca_pem).unwrap()])
         .build()
         .unwrap();
     let resp = trusting

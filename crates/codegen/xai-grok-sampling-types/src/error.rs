@@ -11,6 +11,35 @@ use crate::provider_error::{parse_provider_error, parse_provider_error_str};
 
 pub type Result<T> = std::result::Result<T, SamplingError>;
 
+/// Convert a Responses API [`crate::rs::ResponseErrorCode`] to its wire `snake_case` string.
+pub fn response_error_code_str(code: &crate::rs::ResponseErrorCode) -> &str {
+    use crate::rs::ResponseErrorCode as Code;
+    match code {
+        Code::ServerError => "server_error",
+        Code::RateLimitExceeded => "rate_limit_exceeded",
+        Code::InvalidPrompt => "invalid_prompt",
+        Code::DataResidencyMismatch => "data_residency_mismatch",
+        Code::BioPolicy => "bio_policy",
+        Code::MisalignmentPolicyViolation => "misalignment_policy_violation",
+        Code::VectorStoreTimeout => "vector_store_timeout",
+        Code::InvalidImage => "invalid_image",
+        Code::InvalidImageFormat => "invalid_image_format",
+        Code::InvalidBase64Image => "invalid_base64_image",
+        Code::InvalidImageUrl => "invalid_image_url",
+        Code::ImageTooLarge => "image_too_large",
+        Code::ImageTooSmall => "image_too_small",
+        Code::ImageParseError => "image_parse_error",
+        Code::ImageContentPolicyViolation => "image_content_policy_violation",
+        Code::InvalidImageMode => "invalid_image_mode",
+        Code::ImageFileTooLarge => "image_file_too_large",
+        Code::UnsupportedImageMediaType => "unsupported_image_media_type",
+        Code::EmptyImageFile => "empty_image_file",
+        Code::FailedToDownloadImage => "failed_to_download_image",
+        Code::ImageFileNotFound => "image_file_not_found",
+        Code::Other(s) => s.as_str(),
+    }
+}
+
 /// Why the model's response was classified as "empty" by [`ConversationResponse::empty_reason`].
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::AsRefStr, strum::IntoStaticStr,

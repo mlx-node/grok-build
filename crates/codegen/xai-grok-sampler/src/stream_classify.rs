@@ -40,16 +40,23 @@ fn responses_event_has_content(event: &rs::ResponseStreamEvent) -> bool {
         Event::ResponseReasoningSummaryTextDelta(event) => !event.delta.is_empty(),
         Event::ResponseOutputTextDelta(event) => !event.delta.is_empty(),
         Event::ResponseRefusalDelta(event) => !event.delta.is_empty(),
+        Event::ResponseAudioDelta(event) => !event.delta.is_empty(),
+        Event::ResponseAudioTranscriptDelta(event) => !event.delta.is_empty(),
         Event::ResponseFunctionCallArgumentsDelta(event) => !event.delta.is_empty(),
         Event::ResponseCustomToolCallInputDelta(event) => !event.delta.is_empty(),
         Event::ResponseMCPCallArgumentsDelta(event) => !event.delta.is_empty(),
         Event::ResponseCodeInterpreterCallCodeDelta(event) => !event.delta.is_empty(),
+        Event::ResponseShellCallCommandAdded(event) => !event.command.is_empty(),
+        Event::ResponseShellCallCommandDelta(event) => !event.delta.is_empty(),
         Event::ResponseOutputItemAdded(event) => output_item_is_tool_call(&event.item),
         Event::ResponseImageGenerationCallPartialImage(_)
         | Event::ResponseImageGenerationCallCompleted(_) => true,
-        Event::ResponseCreated(_)
+        Event::CompactionCompacting(_)
+        | Event::ResponseCreated(_)
         | Event::ResponseInProgress(_)
         | Event::ResponseQueued(_)
+        | Event::ResponseAudioDone(_)
+        | Event::ResponseAudioTranscriptDone(_)
         | Event::ResponseOutputTextDone(_)
         | Event::ResponseRefusalDone(_)
         | Event::ResponseFunctionCallArgumentsDone(_)
@@ -58,6 +65,9 @@ fn responses_event_has_content(event: &rs::ResponseStreamEvent) -> bool {
         | Event::ResponseMCPCallArgumentsDone(_)
         | Event::ResponseCodeInterpreterCallCodeDone(_)
         | Event::ResponseCustomToolCallInputDone(_)
+        | Event::ResponseShellCallCommandDone(_)
+        | Event::ResponseShellCallOutputContentDelta(_)
+        | Event::ResponseShellCallOutputContentDone(_)
         | Event::ResponseFailed(_)
         | Event::ResponseCompleted(_)
         | Event::ResponseIncomplete(_)
@@ -101,12 +111,20 @@ fn output_item_is_tool_call(item: &rs::OutputItem) -> bool {
         | OutputItem::LocalShellCall(_)
         | OutputItem::ShellCall(_)
         | OutputItem::ApplyPatchCall(_)
-        | OutputItem::McpCall(_) => true,
+        | OutputItem::McpCall(_)
+        | OutputItem::Program(_)
+        | OutputItem::ToolSearchCall(_) => true,
         OutputItem::Message(_)
         | OutputItem::Reasoning(_)
         | OutputItem::Compaction(_)
         | OutputItem::McpListTools(_)
         | OutputItem::McpApprovalRequest(_)
+        | OutputItem::FunctionCallOutput(_)
+        | OutputItem::ComputerCallOutput(_)
+        | OutputItem::CustomToolCallOutput(_)
+        | OutputItem::ProgramOutput(_)
+        | OutputItem::ToolSearchOutput(_)
+        | OutputItem::AdditionalTools(_)
         | OutputItem::ShellCallOutput(_)
         | OutputItem::ApplyPatchCallOutput(_) => false,
     }

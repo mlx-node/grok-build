@@ -6,12 +6,12 @@ fn http1_only_client_stays_on_http11_against_an_h2_server() {
     let ca_key = KeyPair::generate().expect("ca key");
     let mut ca_params = CertificateParams::new(vec![]).expect("ca params");
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+    let ca_cert = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).expect("ca cert");
 
     let leaf_key = KeyPair::generate().expect("leaf key");
     let leaf_cert = CertificateParams::new(vec!["localhost".into()])
         .expect("leaf params")
-        .signed_by(&leaf_key, &ca_cert, &ca_key)
+        .signed_by(&leaf_key, &ca_cert)
         .expect("leaf cert");
 
     let dir = tempfile::tempdir().expect("tempdir");

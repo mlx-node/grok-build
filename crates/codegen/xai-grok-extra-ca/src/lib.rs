@@ -48,22 +48,17 @@ pub fn ensure_default_crypto_provider() {
     });
 }
 
-/// Builds a reqwest client with the grok TLS policy: the shared roots (OS store, Mozilla bundle, and any extra roots).
-/// The roots are read once per process instead of on each build.
+/// Builds a reqwest client with the grok TLS policy: OS verifier plus any extra roots.
 /// For HTTP/1.1 only, add `http1_only()` in `configure`.
 #[allow(clippy::disallowed_methods)] // the approved async build path
 pub fn build_reqwest_client(
     configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
 ) -> reqwest::Result<reqwest::Client> {
     ensure_default_crypto_provider();
-    let mut builder = configure(reqwest::Client::builder())
-        .use_rustls_tls()
-        .tls_built_in_native_certs(false)
-        .tls_built_in_webpki_certs(true);
-    for cert in shared_reqwest_roots() {
-        builder = builder.add_root_certificate(cert);
-    }
-    builder.build()
+    configure(reqwest::Client::builder())
+        .tls_backend_rustls()
+        .tls_certs_merge(extra_reqwest_certs())
+        .build()
 }
 
 /// [`build_reqwest_client`] for the blocking client type.
@@ -72,29 +67,23 @@ pub fn build_blocking_reqwest_client(
     configure: impl Fn(reqwest::blocking::ClientBuilder) -> reqwest::blocking::ClientBuilder,
 ) -> reqwest::Result<reqwest::blocking::Client> {
     ensure_default_crypto_provider();
-    let mut builder = configure(reqwest::blocking::Client::builder())
-        .use_rustls_tls()
-        .tls_built_in_native_certs(false)
-        .tls_built_in_webpki_certs(true);
-    for cert in shared_reqwest_roots() {
-        builder = builder.add_root_certificate(cert);
-    }
-    builder.build()
+    configure(reqwest::blocking::Client::builder())
+        .tls_backend_rustls()
+        .tls_certs_merge(extra_reqwest_certs())
+        .build()
 }
 
 #[cfg(test)]
 static NATIVE_ROOT_LOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The OS store and extra roots as reqwest certificates, parsed once per process.
-/// Mozilla roots come from reqwest's built-in webpki bundle.
-fn shared_reqwest_roots() -> impl Iterator<Item = reqwest::Certificate> {
+/// Extra roots from `GROK_EXTRA_CA_BUNDLE` / `SSL_CERT_FILE` as reqwest certificates, parsed once per process.
+fn extra_reqwest_certs() -> impl Iterator<Item = reqwest::Certificate> {
     static ROOTS: OnceLock<Vec<reqwest::Certificate>> = OnceLock::new();
     ROOTS
         .get_or_init(|| {
-            cached_native_der()
+            extra_root_ders()
                 .iter()
-                .map(|der| der.as_ref())
-                .chain(extra_root_ders().iter().map(Vec::as_slice))
+                .map(Vec::as_slice)
                 .filter_map(|der| {
                     reqwest::Certificate::from_der(der)
                         .inspect_err(|error| {
