@@ -10,7 +10,7 @@ use std::sync::Arc;
 use ratatui::{
     CompletedFrame, Frame, TerminalOptions, Viewport,
     backend::{Backend, ClearType},
-    buffer::{Buffer, Cell},
+    buffer::{Buffer, Cell, CellDiffOption},
     layout::{Position, Rect, Size},
     style::{Color, Modifier},
 };
@@ -261,7 +261,7 @@ where
     B: Backend,
 {
     /// Creates a new [`Terminal`] with the given [`Backend`] with a full screen viewport.
-    pub fn new(backend: B) -> io::Result<Self> {
+    pub fn new(backend: B) -> Result<Self, B::Error> {
         Self::with_options(
             backend,
             TerminalOptions {
@@ -271,7 +271,7 @@ where
     }
 
     /// Creates a new [`Terminal`] with the given [`Backend`] and [`TerminalOptions`].
-    pub fn with_options(mut backend: B, options: TerminalOptions) -> io::Result<Self> {
+    pub fn with_options(mut backend: B, options: TerminalOptions) -> Result<Self, B::Error> {
         let area = match options.viewport {
             Viewport::Fullscreen | Viewport::Inline(_) => {
                 Rect::from((Position::ORIGIN, backend.size()?))
@@ -340,7 +340,7 @@ where
     /// Uses [`diff_large`] instead of ratatui's [`Buffer::diff`] to avoid a `u16` truncation bug: upstream `pos_of()` casts
     /// the flat cell index to `u16` before computing `(x, y)`, which silently wraps around when `width * height > 65 535`. On
     /// extra-large terminals (e.g. 420×160 = 67 200 cells) this causes the entire UI to be rendered into a tiny corner.
-    pub fn flush(&mut self) -> io::Result<bool> {
+    pub fn flush(&mut self) -> Result<bool, B::Error> {
         let (current_buffer, previous_buffer) = front_back(&self.buffers, self.current);
         let updates = diff_large(previous_buffer, current_buffer);
         let has_changes = !updates.is_empty();
@@ -398,7 +398,7 @@ where
     /// so links are cleared automatically when they disappear — no out-of-band repaint.
     pub fn flush_with_links(&mut self) -> io::Result<bool>
     where
-        B: Write,
+        B: Backend<Error = io::Error> + Write,
     {
         let cur = self.current;
 
@@ -435,7 +435,7 @@ where
 
     /// Updates the Terminal so that internal buffers match the requested area. Requested area will be saved to remain
     /// consistent when rendering. This leads to a full clear of the screen.
-    pub fn resize(&mut self, area: Rect) -> io::Result<()> {
+    pub fn resize(&mut self, area: Rect) -> Result<(), B::Error> {
         let next_area = match self.viewport {
             // This is how the viewport is used when the alternate screen is unavailable (e.g. under Zellij or tmux control mode, or
             // with `--no-alt-screen`): the whole terminal is one inline viewport standing in for a fullscreen app. On resize it must
@@ -467,7 +467,7 @@ where
     }
 
     /// Queries the backend for size and resizes if it doesn't match the previous size.
-    pub fn autoresize(&mut self) -> io::Result<()> {
+    pub fn autoresize(&mut self) -> Result<(), B::Error> {
         // fixed viewports do not get autoresized
         if matches!(self.viewport, Viewport::Fullscreen | Viewport::Inline(_)) {
             let area = Rect::from((Position::ORIGIN, self.size()?));
@@ -481,23 +481,23 @@ where
     /// Returns a [`CompletedFrame`] if successful, otherwise a [`std::io::Error`]. This method will: This is because each
     /// frame is compared to the previous frame to determine what has changed, and only the changes are written to the
     /// terminal. If the render callback does not fully render the frame, the terminal will not be in a consistent state.
-    pub fn draw<F>(&mut self, render_callback: F) -> io::Result<CompletedFrame<'_>>
+    pub fn draw<F>(&mut self, render_callback: F) -> Result<CompletedFrame<'_>, B::Error>
     where
         F: FnOnce(&mut Frame),
     {
         self.try_draw(|frame| {
             render_callback(frame);
-            io::Result::Ok(())
+            Ok::<(), B::Error>(())
         })
     }
 
     /// Tries to draw a single frame to the terminal. Returns [`Result::Ok`] containing a [`CompletedFrame`] if successful,
-    /// otherwise [`Result::Err`] containing the [`std::io::Error`] that caused the failure. This is because each frame is
+    /// otherwise [`Result::Err`] containing the backend error (`B::Error`) that caused the failure. This is because each frame is
     /// compared to the previous frame to determine what has changed, and only the changes are written to the terminal.
-    pub fn try_draw<F, E>(&mut self, render_callback: F) -> io::Result<CompletedFrame<'_>>
+    pub fn try_draw<F, E>(&mut self, render_callback: F) -> Result<CompletedFrame<'_>, B::Error>
     where
         F: FnOnce(&mut Frame) -> Result<(), E>,
-        E: Into<io::Error>,
+        E: Into<B::Error>,
     {
         // Autoresize - otherwise we get glitches if shrinking or potential desync between widgets
         // and the terminal (if growing), which may OOB.
@@ -541,14 +541,14 @@ where
     }
 
     /// Hides the cursor.
-    pub fn hide_cursor(&mut self) -> io::Result<()> {
+    pub fn hide_cursor(&mut self) -> Result<(), B::Error> {
         self.backend.hide_cursor()?;
         self.hidden_cursor = true;
         Ok(())
     }
 
     /// Shows the cursor.
-    pub fn show_cursor(&mut self) -> io::Result<()> {
+    pub fn show_cursor(&mut self) -> Result<(), B::Error> {
         self.backend.show_cursor()?;
         self.hidden_cursor = false;
         Ok(())
@@ -556,26 +556,26 @@ where
 
     /// This is the position of the cursor after the last draw call and is returned as a tuple of `(x, y)` coordinates.
     #[deprecated = "the method get_cursor_position indicates more clearly what about the cursor to get"]
-    pub fn get_cursor(&mut self) -> io::Result<(u16, u16)> {
+    pub fn get_cursor(&mut self) -> Result<(u16, u16), B::Error> {
         let Position { x, y } = self.get_cursor_position()?;
         Ok((x, y))
     }
 
     /// Sets the cursor position.
     #[deprecated = "the method set_cursor_position indicates more clearly what about the cursor to set"]
-    pub fn set_cursor(&mut self, x: u16, y: u16) -> io::Result<()> {
+    pub fn set_cursor(&mut self, x: u16, y: u16) -> Result<(), B::Error> {
         self.set_cursor_position(Position { x, y })
     }
 
     /// Gets the current cursor position.
     ///
     /// This is the position of the cursor after the last draw call.
-    pub fn get_cursor_position(&mut self) -> io::Result<Position> {
+    pub fn get_cursor_position(&mut self) -> Result<Position, B::Error> {
         self.backend.get_cursor_position()
     }
 
     /// Sets the cursor position.
-    pub fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+    pub fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> Result<(), B::Error> {
         let position = position.into();
         self.backend.set_cursor_position(position)?;
         self.last_known_cursor_pos = position;
@@ -583,7 +583,7 @@ where
     }
 
     /// Clear the terminal and force a full redraw on the next draw call.
-    pub fn clear(&mut self) -> io::Result<()> {
+    pub fn clear(&mut self) -> Result<(), B::Error> {
         match self.viewport {
             Viewport::Fullscreen => self.backend.clear_region(ClearType::All)?,
             Viewport::Inline(_) => {
@@ -634,14 +634,14 @@ where
     }
 
     /// Queries the real size of the backend.
-    pub fn size(&self) -> io::Result<Size> {
+    pub fn size(&self) -> Result<Size, B::Error> {
         self.backend.size()
     }
 
     /// Insert some content before the current inline viewport. This has no effect when the viewport is not inline. The
     /// content of that `Buffer` will then be inserted before the viewport. If the viewport isn't yet at the bottom of the
     /// screen, inserted lines will push it towards the bottom. Insert a single line before the current viewport
-    pub fn insert_before<F>(&mut self, height: u16, draw_fn: F) -> io::Result<()>
+    pub fn insert_before<F>(&mut self, height: u16, draw_fn: F) -> Result<(), B::Error>
     where
         F: FnOnce(&mut Buffer),
     {
@@ -660,7 +660,7 @@ where
     /// A full-width hard break (fills, does not wrap) disables autowrap so xenl cannot join the next line.
     pub fn insert_before_rows(&mut self, rows: &[(String, bool, bool)]) -> io::Result<()>
     where
-        B: Write,
+        B: Backend<Error = io::Error> + Write,
     {
         match self.viewport {
             Viewport::Inline(_) => {
@@ -689,7 +689,7 @@ where
     /// Sets the height of an inline viewport and resizes it accordingly. This method only works with inline viewports. For
     /// other viewport types, it has no effect. The viewport will be resized to the new height, and the buffers will be
     /// cleared and reallocated to match the new size.
-    pub fn set_viewport_height(&mut self, new_height: u16) -> io::Result<()> {
+    pub fn set_viewport_height(&mut self, new_height: u16) -> Result<(), B::Error> {
         if !matches!(self.viewport, Viewport::Inline(_)) {
             return Ok(());
         }
@@ -738,7 +738,7 @@ where
         &mut self,
         height: u16,
         draw_fn: impl FnOnce(&mut Buffer),
-    ) -> io::Result<()> {
+    ) -> Result<(), B::Error> {
         // The approach of this function is to first render all of the lines to insert into a
         // temporary buffer, and then to loop drawing chunks from the buffer to the screen. drawing
         // this buffer onto the screen.
@@ -807,7 +807,7 @@ where
         height: u16,
     ) -> io::Result<()>
     where
-        B: Write,
+        B: Backend<Error = io::Error> + Write,
     {
         let mut drawn_height: i32 = self.viewport_area.top().into();
         let mut remaining: i32 = i32::from(height);
@@ -868,7 +868,7 @@ where
         more_xenl: bool,
     ) -> io::Result<()>
     where
-        B: Write,
+        B: Backend<Error = io::Error> + Write,
     {
         if rows.is_empty() {
             return Ok(());
@@ -918,7 +918,7 @@ where
         &mut self,
         mut height: u16,
         draw_fn: impl FnOnce(&mut Buffer),
-    ) -> io::Result<()> {
+    ) -> Result<(), B::Error> {
         // The approach of this function is to first render all of the lines to insert into a
         // temporary buffer, and then to loop drawing chunks from the buffer to the screen. drawing
         // this buffer onto the screen.
@@ -995,14 +995,14 @@ where
         y_offset: u16,
         lines_to_draw: u16,
         cells: &'a [Cell],
-    ) -> io::Result<&'a [Cell]> {
+    ) -> Result<&'a [Cell], B::Error> {
         let width: usize = self.last_known_area.width.into();
         let (to_draw, remainder) = cells.split_at(width * lines_to_draw as usize);
         if lines_to_draw > 0 {
             let iter = to_draw
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| !c.skip)
+                .filter(|(_, c)| !is_cell_skipped(c))
                 .map(|(i, c)| ((i % width) as u16, y_offset + (i / width) as u16, c));
             self.backend.draw(iter)?;
             Backend::flush(&mut self.backend)?;
@@ -1019,7 +1019,7 @@ where
         y_offset: u16,
         lines_to_draw: u16,
         cells: &'a [Cell],
-    ) -> io::Result<&'a [Cell]> {
+    ) -> Result<&'a [Cell], B::Error> {
         let width: usize = self.last_known_area.width.into();
         let (to_draw, remainder) = cells.split_at(width * lines_to_draw as usize);
         if lines_to_draw > 0 {
@@ -1037,7 +1037,7 @@ where
 
     /// Scroll the whole screen up by the given number of lines.
     #[cfg(not(feature = "scrolling-regions"))]
-    fn scroll_up(&mut self, lines_to_scroll: u16) -> io::Result<()> {
+    fn scroll_up(&mut self, lines_to_scroll: u16) -> Result<(), B::Error> {
         if lines_to_scroll > 0 {
             self.set_cursor_position(Position::new(
                 0,
@@ -1047,6 +1047,13 @@ where
         }
         Ok(())
     }
+}
+
+/// Returns `true` if this cell should be skipped during diffing (mirrors upstream `ratatui_core::buffer::diff::is_skip`).
+#[allow(deprecated)]
+const fn is_cell_skipped(cell: &Cell) -> bool {
+    matches!(cell.diff_option, CellDiffOption::Skip)
+        || (cell.skip && matches!(cell.diff_option, CellDiffOption::None))
 }
 
 /// Like [`Buffer::diff`] but safe for buffers whose `width * height > u16::MAX`. Upstream ratatui (0.29)
@@ -1064,7 +1071,7 @@ fn diff_large<'a>(prev: &Buffer, next: &'a Buffer) -> Vec<(u16, u16, &'a Cell)> 
     let mut to_skip: usize = 0;
 
     for (i, (current, previous)) in next_buffer.iter().zip(previous_buffer.iter()).enumerate() {
-        if !current.skip && (current != previous || invalidated > 0) && to_skip == 0 {
+        if !is_cell_skipped(current) && (current != previous || invalidated > 0) && to_skip == 0 {
             // Safe coordinate conversion: divide in usize, then narrow to u16.
             let x = area.x + (i % width) as u16;
             let y = area.y + (i / width) as u16;
@@ -1105,7 +1112,9 @@ fn diff_large_with_links<'a>(
     for (i, (current, previous)) in next_buffer.iter().zip(previous_buffer.iter()).enumerate() {
         let link_changed =
             resolve_link(next_ids, next_table, i) != resolve_link(prev_ids, prev_table, i);
-        if !current.skip && (current != previous || link_changed || invalidated > 0) && to_skip == 0
+        if !is_cell_skipped(current)
+            && (current != previous || link_changed || invalidated > 0)
+            && to_skip == 0
         {
             let x = area.x + (i % width) as u16;
             let y = area.y + (i / width) as u16;
@@ -1123,7 +1132,7 @@ fn diff_large_with_links<'a>(
 /// Emit a frame's cell updates with OSC 8 hyperlinks. Keeping a link open across `draw`'s internal cursor moves is
 /// correct because OSC 8 is a sticky terminal mode — only the written cells inherit it, and unchanged cells in any gap
 /// keep whatever link they already had.
-fn emit_frame_with_links<B: Backend + Write>(
+fn emit_frame_with_links<B: Backend<Error = io::Error> + Write>(
     backend: &mut B,
     updates: &[(u16, u16, &Cell)],
     cur_ids: &[u32],
@@ -1198,7 +1207,7 @@ fn compute_inline_size<B: Backend>(
     height: u16,
     size: Size,
     offset_in_previous_viewport: u16,
-) -> io::Result<(Rect, Position)> {
+) -> Result<(Rect, Position), B::Error> {
     let pos = backend.get_cursor_position()?;
     let mut row = pos.y;
 
@@ -1275,7 +1284,7 @@ impl<B: Backend> Terminal<B> {
 
     /// Switch the viewport kind in place, keeping the backend alive. `Viewport::Inline` issues a cursor-position query
     /// (caller must be the only stdin reader), and both buffers reset — follow with a full redraw.
-    pub fn set_viewport(&mut self, viewport: Viewport) -> io::Result<()> {
+    pub fn set_viewport(&mut self, viewport: Viewport) -> Result<(), B::Error> {
         let area = match viewport {
             Viewport::Fullscreen | Viewport::Inline(_) => {
                 Rect::from((Position::ORIGIN, self.backend.size()?))

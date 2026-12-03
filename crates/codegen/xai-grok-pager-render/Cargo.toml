@@ -12,7 +12,6 @@ xai-tty-utils = { workspace = true }
 # Rendering
 ratatui = { workspace = true, features = [
     "crossterm",
-    "unstable-widget-ref",
     "unstable-backend-writer",
 ] }
 ratatui-core = { workspace = true }

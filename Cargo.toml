@@ -86,11 +86,11 @@ edition = "2024"
 [workspace.dependencies]
 agent-client-protocol = { version = "0.10.4", features = ["unstable"] }
 alacritty_terminal = "0.26.0"
-ansi-to-tui = "7.0.0"
+ansi-to-tui = "9.0.0"
 ansi-width = "0.1"
 anstyle = "1.0"
 anstyle-lossy = "1.1.4"
-anstyle-parse = "0.2"
+anstyle-parse = "1.0"
 anstyle-syntect = "1.0.4"
 anyhow = { version = "1", features = ["backtrace"] }
 arboard = "3.6"
@@ -116,7 +116,7 @@ core-foundation = "0.10"
 crc32fast = "1.4"
 criterion = "0.8"
 crossbeam = "0.8"
-crossterm = "0.28"
+crossterm = "0.29"
 ctor = "1.0"
 dashmap = "6"
 derive_more = { version = "2", features = ["add", "add_assign", "debug", "deref", "deref_mut", "display", "from", "from_str", "into", "into_iterator", "as_ref", "try_into"] }
@@ -171,7 +171,7 @@ pretty_assertions = "1"
 pulldown-cmark = "0.13"
 quick-xml = "0.42"
 rand = "0.10"
-ratatui = { version = "0.29" }
+ratatui = { version = "0.30" }
 ratatui-core = "0.1"
 rcgen = "0.14"
 reflink-copy = "0.1"
@@ -205,7 +205,7 @@ supports-color = "3.0"
 syntect = { version = "5.3", default-features = false, features = ["default-onig"] }
 tar = "0.4"
 tempfile = "3"
-terminput = "0.3"
+terminput = "0.5"
 termwiz = { version = "0.23", default-features = false }
 textwrap = "0.16"
 thiserror = "2"

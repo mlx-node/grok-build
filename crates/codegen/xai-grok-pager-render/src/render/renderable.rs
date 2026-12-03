@@ -3,7 +3,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::WidgetRef;
+use ratatui::widgets::Widget;
 use std::sync::Arc;
 
 /// The trait is object-safe to allow heterogeneous collections.
@@ -29,7 +29,7 @@ impl Renderable for () {
 
 impl Renderable for &str {
     fn render(&self, area: Rect, buf: &mut Buffer) {
-        self.render_ref(area, buf);
+        Widget::render(*self, area, buf);
     }
     fn desired_height(&self, _width: u16) -> u16 {
         1
@@ -38,7 +38,7 @@ impl Renderable for &str {
 
 impl Renderable for String {
     fn render(&self, area: Rect, buf: &mut Buffer) {
-        self.as_str().render_ref(area, buf);
+        Widget::render(self.as_str(), area, buf);
     }
     fn desired_height(&self, _width: u16) -> u16 {
         1
@@ -47,7 +47,7 @@ impl Renderable for String {
 
 impl<'a> Renderable for Span<'a> {
     fn render(&self, area: Rect, buf: &mut Buffer) {
-        self.render_ref(area, buf);
+        Widget::render(self, area, buf);
     }
     fn desired_height(&self, _width: u16) -> u16 {
         1
@@ -57,7 +57,7 @@ impl<'a> Renderable for Span<'a> {
 /// Lines render as a single line (no wrapping).
 impl<'a> Renderable for Line<'a> {
     fn render(&self, area: Rect, buf: &mut Buffer) {
-        WidgetRef::render_ref(self, area, buf);
+        Widget::render(self, area, buf);
     }
     fn desired_height(&self, _width: u16) -> u16 {
         1
