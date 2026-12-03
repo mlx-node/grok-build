@@ -1104,3 +1104,901 @@ fn connections_accept_not_send_byte_streams() {
         drop(agent_task);
     });
 }
+
+// ── 9. Codex Round 1 regressions: FIFO responses, writer backpressure, EOF deadline, scalar params, legacy protocolVersion ──
+
+struct GatedWriterState {
+    allow_writes: AtomicBool,
+    stalled: Notify,
+    waker: std::sync::Mutex<Option<std::task::Waker>>,
+}
+
+impl GatedWriterState {
+    fn new(allow_writes: bool) -> Arc<Self> {
+        Arc::new(Self {
+            allow_writes: AtomicBool::new(allow_writes),
+            stalled: Notify::new(),
+            waker: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn stall(&self) {
+        self.allow_writes.store(false, Ordering::Release);
+    }
+
+    fn release(&self) {
+        self.allow_writes.store(true, Ordering::Release);
+        if let Some(waker) = self.waker.lock().expect("waker mutex").take() {
+            waker.wake();
+        }
+    }
+}
+
+struct GatedWriter<W> {
+    inner: W,
+    state: Arc<GatedWriterState>,
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for GatedWriter<W> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if !this.state.allow_writes.load(Ordering::Acquire) {
+            *this.state.waker.lock().expect("waker mutex") = Some(cx.waker().clone());
+            if !this.state.allow_writes.load(Ordering::Acquire) {
+                this.state.stalled.notify_waiters();
+                return Poll::Pending;
+            }
+        }
+        Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_close(cx)
+    }
+}
+
+struct FifoPromptAgent {
+    client_conn: Rc<RefCell<Option<acp::AgentSideConnection>>>,
+    prompt_returned: Arc<Notify>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl acp::Agent for FifoPromptAgent {
+    async fn initialize(
+        &self,
+        _args: acp::InitializeRequest,
+    ) -> acp::Result<acp::InitializeResponse> {
+        Ok(acp::InitializeResponse::new(acp::ProtocolVersion::V1))
+    }
+
+    async fn authenticate(
+        &self,
+        _args: acp::AuthenticateRequest,
+    ) -> acp::Result<acp::AuthenticateResponse> {
+        Ok(acp::AuthenticateResponse::new())
+    }
+
+    async fn new_session(
+        &self,
+        _args: acp::NewSessionRequest,
+    ) -> acp::Result<acp::NewSessionResponse> {
+        Ok(acp::NewSessionResponse::new("sess-fifo"))
+    }
+
+    async fn prompt(&self, args: acp::PromptRequest) -> acp::Result<acp::PromptResponse> {
+        let client = self
+            .client_conn
+            .borrow()
+            .clone()
+            .expect("client_conn installed");
+
+        // Synchronously enqueue 12 `session/update` notifications into `out_tx`
+        // without yielding to `drive_outbound_ops`, then immediately return the
+        // `prompt` response on the very same poll. Without a unified FIFO for
+        // responses + notifications, the response would overtake every queued
+        // notification on the wire.
+        for i in 0..12 {
+            let client = client.clone();
+            let session_id = args.session_id.clone();
+            let mut notif_fut = Box::pin(async move {
+                let _ = client
+                    .session_notification(acp::SessionNotification::new(
+                        session_id,
+                        acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                            acp::ContentBlock::Text(acp::TextContent::new(format!("fifo-{i}"))),
+                        )),
+                    ))
+                    .await;
+            });
+            let _ = futures::poll!(notif_fut.as_mut());
+            tokio::task::spawn_local(notif_fut);
+        }
+
+        self.prompt_returned.notify_waiters();
+        Ok(acp::PromptResponse::new(acp::StopReason::EndTurn))
+    }
+
+    async fn cancel(&self, _args: acp::CancelNotification) -> acp::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn queued_session_notifications_always_precede_prompt_response_on_wire() {
+    run_local(async {
+        let (c2a_client, c2a_agent) = tokio::io::duplex(1024 * 1024);
+        let (a2c_agent, a2c_client) = tokio::io::duplex(1024 * 1024);
+
+        let gate = GatedWriterState::new(false);
+        let client_slot = Rc::new(RefCell::new(None));
+        let prompt_returned = Arc::new(Notify::new());
+        let agent = FifoPromptAgent {
+            client_conn: Rc::clone(&client_slot),
+            prompt_returned: Arc::clone(&prompt_returned),
+        };
+
+        let (agent_conn, agent_io) = acp::AgentSideConnection::new(
+            agent,
+            GatedWriter {
+                inner: a2c_agent.compat_write(),
+                state: Arc::clone(&gate),
+            },
+            c2a_agent.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+        );
+        *client_slot.borrow_mut() = Some(agent_conn.clone());
+        let agent_task = tokio::task::spawn_local(agent_io);
+
+        let mut writer = c2a_client;
+        let mut reader = BufReader::new(a2c_client);
+
+        writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"sess-fifo\",\"prompt\":[]}}\n",
+            )
+            .await
+            .expect("write prompt");
+
+        // Wait until `prompt` has queued all 12 notifications and returned its
+        // response while the writer is still paused.
+        tokio::time::timeout(Duration::from_secs(5), prompt_returned.notified())
+            .await
+            .expect("prompt should return promptly");
+        tokio::task::yield_now().await;
+
+        gate.release();
+
+        let mut received_chunks = Vec::new();
+        for idx in 0..13 {
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+                .await
+                .expect("read wire line timeout")
+                .expect("read wire line");
+            let msg: Value = serde_json::from_str(&line).expect("valid json line");
+            if idx < 12 {
+                assert_eq!(
+                    msg.get("method"),
+                    Some(&json!("session/update")),
+                    "line {idx} must be session/update before prompt response; saw: {msg}"
+                );
+                let text = msg
+                    .pointer("/params/update/content/text")
+                    .and_then(Value::as_str)
+                    .expect("chunk text")
+                    .to_owned();
+                received_chunks.push(text);
+            } else {
+                assert_eq!(msg.get("id"), Some(&json!(77)));
+                assert_eq!(
+                    msg.pointer("/result/stopReason"),
+                    Some(&json!("end_turn")),
+                    "prompt response must arrive strictly last; saw: {msg}"
+                );
+            }
+        }
+
+        let expected: Vec<String> = (0..12).map(|i| format!("fifo-{i}")).collect();
+        assert_eq!(received_chunks, expected);
+
+        drop(writer);
+        let res = tokio::time::timeout(Duration::from_secs(5), agent_task)
+            .await
+            .expect("eof timeout")
+            .expect("join");
+        assert!(res.is_ok());
+        drop(agent_conn);
+    });
+}
+
+struct FifoClient {
+    conn: Rc<RefCell<Option<acp::ClientSideConnection>>>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl acp::Client for FifoClient {
+    async fn request_permission(
+        &self,
+        _args: acp::RequestPermissionRequest,
+    ) -> acp::Result<acp::RequestPermissionResponse> {
+        let conn = self.conn.borrow().clone().expect("conn installed");
+        let payload = serde_json::value::to_raw_value(&json!({ "seq": 1 }))
+            .expect("raw")
+            .into();
+        let mut notif_fut = Box::pin(async move {
+            let _ = conn
+                .ext_notification(acp::ExtNotification::new("x.ai/before-reply", payload))
+                .await;
+        });
+        let _ = futures::poll!(notif_fut.as_mut());
+        tokio::task::spawn_local(notif_fut);
+        Ok(acp::RequestPermissionResponse::new(
+            acp::RequestPermissionOutcome::Cancelled,
+        ))
+    }
+
+    async fn session_notification(&self, _args: acp::SessionNotification) -> acp::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn client_queued_notification_precedes_handler_response_on_wire() {
+    run_local(async {
+        let (c2a_client, c2a_raw) = tokio::io::duplex(1024 * 1024);
+        let (a2c_raw, a2c_client) = tokio::io::duplex(1024 * 1024);
+
+        let conn_slot = Rc::new(RefCell::new(None));
+        let client = FifoClient {
+            conn: Rc::clone(&conn_slot),
+        };
+        let (client_conn, client_io) = acp::ClientSideConnection::new(
+            client,
+            c2a_client.compat_write(),
+            a2c_client.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+        );
+        *conn_slot.borrow_mut() = Some(client_conn.clone());
+        let client_task = tokio::task::spawn_local(client_io);
+
+        let mut raw_writer = a2c_raw;
+        let mut raw_reader = BufReader::new(c2a_raw);
+
+        raw_writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":88,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"tc-1\"},\"options\":[]}}\n",
+            )
+            .await
+            .expect("write permission request");
+
+        let mut line1 = String::new();
+        tokio::time::timeout(Duration::from_secs(5), raw_reader.read_line(&mut line1))
+            .await
+            .expect("read line1 timeout")
+            .expect("read line1");
+        let msg1: Value = serde_json::from_str(&line1).expect("json1");
+        assert_eq!(msg1.get("method"), Some(&json!("_x.ai/before-reply")));
+
+        let mut line2 = String::new();
+        tokio::time::timeout(Duration::from_secs(5), raw_reader.read_line(&mut line2))
+            .await
+            .expect("read line2 timeout")
+            .expect("read line2");
+        let msg2: Value = serde_json::from_str(&line2).expect("json2");
+        assert_eq!(msg2.get("id"), Some(&json!(88)));
+        assert!(msg2.get("result").is_some());
+
+        drop(raw_writer);
+        let res = tokio::time::timeout(Duration::from_secs(5), client_task)
+            .await
+            .expect("eof timeout")
+            .expect("join");
+        assert!(res.is_ok());
+        drop(client_conn);
+    });
+}
+
+struct CountingAgent {
+    handled_models: Arc<AtomicUsize>,
+    drop_flag: Option<Arc<AtomicBool>>,
+    seen_init_versions: Rc<RefCell<Vec<acp::ProtocolVersion>>>,
+}
+
+impl Drop for CountingAgent {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.drop_flag {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl acp::Agent for CountingAgent {
+    async fn initialize(
+        &self,
+        args: acp::InitializeRequest,
+    ) -> acp::Result<acp::InitializeResponse> {
+        self.seen_init_versions
+            .borrow_mut()
+            .push(args.protocol_version);
+        Ok(acp::InitializeResponse::new(acp::ProtocolVersion::V1))
+    }
+
+    async fn authenticate(
+        &self,
+        _args: acp::AuthenticateRequest,
+    ) -> acp::Result<acp::AuthenticateResponse> {
+        Ok(acp::AuthenticateResponse::new())
+    }
+
+    async fn new_session(
+        &self,
+        _args: acp::NewSessionRequest,
+    ) -> acp::Result<acp::NewSessionResponse> {
+        Ok(acp::NewSessionResponse::new("sess-1"))
+    }
+
+    async fn set_session_model(
+        &self,
+        _args: acp::SetSessionModelRequest,
+    ) -> acp::Result<acp::SetSessionModelResponse> {
+        self.handled_models.fetch_add(1, Ordering::SeqCst);
+        Ok(acp::SetSessionModelResponse::new())
+    }
+
+    async fn prompt(&self, _args: acp::PromptRequest) -> acp::Result<acp::PromptResponse> {
+        Ok(acp::PromptResponse::new(acp::StopReason::EndTurn))
+    }
+
+    async fn cancel(&self, _args: acp::CancelNotification) -> acp::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn stalled_writer_throttles_incoming_requests_and_backpressures_notifications() {
+    run_local(async {
+        let (c2a_client, c2a_agent) = tokio::io::duplex(256 * 1024);
+        let (a2c_agent, a2c_client) = tokio::io::duplex(256 * 1024);
+
+        let gate = GatedWriterState::new(false);
+        let handled = Arc::new(AtomicUsize::new(0));
+        let agent = CountingAgent {
+            handled_models: Arc::clone(&handled),
+            drop_flag: None,
+            seen_init_versions: Rc::new(RefCell::new(Vec::new())),
+        };
+
+        let (agent_conn, agent_io) = acp::AgentSideConnection::new(
+            agent,
+            GatedWriter {
+                inner: a2c_agent.compat_write(),
+                state: Arc::clone(&gate),
+            },
+            c2a_agent.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+        );
+        let agent_task = tokio::task::spawn_local(agent_io);
+
+        let mut writer = c2a_client;
+        let mut reader = BufReader::new(a2c_client);
+
+        // Part A: send 40 requests while writer is stalled; only a tiny bounded
+        // number should execute until the writer unblocks.
+        let mut batch = String::new();
+        for id in 1..=40_u64 {
+            batch.push_str(&format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"session/set_model\",\"params\":{{\"sessionId\":\"s1\",\"modelId\":\"m-{id}\"}}}}\n"
+            ));
+        }
+        writer
+            .write_all(batch.as_bytes())
+            .await
+            .expect("write request batch");
+
+        tokio::time::timeout(Duration::from_secs(5), gate.stalled.notified())
+            .await
+            .expect("writer should stall on first response");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let executed_while_stalled = handled.load(Ordering::SeqCst);
+        assert!(
+            (1..=6).contains(&executed_while_stalled),
+            "stalled writer must throttle incoming request admission; executed={executed_while_stalled} out of 40"
+        );
+
+        gate.release();
+
+        let mut seen_ids = Vec::new();
+        for _ in 0..40 {
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+                .await
+                .expect("read response timeout")
+                .expect("read response");
+            let resp: Value = serde_json::from_str(&line).expect("json resp");
+            assert!(resp.get("result").is_some(), "expected ok resp: {resp}");
+            seen_ids.push(resp.get("id").and_then(Value::as_u64).expect("u64 id"));
+        }
+        seen_ids.sort_unstable();
+        assert_eq!(seen_ids, (1..=40).collect::<Vec<_>>());
+        assert_eq!(handled.load(Ordering::SeqCst), 40);
+
+        // Part B: stall writer again and push 600 streaming notifications; the
+        // bounded outbound queue + in-flight frame budget must backpressure the sender.
+        gate.stall();
+        let sent_count = Arc::new(AtomicUsize::new(0));
+        let sender_task = tokio::task::spawn_local({
+            let agent_conn = agent_conn.clone();
+            let sent_count = Arc::clone(&sent_count);
+            async move {
+                for i in 0..600 {
+                    agent_conn
+                        .session_notification(acp::SessionNotification::new(
+                            "s1",
+                            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                                acp::ContentBlock::Text(acp::TextContent::new(format!("bp-{i}"))),
+                            )),
+                        ))
+                        .await
+                        .expect("send backpressured notification");
+                    sent_count.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), gate.stalled.notified())
+            .await
+            .expect("writer should stall on first notification");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let sent_while_stalled = sent_count.load(Ordering::SeqCst);
+        assert!(
+            sent_while_stalled < 600,
+            "stalled writer must backpressure outbound notifications; sent={sent_while_stalled}"
+        );
+
+        gate.release();
+
+        for i in 0..600 {
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+                .await
+                .expect("read notif timeout")
+                .expect("read notif");
+            let msg: Value = serde_json::from_str(&line).expect("json notif");
+            assert_eq!(
+                msg.pointer("/params/update/content/text"),
+                Some(&json!(format!("bp-{i}")))
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(5), sender_task)
+            .await
+            .expect("sender task timeout")
+            .expect("sender task join");
+        assert_eq!(sent_count.load(Ordering::SeqCst), 600);
+
+        drop(writer);
+        let res = tokio::time::timeout(Duration::from_secs(5), agent_task)
+            .await
+            .expect("eof timeout")
+            .expect("join");
+        assert!(res.is_ok());
+        drop(agent_conn);
+    });
+}
+
+#[test]
+fn blocked_writer_at_eof_terminates_within_drain_deadline_and_drops_agent() {
+    run_local(async {
+        let (c2a_client, c2a_agent) = tokio::io::duplex(64 * 1024);
+        let (a2c_agent, _a2c_client) = tokio::io::duplex(64 * 1024);
+
+        let gate = GatedWriterState::new(false);
+        let agent_dropped = Arc::new(AtomicBool::new(false));
+        let agent = CountingAgent {
+            handled_models: Arc::new(AtomicUsize::new(0)),
+            drop_flag: Some(Arc::clone(&agent_dropped)),
+            seen_init_versions: Rc::new(RefCell::new(Vec::new())),
+        };
+
+        let drain_timeout = Duration::from_millis(100);
+        let (agent_conn, agent_io) = acp::AgentSideConnection::new_with_eof_drain_timeout(
+            agent,
+            GatedWriter {
+                inner: a2c_agent.compat_write(),
+                state: Arc::clone(&gate),
+            },
+            c2a_agent.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+            drain_timeout,
+        );
+        let agent_task = tokio::task::spawn_local(agent_io);
+
+        let mut writer = c2a_client;
+        writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/set_model\",\"params\":{\"sessionId\":\"s1\",\"modelId\":\"m1\"}}\n",
+            )
+            .await
+            .expect("write request");
+
+        // Wait until the outbound write is actively blocked on the stalled writer.
+        tokio::time::timeout(Duration::from_secs(5), gate.stalled.notified())
+            .await
+            .expect("writer should stall");
+
+        // Close stdin (EOF) while writer stays permanently blocked AND `agent_conn`
+        // handle remains alive.
+        let started = tokio::time::Instant::now();
+        drop(writer);
+
+        let io_res = tokio::time::timeout(Duration::from_secs(2), agent_task)
+            .await
+            .expect("io_task must terminate within EOF drain deadline")
+            .expect("join agent_task");
+        assert!(
+            io_res.is_ok(),
+            "expected clean timeout termination: {io_res:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "expected termination near 100ms drain timeout, took {:?}",
+            started.elapsed()
+        );
+
+        tokio::task::yield_now().await;
+        assert!(
+            agent_dropped.load(Ordering::SeqCst),
+            "Agent must be dropped after EOF drain timeout even while AgentSideConnection is alive"
+        );
+        drop(agent_conn);
+    });
+}
+
+#[test]
+fn cancel_safe_line_reader_preserves_partial_lines_across_cancellation_and_eof() {
+    run_local(async {
+        let (mut tx, rx) = tokio::io::duplex(4096);
+        let mut reader = futures::io::BufReader::new(rx.compat());
+        let mut buf = Vec::new();
+
+        // 1. Write half a line, poll once (returns Pending), drop the future
+        //    (simulating `select_biased!` cancellation), then write the rest.
+        tx.write_all(b"{\"part\":1")
+            .await
+            .expect("write first half");
+        {
+            let mut read_fut = Box::pin(super::connection::read_next_line_cancel_safe(
+                &mut reader,
+                &mut buf,
+            ));
+            assert!(futures::poll!(read_fut.as_mut()).is_pending());
+        }
+        assert_eq!(buf, b"{\"part\":1");
+
+        tx.write_all(b",\"part\":2}\n")
+            .await
+            .expect("write second half");
+        let n = super::connection::read_next_line_cancel_safe(&mut reader, &mut buf)
+            .await
+            .expect("read completed line");
+        assert_eq!(n, b"{\"part\":1,\"part\":2}\n".len());
+        assert_eq!(buf, b"{\"part\":1,\"part\":2}\n");
+        buf.clear();
+
+        // 2. Partial final line without trailing '\n', cancelled once before EOF.
+        tx.write_all(b"{\"final\":true}")
+            .await
+            .expect("write partial final line");
+        {
+            let mut read_fut = Box::pin(super::connection::read_next_line_cancel_safe(
+                &mut reader,
+                &mut buf,
+            ));
+            assert!(futures::poll!(read_fut.as_mut()).is_pending());
+        }
+        drop(tx);
+
+        let n = super::connection::read_next_line_cancel_safe(&mut reader, &mut buf)
+            .await
+            .expect("read partial final line at EOF");
+        assert_eq!(n, b"{\"final\":true}".len());
+        assert_eq!(buf, b"{\"final\":true}");
+        buf.clear();
+
+        // 3. Subsequent read at EOF returns 0.
+        let eof = super::connection::read_next_line_cancel_safe(&mut reader, &mut buf)
+            .await
+            .expect("read eof");
+        assert_eq!(eof, 0);
+
+        // 4. Oversized line returns `InvalidData` without unbounded allocation.
+        let (mut tx2, rx2) = tokio::io::duplex(256);
+        let mut reader2 = futures::io::BufReader::new(rx2.compat());
+        let mut buf2 = Vec::new();
+        tx2.write_all(b"0123456789abcdef0123456789\n")
+            .await
+            .expect("write oversized line");
+        let err =
+            super::connection::read_next_line_cancel_safe_with_limit(&mut reader2, &mut buf2, 16)
+                .await
+                .expect_err("oversized line must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    });
+}
+
+#[test]
+fn raw_wire_scalar_params_preserve_request_id_with_32602_and_32601() {
+    run_local(async {
+        // 1. Agent side
+        let (c2a_client, c2a_agent) = tokio::io::duplex(64 * 1024);
+        let (a2c_agent, a2c_client) = tokio::io::duplex(64 * 1024);
+
+        let agent = CountingAgent {
+            handled_models: Arc::new(AtomicUsize::new(0)),
+            drop_flag: None,
+            seen_init_versions: Rc::new(RefCell::new(Vec::new())),
+        };
+        let (agent_conn, agent_io) = acp::AgentSideConnection::new(
+            agent,
+            a2c_agent.compat_write(),
+            c2a_agent.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+        );
+        let agent_task = tokio::task::spawn_local(agent_io);
+
+        let mut writer = c2a_client;
+        let mut reader = BufReader::new(a2c_client);
+        let mut line = String::new();
+
+        writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"session/set_model\",\"params\":\"scalar\"}\n\
+                  {\"jsonrpc\":\"2.0\",\"id\":\"req-99\",\"method\":\"unknown/method\",\"params\":123}\n\
+                  {\"jsonrpc\":\"2.0\",\"id\":\"ext-7\",\"method\":\"_x.ai/custom\",\"params\":true}\n\
+                  {\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"session/set_model\",\"params\":{\"sessionId\":\"s1\",\"modelId\":\"ok\"}}\n",
+            )
+            .await
+            .expect("write scalar param cases");
+
+        // Known method -> -32602 with original integer id 42
+        line.clear();
+        reader.read_line(&mut line).await.expect("read resp 1");
+        let resp1: Value = serde_json::from_str(&line).expect("json 1");
+        assert_eq!(resp1.get("id"), Some(&json!(42)));
+        assert_eq!(resp1.pointer("/error/code"), Some(&json!(-32602)));
+        assert_eq!(
+            resp1.pointer("/error/message"),
+            Some(&json!("Invalid params"))
+        );
+        assert_eq!(
+            resp1.pointer("/error/data"),
+            Some(&json!("params must be an object or array"))
+        );
+
+        // Unknown non-`_` method -> -32601 with original string id "req-99"
+        line.clear();
+        reader.read_line(&mut line).await.expect("read resp 2");
+        let resp2: Value = serde_json::from_str(&line).expect("json 2");
+        assert_eq!(resp2.get("id"), Some(&json!("req-99")));
+        assert_eq!(resp2.pointer("/error/code"), Some(&json!(-32601)));
+        assert_eq!(
+            resp2.pointer("/error/message"),
+            Some(&json!("Method not found"))
+        );
+
+        // Extension `_` method -> -32602 with original string id "ext-7"
+        line.clear();
+        reader.read_line(&mut line).await.expect("read resp 3");
+        let resp3: Value = serde_json::from_str(&line).expect("json 3");
+        assert_eq!(resp3.get("id"), Some(&json!("ext-7")));
+        assert_eq!(resp3.pointer("/error/code"), Some(&json!(-32602)));
+
+        // Follow-up valid request still succeeds cleanly.
+        line.clear();
+        reader.read_line(&mut line).await.expect("read resp 4");
+        let resp4: Value = serde_json::from_str(&line).expect("json 4");
+        assert_eq!(resp4.get("id"), Some(&json!(43)));
+        assert!(resp4.get("result").is_some());
+
+        drop(writer);
+        let res = tokio::time::timeout(Duration::from_secs(5), agent_task)
+            .await
+            .expect("agent eof")
+            .expect("join agent");
+        assert!(res.is_ok());
+        drop(agent_conn);
+
+        // 2. Client side
+        let (c2a_client, c2a_raw) = tokio::io::duplex(64 * 1024);
+        let (a2c_raw, a2c_client) = tokio::io::duplex(64 * 1024);
+        let client = MockClient {
+            events: Rc::new(RefCell::new(Vec::new())),
+            ext_notifications: Rc::new(RefCell::new(Vec::new())),
+        };
+        let (client_conn, client_io) = acp::ClientSideConnection::new(
+            client,
+            c2a_client.compat_write(),
+            a2c_client.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+        );
+        let client_task = tokio::task::spawn_local(client_io);
+
+        let mut raw_writer = a2c_raw;
+        let mut raw_reader = BufReader::new(c2a_raw);
+
+        raw_writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":55,\"method\":\"session/request_permission\",\"params\":\"bad\"}\n\
+                  {\"jsonrpc\":\"2.0\",\"id\":\"c-88\",\"method\":\"unknown/client\",\"params\":false}\n",
+            )
+            .await
+            .expect("write client scalar param cases");
+
+        line.clear();
+        raw_reader.read_line(&mut line).await.expect("read c1");
+        let c1: Value = serde_json::from_str(&line).expect("json c1");
+        assert_eq!(c1.get("id"), Some(&json!(55)));
+        assert_eq!(c1.pointer("/error/code"), Some(&json!(-32602)));
+
+        line.clear();
+        raw_reader.read_line(&mut line).await.expect("read c2");
+        let c2: Value = serde_json::from_str(&line).expect("json c2");
+        assert_eq!(c2.get("id"), Some(&json!("c-88")));
+        assert_eq!(c2.pointer("/error/code"), Some(&json!(-32601)));
+
+        drop(raw_writer);
+        let res = tokio::time::timeout(Duration::from_secs(5), client_task)
+            .await
+            .expect("client eof")
+            .expect("join client");
+        assert!(res.is_ok());
+        drop(client_conn);
+    });
+}
+
+#[test]
+fn mixed_version_legacy_string_protocol_version_handshake() {
+    run_local(async {
+        // 1. Agent side receives legacy string `"protocolVersion": "1"` and maps it to V0,
+        //    responding with numeric 1 (V1).
+        let (c2a_client, c2a_agent) = tokio::io::duplex(64 * 1024);
+        let (a2c_agent, a2c_client) = tokio::io::duplex(64 * 1024);
+
+        let seen_versions = Rc::new(RefCell::new(Vec::new()));
+        let agent = CountingAgent {
+            handled_models: Arc::new(AtomicUsize::new(0)),
+            drop_flag: None,
+            seen_init_versions: Rc::clone(&seen_versions),
+        };
+        let (agent_conn, agent_io) = acp::AgentSideConnection::new(
+            agent,
+            a2c_agent.compat_write(),
+            c2a_agent.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+        );
+        let agent_task = tokio::task::spawn_local(agent_io);
+
+        let mut writer = c2a_client;
+        let mut reader = BufReader::new(a2c_client);
+        let mut line = String::new();
+
+        writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1\"}}\n\
+                  {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n",
+            )
+            .await
+            .expect("write initialize requests");
+
+        for expected_id in [1, 2] {
+            line.clear();
+            reader.read_line(&mut line).await.expect("read init resp");
+            let resp: Value = serde_json::from_str(&line).expect("json");
+            assert_eq!(resp.get("id"), Some(&json!(expected_id)));
+            assert_eq!(resp.pointer("/result/protocolVersion"), Some(&json!(1)));
+        }
+        assert_eq!(
+            *seen_versions.borrow(),
+            vec![acp::ProtocolVersion::V0, acp::ProtocolVersion::V1]
+        );
+
+        drop(writer);
+        let res = tokio::time::timeout(Duration::from_secs(5), agent_task)
+            .await
+            .expect("agent eof")
+            .expect("join agent");
+        assert!(res.is_ok());
+        drop(agent_conn);
+
+        // 2. Client side receives legacy string `"protocolVersion": "1"` (mapped to V0)
+        //    alongside normal numeric `1` (V1).
+        let (c2a_client, c2a_raw) = tokio::io::duplex(64 * 1024);
+        let (a2c_raw, a2c_client) = tokio::io::duplex(64 * 1024);
+        let client = MockClient {
+            events: Rc::new(RefCell::new(Vec::new())),
+            ext_notifications: Rc::new(RefCell::new(Vec::new())),
+        };
+        let (client_conn, client_io) = acp::ClientSideConnection::new(
+            client,
+            c2a_client.compat_write(),
+            a2c_client.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+        );
+        let client_task = tokio::task::spawn_local(client_io);
+
+        let peer_task = tokio::task::spawn_local(async move {
+            let mut peer_reader = BufReader::new(c2a_raw);
+            let mut peer_writer = a2c_raw;
+            let mut peer_line = String::new();
+            let reply_versions = [json!("1"), json!(1)];
+            for version in reply_versions {
+                peer_line.clear();
+                peer_reader
+                    .read_line(&mut peer_line)
+                    .await
+                    .expect("read client init");
+                let req: Value = serde_json::from_str(&peer_line).expect("json");
+                let id = req.get("id").cloned().expect("id");
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": version,
+                        "serverCapabilities": {},
+                        "authMethods": []
+                    }
+                });
+                peer_writer
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .expect("write init reply");
+            }
+        });
+
+        let legacy_resp = client_conn
+            .initialize(acp::InitializeRequest::new(acp::ProtocolVersion::V1))
+            .await
+            .expect("legacy string protocolVersion initialize should succeed");
+        assert_eq!(legacy_resp.protocol_version, acp::ProtocolVersion::V0);
+
+        let v1_resp = client_conn
+            .initialize(acp::InitializeRequest::new(acp::ProtocolVersion::V1))
+            .await
+            .expect("numeric V1 protocolVersion initialize should succeed");
+        assert_eq!(v1_resp.protocol_version, acp::ProtocolVersion::V1);
+
+        peer_task.await.expect("peer join");
+        let res = tokio::time::timeout(Duration::from_secs(5), client_task)
+            .await
+            .expect("client eof")
+            .expect("join client");
+        assert!(res.is_ok());
+        drop(client_conn);
+    });
+}

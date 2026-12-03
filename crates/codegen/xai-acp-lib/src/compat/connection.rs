@@ -1,12 +1,25 @@
 //! `AgentSideConnection` and `ClientSideConnection` backed by `agent-client-protocol` 5.6.1.
 //!
-//! Bridges the `Send + 'static` SDK 5.6.1 protocol engine (`Agent.v1()` / `Client.v1()`)
-//! to `0.10.4`'s `?Send` [`Agent`] / [`Client`] traits running on a caller-supplied
-//! `LocalSet` spawner, while preserving wire compatibility for `session/set_model`,
-//! `models` in session responses, automatic `_` extension method prefixing/stripping,
-//! FIFO notification ordering, and cancellation-free dropped caller futures.
+//! Bridges the `Send + 'static` SDK 5.6.1 protocol engine (`Builder::new(Agent)` /
+//! `Builder::new(Client)`) to `0.10.4`'s `?Send` [`Agent`] / [`Client`] traits running on
+//! a caller-supplied `LocalSet` spawner, while preserving wire compatibility for
+//! `session/set_model`, `models` in session responses, legacy string `protocolVersion`,
+//! correlated error responses for scalar `params`, automatic `_` extension method
+//! prefixing/stripping, unified FIFO ordering across notifications and responses,
+//! bounded writer backpressure with an EOF drain deadline, and cancellation-free
+//! dropped caller futures.
 
-use std::{future::Future, io, rc::Rc};
+use std::{
+    future::Future,
+    io,
+    pin::pin,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use agent_client_protocol::{self as sdk, v1::schema as v1};
 use futures::{
@@ -14,13 +27,59 @@ use futures::{
     StreamExt as _, future::LocalBoxFuture,
 };
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::{
     model::{AGENT_METHOD_NAMES, SetSessionModelRequest, SetSessionModelResponse},
     session_responses::{LoadSessionResponse, NewSessionResponse, ResumeSessionResponse},
     traits::{Agent, Client},
 };
+
+const OUTBOUND_OP_CAPACITY: usize = 256;
+const MAX_QUEUED_OUTBOUND_FRAMES: usize = 256;
+const DEFAULT_EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_LINE_SIZE: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+enum ConnectionRole {
+    Agent,
+    Client,
+}
+
+#[derive(Clone, Default)]
+struct OutboundBudget {
+    queued: Arc<AtomicUsize>,
+    space_available: Arc<Notify>,
+}
+
+impl OutboundBudget {
+    async fn acquire(&self) {
+        loop {
+            if self.queued.load(Ordering::Acquire) < MAX_QUEUED_OUTBOUND_FRAMES {
+                self.queued.fetch_add(1, Ordering::AcqRel);
+                return;
+            }
+            let notified = self.space_available.notified();
+            tokio::pin!(notified);
+            // Register the waiter before re-checking `queued` to avoid lost wakeups.
+            notified.as_mut().enable();
+            if self.queued.load(Ordering::Acquire) < MAX_QUEUED_OUTBOUND_FRAMES {
+                self.queued.fetch_add(1, Ordering::AcqRel);
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn release_one(&self) {
+        let _ = self
+            .queued
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_sub(1)
+            });
+        self.space_available.notify_waiters();
+    }
+}
 
 enum OutboundOp {
     Request {
@@ -33,13 +92,17 @@ enum OutboundOp {
         params: serde_json::Value,
         reply: oneshot::Sender<v1::Result<()>>,
     },
+    Respond {
+        responder: Box<sdk::Responder<serde_json::Value>>,
+        result: sdk::Result<serde_json::Value>,
+    },
 }
 
 enum InboundItem {
     Request {
         method: String,
         params: serde_json::Value,
-        responder: Box<sdk::v1::Responder<serde_json::Value>>,
+        responder: Box<sdk::Responder<serde_json::Value>>,
     },
     Notification {
         method: String,
@@ -52,7 +115,7 @@ enum InboundItem {
 /// Implements [`Client`] so agents can invoke client RPC methods and send session updates.
 #[derive(Clone, Debug)]
 pub struct AgentSideConnection {
-    out_tx: mpsc::UnboundedSender<OutboundOp>,
+    out_tx: mpsc::Sender<OutboundOp>,
 }
 
 impl AgentSideConnection {
@@ -63,11 +126,29 @@ impl AgentSideConnection {
         incoming_bytes: impl Unpin + AsyncRead,
         spawn: impl Fn(LocalBoxFuture<'static, ()>) + 'static,
     ) -> (Self, impl Future<Output = v1::Result<()>>) {
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutboundOp>();
+        Self::new_with_eof_drain_timeout(
+            agent,
+            outgoing_bytes,
+            incoming_bytes,
+            spawn,
+            DEFAULT_EOF_DRAIN_TIMEOUT,
+        )
+    }
+
+    pub(crate) fn new_with_eof_drain_timeout(
+        agent: impl Agent + 'static,
+        outgoing_bytes: impl Unpin + AsyncWrite,
+        incoming_bytes: impl Unpin + AsyncRead,
+        spawn: impl Fn(LocalBoxFuture<'static, ()>) + 'static,
+        eof_drain_timeout: Duration,
+    ) -> (Self, impl Future<Output = v1::Result<()>>) {
+        let (out_tx, mut out_rx) = mpsc::channel::<OutboundOp>(OUTBOUND_OP_CAPACITY);
         let (in_tx, mut in_rx) = mpsc::unbounded_channel::<InboundItem>();
+        let outbound_budget = OutboundBudget::default();
 
         let agent = Rc::new(agent);
         let spawn = Rc::new(spawn);
+        let inbound_out_tx = out_tx.clone();
         spawn({
             let spawn = Rc::clone(&spawn);
             async move {
@@ -79,12 +160,17 @@ impl AgentSideConnection {
                             params,
                             responder,
                         } => {
+                            let out_tx = inbound_out_tx.clone();
                             spawn(
                                 async move {
                                     let res =
                                         dispatch_agent_request(&*agent, &method, params).await;
-                                    let _ = responder
-                                        .respond_with_result(res.map_err(sdk::Error::from));
+                                    let _ = out_tx
+                                        .send(OutboundOp::Respond {
+                                            responder,
+                                            result: res.map_err(sdk::Error::from),
+                                        })
+                                        .await;
                                 }
                                 .boxed_local(),
                             );
@@ -112,11 +198,11 @@ impl AgentSideConnection {
         });
 
         let (sdk_channel, bridge_channel) = sdk::Channel::duplex();
+        let sdk_budget = outbound_budget.clone();
         let sdk_fut = async move {
-            sdk::Agent
-                .v1()
+            sdk::Builder::new(sdk::Agent)
                 .on_receive_dispatch(
-                    async move |dispatch: sdk::v1::Dispatch<
+                    async move |dispatch: sdk::Dispatch<
                         sdk::UntypedMessage,
                         sdk::UntypedMessage,
                     >,
@@ -126,14 +212,22 @@ impl AgentSideConnection {
                     sdk::on_receive_dispatch!(),
                 )
                 .with_spawned(move |cx| async move {
-                    drive_outbound_ops(&cx, &mut out_rx).await;
+                    drive_outbound_ops(&cx, &mut out_rx, &sdk_budget).await;
                     Ok(())
                 })
                 .connect_to(sdk_channel)
                 .await
         };
 
-        let io_task = drive_connection_io(sdk_fut, bridge_channel, outgoing_bytes, incoming_bytes);
+        let io_task = drive_connection_io(
+            ConnectionRole::Agent,
+            sdk_fut,
+            bridge_channel,
+            outgoing_bytes,
+            incoming_bytes,
+            outbound_budget,
+            eof_drain_timeout,
+        );
         (Self { out_tx }, io_task)
     }
 }
@@ -234,7 +328,7 @@ impl Client for AgentSideConnection {
 /// Implements [`Agent`] so clients can initialize sessions, send prompts, and manage sessions.
 #[derive(Clone, Debug)]
 pub struct ClientSideConnection {
-    out_tx: mpsc::UnboundedSender<OutboundOp>,
+    out_tx: mpsc::Sender<OutboundOp>,
 }
 
 impl ClientSideConnection {
@@ -245,11 +339,29 @@ impl ClientSideConnection {
         incoming_bytes: impl Unpin + AsyncRead,
         spawn: impl Fn(LocalBoxFuture<'static, ()>) + 'static,
     ) -> (Self, impl Future<Output = v1::Result<()>>) {
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutboundOp>();
+        Self::new_with_eof_drain_timeout(
+            client,
+            outgoing_bytes,
+            incoming_bytes,
+            spawn,
+            DEFAULT_EOF_DRAIN_TIMEOUT,
+        )
+    }
+
+    pub(crate) fn new_with_eof_drain_timeout(
+        client: impl Client + 'static,
+        outgoing_bytes: impl Unpin + AsyncWrite,
+        incoming_bytes: impl Unpin + AsyncRead,
+        spawn: impl Fn(LocalBoxFuture<'static, ()>) + 'static,
+        eof_drain_timeout: Duration,
+    ) -> (Self, impl Future<Output = v1::Result<()>>) {
+        let (out_tx, mut out_rx) = mpsc::channel::<OutboundOp>(OUTBOUND_OP_CAPACITY);
         let (in_tx, mut in_rx) = mpsc::unbounded_channel::<InboundItem>();
+        let outbound_budget = OutboundBudget::default();
 
         let client = Rc::new(client);
         let spawn = Rc::new(spawn);
+        let inbound_out_tx = out_tx.clone();
         spawn({
             let spawn = Rc::clone(&spawn);
             async move {
@@ -261,12 +373,17 @@ impl ClientSideConnection {
                             params,
                             responder,
                         } => {
+                            let out_tx = inbound_out_tx.clone();
                             spawn(
                                 async move {
                                     let res =
                                         dispatch_client_request(&*client, &method, params).await;
-                                    let _ = responder
-                                        .respond_with_result(res.map_err(sdk::Error::from));
+                                    let _ = out_tx
+                                        .send(OutboundOp::Respond {
+                                            responder,
+                                            result: res.map_err(sdk::Error::from),
+                                        })
+                                        .await;
                                 }
                                 .boxed_local(),
                             );
@@ -295,11 +412,11 @@ impl ClientSideConnection {
         });
 
         let (sdk_channel, bridge_channel) = sdk::Channel::duplex();
+        let sdk_budget = outbound_budget.clone();
         let sdk_fut = async move {
-            sdk::Client
-                .v1()
+            sdk::Builder::new(sdk::Client)
                 .on_receive_dispatch(
-                    async move |dispatch: sdk::v1::Dispatch<
+                    async move |dispatch: sdk::Dispatch<
                         sdk::UntypedMessage,
                         sdk::UntypedMessage,
                     >,
@@ -309,14 +426,22 @@ impl ClientSideConnection {
                     sdk::on_receive_dispatch!(),
                 )
                 .with_spawned(move |cx| async move {
-                    drive_outbound_ops(&cx, &mut out_rx).await;
+                    drive_outbound_ops(&cx, &mut out_rx, &sdk_budget).await;
                     Ok(())
                 })
                 .connect_to(sdk_channel)
                 .await
         };
 
-        let io_task = drive_connection_io(sdk_fut, bridge_channel, outgoing_bytes, incoming_bytes);
+        let io_task = drive_connection_io(
+            ConnectionRole::Client,
+            sdk_fut,
+            bridge_channel,
+            outgoing_bytes,
+            incoming_bytes,
+            outbound_budget,
+            eof_drain_timeout,
+        );
         (Self { out_tx }, io_task)
     }
 }
@@ -324,7 +449,17 @@ impl ClientSideConnection {
 #[async_trait::async_trait(?Send)]
 impl Agent for ClientSideConnection {
     async fn initialize(&self, args: v1::InitializeRequest) -> v1::Result<v1::InitializeResponse> {
-        send_request(&self.out_tx, AGENT_METHOD_NAMES.initialize, args).await
+        let params = serde_json::to_value(args).map_err(v1::Error::into_internal_error)?;
+        let mut value = send_raw_request(
+            &self.out_tx,
+            AGENT_METHOD_NAMES.initialize.to_owned(),
+            params,
+        )
+        .await?;
+        normalize_legacy_protocol_version(&mut value);
+        serde_json::from_value(value).map_err(|err| {
+            v1::Error::internal_error().data(format!("failed to deserialize response: {err}"))
+        })
     }
 
     async fn authenticate(
@@ -413,9 +548,9 @@ impl Agent for ClientSideConnection {
 // ── Shared SDK dispatch, outbound pump, and byte-stream bridge ──
 
 fn route_inbound_dispatch(
-    dispatch: sdk::v1::Dispatch<sdk::UntypedMessage, sdk::UntypedMessage>,
+    dispatch: sdk::Dispatch<sdk::UntypedMessage, sdk::UntypedMessage>,
     in_tx: &mpsc::UnboundedSender<InboundItem>,
-) -> sdk::Result<sdk::Handled<sdk::v1::Dispatch<sdk::UntypedMessage, sdk::UntypedMessage>>> {
+) -> sdk::Result<sdk::Handled<sdk::Dispatch<sdk::UntypedMessage, sdk::UntypedMessage>>> {
     match dispatch {
         sdk::Dispatch::Request(msg, responder) => {
             let (method, params) = msg.into_parts();
@@ -442,9 +577,17 @@ fn route_inbound_dispatch(
     }
 }
 
+fn is_valid_jsonrpc_params(params: &serde_json::Value) -> bool {
+    matches!(
+        params,
+        serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_)
+    )
+}
+
 async fn drive_outbound_ops<Peer>(
-    cx: &sdk::v1::ConnectionTo<Peer>,
-    out_rx: &mut mpsc::UnboundedReceiver<OutboundOp>,
+    cx: &sdk::ConnectionTo<Peer>,
+    out_rx: &mut mpsc::Receiver<OutboundOp>,
+    outbound_budget: &OutboundBudget,
 ) where
     Peer: sdk::Role + sdk::role::HasPeer<Peer>,
 {
@@ -455,37 +598,62 @@ async fn drive_outbound_ops<Peer>(
                 params,
                 reply,
             } => {
-                spawn_outbound_request(cx, method, params, reply);
+                if !is_valid_jsonrpc_params(&params) {
+                    let _ = reply.send(Err(v1::Error::invalid_params()
+                        .data("JSON-RPC params must be an object or array")));
+                    continue;
+                }
+                let untyped = match sdk::UntypedMessage::new(&method, params) {
+                    Ok(msg) => msg,
+                    Err(err) => {
+                        let _ = reply.send(Err(err.into()));
+                        continue;
+                    }
+                };
+                outbound_budget.acquire().await;
+                spawn_outbound_request(cx, untyped, reply);
             }
             OutboundOp::Notification {
                 method,
                 params,
                 reply,
             } => {
-                let res = sdk::UntypedMessage::new(&method, params)
-                    .and_then(|msg| cx.send_notification(msg))
-                    .map_err(v1::Error::from);
+                if !is_valid_jsonrpc_params(&params) {
+                    let _ = reply.send(Err(v1::Error::invalid_params()
+                        .data("JSON-RPC params must be an object or array")));
+                    continue;
+                }
+                let untyped = match sdk::UntypedMessage::new(&method, params) {
+                    Ok(msg) => msg,
+                    Err(err) => {
+                        let _ = reply.send(Err(err.into()));
+                        continue;
+                    }
+                };
+                outbound_budget.acquire().await;
+                let res = cx.send_notification(untyped).map_err(v1::Error::from);
+                if res.is_err() {
+                    outbound_budget.release_one();
+                }
                 let _ = reply.send(res);
+            }
+            OutboundOp::Respond { responder, result } => {
+                outbound_budget.acquire().await;
+                if responder.respond_with_result(result).is_err() {
+                    outbound_budget.release_one();
+                }
             }
         }
     }
 }
 
 fn spawn_outbound_request<Peer>(
-    cx: &sdk::v1::ConnectionTo<Peer>,
-    method: String,
-    params: serde_json::Value,
+    cx: &sdk::ConnectionTo<Peer>,
+    untyped: sdk::UntypedMessage,
     reply: oneshot::Sender<v1::Result<serde_json::Value>>,
 ) where
     Peer: sdk::Role + sdk::role::HasPeer<Peer>,
 {
-    let untyped = match sdk::UntypedMessage::new(&method, params) {
-        Ok(msg) => msg,
-        Err(err) => {
-            let _ = reply.send(Err(err.into()));
-            return;
-        }
-    };
     let sent = cx.send_request(untyped);
     // Drive `sent.block_task()` inside `cx.spawn(...)` so dropping the caller's
     // future only drops `reply_rx` and never emits spurious `$/cancel_request`.
@@ -496,85 +664,492 @@ fn spawn_outbound_request<Peer>(
     });
 }
 
+fn is_known_request_method(role: ConnectionRole, method: &str) -> bool {
+    match role {
+        ConnectionRole::Agent => {
+            method == AGENT_METHOD_NAMES.initialize
+                || method == AGENT_METHOD_NAMES.authenticate
+                || method == AGENT_METHOD_NAMES.logout
+                || method == AGENT_METHOD_NAMES.session_new
+                || method == AGENT_METHOD_NAMES.session_load
+                || method == AGENT_METHOD_NAMES.session_list
+                || method == AGENT_METHOD_NAMES.session_resume
+                || method == AGENT_METHOD_NAMES.session_close
+                || method == AGENT_METHOD_NAMES.session_set_mode
+                || method == AGENT_METHOD_NAMES.session_set_model
+                || method == AGENT_METHOD_NAMES.session_set_config_option
+                || method == AGENT_METHOD_NAMES.session_prompt
+        }
+        ConnectionRole::Client => {
+            method == v1::CLIENT_METHOD_NAMES.session_request_permission
+                || method == v1::CLIENT_METHOD_NAMES.fs_write_text_file
+                || method == v1::CLIENT_METHOD_NAMES.fs_read_text_file
+                || method == v1::CLIENT_METHOD_NAMES.terminal_create
+                || method == v1::CLIENT_METHOD_NAMES.terminal_output
+                || method == v1::CLIENT_METHOD_NAMES.terminal_release
+                || method == v1::CLIENT_METHOD_NAMES.terminal_wait_for_exit
+                || method == v1::CLIENT_METHOD_NAMES.terminal_kill
+        }
+    }
+}
+
+fn is_valid_non_null_request_id(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(_) => true,
+        serde_json::Value::Number(n) => n.as_i64().is_some(),
+        _ => false,
+    }
+}
+
+/// Intercepts a recognizable JSON-RPC 2.0 request whose `params` is a scalar
+/// (`bool`, `number`, or `string`).
+///
+/// `agent-client-protocol` 5.6.1 rejects scalar `params` inside `TransportFrame::parse_json`,
+/// losing the request `id` and emitting an uncorrelated `-32600` (`id: null`). Returning a
+/// correlated `-32602` / `-32601` preserves request-ID routing and prevents leader
+/// pending-request counters from leaking.
+fn scalar_params_error_response(
+    role: ConnectionRole,
+    value: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let obj = value.as_object()?;
+    if obj.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0") {
+        return None;
+    }
+    if obj.contains_key("result") || obj.contains_key("error") {
+        return None;
+    }
+    let id = obj.get("id")?;
+    if !is_valid_non_null_request_id(id) {
+        return None;
+    }
+    let method = obj.get("method").and_then(serde_json::Value::as_str)?;
+    let params = obj.get("params")?;
+    if !matches!(
+        params,
+        serde_json::Value::Bool(_) | serde_json::Value::Number(_) | serde_json::Value::String(_)
+    ) {
+        return None;
+    }
+
+    let error = if is_known_request_method(role, method) || method.starts_with('_') {
+        serde_json::json!({
+            "code": -32602,
+            "message": "Invalid params",
+            "data": "params must be an object or array",
+        })
+    } else {
+        serde_json::json!({
+            "code": -32601,
+            "message": "Method not found",
+        })
+    };
+
+    Some(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": error,
+    }))
+}
+
+pub(crate) async fn read_next_line_cancel_safe<R: AsyncRead + Unpin>(
+    reader: &mut futures::io::BufReader<R>,
+    buf: &mut Vec<u8>,
+) -> io::Result<usize> {
+    read_next_line_cancel_safe_with_limit(reader, buf, MAX_LINE_SIZE).await
+}
+
+pub(crate) async fn read_next_line_cancel_safe_with_limit<R: AsyncRead + Unpin>(
+    reader: &mut futures::io::BufReader<R>,
+    buf: &mut Vec<u8>,
+    max_line_size: usize,
+) -> io::Result<usize> {
+    loop {
+        let available = match reader.fill_buf().await {
+            Ok(chunk) => chunk,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            // EOF: if a partial final line without trailing '\n' was buffered
+            // (even across a prior `select_biased!` cancellation), return it now.
+            // The caller clears `buf` after consuming it so the next call returns `Ok(0)`.
+            return Ok(buf.len());
+        }
+
+        let newline_pos = available.iter().position(|&b| b == b'\n');
+        let take = newline_pos.map_or(available.len(), |pos| pos + 1);
+        let new_len = buf.len().saturating_add(take);
+        if new_len > max_line_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("ACP incoming line exceeded maximum size of {max_line_size} bytes"),
+            ));
+        }
+
+        let Some(chunk) = available.get(..take) else {
+            return Err(io::Error::other("buffer slice out of bounds"));
+        };
+        buf.extend_from_slice(chunk);
+        reader.consume_unpin(take);
+
+        if newline_pos.is_some() {
+            return Ok(buf.len());
+        }
+    }
+}
+
+fn encode_frame_line(frame: &sdk::TransportFrame) -> v1::Result<Vec<u8>> {
+    let mut bytes = frame.to_json().map_err(v1::Error::from)?.into_bytes();
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn encode_json_line(value: &serde_json::Value) -> v1::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(value).map_err(v1::Error::into_internal_error)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+async fn write_all_and_flush<W: Unpin + AsyncWrite>(
+    outgoing_bytes: &mut W,
+    bytes: &[u8],
+) -> v1::Result<()> {
+    outgoing_bytes
+        .write_all(bytes)
+        .await
+        .map_err(v1::Error::into_internal_error)?;
+    outgoing_bytes
+        .flush()
+        .await
+        .map_err(v1::Error::into_internal_error)?;
+    Ok(())
+}
+
+async fn close_outgoing<W: Unpin + AsyncWrite>(outgoing_bytes: &mut W) -> v1::Result<()> {
+    if let Err(err) = outgoing_bytes.close().await
+        && !matches!(
+            err.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected
+        )
+    {
+        return Err(v1::Error::into_internal_error(err));
+    }
+    Ok(())
+}
+
+enum WriteOutcome {
+    Written,
+    WrittenAfterEof { remaining: Duration },
+    EofTimedOut,
+}
+
+/// Writes `bytes` + flush to `outgoing_bytes`. While the write is blocked, peeks
+/// `reader.fill_buf()` without consuming bytes so an incoming EOF still triggers
+/// `eof_drain_timeout` instead of hanging forever, while any arriving incoming bytes
+/// stay buffered untouched to preserve pipe backpressure.
+async fn write_bytes_watching_eof<W, R>(
+    outgoing_bytes: &mut W,
+    bytes: &[u8],
+    reader: &mut futures::io::BufReader<R>,
+    eof_drain_timeout: Duration,
+    on_eof: impl FnOnce(),
+) -> v1::Result<WriteOutcome>
+where
+    W: Unpin + AsyncWrite,
+    R: Unpin + AsyncRead,
+{
+    let write_fut = write_all_and_flush(outgoing_bytes, bytes);
+    tokio::pin!(write_fut);
+
+    let mut watch_eof = true;
+    let mut on_eof = Some(on_eof);
+
+    loop {
+        if !watch_eof {
+            write_fut.await?;
+            return Ok(WriteOutcome::Written);
+        }
+
+        tokio::select! {
+            biased;
+            res = &mut write_fut => {
+                res?;
+                return Ok(WriteOutcome::Written);
+            }
+            buf_res = reader.fill_buf() => {
+                match buf_res {
+                    Ok([]) => {
+                        if let Some(f) = on_eof.take() {
+                            f();
+                        }
+                        let start = tokio::time::Instant::now();
+                        match tokio::time::timeout(eof_drain_timeout, &mut write_fut).await {
+                            Ok(res) => {
+                                res?;
+                                let remaining = eof_drain_timeout.saturating_sub(start.elapsed());
+                                return Ok(WriteOutcome::WrittenAfterEof { remaining });
+                            }
+                            Err(_) => {
+                                return Ok(WriteOutcome::EofTimedOut);
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        // Incoming bytes exist; keep them unconsumed in `BufReader`
+                        // and stop polling `reader` until the write finishes.
+                        watch_eof = false;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(v1::Error::into_internal_error(err)),
+                }
+            }
+        }
+    }
+}
+
+enum DrainOutcome {
+    Drained,
+    TimedOut,
+}
+
+async fn drain_outgoing_with_timeout<W: Unpin + AsyncWrite>(
+    bridge_rx: &mut futures::channel::mpsc::UnboundedReceiver<sdk::TransportFrame>,
+    outgoing_bytes: &mut W,
+    outbound_budget: &OutboundBudget,
+    timeout: Duration,
+) -> v1::Result<DrainOutcome> {
+    let drain_fut = async {
+        while let Some(frame) = bridge_rx.next().await {
+            let bytes = encode_frame_line(&frame)?;
+            write_all_and_flush(outgoing_bytes, &bytes).await?;
+            outbound_budget.release_one();
+        }
+        close_outgoing(outgoing_bytes).await?;
+        Ok::<(), v1::Error>(())
+    };
+    match tokio::time::timeout(timeout, drain_fut).await {
+        Ok(res) => {
+            res?;
+            Ok(DrainOutcome::Drained)
+        }
+        Err(_) => Ok(DrainOutcome::TimedOut),
+    }
+}
+
+enum IoPumpOutcome {
+    Drained,
+    TimedOut,
+}
+
 async fn drive_connection_io<F>(
+    role: ConnectionRole,
     sdk_fut: F,
     bridge_channel: sdk::Channel,
     mut outgoing_bytes: impl Unpin + AsyncWrite,
     incoming_bytes: impl Unpin + AsyncRead,
+    outbound_budget: OutboundBudget,
+    eof_drain_timeout: Duration,
 ) -> v1::Result<()>
 where
     F: Future<Output = sdk::Result<()>>,
 {
     let (mut bridge_rx, bridge_tx) = bridge_channel.into_parts();
 
-    let incoming_bridge = async move {
+    let io_pump = async move {
         let mut reader = futures::io::BufReader::new(incoming_bytes);
         let mut raw_line = Vec::new();
+        let mut bridge_tx = Some(bridge_tx);
+
         loop {
-            raw_line.clear();
-            let read = reader
-                .read_until(b'\n', &mut raw_line)
-                .await
-                .map_err(v1::Error::into_internal_error)?;
-            if read == 0 {
-                break;
-            }
-            if raw_line.ends_with(b"\n") {
-                raw_line.pop();
-                if raw_line.ends_with(b"\r") {
-                    raw_line.pop();
+            futures::select_biased! {
+                maybe_frame = bridge_rx.next().fuse() => {
+                    let Some(frame) = maybe_frame else {
+                        drop(bridge_tx.take());
+                        return match tokio::time::timeout(
+                            eof_drain_timeout,
+                            close_outgoing(&mut outgoing_bytes),
+                        )
+                        .await
+                        {
+                            Ok(res) => {
+                                res?;
+                                Ok::<IoPumpOutcome, v1::Error>(IoPumpOutcome::Drained)
+                            }
+                            Err(_) => Ok(IoPumpOutcome::TimedOut),
+                        };
+                    };
+
+                    let bytes = encode_frame_line(&frame)?;
+                    let drop_on_eof = raw_line.is_empty();
+                    match write_bytes_watching_eof(
+                        &mut outgoing_bytes,
+                        &bytes,
+                        &mut reader,
+                        eof_drain_timeout,
+                        || {
+                            if drop_on_eof {
+                                drop(bridge_tx.take());
+                            }
+                        },
+                    )
+                    .await?
+                    {
+                        WriteOutcome::Written => {
+                            outbound_budget.release_one();
+                        }
+                        WriteOutcome::WrittenAfterEof { remaining } => {
+                            outbound_budget.release_one();
+                            if !drop_on_eof {
+                                continue;
+                            }
+                            return match drain_outgoing_with_timeout(
+                                &mut bridge_rx,
+                                &mut outgoing_bytes,
+                                &outbound_budget,
+                                remaining,
+                            )
+                            .await?
+                            {
+                                DrainOutcome::Drained => Ok(IoPumpOutcome::Drained),
+                                DrainOutcome::TimedOut => Ok(IoPumpOutcome::TimedOut),
+                            };
+                        }
+                        WriteOutcome::EofTimedOut => {
+                            drop(bridge_tx.take());
+                            return Ok(IoPumpOutcome::TimedOut);
+                        }
+                    }
+                }
+                read_res = read_next_line_cancel_safe(&mut reader, &mut raw_line).fuse() => {
+                    let read = read_res.map_err(v1::Error::into_internal_error)?;
+                    if read == 0 {
+                        drop(bridge_tx.take());
+                        return match drain_outgoing_with_timeout(
+                            &mut bridge_rx,
+                            &mut outgoing_bytes,
+                            &outbound_budget,
+                            eof_drain_timeout,
+                        )
+                        .await?
+                        {
+                            DrainOutcome::Drained => Ok(IoPumpOutcome::Drained),
+                            DrainOutcome::TimedOut => Ok(IoPumpOutcome::TimedOut),
+                        };
+                    }
+                    if raw_line.ends_with(b"\n") {
+                        raw_line.pop();
+                        if raw_line.ends_with(b"\r") {
+                            raw_line.pop();
+                        }
+                    }
+                    let line = String::from_utf8(std::mem::take(&mut raw_line)).unwrap_or_else(|err| {
+                        tracing::debug!("Replaced invalid UTF-8 in incoming ACP line");
+                        String::from_utf8_lossy(err.as_bytes()).into_owned()
+                    });
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&line)
+                        && let Some(err_resp) = scalar_params_error_response(role, &parsed)
+                    {
+                        let bytes = encode_json_line(&err_resp)?;
+                        match write_bytes_watching_eof(
+                            &mut outgoing_bytes,
+                            &bytes,
+                            &mut reader,
+                            eof_drain_timeout,
+                            || {
+                                drop(bridge_tx.take());
+                            },
+                        )
+                        .await?
+                        {
+                            WriteOutcome::Written => continue,
+                            WriteOutcome::WrittenAfterEof { remaining } => {
+                                return match drain_outgoing_with_timeout(
+                                    &mut bridge_rx,
+                                    &mut outgoing_bytes,
+                                    &outbound_budget,
+                                    remaining,
+                                )
+                                .await?
+                                {
+                                    DrainOutcome::Drained => Ok(IoPumpOutcome::Drained),
+                                    DrainOutcome::TimedOut => Ok(IoPumpOutcome::TimedOut),
+                                };
+                            }
+                            WriteOutcome::EofTimedOut => {
+                                drop(bridge_tx.take());
+                                return Ok(IoPumpOutcome::TimedOut);
+                            }
+                        }
+                    }
+
+                    let frame = sdk::TransportFrame::parse_json(&line);
+                    if let Some(tx) = &bridge_tx
+                        && tx.unbounded_send(frame).is_err()
+                    {
+                        drop(bridge_tx.take());
+                        return match drain_outgoing_with_timeout(
+                            &mut bridge_rx,
+                            &mut outgoing_bytes,
+                            &outbound_budget,
+                            eof_drain_timeout,
+                        )
+                        .await?
+                        {
+                            DrainOutcome::Drained => Ok(IoPumpOutcome::Drained),
+                            DrainOutcome::TimedOut => Ok(IoPumpOutcome::TimedOut),
+                        };
+                    }
+                    // Yield once after forwarding an incoming frame so `sdk_driver`
+                    // and local handlers can enqueue responses into `bridge_rx`
+                    // before we pull another buffered line out of `BufReader`.
+                    tokio::task::yield_now().await;
                 }
             }
-            let line = String::from_utf8(std::mem::take(&mut raw_line)).unwrap_or_else(|err| {
-                tracing::debug!("Replaced invalid UTF-8 in incoming ACP line");
-                String::from_utf8_lossy(err.as_bytes()).into_owned()
-            });
-            if line.trim().is_empty() {
-                continue;
-            }
-            let frame = sdk::TransportFrame::parse_json(&line);
-            if bridge_tx.unbounded_send(frame).is_err() {
-                break;
-            }
         }
-        drop(bridge_tx);
-        Ok::<(), v1::Error>(())
-    };
-
-    let outgoing_bridge = async move {
-        while let Some(frame) = bridge_rx.next().await {
-            let mut bytes = frame.to_json().map_err(v1::Error::from)?.into_bytes();
-            bytes.push(b'\n');
-            outgoing_bytes
-                .write_all(&bytes)
-                .await
-                .map_err(v1::Error::into_internal_error)?;
-            outgoing_bytes
-                .flush()
-                .await
-                .map_err(v1::Error::into_internal_error)?;
-        }
-        if let Err(err) = outgoing_bytes.close().await
-            && !matches!(
-                err.kind(),
-                io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected
-            )
-        {
-            return Err(v1::Error::into_internal_error(err));
-        }
-        Ok::<(), v1::Error>(())
     };
 
     let sdk_driver = async move { sdk_fut.await.map_err(v1::Error::from) };
 
-    futures::future::try_join3(sdk_driver, incoming_bridge, outgoing_bridge).await?;
-    Ok(())
+    let sdk_driver = pin!(sdk_driver);
+    let io_pump = pin!(io_pump);
+
+    match futures::future::select(sdk_driver, io_pump).await {
+        futures::future::Either::Left((sdk_res, io_pump)) => {
+            sdk_res?;
+            match tokio::time::timeout(eof_drain_timeout, io_pump).await {
+                Ok(Ok(IoPumpOutcome::Drained)) => Ok(()),
+                Ok(Ok(IoPumpOutcome::TimedOut)) | Err(_) => {
+                    tracing::warn!(
+                        timeout = ?eof_drain_timeout,
+                        "ACP outgoing drain timed out after SDK shutdown; closing connection"
+                    );
+                    Ok(())
+                }
+                Ok(Err(err)) => Err(err),
+            }
+        }
+        futures::future::Either::Right((io_res, sdk_driver)) => match io_res? {
+            IoPumpOutcome::Drained => sdk_driver.await,
+            IoPumpOutcome::TimedOut => {
+                tracing::warn!(
+                    timeout = ?eof_drain_timeout,
+                    "ACP outgoing drain timed out after EOF; dropping SDK driver"
+                );
+                Ok(())
+            }
+        },
+    }
 }
 
 // ── Outbound typed helpers ──
 
 async fn send_raw_request(
-    out_tx: &mpsc::UnboundedSender<OutboundOp>,
+    out_tx: &mpsc::Sender<OutboundOp>,
     method: String,
     params: serde_json::Value,
 ) -> v1::Result<serde_json::Value> {
@@ -585,6 +1160,7 @@ async fn send_raw_request(
             params,
             reply: reply_tx,
         })
+        .await
         .map_err(|_| v1::Error::internal_error().data("connection closed"))?;
     reply_rx
         .await
@@ -592,7 +1168,7 @@ async fn send_raw_request(
 }
 
 async fn send_raw_notification(
-    out_tx: &mpsc::UnboundedSender<OutboundOp>,
+    out_tx: &mpsc::Sender<OutboundOp>,
     method: String,
     params: serde_json::Value,
 ) -> v1::Result<()> {
@@ -603,6 +1179,7 @@ async fn send_raw_notification(
             params,
             reply: reply_tx,
         })
+        .await
         .map_err(|_| v1::Error::internal_error().data("connection closed"))?;
     reply_rx
         .await
@@ -610,7 +1187,7 @@ async fn send_raw_notification(
 }
 
 async fn send_request<Req: Serialize, Res: DeserializeOwned>(
-    out_tx: &mpsc::UnboundedSender<OutboundOp>,
+    out_tx: &mpsc::Sender<OutboundOp>,
     method: &str,
     args: Req,
 ) -> v1::Result<Res> {
@@ -622,7 +1199,7 @@ async fn send_request<Req: Serialize, Res: DeserializeOwned>(
 }
 
 async fn send_notification<N: Serialize>(
-    out_tx: &mpsc::UnboundedSender<OutboundOp>,
+    out_tx: &mpsc::Sender<OutboundOp>,
     method: &str,
     args: N,
 ) -> v1::Result<()> {
@@ -631,7 +1208,7 @@ async fn send_notification<N: Serialize>(
 }
 
 async fn send_ext_request(
-    out_tx: &mpsc::UnboundedSender<OutboundOp>,
+    out_tx: &mpsc::Sender<OutboundOp>,
     args: v1::ExtRequest,
 ) -> v1::Result<v1::ExtResponse> {
     let method = format!("_{}", args.method);
@@ -642,7 +1219,7 @@ async fn send_ext_request(
 }
 
 async fn send_ext_notification(
-    out_tx: &mpsc::UnboundedSender<OutboundOp>,
+    out_tx: &mpsc::Sender<OutboundOp>,
     args: v1::ExtNotification,
 ) -> v1::Result<()> {
     let method = format!("_{}", args.method);
@@ -652,6 +1229,23 @@ async fn send_ext_notification(
 
 // ── Inbound dispatch helpers ──
 
+/// Maps legacy string `protocolVersion` values (e.g. `"1"`, `"0.1.0"`) to numeric `0`
+/// (`ProtocolVersion::V0`), matching `agent-client-protocol-schema` 0.11.4's
+/// `ProtocolVersionVisitor::visit_str`.
+fn normalize_legacy_protocol_version(value: &mut serde_json::Value) {
+    if let Some(obj) = value.as_object_mut()
+        && matches!(
+            obj.get("protocolVersion"),
+            Some(serde_json::Value::String(_))
+        )
+    {
+        obj.insert(
+            "protocolVersion".to_owned(),
+            serde_json::Value::Number(0.into()),
+        );
+    }
+}
+
 fn serialize_response<T: Serialize>(resp: T) -> v1::Result<serde_json::Value> {
     serde_json::to_value(resp).map_err(v1::Error::into_internal_error)
 }
@@ -659,10 +1253,11 @@ fn serialize_response<T: Serialize>(resp: T) -> v1::Result<serde_json::Value> {
 async fn dispatch_agent_request<A: Agent>(
     agent: &A,
     method: &str,
-    params: serde_json::Value,
+    mut params: serde_json::Value,
 ) -> v1::Result<serde_json::Value> {
     match method {
         m if m == AGENT_METHOD_NAMES.initialize => {
+            normalize_legacy_protocol_version(&mut params);
             let req = serde_json::from_value(params)?;
             serialize_response(agent.initialize(req).await?)
         }

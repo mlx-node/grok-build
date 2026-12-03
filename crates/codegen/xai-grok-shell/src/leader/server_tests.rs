@@ -4875,3 +4875,170 @@ async fn leader_client_id_dropped_when_target_disconnected() {
 
     cancel.cancel();
 }
+
+#[tokio::test]
+async fn leader_scalar_params_returns_correlated_32602_and_clears_agent_busy() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
+    use xai_acp_lib::acp;
+
+    struct MinimalAgent;
+
+    #[async_trait::async_trait(?Send)]
+    impl acp::Agent for MinimalAgent {
+        async fn initialize(
+            &self,
+            _args: acp::InitializeRequest,
+        ) -> acp::Result<acp::InitializeResponse> {
+            Ok(acp::InitializeResponse::new(acp::ProtocolVersion::V1))
+        }
+
+        async fn authenticate(
+            &self,
+            _args: acp::AuthenticateRequest,
+        ) -> acp::Result<acp::AuthenticateResponse> {
+            Ok(acp::AuthenticateResponse::new())
+        }
+
+        async fn new_session(
+            &self,
+            _args: acp::NewSessionRequest,
+        ) -> acp::Result<acp::NewSessionResponse> {
+            Ok(acp::NewSessionResponse::new("sess-1"))
+        }
+
+        async fn prompt(&self, _args: acp::PromptRequest) -> acp::Result<acp::PromptResponse> {
+            Ok(acp::PromptResponse::new(acp::StopReason::EndTurn))
+        }
+
+        async fn cancel(&self, _args: acp::CancelNotification) -> acp::Result<()> {
+            Ok(())
+        }
+    }
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let temp = TempDir::new().unwrap();
+            let sock_path = temp.path().join("scalar_params_roundtrip.sock");
+            let mut handle = spawn_leader_server(sock_path.clone()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // Wire leader's `acp_rx` / `response_tx` directly to a real `AgentSideConnection`.
+            let (agent_in_read, mut agent_in_write) = tokio::io::duplex(64 * 1024);
+            let (agent_out_write, agent_out_read) = tokio::io::duplex(64 * 1024);
+            let (_agent_conn, agent_io) = acp::AgentSideConnection::new(
+                MinimalAgent,
+                agent_out_write.compat_write(),
+                agent_in_read.compat(),
+                |fut| {
+                    tokio::task::spawn_local(fut);
+                },
+            );
+            let agent_io_task = tokio::task::spawn_local(async move {
+                let _ = agent_io.await;
+            });
+
+            let req_pump = tokio::task::spawn_local(async move {
+                while let Some(line) = handle.acp_rx.recv().await {
+                    if agent_in_write.write_all(line.as_bytes()).await.is_err()
+                        || agent_in_write.write_all(b"\n").await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+
+            let response_tx = handle.response_tx.clone();
+            let resp_pump = tokio::task::spawn_local(async move {
+                let mut reader = BufReader::new(agent_out_read);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let msg = line.trim_end_matches(['\r', '\n']).to_string();
+                            if !msg.is_empty() && response_tx.send(msg).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
+            let (mut reader, mut writer) = connect_and_register(&sock_path, "test-client").await;
+
+            // 1. Send `session/set_model` with scalar `"params": "bad"` — must return correlated
+            //    `-32602` with original id 77 AND clear `agent_busy` (pending_requests == 0).
+            write_message(
+                &mut writer,
+                &ClientMessage::Acp {
+                    payload:
+                        r#"{"jsonrpc":"2.0","id":77,"method":"session/set_model","params":"bad"}"#
+                            .into(),
+                },
+            )
+            .await
+            .unwrap();
+
+            let msg = tokio::time::timeout(Duration::from_secs(5), read_message(&mut reader))
+                .await
+                .expect("timed out waiting for correlated -32602 error response")
+                .unwrap();
+            let ServerMessage::Acp { payload } = msg else {
+                panic!("expected ServerMessage::Acp, got {msg:?}");
+            };
+            let resp: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(j(&resp, "/id"), &serde_json::json!(77));
+            assert_eq!(j(&resp, "/error/code"), &serde_json::json!(-32602));
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while handle.agent_busy.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect(
+                "agent_busy must return to false (pending_requests == 0) after scalar-params error",
+            );
+
+            // 2. Send unknown method with scalar params — must return correlated `-32601`
+            //    and keep `agent_busy == false`.
+            write_message(
+                &mut writer,
+                &ClientMessage::Acp {
+                    payload:
+                        r#"{"jsonrpc":"2.0","id":"req-99","method":"unknown/method","params":123}"#
+                            .into(),
+                },
+            )
+            .await
+            .unwrap();
+
+            let msg2 = tokio::time::timeout(Duration::from_secs(5), read_message(&mut reader))
+                .await
+                .expect("timed out waiting for correlated -32601 error response")
+                .unwrap();
+            let ServerMessage::Acp { payload: payload2 } = msg2 else {
+                panic!("expected ServerMessage::Acp, got {msg2:?}");
+            };
+            let resp2: serde_json::Value = serde_json::from_str(&payload2).unwrap();
+            assert_eq!(j(&resp2, "/id"), &serde_json::json!("req-99"));
+            assert_eq!(j(&resp2, "/error/code"), &serde_json::json!(-32601));
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while handle.agent_busy.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("agent_busy must return to false after unknown-method scalar-params error");
+
+            handle.cancel.cancel();
+            req_pump.abort();
+            resp_pump.abort();
+            agent_io_task.abort();
+        })
+        .await;
+}

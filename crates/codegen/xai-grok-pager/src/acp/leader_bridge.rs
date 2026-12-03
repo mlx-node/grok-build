@@ -349,7 +349,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
-                    "protocolVersion": 1,
+                    "protocolVersion": "1",
                     "serverCapabilities": {},
                     "authMethods": []
                 }
