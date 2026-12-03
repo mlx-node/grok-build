@@ -10675,6 +10675,7 @@ dependencies = [
  "xai-dirs",
  "xai-grok-config",
  "xai-grok-env",
+ "xai-grok-extra-ca",
  "xai-grok-image",
  "xai-grok-permission-rules",
  "xai-grok-test-support",

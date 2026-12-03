@@ -112,13 +112,15 @@ pub(super) fn backend_tool_display(name: &str) -> (String, acp::ToolKind, serde_
 }
 
 /// The backend reports each call's real success or failure in the payload's `status` field.
-/// A `"failed"` status becomes [`acp::ToolCallStatus::Failed`]; any other or absent status stays `Completed`.
+/// `"failed"` and `"incomplete"` statuses become [`acp::ToolCallStatus::Failed`]; any other or absent status stays `Completed`.
 /// Consumers, notably the headless `streaming-messages-json` `web_search_tool_result_error` branch, see the real failure instead of `Completed`.
 pub(super) fn backend_tool_call_status(result: Option<&serde_json::Value>) -> acp::ToolCallStatus {
-    let failed = result
-        .and_then(|r| r.get("status"))
-        .and_then(serde_json::Value::as_str)
-        == Some("failed");
+    let failed = matches!(
+        result
+            .and_then(|r| r.get("status"))
+            .and_then(serde_json::Value::as_str),
+        Some("failed" | "incomplete")
+    );
     if failed {
         acp::ToolCallStatus::Failed
     } else {
@@ -416,7 +418,7 @@ mod tests {
         .expect("serialize web_search_call payload")
     }
 
-    /// A backend web-search failure must map to ACP `Failed` so the headless `web_search_tool_result_error` branch is reachable in production.
+    /// Backend web-search `"failed"` and `"incomplete"` statuses must map to ACP `Failed` so the headless `web_search_tool_result_error` branch is reachable in production.
     /// A completed call or an absent payload stays `Completed`.
     /// Exercises the real payload shape, not a hand-built status.
     #[test]
@@ -431,6 +433,19 @@ mod tests {
         );
         assert_eq!(
             backend_tool_call_status(Some(&failed)),
+            acp::ToolCallStatus::Failed
+        );
+
+        let incomplete = web_search_payload(rs::WebSearchCallStatus::Incomplete);
+        assert_eq!(
+            incomplete
+                .pointer("/status")
+                .unwrap_or(&serde_json::Value::Null),
+            "incomplete",
+            "wire field name is `status`"
+        );
+        assert_eq!(
+            backend_tool_call_status(Some(&incomplete)),
             acp::ToolCallStatus::Failed
         );
 

@@ -46,6 +46,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn download_url(url: &str) -> Result<reqwest::blocking::Response, reqwest::Error> {
+    xai_grok_extra_ca::build_blocking_reqwest_client(|b| b)?
+        .get(url)
+        .send()
+}
+
 /// Download + embed fd as an optional vendored file-search binary, mirroring the ripgrep bundling
 /// (release-only or `GROK_TOOLS_BUNDLE_FD_PATH` override), plus pinned per-asset SHA-256
 /// verification of the downloaded tarball.
@@ -117,7 +123,7 @@ fn bundle_fd() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let bytes: Vec<u8> = {
-        let resp = reqwest::blocking::get(&url).map_err(|e| {
+        let resp = download_url(&url).map_err(|e| {
             format!(
                 "Failed to download fd: {e}\nSet GROK_TOOLS_BUNDLE_FD_PATH to a local fd for offline builds."
             )
@@ -314,7 +320,7 @@ fn bundle_rg() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let bytes: Vec<u8> = {
-        let resp = reqwest::blocking::get(&url).map_err(|e| {
+        let resp = download_url(&url).map_err(|e| {
             format!(
                 "Failed to download ripgrep: {}\nSet GROK_TOOLS_BUNDLE_RG_PATH to a local rg for offline builds.",
                 e

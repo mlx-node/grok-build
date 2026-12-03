@@ -423,3 +423,62 @@ fn messages_backend_web_search_queries_only_folds_inline() {
     let result = out.last().expect("result line");
     assert_eq!(at(result, "/usage/server_tool_use/web_search_requests"), 1);
 }
+
+#[test]
+fn messages_backend_web_search_incomplete_emits_error_not_counted() {
+    use xai_grok_shell::sampling::rs;
+
+    #[allow(deprecated)]
+    let call = rs::WebSearchToolCall {
+        id: "ws_incomplete".to_string(),
+        status: rs::WebSearchCallStatus::Incomplete,
+        action: Some(rs::WebSearchToolCallAction::Search(
+            rs::WebSearchActionSearch {
+                query: None,
+                queries: Some(vec!["rust async".into()]),
+                sources: Some(vec![]),
+            },
+        )),
+    };
+    let raw_output = serde_json::to_value(&call).expect("serialize WebSearchToolCall");
+    assert_eq!(at(&raw_output, "/status"), "incomplete");
+    assert_eq!(at(&raw_output, "/action/type"), "search");
+    assert_eq!(at(&raw_output, "/action/queries"), &json!(["rust async"]));
+    assert_eq!(at(&raw_output, "/action/sources"), &json!([]));
+
+    let mut r = messages(false);
+    r.reduce(StreamEvent::AgentMessage("searching".into()));
+    r.reduce(StreamEvent::ToolCall(web_search_call("ws_incomplete")));
+    assert!(
+        r.reduce(StreamEvent::ToolCallUpdate(ToolCallUpdateEvent {
+            tool_call_id: "ws_incomplete".into(),
+            status: Some(acp::ToolCallStatus::Failed),
+            content: json!([]),
+            raw_output,
+            locations: json!([]),
+        }))
+        .is_empty()
+    );
+    let out = r.finish(&end_turn());
+    let assistant = out
+        .iter()
+        .find(|m| at(m, "/type") == "assistant")
+        .expect("assistant frame");
+    let content = at(assistant, "/message/content").as_array().unwrap();
+    let stu = content
+        .iter()
+        .find(|b| at(b, "/type") == "server_tool_use")
+        .expect("server_tool_use still paired with the error result");
+    assert_eq!(at(stu, "/id"), "ws_incomplete");
+    assert_eq!(at(stu, "/input/query"), "rust async");
+    let res = content
+        .iter()
+        .find(|b| at(b, "/type") == "web_search_tool_result")
+        .expect("web_search_tool_result");
+    assert_eq!(at(res, "/tool_use_id"), "ws_incomplete");
+    assert_eq!(at(res, "/content/type"), "web_search_tool_result_error");
+    assert_eq!(at(res, "/content/error_code"), "unavailable");
+    assert!(out.iter().all(|m| at(m, "/type") != "user"));
+    let result = out.last().expect("result line");
+    assert_eq!(at(result, "/usage/server_tool_use/web_search_requests"), 0);
+}

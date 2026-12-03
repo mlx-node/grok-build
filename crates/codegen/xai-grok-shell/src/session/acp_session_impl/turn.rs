@@ -25,6 +25,67 @@ enum StructuredOutputStep {
     /// No sole StructuredOutput call (absent, or co-emitted with real tools that should run this round).
     Proceed,
 }
+/// Cap for remote `--json-schema` `$ref` payloads (1 MiB) so an external reference cannot exhaust memory.
+const MAX_REMOTE_SCHEMA_BYTES: u64 = 1024 * 1024;
+const REMOTE_SCHEMA_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const REMOTE_SCHEMA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Debug)]
+struct StructuredOutputSchemaRetriever;
+
+impl jsonschema::Retrieve for StructuredOutputSchemaRetriever {
+    fn retrieve(
+        &self,
+        uri: &jsonschema::Uri<String>,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        let parsed = url::Url::parse(uri.as_str())?;
+        match parsed.scheme() {
+            "http" | "https" => {
+                use std::io::Read as _;
+
+                let client = xai_grok_extra_ca::build_blocking_reqwest_client(|b| {
+                    b.connect_timeout(REMOTE_SCHEMA_CONNECT_TIMEOUT)
+                        .timeout(REMOTE_SCHEMA_TIMEOUT)
+                })?;
+                let resp = client.get(parsed.as_str()).send()?.error_for_status()?;
+                let mut buf = Vec::new();
+                let read_bytes = resp
+                    .take(MAX_REMOTE_SCHEMA_BYTES + 1)
+                    .read_to_end(&mut buf)?;
+                if (read_bytes as u64) > MAX_REMOTE_SCHEMA_BYTES {
+                    return Err(format!(
+                        "remote schema at {uri} exceeds maximum size of {MAX_REMOTE_SCHEMA_BYTES} bytes"
+                    )
+                    .into());
+                }
+                Ok(serde_json::from_slice(&buf)?)
+            }
+            "file" => {
+                let path = parsed
+                    .to_file_path()
+                    .map_err(|()| format!("invalid file schema URI: {uri}"))?;
+                let bytes = std::fs::read(&path)?;
+                Ok(serde_json::from_slice(&bytes)?)
+            }
+            other => {
+                Err(format!("unsupported schema reference URI scheme `{other}`: {uri}").into())
+            }
+        }
+    }
+}
+
+/// Compile a user-supplied `--json-schema` validator with bounded HTTP/HTTPS retrieval (honoring the
+/// grok TLS policy) and local `file://` retrieval. Must be called outside an async Tokio worker
+/// thread (e.g. via `tokio::task::spawn_blocking`) because remote resolution uses a blocking client.
+fn compile_structured_output_validator(
+    schema: &serde_json::Value,
+) -> Result<jsonschema::Validator, String> {
+    jsonschema::options()
+        .with_retriever(StructuredOutputSchemaRetriever)
+        .build(schema)
+        .map_err(|e| format!("invalid output schema: {e}"))
+}
+
 /// Parse `raw` as JSON and validate it against a `validator` compiled once per turn.
 /// Returns the value on success, or a human-readable error (shown to the model on retry and to the client as `structuredOutputError`).
 /// A `validator` of `Err` means the user's schema itself was invalid.
@@ -2052,9 +2113,18 @@ impl SessionActor {
         let transient_retry_enabled = self.transient_retry_enabled;
         let mut turn_span_totals = TurnSpanTotals::default();
         let mut structured_output_retries: u32 = 0;
-        let structured_output_validator = json_schema.as_ref().map(|schema| {
-            jsonschema::validator_for(schema).map_err(|e| format!("invalid output schema: {e}"))
-        });
+        let structured_output_validator = match json_schema.as_ref() {
+            Some(schema) => {
+                let schema = schema.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    compile_structured_output_validator(&schema)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("invalid output schema: {e}")));
+                Some(result)
+            }
+            None => None,
+        };
         let schema_ok = matches!(structured_output_validator, Some(Ok(_)));
         let native_backend = if json_schema.is_some() {
             match self.chat_state_handle.get_sampling_config().await {
@@ -3439,7 +3509,9 @@ mod user_echo_broadcast_tests {
 }
 #[cfg(test)]
 mod structured_output_validation_tests {
-    use super::validate_structured_output;
+    use super::{
+        MAX_REMOTE_SCHEMA_BYTES, compile_structured_output_validator, validate_structured_output,
+    };
     fn validator() -> Result<jsonschema::Validator, String> {
         let schema = serde_json::json!({
             "type": "object",
@@ -3447,7 +3519,7 @@ mod structured_output_validation_tests {
             "required": ["name", "age"],
             "additionalProperties": false,
         });
-        jsonschema::validator_for(&schema).map_err(|e| e.to_string())
+        compile_structured_output_validator(&schema)
     }
     #[test]
     fn accepts_conforming_json() {
@@ -3486,10 +3558,10 @@ mod structured_output_validation_tests {
         std::fs::write(&ref_path, ref_schema.to_string()).expect("write referenced schema");
         let ref_url = url::Url::from_file_path(&ref_path).expect("file URL for referenced schema");
         let root_schema = serde_json::json!({ "$ref": ref_url.as_str() });
-        let compiled = jsonschema::validator_for(&root_schema).map_err(|e| e.to_string());
+        let compiled = compile_structured_output_validator(&root_schema);
         assert!(
             compiled.is_ok(),
-            "file:// $ref must compile with jsonschema resolve-file enabled: {:?}",
+            "file:// $ref must compile via compile_structured_output_validator: {:?}",
             compiled.as_ref().err()
         );
 
@@ -3501,6 +3573,136 @@ mod structured_output_validation_tests {
 
         let err = validate_structured_output(&compiled, r#"{"name":"alice"}"#).unwrap_err();
         assert!(err.starts_with("output does not match the required schema: "));
+    }
+    #[tokio::test]
+    async fn resolves_remote_http_schema_ref() {
+        use std::io::{Read as _, Write as _};
+
+        let ref_schema = serde_json::json!({
+            "type": "object",
+            "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+            "required": ["name", "age"],
+            "additionalProperties": false,
+        })
+        .to_string();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let body = ref_schema.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept connection");
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut req_buf = [0u8; 4096];
+            let mut received = Vec::new();
+            loop {
+                match stream.read(&mut req_buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Some(chunk) = req_buf.get(..n) {
+                            received.extend_from_slice(chunk);
+                        }
+                        if received.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).expect("write response");
+            let _ = stream.flush();
+        });
+
+        let root_schema = serde_json::json!({
+            "$ref": format!("http://{addr}/person.schema.json")
+        });
+        let compiled = tokio::task::spawn_blocking(move || {
+            compile_structured_output_validator(&root_schema)
+        })
+        .await
+        .expect("spawn_blocking must not panic");
+
+        assert!(
+            compiled.is_ok(),
+            "http:// $ref must compile inside tokio runtime via spawn_blocking: {:?}",
+            compiled.as_ref().err()
+        );
+        server.join().expect("server thread must finish");
+
+        let v = validate_structured_output(&compiled, r#"{"name":"alice","age":30}"#).unwrap();
+        assert_eq!(
+            v.pointer("/name").unwrap_or(&serde_json::Value::Null),
+            "alice"
+        );
+
+        let err = validate_structured_output(&compiled, r#"{"name":"alice"}"#).unwrap_err();
+        assert!(err.starts_with("output does not match the required schema: "));
+    }
+    #[tokio::test]
+    async fn rejects_oversized_remote_http_schema_ref() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let oversized_len = (MAX_REMOTE_SCHEMA_BYTES as usize) + 64;
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept connection");
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut req_buf = [0u8; 4096];
+            let mut received = Vec::new();
+            loop {
+                match stream.read(&mut req_buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Some(chunk) = req_buf.get(..n) {
+                            received.extend_from_slice(chunk);
+                        }
+                        if received.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let body = vec![b' '; oversized_len];
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        });
+
+        let root_schema = serde_json::json!({
+            "$ref": format!("http://{addr}/huge.schema.json")
+        });
+        let err = tokio::task::spawn_blocking(move || {
+            compile_structured_output_validator(&root_schema)
+        })
+        .await
+        .expect("spawn_blocking must not panic")
+        .unwrap_err();
+
+        server.join().expect("server thread must finish");
+        assert!(
+            err.contains("exceeds maximum size"),
+            "oversized remote schema must be rejected: {err}"
+        );
+    }
+    #[test]
+    fn rejects_unsupported_schema_ref_scheme() {
+        let root_schema = serde_json::json!({
+            "$ref": "ftp://example.com/person.schema.json"
+        });
+        let err = compile_structured_output_validator(&root_schema).unwrap_err();
+        assert!(
+            err.contains("unsupported schema reference URI scheme"),
+            "non-http(s)/file scheme must be rejected: {err}"
+        );
     }
 }
 #[cfg(test)]
