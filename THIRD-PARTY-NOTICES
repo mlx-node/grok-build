@@ -90,7 +90,7 @@ Additional requirements / notices:
   Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-agent-client-protocol 0.10.4
+agent-client-protocol 5.6.1
 --------------------------------------------------------------------------------
 Source:  https://github.com/agentclientprotocol/rust-sdk
 License: Apache-2.0
@@ -105,7 +105,22 @@ Additional requirements / notices:
   Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
 
 --------------------------------------------------------------------------------
-agent-client-protocol-schema 0.11.4
+agent-client-protocol-derive 5.6.1
+--------------------------------------------------------------------------------
+Source:  https://github.com/agentclientprotocol/rust-sdk
+License: Apache-2.0
+
+Copyright notice:
+  Copyright holders / authors (from package metadata):
+    - Zed <hi@zed.dev>
+
+License text: see Part II — Apache-2.0
+
+Additional requirements / notices:
+  Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
+
+--------------------------------------------------------------------------------
+agent-client-protocol-schema 1.22.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/agentclientprotocol/agent-client-protocol
 License: Apache-2.0
@@ -4595,6 +4610,20 @@ License: MIT  (upstream declares: MIT OR Apache-2.0)
 Copyright notice:
   Copyright (c) 2016 Alex Crichton
   Copyright (c) 2017 The Tokio Authors
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+futures-concurrency 7.7.1
+--------------------------------------------------------------------------------
+Source:  https://github.com/yoshuawuyts/futures-concurrency
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) 2020 Yoshua Wuyts
 
 License text: see Part II — MIT
 
@@ -9502,7 +9531,7 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
-pin-project 1.1.11
+pin-project 1.2.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/taiki-e/pin-project
 License: MIT  (upstream declares: Apache-2.0 OR MIT)
@@ -9516,7 +9545,7 @@ Additional requirements / notices:
   Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-pin-project-internal 1.1.11
+pin-project-internal 1.2.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/taiki-e/pin-project
 License: MIT  (upstream declares: Apache-2.0 OR MIT)
@@ -11664,6 +11693,39 @@ License text: see Part II — MIT
 
 Additional requirements / notices:
   Upstream license expression: MIT/Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+serde_with 3.25.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/jonasbb/serde_with/
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) 2015
+  Copyright holders / authors (from package metadata):
+    - Jonas Bushart
+    - Marcin Kaźmierczak
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+serde_with_macros 3.25.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/jonasbb/serde_with/
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) 2015
+  Copyright holders / authors (from package metadata):
+    - Jonas Bushart
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
 serde_yaml 0.9.34+deprecated

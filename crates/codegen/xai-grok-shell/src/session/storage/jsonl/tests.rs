@@ -4,7 +4,7 @@ use crate::session::info::Info;
 use crate::session::persistence::default_model_id;
 use crate::session::storage::{CopySessionOptions, SessionUpdate};
 use crate::tools::todo::TodoState;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use tempfile::TempDir;
 fn create_test_info() -> Info {
     Info {
@@ -168,7 +168,7 @@ async fn test_jsonl_round_trip() {
 /// The update stream is the durable source of truth.
 #[tokio::test]
 async fn load_rebuilds_chat_history_from_updates() {
-    use agent_client_protocol::{
+    use xai_acp_lib::acp::{
         ContentBlock, ContentChunk, SessionUpdate as Acp, TextContent,
     };
     let temp_dir = TempDir::new().unwrap();

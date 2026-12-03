@@ -5,7 +5,7 @@ use super::queue::{maybe_drain_queue, note_peek_page_flip};
 use super::settings::ui::{refresh_open_settings_modals, save_success_toast};
 use crate::app::actions::Effect;
 use crate::app::app_view::{ActiveView, AppView};
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use xai_grok_tools::types::SessionMode;
 
 /// Show the current plan: if a plan file exists, open it in the preview overlay popover.

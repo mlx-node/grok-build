@@ -6,13 +6,13 @@ edition.workspace = true
 description = "Registry of open sessions (UI clients and session actors) in a lock-guarded JSON file under the grok home"
 
 [dependencies]
-# `SessionId`, the key each registry entry is filed under.
-agent-client-protocol = { workspace = true }
 # `opened_at` timestamps.
 chrono = { workspace = true, features = ["serde"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
+# `SessionId`, the key each registry entry is filed under.
+xai-acp-lib = { workspace = true }
 # `grok_home()` supplies the directory the registry file lives in.
 xai-grok-config = { workspace = true }
 

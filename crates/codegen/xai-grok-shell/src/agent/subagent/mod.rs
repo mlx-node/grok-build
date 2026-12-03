@@ -20,7 +20,7 @@ use crate::session::{
 };
 use crate::terminal::AsyncTerminalRunner;
 use crate::tools::ToolContext;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -329,7 +329,7 @@ pub(crate) struct SubagentSpawnContext {
     pub allowed_subagent_types: Option<Vec<String>>,
     /// Parent's MCP server configs for resolving named references in agent mcpServers. NOTE: This is a snapshot from `SessionHandle` (populated at spawn_session_actor time).
     /// Servers added later via `UpdateMcpServers` (managed MCPs, plugin reload) will not appear here. Named references only resolve against the initial config.
-    pub parent_mcp_configs: Vec<agent_client_protocol::McpServer>,
+    pub parent_mcp_configs: Vec<xai_acp_lib::acp::McpServer>,
     /// Parent's managed MCP state handle (Arc-shared, no re-fetch).
     pub managed_mcp_state: crate::session::managed_mcp::ManagedMcpStateHandle,
     /// Snapshot of the parent session's MCP client pool at spawn time.

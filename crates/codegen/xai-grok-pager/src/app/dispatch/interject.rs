@@ -198,7 +198,7 @@ mod tests {
     use crate::app::agent::AgentId;
     use crate::app::dispatch::router::dispatch;
     use crate::app::dispatch::tests::test_app_with_agent;
-    use agent_client_protocol as acp;
+    use xai_acp_lib::acp;
 
     /// Composer-clear ownership: dispatch NEVER touches the composer.
     /// The only composer-text producer (the InterjectPrompt registry arm) clears it at the call site.

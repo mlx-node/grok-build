@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use xai_acp_lib::AcpAgentGatewaySender;
 use xai_grok_paths::AbsPathBuf;
 use xai_grok_workspace::permission::{

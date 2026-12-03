@@ -37,7 +37,7 @@ mod inbound_title_scrub_tests {
     fn strips_controls_caps_and_drops_manual_meta() {
         use crate::session::persistence::MAX_TITLE_SCALARS;
         let mut n = SessionNotification {
-            session_id: agent_client_protocol::SessionId::new("s"),
+            session_id: xai_acp_lib::acp::SessionId::new("s"),
             update: SessionUpdate::SessionSummaryGenerated {
                 session_summary: format!("\u{1b}]0;X\u{07}{}", "é".repeat(MAX_TITLE_SCALARS + 8)),
             },
@@ -60,7 +60,7 @@ mod inbound_title_scrub_tests {
     #[test]
     fn leaves_other_variants_untouched() {
         let mut n = SessionNotification {
-            session_id: agent_client_protocol::SessionId::new("s"),
+            session_id: xai_acp_lib::acp::SessionId::new("s"),
             update: SessionUpdate::Unknown,
             meta: Some(serde_json::json!({ TITLE_IS_MANUAL_META_KEY: true })),
         };

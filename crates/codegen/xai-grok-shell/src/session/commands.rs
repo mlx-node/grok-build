@@ -4,7 +4,7 @@ use super::acp_types::*;
 use super::plan_mode::PromptMode;
 use crate::extensions::notification::SessionNotification;
 use crate::session::signals::TurnDeltaSnapshot;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use tokio::sync::oneshot;
 use xai_grok_tools::types::skill_discovery_tracker::SkillUpdateKind;
 /// Structured context for a cancelled turn.

@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use agent_client_protocol::{self as acp};
+use xai_acp_lib::acp::{self as acp};
 
 use crate::session::info::Info;
 use crate::session::storage::{JsonlStorageAdapter, SessionUpdate, StorageAdapter};

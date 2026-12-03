@@ -79,7 +79,6 @@ xai-ratatui-textarea = { workspace = true }
 xai-ratatui-inline = { workspace = true }
 
 # ACP
-agent-client-protocol = { workspace = true }
 xai-acp-lib = { workspace = true }
 xai-chat-state = { path = "../xai-chat-state", optional = true }
 # Crash-recovery registry of open TUI sessions.

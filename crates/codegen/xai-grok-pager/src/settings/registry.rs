@@ -2,7 +2,7 @@
 //!
 //! See the module-level docs in `mod.rs` for the architectural rationale.
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use xai_grok_shell::agent::config::{
     ConfigSource, Feature, FeatureConfigLayers, FeatureSources, Resolved, UiConfig,
 };

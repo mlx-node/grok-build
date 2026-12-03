@@ -37,7 +37,7 @@ pub(crate) mod workflows;
 pub mod worktree;
 pub(crate) mod worktree_seed;
 use crate::session::ExtMethodResult;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::sync::Arc;

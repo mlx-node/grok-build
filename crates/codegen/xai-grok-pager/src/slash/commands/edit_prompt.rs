@@ -32,7 +32,7 @@ mod tests {
 
     fn exec_ctx<'a>(
         models: &'a ModelState,
-        session_id: Option<&'a agent_client_protocol::SessionId>,
+        session_id: Option<&'a xai_acp_lib::acp::SessionId>,
         mode: crate::app::ScreenMode,
     ) -> CommandExecCtx<'a> {
         CommandExecCtx {
@@ -47,7 +47,7 @@ mod tests {
     fn opens_the_external_editor_in_both_modes() {
         let command = EditPromptCommand;
         let models = ModelState::default();
-        let session_id = agent_client_protocol::SessionId::from("session".to_owned());
+        let session_id = xai_acp_lib::acp::SessionId::from("session".to_owned());
 
         for mode in [
             crate::app::ScreenMode::Minimal,

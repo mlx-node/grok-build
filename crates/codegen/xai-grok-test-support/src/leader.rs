@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 
 use crate::acp_agent_connection::{AgentConnection, timed, timed_ok};
 use crate::acp_policy::ClientPolicy;

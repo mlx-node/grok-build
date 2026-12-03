@@ -12,7 +12,7 @@ use tokio::sync::{Mutex as TokioMutex, mpsc};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tokio_util::sync::CancellationToken;
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use xai_acp_lib::{
     AcpClientChannel, AcpGatewayReceiver, AcpGatewaySender, LineBufferedRead, acp_channels,
 };
@@ -349,7 +349,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
-                    "protocolVersion": "1",
+                    "protocolVersion": 1,
                     "serverCapabilities": {},
                     "authMethods": []
                 }

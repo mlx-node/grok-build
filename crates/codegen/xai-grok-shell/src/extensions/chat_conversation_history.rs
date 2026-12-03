@@ -2,7 +2,7 @@
 //! The client owns the cursor: it passes `beforeId` and receives `nextBeforeId` for the next page.
 use super::ExtResult;
 use crate::agent::MvpAgent;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 #[tracing::instrument(skip_all, fields(method = %args.method))]
 pub(crate) async fn handle(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     {

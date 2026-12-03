@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use xai_acp_lib::{AcpAgentTx, AcpClientMessageBox, acp_send};
 
 use crate::app::prompt_ack::{AckSignal, PromptAckDeadlines, PromptAckSurface, queue_changed_acks};

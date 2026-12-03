@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use xai_grok_test_support::MockInferenceServer;
 
 use super::{

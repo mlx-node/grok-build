@@ -1,6 +1,6 @@
 use std::pin::pin;
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use futures_util::FutureExt as _;
 use serde_json::json;
 

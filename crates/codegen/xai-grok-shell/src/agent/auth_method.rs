@@ -1,4 +1,4 @@
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 
 use crate::agent::config::ModelEntry;
 use xai_grok_login::PreferredAuthMethod;
@@ -396,7 +396,7 @@ pub(crate) fn oidc_auth_method(issuer: &str, label: Option<&str>) -> acp::AuthMe
 mod tests {
     use super::*;
     use crate::agent::config::{Config, resolve_model_list};
-    use agent_client_protocol as acp;
+    use xai_acp_lib::acp;
     use serial_test::serial;
 
     /// When API-key credentials are advertiseable, fall through from a dead `cached_token` to non-interactive `xai.api_key` (not browser OAuth).

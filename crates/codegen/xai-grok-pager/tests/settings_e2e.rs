@@ -4070,11 +4070,11 @@ fn pr14_default_model_picker_commits_resolved_model_id() {
         available_models: vec![
             (
                 "Grok 4.5".to_string(),
-                agent_client_protocol::ModelId::new(std::sync::Arc::from("grok-4.5")),
+                xai_acp_lib::acp::ModelId::new(std::sync::Arc::from("grok-4.5")),
             ),
             (
                 "Grok 3".to_string(),
-                agent_client_protocol::ModelId::new(std::sync::Arc::from("grok-3")),
+                xai_acp_lib::acp::ModelId::new(std::sync::Arc::from("grok-3")),
             ),
         ],
         ..PagerLocalSnapshot::default()
@@ -4126,7 +4126,7 @@ fn pr14_default_model_picker_row_zero_commits_clear_action() {
     let snapshot = PagerLocalSnapshot {
         available_models: vec![(
             "Grok 3".to_string(),
-            agent_client_protocol::ModelId::new(std::sync::Arc::from("grok-3")),
+            xai_acp_lib::acp::ModelId::new(std::sync::Arc::from("grok-3")),
         )],
         ..PagerLocalSnapshot::default()
     };
@@ -4162,7 +4162,7 @@ fn pr14_mouse_click_on_dynamic_enum_row_opens_picker() {
     let snapshot = PagerLocalSnapshot {
         available_models: vec![(
             "Grok 3".to_string(),
-            agent_client_protocol::ModelId::new(std::sync::Arc::from("grok-3")),
+            xai_acp_lib::acp::ModelId::new(std::sync::Arc::from("grok-3")),
         )],
         ..PagerLocalSnapshot::default()
     };

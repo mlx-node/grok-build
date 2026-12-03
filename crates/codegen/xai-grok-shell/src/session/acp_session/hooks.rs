@@ -2,8 +2,8 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_client_protocol as acp;
-use agent_client_protocol::Client as _;
+use xai_acp_lib::acp;
+use xai_acp_lib::acp::Client as _;
 use futures::stream::{FuturesUnordered, StreamExt as _};
 use serde_json::value::RawValue;
 use xai_grok_hooks::event::{

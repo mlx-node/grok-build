@@ -1528,10 +1528,10 @@ fn extract_model_id_from_set_model_returns_none_for_missing_model() {
 
 fn set_config_option_envelope(
     config_id: &'static str,
-    value: agent_client_protocol::SessionConfigOptionValue,
+    value: xai_acp_lib::acp::SessionConfigOptionValue,
 ) -> serde_json::Value {
-    let request = agent_client_protocol::SetSessionConfigOptionRequest::new(
-        agent_client_protocol::SessionId::from("sess-123"),
+    let request = xai_acp_lib::acp::SetSessionConfigOptionRequest::new(
+        xai_acp_lib::acp::SessionId::from("sess-123"),
         config_id,
         value,
     );
@@ -1562,7 +1562,7 @@ fn extract_model_id_from_set_config_option_ignores_non_model_config() {
 fn extract_model_id_from_set_config_option_ignores_boolean_value() {
     let envelope = set_config_option_envelope(
         "model",
-        agent_client_protocol::SessionConfigOptionValue::boolean(true),
+        xai_acp_lib::acp::SessionConfigOptionValue::boolean(true),
     );
     assert_eq!(extract_model_id_from_set_config_option(&envelope), None);
 }

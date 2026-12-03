@@ -31,8 +31,8 @@ impl<T> Clone for LocalRef<T> {
         Self { ptr: self.ptr }
     }
 }
-use agent_client_protocol::Client as _;
-use agent_client_protocol::{self as acp, AuthenticateResponse};
+use xai_acp_lib::acp::Client as _;
+use xai_acp_lib::acp::{self as acp, AuthenticateResponse};
 use indexmap::IndexMap;
 use tokio::sync::oneshot;
 use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
@@ -835,7 +835,7 @@ use crate::agent::mvp_agent::system_prompt::{
 };
 /// How a client's `systemPromptOverride` and `rules` `_meta` keys shape a new session's system prompt.
 pub mod system_prompt {
-    use agent_client_protocol as acp;
+    use xai_acp_lib::acp;
     /// The system prompt a client asks a new session to start with.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum RequestedSystemPrompt<'a> {

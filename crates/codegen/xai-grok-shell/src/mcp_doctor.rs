@@ -87,7 +87,7 @@ pub struct DoctorReport {
 // ── Server discovery ────────────────────────────────────────────
 
 struct DiscoveredServer {
-    server: agent_client_protocol::McpServer,
+    server: xai_acp_lib::acp::McpServer,
     origin: McpServerOrigin,
 }
 
@@ -297,7 +297,7 @@ fn check_command_exists(command: &str) -> Check {
 }
 
 async fn check_server_start(
-    acp_server: agent_client_protocol::McpServer,
+    acp_server: xai_acp_lib::acp::McpServer,
     cwd: &Path,
 ) -> Result<(mcp_servers::McpClient, Check), Check> {
     let start = std::time::Instant::now();
@@ -449,7 +449,7 @@ fn skip_verdict_checks(
     checks
 }
 
-fn describe_server(server: &agent_client_protocol::McpServer) -> (String, String) {
+fn describe_server(server: &xai_acp_lib::acp::McpServer) -> (String, String) {
     (
         mcp_servers::mcp_transport_str(server).to_string(),
         mcp_servers::mcp_target_str(server),
@@ -457,7 +457,7 @@ fn describe_server(server: &agent_client_protocol::McpServer) -> (String, String
 }
 
 async fn check_server(
-    server: agent_client_protocol::McpServer,
+    server: xai_acp_lib::acp::McpServer,
     source_label: &str,
     cwd: &Path,
 ) -> McpServerStatus {
@@ -466,7 +466,7 @@ async fn check_server(
 
     let mut checks = Vec::new();
 
-    if let agent_client_protocol::McpServer::Stdio(agent_client_protocol::McpServerStdio {
+    if let xai_acp_lib::acp::McpServer::Stdio(xai_acp_lib::acp::McpServerStdio {
         ref command,
         ..
     }) = server
@@ -541,7 +541,7 @@ fn policy_subjects(
     cwd: &Path,
 ) -> Vec<(
     String,
-    agent_client_protocol::McpServer,
+    xai_acp_lib::acp::McpServer,
     xai_grok_workspace::permission::resolution::McpSubject,
 )> {
     use crate::util::config::{

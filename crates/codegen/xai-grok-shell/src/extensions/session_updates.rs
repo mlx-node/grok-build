@@ -33,7 +33,7 @@
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 
 use super::ExtResult;
 use crate::session::wire_tags::{REWIND_MARKER, USER_MESSAGE_CHUNK_PREFIX};

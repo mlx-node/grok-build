@@ -1,11 +1,11 @@
-//! The connection side of `GrokStdioClient` and `LeaderStdioClient`: the `agent_client_protocol::Client`
+//! The connection side of `GrokStdioClient` and `LeaderStdioClient`: the `xai_acp_lib::acp::Client`
 //! handler that answers each request from the agent by a [`ClientPolicy`] and records every message.
 
 use std::sync::Arc;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use serde::Deserialize;
 use serde_json::Value;
 

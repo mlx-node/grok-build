@@ -16,7 +16,7 @@ use crate::render::draw::CursorState;
 use crate::scrollback::render::ScratchBuffer;
 use crate::views::prompt_widget::PromptWidget;
 use crate::views::welcome::WelcomePromptFocus;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use crossterm::event::{Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
 use indexmap::IndexMap;
 use std::path::PathBuf;
@@ -757,7 +757,7 @@ pub struct AppView {
     /// Autocomplete thus has shell builtins and skills before any runtime `AvailableCommandsUpdate` arrives.
     /// Initially populated from `InitializeResponse.meta.availableCommands` (AlwaysOn builtins only).
     /// Subsequent sessions thus start with the full command catalog immediately.
-    pub bootstrap_acp_commands: Vec<agent_client_protocol::AvailableCommand>,
+    pub bootstrap_acp_commands: Vec<xai_acp_lib::acp::AvailableCommand>,
     /// Auth methods from the ACP connection.
     pub auth_methods: Vec<acp::AuthMethod>,
     /// Folder-trust state for the welcome screen.
@@ -880,7 +880,7 @@ impl AppView {
     pub fn new(
         acp_tx: AcpAgentTx,
         models: ModelState,
-        bootstrap_acp_commands: Vec<agent_client_protocol::AvailableCommand>,
+        bootstrap_acp_commands: Vec<xai_acp_lib::acp::AvailableCommand>,
         escape_writer: crate::render::draw::EscapeWriter,
     ) -> Self {
         let slash_mru =
@@ -3766,7 +3766,7 @@ impl AppView {
         if let Some(rx) = &mut self.tracing_rx {
             while rx.try_recv().is_ok() {}
         }
-        let mut bootstrap_commands_update: Option<Vec<agent_client_protocol::AvailableCommand>> =
+        let mut bootstrap_commands_update: Option<Vec<xai_acp_lib::acp::AvailableCommand>> =
             None;
         for agent in self.agents.values_mut() {
             needs_redraw |= agent.edit_hl_tick();

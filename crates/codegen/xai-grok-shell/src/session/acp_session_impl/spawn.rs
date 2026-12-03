@@ -1596,7 +1596,7 @@ pub(crate) async fn spawn_session_actor(
     .await;
     drop(actor_setup_timer);
     {
-        use agent_client_protocol::Client as _;
+        use xai_acp_lib::acp::Client as _;
         use xai_grok_tools::implementations::grok_build::ask_user_question::{
             AskUserQuestionExtRequest, AskUserQuestionExtResponse, UserQuestionError,
             UserQuestionResponse,
@@ -1624,7 +1624,7 @@ pub(crate) async fn spawn_session_actor(
                     !ext_req.session_id.is_empty(),
                     "ask_user_question reverse-request must carry a non-empty sessionId (design §5.4)"
                 );
-                let ext_request = agent_client_protocol::ExtRequest::new(
+                let ext_request = xai_acp_lib::acp::ExtRequest::new(
                     "x.ai/ask_user_question",
                     serde_json::value::to_raw_value(&ext_req)
                         .expect("AskUserQuestionExtRequest serialization should not fail")

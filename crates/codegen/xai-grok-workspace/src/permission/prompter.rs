@@ -9,7 +9,7 @@ use crate::permission::{
         AccessKind, ClientType, HOOK_ASK_META_KEY, HookAsk, PermissionRequester, REQUESTER_META_KEY,
     },
 };
-use agent_client_protocol::{self as acp, Client as _};
+use xai_acp_lib::acp::{self as acp, Client as _};
 use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
 use xai_grok_mcp::servers::parse_mcp_qualified_name;
 use xai_grok_session_events::{Event, EventWriter, PermissionDecision};

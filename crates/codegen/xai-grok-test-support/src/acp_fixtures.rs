@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use serde::Serialize;
 use serde_json::value::RawValue;
 

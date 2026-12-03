@@ -1,6 +1,6 @@
 //! `x.ai/subagent/message` — queue or steer literal text to an owned child.
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use serde::{Deserialize, Serialize};
 use xai_grok_tools::implementations::grok_build::send_subagent_message::resolve_delivery;
 use xai_grok_tools::implementations::grok_build::task::types::{

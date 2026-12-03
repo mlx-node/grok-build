@@ -1,6 +1,6 @@
 mod display;
 use crate::app::worktree_session::{WorktreeSpec, create_worktree, new_worktree_id};
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use std::io::Write;

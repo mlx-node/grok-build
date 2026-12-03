@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use xai_grok_paths::AbsPathBuf;
 
 #[derive(thiserror::Error, Debug)]

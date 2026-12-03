@@ -19,14 +19,14 @@ impl PromptBlockMeta {
     }
 
     /// Try to parse from a freeform `_meta` map.
-    pub fn from_value(value: &agent_client_protocol::Meta) -> Option<Self> {
+    pub fn from_value(value: &xai_acp_lib::acp::Meta) -> Option<Self> {
         serde_json::from_value(serde_json::Value::Object(value.clone())).ok()
     }
 
     /// The first text block that carries a `bash_command`. Other `_meta` is skipped.
-    pub fn command_in(blocks: &[agent_client_protocol::ContentBlock]) -> Option<String> {
+    pub fn command_in(blocks: &[xai_acp_lib::acp::ContentBlock]) -> Option<String> {
         blocks.iter().find_map(|block| {
-            let agent_client_protocol::ContentBlock::Text(text) = block else {
+            let xai_acp_lib::acp::ContentBlock::Text(text) = block else {
                 return None;
             };
             Self::from_value(text.meta.as_ref()?)?.bash_command
@@ -83,10 +83,10 @@ mod tests {
             .as_object()
             .cloned();
         let blocks = vec![
-            agent_client_protocol::ContentBlock::Text(
-                agent_client_protocol::TextContent::new("! ls -la").meta(meta),
+            xai_acp_lib::acp::ContentBlock::Text(
+                xai_acp_lib::acp::TextContent::new("! ls -la").meta(meta),
             ),
-            agent_client_protocol::ContentBlock::Text(agent_client_protocol::TextContent::new(
+            xai_acp_lib::acp::ContentBlock::Text(xai_acp_lib::acp::TextContent::new(
                 "ignored",
             )),
         ];
@@ -98,8 +98,8 @@ mod tests {
 
     #[test]
     fn command_in_is_none_without_bash_meta() {
-        let blocks = vec![agent_client_protocol::ContentBlock::Text(
-            agent_client_protocol::TextContent::new("hello"),
+        let blocks = vec![xai_acp_lib::acp::ContentBlock::Text(
+            xai_acp_lib::acp::TextContent::new("hello"),
         )];
         assert_eq!(None, PromptBlockMeta::command_in(&blocks));
     }
@@ -112,11 +112,11 @@ mod tests {
             .as_object()
             .cloned();
         let blocks = vec![
-            agent_client_protocol::ContentBlock::Text(
-                agent_client_protocol::TextContent::new("plain").meta(unrelated),
+            xai_acp_lib::acp::ContentBlock::Text(
+                xai_acp_lib::acp::TextContent::new("plain").meta(unrelated),
             ),
-            agent_client_protocol::ContentBlock::Text(
-                agent_client_protocol::TextContent::new("! pwd").meta(bash),
+            xai_acp_lib::acp::ContentBlock::Text(
+                xai_acp_lib::acp::TextContent::new("! pwd").meta(bash),
             ),
         ];
         assert_eq!(Some("pwd".to_owned()), PromptBlockMeta::command_in(&blocks));

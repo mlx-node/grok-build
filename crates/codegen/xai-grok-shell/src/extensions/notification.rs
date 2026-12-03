@@ -1,4 +1,4 @@
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use xai_grok_tools::types::TaskSnapshot;
 
 pub use crate::extensions::background_task::{BackgroundTaskRow, BackgroundTaskStatus};

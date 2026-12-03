@@ -1,7 +1,7 @@
 //! The typed record of everything the agent sent the client, in arrival order.
 //! Round trips are recorded once answered, so a held request appears when the client releases it.
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use anyhow::Context as _;
 use serde_json::Value;
 use tokio::sync::watch;

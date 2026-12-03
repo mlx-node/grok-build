@@ -1,6 +1,6 @@
 //! Data APIs for `grok models`. Rendering is the client's job.
 use crate::agent::config::Config as AgentConfig;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use anyhow::Result;
 use xai_acp_lib::{AcpAgentTx, acp_send};
 /// Status for the `grok models` banner (the display order is not the sampling priority; see [`AuthStatus::resolve`]).

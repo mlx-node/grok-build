@@ -4,7 +4,7 @@ use crate::sampling::{ContentPart, ConversationItem};
 use crate::session::info::Info;
 use crate::session::persistence::{CHAT_FORMAT_VERSION, Summary};
 use crate::tools::todo::TodoState;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use async_trait::async_trait;
 use fs2::FileExt;
 use std::fs::OpenOptions;

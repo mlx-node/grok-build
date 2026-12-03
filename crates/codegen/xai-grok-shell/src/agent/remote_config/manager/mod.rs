@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use indexmap::IndexMap;
 use parking_lot::RwLock;
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 
 use super::{
     CatalogSource, HttpModelsEndpoint, ModelFetchAuth, ModelsCacheManager, ModelsCacheScope,

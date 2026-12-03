@@ -1,4 +1,4 @@
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use indexmap::IndexMap;
 use xai_grok_shell::sampling::types::{
     ModelNotice, ReasoningEffort, ReasoningEffortOption, parse_canonical_effort_token,

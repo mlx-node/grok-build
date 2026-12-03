@@ -13,7 +13,7 @@ pub use xai_grok_mcp::servers::{
 use std::collections::HashMap;
 use std::path::Path;
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use xai_grok_mcp::oauth_config::{McpOAuthConfig, McpOAuthConfigMap};
 use xai_grok_mcp::servers as inner;
 

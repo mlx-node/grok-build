@@ -4,7 +4,7 @@
 //! Resume, new-with-id, and fork are thus not re-derived in three places.
 use super::cli::PagerArgs;
 use std::path::{Path, PathBuf};
-pub(crate) fn stamp_phase_traceparent(meta: &mut Option<agent_client_protocol::Meta>) {
+pub(crate) fn stamp_phase_traceparent(meta: &mut Option<xai_acp_lib::acp::Meta>) {
     let Some(span) = xai_grok_telemetry::startup::current_phase_span() else {
         return;
     };
@@ -12,7 +12,7 @@ pub(crate) fn stamp_phase_traceparent(meta: &mut Option<agent_client_protocol::M
 }
 /// No-op: OTel traceparent propagation removed.
 pub(crate) fn stamp_span_traceparent(
-    _meta: &mut Option<agent_client_protocol::Meta>,
+    _meta: &mut Option<xai_acp_lib::acp::Meta>,
     _span: &tracing::Span,
 ) {
 }

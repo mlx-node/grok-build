@@ -64,12 +64,12 @@ pub(crate) fn is_cursor_system_template(
 }
 /// The single spelling of "only Image blocks are carried structurally" (interject parse and queue-interject harvest).
 pub(crate) fn image_blocks(
-    blocks: impl IntoIterator<Item = agent_client_protocol::ContentBlock>,
-) -> Vec<agent_client_protocol::ImageContent> {
+    blocks: impl IntoIterator<Item = xai_acp_lib::acp::ContentBlock>,
+) -> Vec<xai_acp_lib::acp::ImageContent> {
     blocks
         .into_iter()
         .filter_map(|block| match block {
-            agent_client_protocol::ContentBlock::Image(img) => Some(img),
+            xai_acp_lib::acp::ContentBlock::Image(img) => Some(img),
             _ => None,
         })
         .collect()

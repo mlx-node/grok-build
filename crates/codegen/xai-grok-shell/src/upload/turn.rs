@@ -2,10 +2,10 @@ use tokio::sync::oneshot;
 
 /// A turn with this stop reason committed its assistant content: `EndTurn` naturally, `MaxTokens` via Length salvage.
 /// The result drives [`take_streaming_partial`]'s `committed`.
-pub(crate) fn stop_reason_commits_turn(stop_reason: agent_client_protocol::StopReason) -> bool {
+pub(crate) fn stop_reason_commits_turn(stop_reason: xai_acp_lib::acp::StopReason) -> bool {
     matches!(
         stop_reason,
-        agent_client_protocol::StopReason::EndTurn | agent_client_protocol::StopReason::MaxTokens
+        xai_acp_lib::acp::StopReason::EndTurn | xai_acp_lib::acp::StopReason::MaxTokens
     )
 }
 /// Take the out-of-band streaming capture for `prompt_id`, returning it only when the turn did NOT commit its assistant message. The live slot is always drained (even when committed) so a later turn cannot inherit it.
@@ -57,7 +57,7 @@ pub(crate) enum ParsedAgentProfileMeta {
 /// Parse `_meta.agentProfile` as a JSON object or raw string name.
 /// Returns `None` if absent, empty, or malformed.
 pub(crate) fn parse_agent_profile_from_meta(
-    meta: Option<&agent_client_protocol::Meta>,
+    meta: Option<&xai_acp_lib::acp::Meta>,
 ) -> Option<ParsedAgentProfileMeta> {
     let value = meta?.get("agentProfile")?;
     if value.is_object() {
@@ -95,7 +95,7 @@ pub(crate) fn parse_agent_profile_from_meta(
 /// The shell passes it to `AgentBuilder::with_ask_user_question_enabled(false)` so the tool is stripped from the model's advertised tool list. `Some(true)` explicitly enables the tool for this session.
 /// `None` means the field is absent; the caller falls back to the `ask_user_question` feature (default ON).
 pub(crate) fn parse_ask_user_question_from_meta(
-    meta: Option<&agent_client_protocol::Meta>,
+    meta: Option<&xai_acp_lib::acp::Meta>,
 ) -> Option<bool> {
     let value = meta?.get("askUserQuestion")?;
     match value.as_bool() {
@@ -110,9 +110,9 @@ pub(crate) fn parse_ask_user_question_from_meta(
     }
 }
 pub(crate) fn lookup_session_model(
-    session_model: Option<agent_client_protocol::ModelId>,
-    default_model_id: &agent_client_protocol::ModelId,
-) -> agent_client_protocol::ModelId {
+    session_model: Option<xai_acp_lib::acp::ModelId>,
+    default_model_id: &xai_acp_lib::acp::ModelId,
+) -> xai_acp_lib::acp::ModelId {
     session_model.unwrap_or_else(|| default_model_id.clone())
 }
 pub(crate) fn apply_yolo_mode_to_matching_sessions<'a>(
@@ -140,7 +140,7 @@ mod tests {
     use super::*;
     #[test]
     fn stop_reason_commits_turn_matches_contract() {
-        use agent_client_protocol::StopReason;
+        use xai_acp_lib::acp::StopReason;
         assert!(stop_reason_commits_turn(StopReason::EndTurn));
         assert!(stop_reason_commits_turn(StopReason::MaxTokens));
         assert!(!stop_reason_commits_turn(StopReason::Cancelled));

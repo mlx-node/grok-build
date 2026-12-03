@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agent_client_protocol::{self as acp, Agent as _};
+use xai_acp_lib::acp::{self as acp, Agent as _};
 use futures_util::future::LocalBoxFuture;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -554,7 +554,7 @@ mod tests {
     use std::future::ready;
     use std::time::Duration;
 
-    use agent_client_protocol as acp;
+    use xai_acp_lib::acp;
 
     use super::timed_result;
 

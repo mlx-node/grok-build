@@ -1,4 +1,4 @@
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use serial_test::serial;
 use xai_grok_test_support::EnvGuard;
 

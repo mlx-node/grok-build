@@ -1,6 +1,6 @@
 //! Its own binary: the grok home resolves once per process.
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use xai_grok_shell::session::info::Info;
 use xai_grok_shell::session::storage::search::{
     IndexDecision, SessionSearchRequest, execute_search,

@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Duration;
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use tempfile::TempDir;
 use tokio::task::{JoinSet, LocalSet};
 use tokio_util::sync::CancellationToken;

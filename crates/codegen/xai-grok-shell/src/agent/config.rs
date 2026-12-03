@@ -4,7 +4,7 @@ use crate::agent::model_providers::{
 };
 use crate::remote::DEFAULT_CONTEXT_WINDOW;
 use crate::{config::StorageMode, sampling::ApiBackend, tools::config::ShellToolsetConfig};
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 
 use super::relocation::RelocationView;
 use super::{

@@ -1,6 +1,6 @@
 //! `x.ai/workflows/stop`: a client stops one workflow run of a session.
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use xai_grok_tools::implementations::grok_build::workflow::{

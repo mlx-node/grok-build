@@ -454,7 +454,7 @@ impl WorkflowManager {
         let (persist_tx, _persist_rx) = mpsc::unbounded_channel();
         let store = WorkflowRunStore::new(session_dir.clone(), persist_tx.clone());
         let notify = super::notify::WorkflowNotifySender::new(
-            agent_client_protocol::SessionId::new("test-session"),
+            xai_acp_lib::acp::SessionId::new("test-session"),
             xai_acp_lib::AcpAgentGatewaySender::new(gateway_tx),
             persist_tx,
             store.clone(),
@@ -804,7 +804,7 @@ mod tests {
         let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
         let store = WorkflowRunStore::new(session_dir.clone(), persist_tx.clone());
         let notify = WorkflowNotifySender::new(
-            agent_client_protocol::SessionId::new("test-session"),
+            xai_acp_lib::acp::SessionId::new("test-session"),
             xai_acp_lib::AcpAgentGatewaySender::new(gateway_tx),
             persist_tx,
             store.clone(),

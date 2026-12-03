@@ -10,7 +10,7 @@ use acp_harness::{
     AutoApproveClient, RPC_TIMEOUT, allow_once, connect_and_auth, connect_and_auth_with_config,
     new_session, prompt_turn, run_agent_test_with_models, run_agent_test_with_two_servers,
 };
-use agent_client_protocol::{self as acp, Agent as _};
+use xai_acp_lib::acp::{self as acp, Agent as _};
 use serde_json::{Value, json};
 use xai_grok_test_support::{EnvGuard, MockInferenceServer, MockModelEntry, ScriptedResponse};
 

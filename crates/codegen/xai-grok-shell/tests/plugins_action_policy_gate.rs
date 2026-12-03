@@ -8,7 +8,7 @@ use std::sync::Arc;
 use acp_harness::{
     AutoApproveClient, RPC_TIMEOUT, connect_and_auth, ext_method, new_session, run_agent_test,
 };
-use agent_client_protocol::{self as acp, Agent as _};
+use xai_acp_lib::acp::{self as acp, Agent as _};
 use serde_json::json;
 
 fn action_outcome(response: &serde_json::Value) -> xai_hooks_plugins_types::ActionOutcome {

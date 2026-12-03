@@ -6,7 +6,7 @@
 //! - `arm_auto_compact`: make the next turn trigger auto-compaction unconditionally, regardless of context window usage.
 //! - `agent`: agent-process diagnostics (registry counts).
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 
 use super::{ExtResult, parse_params};
 use crate::agent::MvpAgent;

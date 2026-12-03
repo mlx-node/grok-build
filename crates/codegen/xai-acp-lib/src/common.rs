@@ -1,4 +1,4 @@
-use agent_client_protocol as acp;
+use crate::acp;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::message::{AcpAgentMessage, AcpClientMessage};

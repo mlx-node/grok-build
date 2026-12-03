@@ -102,7 +102,7 @@ mod tests {
 
     fn exec_ctx<'a>(
         models: &'a ModelState,
-        session_id: Option<&'a agent_client_protocol::SessionId>,
+        session_id: Option<&'a xai_acp_lib::acp::SessionId>,
     ) -> CommandExecCtx<'a> {
         CommandExecCtx {
             models,
@@ -204,7 +204,7 @@ mod tests {
     #[test]
     fn run_rejects_overlong_title() {
         let models = ModelState::default();
-        let sid = agent_client_protocol::SessionId::new("s");
+        let sid = xai_acp_lib::acp::SessionId::new("s");
         let mut ctx = exec_ctx(&models, Some(&sid));
         let too_long: String = "é".repeat(MAX_TITLE_SCALARS + 1);
         match RenameCommand.run(&mut ctx, &too_long) {
@@ -255,7 +255,7 @@ mod tests {
             RenameCommand.run(&mut ctx, "Title"),
             CommandResult::Error(msg) if msg.contains("No active session")
         ));
-        let sid = agent_client_protocol::SessionId::new("s");
+        let sid = xai_acp_lib::acp::SessionId::new("s");
         let mut ctx = exec_ctx(&models, Some(&sid));
         assert!(matches!(
             RenameCommand.run(&mut ctx, "   "),
@@ -266,7 +266,7 @@ mod tests {
     #[test]
     fn run_auto_is_reserved_sole_argument() {
         let models = ModelState::default();
-        let sid = agent_client_protocol::SessionId::new("s");
+        let sid = xai_acp_lib::acp::SessionId::new("s");
         let mut ctx = exec_ctx(&models, Some(&sid));
 
         assert!(matches!(

@@ -33,7 +33,7 @@ impl InterruptedTurn {
     /// Closes the turn on the replay rail so clients paint an end marker. Meta matches the actor's own emits so it stays cursor-addressable.
     pub(crate) fn turn_completed_update(
         &self,
-        session_id: &agent_client_protocol::SessionId,
+        session_id: &xai_acp_lib::acp::SessionId,
     ) -> crate::session::storage::SessionUpdate {
         let update = crate::session::turn_completion::build_turn_completed(
             self.prompt_id.clone(),

@@ -6,8 +6,8 @@ fn human_unsupported_operation_rejects_without_command() {
     let handle = MessageDeliveryHandle::new(cmd_tx, "resident".to_owned());
     let (respond_to, _) = oneshot::channel();
     let content = HumanPromptContent {
-        prompt_blocks: vec![agent_client_protocol::ContentBlock::Text(
-            agent_client_protocol::TextContent::new("hello"),
+        prompt_blocks: vec![xai_acp_lib::acp::ContentBlock::Text(
+            xai_acp_lib::acp::TextContent::new("hello"),
         )],
         prompt_mode: PromptMode::Agent,
         client_identifier: None,

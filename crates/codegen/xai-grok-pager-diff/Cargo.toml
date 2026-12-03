@@ -13,7 +13,7 @@ similar = { workspace = true }
 # the hunk builder reads.
 xai-grok-tools = { workspace = true }
 # ACP `ToolCall` inspection for `extract_edit_hunks`.
-agent-client-protocol = { workspace = true }
+xai-acp-lib = { workspace = true }
 # Parsing `raw_output` / `Diff.meta` JSON payloads on ACP tool calls.
 serde_json = { workspace = true }
 # One warning when a tool call's `raw_output` fails to deserialize.

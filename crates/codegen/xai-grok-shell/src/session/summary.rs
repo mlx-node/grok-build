@@ -10,7 +10,7 @@ use crate::session::helpers::session_summary::{
 };
 use crate::session::info::Info;
 use crate::session::persistence::PersistenceMsg;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use tokio::sync::mpsc;
 use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
 

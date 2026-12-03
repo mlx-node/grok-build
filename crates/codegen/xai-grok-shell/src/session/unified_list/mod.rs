@@ -5,7 +5,7 @@ mod row;
 use crate::agent::session_registry_client::SessionRegistryClient;
 pub use crate::session::merge::CwdScope;
 pub use crate::session::visibility::HeadlessPolicy;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use cursor::{CompositeCursor, ConvLane, Paginated, merge_and_paginate};
 pub use envelope::{FacetMap, FacetValue, SessionKind, SessionMetaEnvelope};
 pub use facets::{
@@ -978,10 +978,10 @@ mod tests {
         let summary = |id: &str, remote: Option<&str>, num_messages: usize| {
             let mut s = Summary::new(
                 &crate::session::info::Info {
-                    id: agent_client_protocol::SessionId::new(id),
+                    id: xai_acp_lib::acp::SessionId::new(id),
                     cwd: format!("/elsewhere/{id}"),
                 },
-                agent_client_protocol::ModelId::new("m"),
+                xai_acp_lib::acp::ModelId::new("m"),
             )
             .expect("summary");
             s.num_messages = num_messages;
@@ -1025,10 +1025,10 @@ mod tests {
         let headless_local = || {
             let mut s = Summary::new(
                 &crate::session::info::Info {
-                    id: agent_client_protocol::SessionId::new("h1"),
+                    id: xai_acp_lib::acp::SessionId::new("h1"),
                     cwd: "/elsewhere/h1".into(),
                 },
-                agent_client_protocol::ModelId::new("m"),
+                xai_acp_lib::acp::ModelId::new("m"),
             )
             .expect("summary");
             s.num_messages = 6;
@@ -1109,10 +1109,10 @@ mod tests {
                 vec![{
                     let mut summary = crate::session::persistence::Summary::new(
                         &crate::session::info::Info {
-                            id: agent_client_protocol::SessionId::new("husk"),
+                            id: xai_acp_lib::acp::SessionId::new("husk"),
                             cwd: "/repo".into(),
                         },
-                        agent_client_protocol::ModelId::new("m"),
+                        xai_acp_lib::acp::ModelId::new("m"),
                     )
                     .expect("summary");
                     summary.num_messages = 0;

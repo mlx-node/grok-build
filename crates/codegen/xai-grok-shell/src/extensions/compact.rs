@@ -1,6 +1,6 @@
 //! Extension handler for `x.ai/compact_conversation`.
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use tokio::sync::oneshot;
 
 use super::{ExtResult, parse_params, to_raw_response};

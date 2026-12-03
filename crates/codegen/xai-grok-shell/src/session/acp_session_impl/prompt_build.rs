@@ -11,7 +11,7 @@ pub(super) fn is_remote_image_url(url: &str) -> bool {
 /// The remote API accepts only a base64 `data:` URL or an HTTP(S) URL; `file://` and other local schemes return 400.
 /// Inline bytes win when present (the canonical payload); `uri` is forwarded directly only when it is a remote URL with no inline bytes.
 /// Extracted so production and the regression tests assert against the same selector, and a rule change cannot drift past the tests.
-pub(super) fn pick_user_image_url(image: &agent_client_protocol::ImageContent) -> String {
+pub(super) fn pick_user_image_url(image: &xai_acp_lib::acp::ImageContent) -> String {
     if let Some(uri) = image.uri.as_deref()
         && image.data.is_empty()
         && is_remote_image_url(uri)
@@ -1406,7 +1406,7 @@ impl SessionActor {
     pub(super) async fn transcribe_user_images(
         &self,
         original_user_message: String,
-        images: &[agent_client_protocol::ImageContent],
+        images: &[xai_acp_lib::acp::ImageContent],
     ) -> Result<String, acp::Error> {
         let prior = self.chat_state_handle.get_conversation().await;
         let outline = crate::session::image_describe::build_conversation_outline(&prior);

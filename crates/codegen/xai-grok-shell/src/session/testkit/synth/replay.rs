@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use agent_client_protocol::{self as acp};
+use xai_acp_lib::acp::{self as acp};
 use xai_grok_workspace::session::file_state::{FileSnapshot, FlexiblePath, RewindPoint};
 
 use crate::session::info::Info;
