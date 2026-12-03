@@ -236,6 +236,7 @@ vte = "0.15.0"
 wait-timeout = "0.2"
 walkdir = "2"
 webbrowser = { version = "1.0.4" }
+webpki-root-certs = "1.0"
 webpki-roots = "1.0"
 which = "8"
 wildmatch = "2"

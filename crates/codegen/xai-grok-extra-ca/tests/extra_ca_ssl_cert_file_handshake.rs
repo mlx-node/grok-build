@@ -34,6 +34,14 @@ fn handshake_succeeds_against_ca_loaded_from_ssl_cert_file() {
         Some(xai_grok_extra_ca::ENV_SSL_CERT_FILE)
     );
 
+    // Unset SSL_CERT_FILE before building the client (and before spawning the server thread) so
+    // rustls-native-certs does not see it; the handshake succeeds solely via xai-grok-extra-ca's
+    // own loader.
+    // Safety: sole test in this binary, still single-threaded.
+    unsafe {
+        std::env::remove_var(xai_grok_extra_ca::ENV_SSL_CERT_FILE);
+    }
+
     let server_config = rustls::ServerConfig::builder_with_provider(
         rustls::crypto::aws_lc_rs::default_provider().into(),
     )
@@ -58,14 +66,12 @@ fn handshake_succeeds_against_ca_loaded_from_ssl_cert_file() {
         let _ = tls.write_all(b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n");
     });
 
-    // Native roots off: the CA is trusted only if the crate's SSL_CERT_FILE loader added it
-    // rustls-native-certs also reads SSL_CERT_FILE, so leaving native roots on would let the handshake pass without the loader
-    #[expect(clippy::expect_used)]
+    // SSL_CERT_FILE was unset above before rustls-native-certs ran, so the CA is trusted only
+    // because xai-grok-extra-ca's own loader cached it.
     let client = xai_grok_extra_ca::build_blocking_reqwest_client(|builder| {
         builder
             .timeout(std::time::Duration::from_secs(10))
             .no_proxy()
-            .tls_certs_only([])
     })
     .expect("test client builds");
 

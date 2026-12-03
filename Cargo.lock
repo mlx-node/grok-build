@@ -9722,6 +9722,7 @@ dependencies = [
  "rustls-native-certs",
  "tempfile",
  "tracing",
+ "webpki-root-certs",
  "webpki-roots",
 ]
 

@@ -408,11 +408,59 @@ impl BackendToolCallItem {
 #[serde(tag = "tool_type", rename_all = "snake_case")]
 pub enum BackendToolKind {
     /// Server-side web search (query + sources).
+    #[serde(serialize_with = "serialize_web_search_tool_call")]
     WebSearch(rs::WebSearchToolCall),
     /// Server-side X/Twitter search (keyword, semantic, user, thread).
     XSearch(rs::CustomToolCall),
     /// Server-side code interpreter execution.
     CodeInterpreter(rs::CodeInterpreterToolCall),
+}
+
+/// Populate legacy required `query` / `url` fields when persisting `BackendToolKind::WebSearch`
+/// so older clients (`async-openai 0.33`) can still deserialize persisted `chat_history.jsonl` rows
+/// on rollback, without mutating the in-memory struct sent back to the Responses API.
+fn serialize_web_search_tool_call<S>(
+    ws: &rs::WebSearchToolCall,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match &ws.action {
+        #[allow(deprecated)]
+        Some(rs::WebSearchToolCallAction::Search(s)) if s.query.is_none() => {
+            let mut patched = ws.clone();
+            if let Some(rs::WebSearchToolCallAction::Search(ref mut s)) = patched.action {
+                let fallback = s
+                    .queries
+                    .as_deref()
+                    .map(|qs| {
+                        qs.iter()
+                            .map(String::as_str)
+                            .filter(|q| !q.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                s.query = Some(fallback);
+            }
+            patched.serialize(serializer)
+        }
+        Some(
+            rs::WebSearchToolCallAction::Find(f) | rs::WebSearchToolCallAction::FindInPage(f),
+        ) if f.url.is_none() => {
+            let mut patched = ws.clone();
+            if let Some(
+                rs::WebSearchToolCallAction::Find(ref mut f)
+                | rs::WebSearchToolCallAction::FindInPage(ref mut f),
+            ) = patched.action
+            {
+                f.url = Some(String::new());
+            }
+            patched.serialize(serializer)
+        }
+        _ => ws.serialize(serializer),
+    }
 }
 
 // ============================================================================
@@ -5174,5 +5222,89 @@ mod session_prefix_tests {
         ];
         assert_eq!(conversation_truncate_for_prompt(&conv, 1), 4);
         assert_eq!(conversation_truncate_for_prompt(&conv, 0), 2);
+    }
+
+    #[test]
+    fn backend_web_search_serializes_legacy_query_and_url_for_rollback_compat() {
+        #[allow(deprecated)]
+        let search_item = ConversationItem::BackendToolCall(BackendToolCallItem {
+            kind: BackendToolKind::WebSearch(rs::WebSearchToolCall {
+                id: "ws_1".to_string(),
+                status: rs::WebSearchCallStatus::Completed,
+                action: Some(rs::WebSearchToolCallAction::Search(
+                    rs::WebSearchActionSearch {
+                        query: None,
+                        queries: Some(vec!["a".to_string(), "b".to_string()]),
+                        sources: Some(vec![]),
+                    },
+                )),
+            }),
+        });
+
+        let json = serde_json::to_value(&search_item).expect("serialize BackendToolCall");
+        assert_eq!(json.pointer("/kind/tool_type"), Some(&serde_json::json!("web_search")));
+        assert_eq!(json.pointer("/kind/action/query"), Some(&serde_json::json!("a, b")));
+        assert_eq!(
+            json.pointer("/kind/action/queries"),
+            Some(&serde_json::json!(["a", "b"]))
+        );
+
+        let round_tripped: ConversationItem =
+            serde_json::from_value(json).expect("round-trip ConversationItem");
+        let ConversationItem::BackendToolCall(btc) = round_tripped else {
+            panic!("expected BackendToolCall");
+        };
+        let BackendToolKind::WebSearch(ws) = btc.kind else {
+            panic!("expected WebSearch");
+        };
+        let Some(rs::WebSearchToolCallAction::Search(s)) = ws.action else {
+            panic!("expected Search action");
+        };
+        #[allow(deprecated)]
+        {
+            assert_eq!(s.query.as_deref(), Some("a, b"));
+        }
+        assert_eq!(s.queries, Some(vec!["a".to_string(), "b".to_string()]));
+
+        // Sending back to the Responses API must NOT synthesize legacy `query` on the wire.
+        let responses_req = rs::CreateResponse::from(&ConversationRequest {
+            items: vec![search_item],
+            ..Default::default()
+        });
+        let responses_json =
+            serde_json::to_value(&responses_req).expect("serialize Responses request");
+        assert_eq!(
+            responses_json.pointer("/input/0/action/query"),
+            None,
+            "Responses API replay must keep queries-only Search untouched: {responses_json}"
+        );
+        assert_eq!(
+            responses_json.pointer("/input/0/action/queries"),
+            Some(&serde_json::json!(["a", "b"]))
+        );
+
+        // FindInPage with url: None also backfills legacy empty string url on persist.
+        let find_item = ConversationItem::BackendToolCall(BackendToolCallItem {
+            kind: BackendToolKind::WebSearch(rs::WebSearchToolCall {
+                id: "ws_2".to_string(),
+                status: rs::WebSearchCallStatus::Completed,
+                action: Some(rs::WebSearchToolCallAction::FindInPage(
+                    rs::WebSearchActionFind {
+                        url: None,
+                        pattern: "needle".to_string(),
+                    },
+                )),
+            }),
+        });
+        let find_json = serde_json::to_value(&find_item).expect("serialize FindInPage");
+        assert_eq!(find_json.pointer("/kind/action/url"), Some(&serde_json::json!("")));
+        let find_rt: ConversationItem =
+            serde_json::from_value(find_json).expect("round-trip FindInPage");
+        assert!(matches!(
+            find_rt,
+            ConversationItem::BackendToolCall(BackendToolCallItem {
+                kind: BackendToolKind::WebSearch(_)
+            })
+        ));
     }
 }

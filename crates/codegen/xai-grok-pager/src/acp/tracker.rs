@@ -2182,10 +2182,23 @@ fn tool_call_to_block(
                             .unwrap_or("");
                         match action_type {
                             "search" => {
-                                if let Some(q) =
-                                    raw.pointer("/action/query").and_then(|v| v.as_str())
+                                if let Some(q) = raw
+                                    .pointer("/action/query")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|q| !q.is_empty())
+                                    .map(str::to_owned)
+                                    .or_else(|| {
+                                        let parts: Vec<&str> = raw
+                                            .pointer("/action/queries")
+                                            .and_then(|v| v.as_array())?
+                                            .iter()
+                                            .filter_map(|v| v.as_str())
+                                            .filter(|s| !s.is_empty())
+                                            .collect();
+                                        (!parts.is_empty()).then(|| parts.join(", "))
+                                    })
                                 {
-                                    block.query = q.to_string();
+                                    block.query = q;
                                 }
                                 if let Some(arr) =
                                     raw.pointer("/action/sources").and_then(|v| v.as_array())

@@ -89,12 +89,59 @@ impl GrokRequestHeaders<'_> {
     }
 }
 
-/// Deserialize a Responses SSE event, stripping unknown tools and rewriting terminal `total_tokens` from `context_details`.
+fn retain_known_annotations(content_part: &mut serde_json::Value) {
+    if let Some(annotations) = content_part
+        .get_mut("annotations")
+        .and_then(|v| v.as_array_mut())
+    {
+        annotations.retain(|a| serde_json::from_value::<rs::Annotation>(a.clone()).is_ok());
+    }
+}
+
+/// Strip provider-specific `Annotation` payloads that `async-openai`'s closed `rs::Annotation` enum
+/// cannot deserialize, keeping known annotations intact.
+fn sanitize_unknown_annotations(value: &mut serde_json::Value) {
+    if value.get("type").and_then(|v| v.as_str()) == Some("response.output_text.annotation.added")
+        && let Some(annotation) = value.get_mut("annotation")
+        && !annotation.is_null()
+        && serde_json::from_value::<rs::Annotation>(annotation.clone()).is_err()
+    {
+        *annotation = serde_json::Value::Null;
+    }
+
+    if let Some(part) = value.get_mut("part") {
+        retain_known_annotations(part);
+    }
+
+    if let Some(contents) = value
+        .pointer_mut("/item/content")
+        .and_then(|v| v.as_array_mut())
+    {
+        for part in contents {
+            retain_known_annotations(part);
+        }
+    }
+
+    if let Some(outputs) = value
+        .pointer_mut("/response/output")
+        .and_then(|v| v.as_array_mut())
+    {
+        for item in outputs {
+            if let Some(contents) = item.get_mut("content").and_then(|v| v.as_array_mut()) {
+                for part in contents {
+                    retain_known_annotations(part);
+                }
+            }
+        }
+    }
+}
+
+/// Deserialize a Responses SSE event, stripping unknown tools and unknown annotations, and rewriting terminal `total_tokens` from `context_details`.
 pub(crate) fn deserialize_response_event(data: &str) -> Result<rs::ResponseStreamEvent> {
     let mut event = match serde_json::from_str::<rs::ResponseStreamEvent>(data) {
         Ok(event) => event,
         Err(first_err) => {
-            // Try sanitizing: parse as Value, strip unknown tools, retry.
+            // Try sanitizing: parse as Value, strip unknown tools and unknown annotations, retry.
             if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(data) {
                 // Strip tools that async_openai's rs::Tool can't deserialize (e.g., xAI-specific "x_search")
                 // Instead of maintaining a hardcoded allowlist, try deserializing each tool entry; if it fails, drop it
@@ -104,6 +151,7 @@ pub(crate) fn deserialize_response_event(data: &str) -> Result<rs::ResponseStrea
                 {
                     tools.retain(|t| serde_json::from_value::<rs::Tool>(t.clone()).is_ok());
                 }
+                sanitize_unknown_annotations(&mut value);
                 if let Ok(mut event) = serde_json::from_value::<rs::ResponseStreamEvent>(value) {
                     apply_terminal_event_overrides(&mut event, data);
                     return Ok(event);
@@ -3728,5 +3776,171 @@ mod tests {
         let mut request = CreateResponseWrapper::new(rs::CreateResponse::default());
         without.apply_response_defaults(&mut request).unwrap();
         assert_eq!(request.inner.reasoning, None);
+    }
+
+    #[test]
+    fn deserialize_response_event_tolerates_unknown_annotation_added() {
+        let sse = r#"{
+            "type": "response.output_text.annotation.added",
+            "sequence_number": 3,
+            "item_id": "msg_1",
+            "output_index": 0,
+            "content_index": 0,
+            "annotation_index": 0,
+            "annotation": {
+                "type": "xai_citation",
+                "source_id": "src_42",
+                "url": "https://x.ai"
+            }
+        }"#;
+        let event = deserialize_response_event(sse)
+            .expect("unknown annotation on annotation.added must not abort stream");
+        let rs::ResponseStreamEvent::ResponseOutputTextAnnotationAdded(e) = event else {
+            panic!("expected ResponseOutputTextAnnotationAdded, got {event:?}");
+        };
+        assert_eq!(e.item_id, "msg_1");
+        assert!(e.annotation.is_none());
+    }
+
+    #[test]
+    fn deserialize_response_event_strips_unknown_annotations_from_nested_outputs() {
+        let part_done = r#"{
+            "type": "response.content_part.done",
+            "sequence_number": 4,
+            "item_id": "msg_1",
+            "output_index": 0,
+            "content_index": 0,
+            "part": {
+                "type": "output_text",
+                "text": "hello",
+                "annotations": [
+                    { "type": "xai_citation", "id": "c1" },
+                    { "type": "url_citation", "url": "https://example.com", "title": "Example", "start_index": 0, "end_index": 5 }
+                ]
+            }
+        }"#;
+        let event = deserialize_response_event(part_done).expect("content_part.done parses");
+        let rs::ResponseStreamEvent::ResponseContentPartDone(e) = event else {
+            panic!("expected ResponseContentPartDone");
+        };
+        let rs::OutputContent::OutputText(ot) = e.part else {
+            panic!("expected OutputText");
+        };
+        assert_eq!(ot.annotations.len(), 1);
+        assert!(matches!(ot.annotations.first(), Some(rs::Annotation::UrlCitation(_))));
+
+        let item_done = r#"{
+            "type": "response.output_item.done",
+            "sequence_number": 5,
+            "output_index": 0,
+            "item": {
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{
+                    "type": "output_text",
+                    "text": "hello",
+                    "annotations": [{ "type": "xai_citation", "id": "c1" }]
+                }]
+            }
+        }"#;
+        let event = deserialize_response_event(item_done).expect("output_item.done parses");
+        assert!(matches!(
+            event,
+            rs::ResponseStreamEvent::ResponseOutputItemDone(_)
+        ));
+
+        let completed = r#"{
+            "type": "response.completed",
+            "sequence_number": 6,
+            "response": {
+                "id": "resp_1",
+                "object": "response",
+                "created_at": 0,
+                "model": "grok-build",
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{
+                        "type": "output_text",
+                        "text": "hello",
+                        "annotations": [{ "type": "xai_citation", "id": "c1" }]
+                    }]
+                }]
+            }
+        }"#;
+        let event = deserialize_response_event(completed).expect("response.completed parses");
+        assert!(matches!(
+            event,
+            rs::ResponseStreamEvent::ResponseCompleted(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn responses_stream_completes_after_unknown_annotation_added() {
+        let sse_body = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"sequence_number\":0,\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"hello\",\"logprobs\":[]}\n\n",
+            "data: {\"type\":\"response.output_text.annotation.added\",\"sequence_number\":1,\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"annotation_index\":0,\"annotation\":{\"type\":\"xai_citation\",\"source_id\":\"src_1\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"sequence_number\":2,\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":0,\"model\":\"test-model\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\",\"annotations\":[{\"type\":\"xai_citation\",\"source_id\":\"src_1\"}]}]}]}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let app = Router::new().route(
+            "/v1/responses",
+            post(move || async move {
+                axum::response::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(sse_body))
+                    .unwrap()
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = SamplingClient::new(SamplerConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_backend: ApiBackend::Responses,
+            ..minimal_config()
+        })
+        .unwrap();
+
+        let (raw, meta, doom_loop) = client
+            .conversation_stream_responses(ConversationRequest {
+                items: vec![xai_grok_sampling_types::ConversationItem::user("hi")],
+                ..Default::default()
+            })
+            .await
+            .expect("stream should open");
+        let events: Vec<_> = crate::stream::stream_responses(
+            raw,
+            meta,
+            crate::RequestId::random(),
+            std::time::Duration::from_secs(30),
+            doom_loop,
+        )
+        .collect()
+        .await;
+        server.abort();
+
+        assert!(
+            events
+                .iter()
+                .all(|e| !matches!(e, crate::events::SamplingEvent::Failed { .. })),
+            "unknown annotation must not fail the stream: {events:?}"
+        );
+        let completed = events
+            .iter()
+            .find_map(|e| match e {
+                crate::events::SamplingEvent::Completed { response, .. } => Some(response),
+                _ => None,
+            })
+            .expect("stream must complete cleanly");
+        assert_eq!(completed.assistant_text(), "hello");
     }
 }

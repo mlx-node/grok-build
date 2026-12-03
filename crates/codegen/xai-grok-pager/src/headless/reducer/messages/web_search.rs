@@ -75,14 +75,27 @@ impl MessagesReducer {
 }
 
 /// Parse a `web_search` `raw_output` into the query and `web_search_result` hit array.
-/// Grok nests query/sources under `action`, with a flat `{"query",...,"sources"}` fallback.
+/// Grok nests query/queries/sources under `action`, with a flat `{"query"|"queries",...,"sources"}` fallback.
 fn parse_web_search(raw_output: &Value) -> (String, Value) {
-    let query = raw_output
-        .pointer("/action/query")
-        .or_else(|| raw_output.get("query"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    let non_empty_str = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let joined_non_empty_queries = |v: Option<&Value>| {
+        let parts: Vec<&str> = v?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
+    };
+    let query = non_empty_str(raw_output.pointer("/action/query"))
+        .or_else(|| joined_non_empty_queries(raw_output.pointer("/action/queries")))
+        .or_else(|| non_empty_str(raw_output.get("query")))
+        .or_else(|| joined_non_empty_queries(raw_output.get("queries")))
+        .unwrap_or_default();
     let hits = raw_output
         .pointer("/action/sources")
         .or_else(|| raw_output.get("sources"))

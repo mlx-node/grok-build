@@ -5409,3 +5409,33 @@ fn stream_progress_hidden_behind_tool_retry_and_writing() {
     tracker.note_tool_call_arguments_delta(Some("write"), 0);
     assert_eq!(tracker.stream_progress_label(), None);
 }
+#[test]
+fn backend_web_search_queries_only_sets_block_query() {
+    let tc = acp::ToolCall::new(acp::ToolCallId::new(Arc::from("ws-1")), "Web search:")
+        .kind(acp::ToolKind::Search)
+        .status(acp::ToolCallStatus::Completed)
+        .raw_input(Some(serde_json::json!({
+            "variant": "WebSearch",
+            "backend": true
+        })))
+        .meta(serde_json::json!({ "backend": true }).as_object().cloned())
+        .raw_output(Some(serde_json::json!({
+            "id": "ws-1",
+            "type": "web_search_call",
+            "status": "completed",
+            "action": {
+                "type": "search",
+                "queries": ["rust async", "", "tokio"],
+                "sources": [
+                    { "type": "url", "url": "https://tokio.rs" }
+                ]
+            }
+        })));
+    match tool_call_to_block(&tc, None, &SubagentLabelRegistry::default()) {
+        RenderBlock::ToolCall(ToolCallBlock::WebSearch(block)) => {
+            assert_eq!(block.query, "rust async, tokio");
+            assert_eq!(block.citations, vec!["https://tokio.rs".to_string()]);
+        }
+        other => panic!("expected WebSearch block, got {other:?}"),
+    }
+}

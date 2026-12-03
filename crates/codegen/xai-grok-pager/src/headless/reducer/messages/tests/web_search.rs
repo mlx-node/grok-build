@@ -354,3 +354,72 @@ fn messages_result_counts_web_search_requests() {
     assert_eq!(at(result, "/usage/server_tool_use/web_search_requests"), 2);
     assert!(at(result, "/usage/server_tool_use/web_fetch_requests").is_null());
 }
+
+#[test]
+fn messages_backend_web_search_queries_only_folds_inline() {
+    use xai_grok_shell::sampling::rs;
+
+    #[allow(deprecated)]
+    let call = rs::WebSearchToolCall {
+        id: "ws_queries".to_string(),
+        status: rs::WebSearchCallStatus::Completed,
+        action: Some(rs::WebSearchToolCallAction::Search(
+            rs::WebSearchActionSearch {
+                query: None,
+                queries: Some(vec!["rust async".into(), "tokio".into()]),
+                sources: Some(vec![]),
+            },
+        )),
+    };
+    let raw_output = serde_json::to_value(&call).expect("serialize WebSearchToolCall");
+
+    let mut r = messages(false);
+    r.reduce(StreamEvent::AgentMessage("Searching. ".into()));
+    assert!(
+        r.reduce(StreamEvent::ToolCall(web_search_call("ws_queries")))
+            .is_empty(),
+        "backend web search ToolCall emits no client tool_use"
+    );
+    assert!(
+        r.reduce(StreamEvent::ToolCallUpdate(ToolCallUpdateEvent {
+            tool_call_id: "ws_queries".into(),
+            status: Some(acp::ToolCallStatus::Completed),
+            content: json!([]),
+            raw_output,
+            locations: json!([]),
+        }))
+        .is_empty(),
+        "queries-only search must fold inline instead of flushing a tool_use stop"
+    );
+    r.reduce(StreamEvent::AgentMessage("Done.".into()));
+    r.reduce(response_completed("msg_real", "end_turn"));
+    let out = r.finish(&end_turn());
+
+    assert!(
+        out.iter().all(|m| at(m, "/type") != "user"),
+        "queries-only search must not emit a client user tool_result: {out:?}"
+    );
+    let assistants: Vec<_> = out
+        .iter()
+        .filter(|m| at(m, "/type") == "assistant")
+        .collect();
+    assert_eq!(assistants.len(), 1);
+    let assistant = assistants.first().expect("assistant frame");
+    assert_eq!(at(assistant, "/message/stop_reason"), "end_turn");
+    assert_eq!(at(assistant, "/message/content/1/type"), "server_tool_use");
+    assert_eq!(at(assistant, "/message/content/1/name"), "web_search");
+    assert_eq!(at(assistant, "/message/content/1/id"), "ws_queries");
+    assert_eq!(
+        at(assistant, "/message/content/1/input/query"),
+        "rust async, tokio"
+    );
+    assert_eq!(
+        at(assistant, "/message/content/2/type"),
+        "web_search_tool_result"
+    );
+    assert_eq!(at(assistant, "/message/content/2/tool_use_id"), "ws_queries");
+    assert_eq!(at(assistant, "/message/content/2/content"), &json!([]));
+
+    let result = out.last().expect("result line");
+    assert_eq!(at(result, "/usage/server_tool_use/web_search_requests"), 1);
+}
