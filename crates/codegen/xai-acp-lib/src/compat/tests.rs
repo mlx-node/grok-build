@@ -1676,7 +1676,7 @@ fn blocked_writer_at_eof_terminates_within_drain_deadline_and_drops_agent() {
 fn cancel_safe_line_reader_preserves_partial_lines_across_cancellation_and_eof() {
     run_local(async {
         let (mut tx, rx) = tokio::io::duplex(4096);
-        let mut reader = futures::io::BufReader::new(rx.compat());
+        let mut reader = super::connection::PeekableLineReader::new(rx.compat());
         let mut buf = Vec::new();
 
         // 1. Write half a line, poll once (returns Pending), drop the future
@@ -1685,10 +1685,7 @@ fn cancel_safe_line_reader_preserves_partial_lines_across_cancellation_and_eof()
             .await
             .expect("write first half");
         {
-            let mut read_fut = Box::pin(super::connection::read_next_line_cancel_safe(
-                &mut reader,
-                &mut buf,
-            ));
+            let mut read_fut = Box::pin(reader.read_next_line_cancel_safe(&mut buf));
             assert!(futures::poll!(read_fut.as_mut()).is_pending());
         }
         assert_eq!(buf, b"{\"part\":1");
@@ -1696,7 +1693,8 @@ fn cancel_safe_line_reader_preserves_partial_lines_across_cancellation_and_eof()
         tx.write_all(b",\"part\":2}\n")
             .await
             .expect("write second half");
-        let n = super::connection::read_next_line_cancel_safe(&mut reader, &mut buf)
+        let n = reader
+            .read_next_line_cancel_safe(&mut buf)
             .await
             .expect("read completed line");
         assert_eq!(n, b"{\"part\":1,\"part\":2}\n".len());
@@ -1708,15 +1706,13 @@ fn cancel_safe_line_reader_preserves_partial_lines_across_cancellation_and_eof()
             .await
             .expect("write partial final line");
         {
-            let mut read_fut = Box::pin(super::connection::read_next_line_cancel_safe(
-                &mut reader,
-                &mut buf,
-            ));
+            let mut read_fut = Box::pin(reader.read_next_line_cancel_safe(&mut buf));
             assert!(futures::poll!(read_fut.as_mut()).is_pending());
         }
         drop(tx);
 
-        let n = super::connection::read_next_line_cancel_safe(&mut reader, &mut buf)
+        let n = reader
+            .read_next_line_cancel_safe(&mut buf)
             .await
             .expect("read partial final line at EOF");
         assert_eq!(n, b"{\"final\":true}".len());
@@ -1724,23 +1720,51 @@ fn cancel_safe_line_reader_preserves_partial_lines_across_cancellation_and_eof()
         buf.clear();
 
         // 3. Subsequent read at EOF returns 0.
-        let eof = super::connection::read_next_line_cancel_safe(&mut reader, &mut buf)
+        let eof = reader
+            .read_next_line_cancel_safe(&mut buf)
             .await
             .expect("read eof");
         assert_eq!(eof, 0);
 
         // 4. Oversized line returns `InvalidData` without unbounded allocation.
         let (mut tx2, rx2) = tokio::io::duplex(256);
-        let mut reader2 = futures::io::BufReader::new(rx2.compat());
+        let mut reader2 = super::connection::PeekableLineReader::new(rx2.compat());
         let mut buf2 = Vec::new();
         tx2.write_all(b"0123456789abcdef0123456789\n")
             .await
             .expect("write oversized line");
-        let err =
-            super::connection::read_next_line_cancel_safe_with_limit(&mut reader2, &mut buf2, 16)
-                .await
-                .expect_err("oversized line must fail");
+        let err = reader2
+            .read_next_line_cancel_safe_with_limit(&mut buf2, 16)
+            .await
+            .expect_err("oversized line must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // 5. `peek_for_eof` detects EOF behind unread buffered bytes without dropping them.
+        let (mut tx3, rx3) = tokio::io::duplex(256);
+        let mut reader3 = super::connection::PeekableLineReader::new(rx3.compat());
+        let mut buf3 = Vec::new();
+        tx3.write_all(b"{\"queued\":1}\n")
+            .await
+            .expect("write queued line");
+        drop(tx3);
+        assert!(
+            reader3.peek_for_eof().await.expect("peek_for_eof"),
+            "peek_for_eof must detect EOF even behind buffered unread bytes"
+        );
+        let n3 = reader3
+            .read_next_line_cancel_safe(&mut buf3)
+            .await
+            .expect("read staged line after peek_for_eof");
+        assert_eq!(n3, b"{\"queued\":1}\n".len());
+        assert_eq!(buf3, b"{\"queued\":1}\n");
+        buf3.clear();
+        assert_eq!(
+            reader3
+                .read_next_line_cancel_safe(&mut buf3)
+                .await
+                .expect("read eof after staged line"),
+            0
+        );
     });
 }
 
@@ -2437,6 +2461,21 @@ fn responses_with_null_companion_error_or_result_resolve_while_peer_stays_open()
                         "error": { "code": -32000, "message": "boom" }
                     })
                 },
+                // 1f. Legacy versionless void reply carrying only `"error": null` (`"result"` omitted)
+                |id: Value| {
+                    json!({
+                        "id": id,
+                        "error": null
+                    })
+                },
+                // 1g. JSON-RPC 2.0 void reply carrying only `"error": null` (`"result"` omitted)
+                |id: Value| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": null
+                    })
+                },
             ];
 
             for build_reply in replies {
@@ -2530,6 +2569,24 @@ fn responses_with_null_companion_error_or_result_resolve_while_peer_stays_open()
         .expect_err("2.0 error reply with result:null should return Err");
         assert_eq!(i32::from(err_v2.code), -32000);
         assert_eq!(err_v2.message, "boom");
+
+        let load_void_legacy = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_conn.load_session(acp::LoadSessionRequest::new("s1", "/tmp")),
+        )
+        .await
+        .expect("versionless error:null void reply must resolve while peer is open")
+        .expect("versionless error:null void reply should succeed");
+        assert_eq!(load_void_legacy, acp::LoadSessionResponse::default());
+
+        let set_model_void_v2 = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_conn.set_session_model(acp::SetSessionModelRequest::new("s1", "grok-4")),
+        )
+        .await
+        .expect("2.0 error:null void reply must resolve while peer is open")
+        .expect("2.0 error:null void reply should succeed");
+        assert_eq!(set_model_void_v2, acp::SetSessionModelResponse::default());
 
         let _ = close_client_peer_tx.send(());
         client_peer_task.await.expect("join client peer");
@@ -2640,6 +2697,294 @@ fn responses_with_null_companion_error_or_result_resolve_while_peer_stays_open()
 
         let _ = close_agent_peer_tx.send(());
         agent_peer_task.await.expect("join agent peer");
+        let res = tokio::time::timeout(Duration::from_secs(5), agent_task)
+            .await
+            .expect("agent eof")
+            .expect("join agent");
+        assert!(res.is_ok());
+        drop(agent_conn);
+    });
+}
+
+// ── 11. Codex Round 4 regressions: live blocked writes across reconnect stalls, null/conflicting request fields ──
+
+#[test]
+fn live_blocked_write_survives_past_eof_drain_timeout_and_resumes_on_reconnect() {
+    run_local(async {
+        let (c2a_client, c2a_raw) = tokio::io::duplex(64 * 1024);
+        let (mut a2c_raw, a2c_client) = tokio::io::duplex(64 * 1024);
+
+        let gate = GatedWriterState::new(false);
+        let client_events = Rc::new(RefCell::new(Vec::new()));
+        let client = MockClient {
+            events: Rc::clone(&client_events),
+            ext_notifications: Rc::new(RefCell::new(Vec::new())),
+        };
+
+        let drain_timeout = Duration::from_millis(80);
+        let (client_conn, client_io) = acp::ClientSideConnection::new_with_eof_drain_timeout(
+            client,
+            GatedWriter {
+                inner: c2a_client.compat_write(),
+                state: Arc::clone(&gate),
+            },
+            a2c_client.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+            drain_timeout,
+        );
+        let client_task = tokio::task::spawn_local(client_io);
+
+        // Start a request whose outbound write blocks on the stalled writer (simulating
+        // a full pipe during a >5s `leader_bridge` reconnect outage while `incoming_bytes`
+        // stays OPEN).
+        let req1_task = tokio::task::spawn_local({
+            let client_conn = client_conn.clone();
+            async move {
+                client_conn
+                    .set_session_model(acp::SetSessionModelRequest::new("s1", "grok-4"))
+                    .await
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), gate.stalled.notified())
+            .await
+            .expect("writer should stall on first outbound request");
+
+        // Send a live incoming notification while the outbound write is blocked, keeping
+        // `a2c_raw` OPEN (no EOF). It must be staged without dispatching or timing out.
+        a2c_raw
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"staged-during-stall\"}}}}\n",
+            )
+            .await
+            .expect("write live incoming notification during stall");
+        a2c_raw.flush().await.expect("flush incoming notification");
+
+        // Wait > 3x `eof_drain_timeout` while writer remains blocked and `incoming_bytes`
+        // remains OPEN. A live connection must NOT be torn down!
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            !client_task.is_finished(),
+            "live blocked write with open incoming stream must survive past eof_drain_timeout"
+        );
+        assert!(
+            client_events.borrow().is_empty(),
+            "staged incoming notification must not dispatch while writer is blocked"
+        );
+
+        // Release the writer (simulating reconnect completing) and reply to Request #1.
+        gate.release();
+
+        let mut peer_reader = BufReader::new(c2a_raw);
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), peer_reader.read_line(&mut line))
+            .await
+            .expect("read req1 timeout")
+            .expect("read req1");
+        let req1: Value = serde_json::from_str(&line).expect("json req1");
+        assert_eq!(req1.get("method"), Some(&json!("session/set_model")));
+        let req1_id = req1.get("id").cloned().expect("req1 id");
+        let resp1 = json!({ "jsonrpc": "2.0", "id": req1_id, "result": {} });
+        a2c_raw
+            .write_all(format!("{resp1}\n").as_bytes())
+            .await
+            .expect("write resp1");
+        a2c_raw.flush().await.expect("flush resp1");
+
+        let req1_res = tokio::time::timeout(Duration::from_secs(5), req1_task)
+            .await
+            .expect("req1 completion timeout")
+            .expect("join req1")
+            .expect("req1 should succeed after reconnect");
+        assert_eq!(req1_res, acp::SetSessionModelResponse::default());
+
+        // Send a second request (simulating reconnect re-initialization) and verify it succeeds.
+        let req2_task = tokio::task::spawn_local({
+            let client_conn = client_conn.clone();
+            async move {
+                client_conn
+                    .initialize(acp::InitializeRequest::new(acp::ProtocolVersion::V1))
+                    .await
+            }
+        });
+
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), peer_reader.read_line(&mut line))
+            .await
+            .expect("read req2 timeout")
+            .expect("read req2");
+        let req2: Value = serde_json::from_str(&line).expect("json req2");
+        assert_eq!(req2.get("method"), Some(&json!("initialize")));
+        let req2_id = req2.get("id").cloned().expect("req2 id");
+        let resp2 = json!({
+            "jsonrpc": "2.0",
+            "id": req2_id,
+            "result": {
+                "protocolVersion": 1,
+                "serverCapabilities": {},
+                "authMethods": []
+            }
+        });
+        a2c_raw
+            .write_all(format!("{resp2}\n").as_bytes())
+            .await
+            .expect("write resp2");
+        a2c_raw.flush().await.expect("flush resp2");
+
+        let init_resp = tokio::time::timeout(Duration::from_secs(5), req2_task)
+            .await
+            .expect("req2 completion timeout")
+            .expect("join req2")
+            .expect("reconnect initialize should succeed");
+        assert_eq!(init_resp.protocol_version, acp::ProtocolVersion::V1);
+
+        // Staged notification from during the stall was preserved and delivered cleanly.
+        assert_eq!(
+            client_events.borrow().as_slice(),
+            &["staged-during-stall".to_owned()]
+        );
+
+        drop(a2c_raw);
+        let res = tokio::time::timeout(Duration::from_secs(5), client_task)
+            .await
+            .expect("client eof timeout")
+            .expect("join client_task");
+        assert!(res.is_ok());
+        drop(client_conn);
+    });
+}
+
+#[test]
+fn requests_with_null_or_conflicting_result_error_fields() {
+    run_local(async {
+        let (c2a_client, c2a_agent) = tokio::io::duplex(64 * 1024);
+        let (a2c_agent, a2c_client) = tokio::io::duplex(64 * 1024);
+
+        let model = Rc::new(RefCell::new("initial".to_owned()));
+        let agent = MockAgent {
+            model: Rc::clone(&model),
+            client_conn: Rc::new(RefCell::new(None)),
+            ext_notifications: Rc::new(RefCell::new(Vec::new())),
+            init_calls: Rc::new(RefCell::new(0)),
+            init_barrier: None,
+            prompt_gate: None,
+            prompt_seen: None,
+            drop_flag: None,
+        };
+        let (agent_conn, agent_io) = acp::AgentSideConnection::new(
+            agent,
+            a2c_agent.compat_write(),
+            c2a_agent.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+        );
+        let agent_task = tokio::task::spawn_local(agent_io);
+
+        let mut writer = c2a_client;
+        let mut reader = BufReader::new(a2c_client);
+        let mut line = String::new();
+
+        // 1. Request with `"result": null, "error": null` placeholders succeeds.
+        writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":201,\"method\":\"session/set_model\",\"params\":{\"sessionId\":\"s1\",\"modelId\":\"null-placeholders\"},\"result\":null,\"error\":null}\n",
+            )
+            .await
+            .expect("write null placeholder request");
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("read resp 201 timeout")
+            .expect("read resp 201");
+        let resp1: Value = serde_json::from_str(&line).expect("json 201");
+        assert_eq!(resp1.get("id"), Some(&json!(201)));
+        assert!(resp1.get("result").is_some(), "expected ok resp: {resp1}");
+        assert_eq!(*model.borrow(), "null-placeholders");
+
+        // 2. `"jsonrpc": "1.0"` request with `"result": null` -> correlated -32600 with original id.
+        writer
+            .write_all(
+                b"{\"jsonrpc\":\"1.0\",\"id\":\"v1-null-res\",\"method\":\"session/set_model\",\"params\":{\"sessionId\":\"s1\",\"modelId\":\"bad-v1\"},\"result\":null}\n",
+            )
+            .await
+            .expect("write jsonrpc 1.0 with result:null");
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("read resp v1-null-res timeout")
+            .expect("read resp v1-null-res");
+        let resp2: Value = serde_json::from_str(&line).expect("json v1-null-res");
+        assert_eq!(resp2.get("id"), Some(&json!("v1-null-res")));
+        assert_eq!(resp2.pointer("/error/code"), Some(&json!(-32600)));
+        assert_eq!(
+            resp2.pointer("/error/data"),
+            Some(&json!("unsupported jsonrpc version"))
+        );
+        assert_eq!(*model.borrow(), "null-placeholders");
+
+        // 3. Request with conflicting non-null `"result": {}` -> correlated -32600 with original id.
+        writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":203,\"method\":\"session/set_model\",\"params\":{\"sessionId\":\"s1\",\"modelId\":\"bad-conflict-result\"},\"result\":{}}\n",
+            )
+            .await
+            .expect("write conflicting result request");
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("read resp 203 timeout")
+            .expect("read resp 203");
+        let resp3: Value = serde_json::from_str(&line).expect("json 203");
+        assert_eq!(resp3.get("id"), Some(&json!(203)));
+        assert_eq!(resp3.pointer("/error/code"), Some(&json!(-32600)));
+        assert_eq!(
+            resp3.pointer("/error/data"),
+            Some(&json!("request must not include result or error"))
+        );
+        assert_eq!(*model.borrow(), "null-placeholders");
+
+        // 4. Request with conflicting non-null `"error": {...}` -> correlated -32600 with original id.
+        writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":\"conflict-err-204\",\"method\":\"session/set_model\",\"params\":{\"sessionId\":\"s1\",\"modelId\":\"bad-conflict-err\"},\"error\":{\"code\":-32000,\"message\":\"nope\"}}\n",
+            )
+            .await
+            .expect("write conflicting error request");
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("read resp 204 timeout")
+            .expect("read resp 204");
+        let resp4: Value = serde_json::from_str(&line).expect("json 204");
+        assert_eq!(resp4.get("id"), Some(&json!("conflict-err-204")));
+        assert_eq!(resp4.pointer("/error/code"), Some(&json!(-32600)));
+        assert_eq!(
+            resp4.pointer("/error/data"),
+            Some(&json!("request must not include result or error"))
+        );
+        assert_eq!(*model.borrow(), "null-placeholders");
+
+        // 5. Subsequent valid request still succeeds cleanly.
+        writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":205,\"method\":\"session/set_model\",\"params\":{\"sessionId\":\"s1\",\"modelId\":\"recovered\"}}\n",
+            )
+            .await
+            .expect("write follow-up valid request");
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("read resp 205 timeout")
+            .expect("read resp 205");
+        let resp5: Value = serde_json::from_str(&line).expect("json 205");
+        assert_eq!(resp5.get("id"), Some(&json!(205)));
+        assert!(resp5.get("result").is_some(), "expected ok resp: {resp5}");
+        assert_eq!(*model.borrow(), "recovered");
+
+        drop(writer);
         let res = tokio::time::timeout(Duration::from_secs(5), agent_task)
             .await
             .expect("agent eof")

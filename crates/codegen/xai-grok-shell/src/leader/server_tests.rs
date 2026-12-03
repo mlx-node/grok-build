@@ -5436,7 +5436,157 @@ async fn leader_unsupported_jsonrpc_version_returns_correlated_32600_and_preserv
                 &serde_json::json!("live-after-v1-load")
             );
 
-            // 3b. Subsequent valid `"jsonrpc": "2.0"` request succeeds and returns to idle.
+            // 3b. Send `session/load` with `"jsonrpc": "1.0"` AND `"error": null` — must return
+            //     correlated `-32600`, clear `agent_busy`, and keep live updates flowing.
+            write_message(
+                &mut writer,
+                &ClientMessage::Acp {
+                    payload: r#"{"jsonrpc":"1.0","id":"load-v1-null-err-84","method":"session/load","params":{"sessionId":"sess-1","cwd":"/tmp","mcpServers":[]},"error":null}"#
+                        .into(),
+                },
+            )
+            .await
+            .unwrap();
+
+            let msg_v1_null_err =
+                tokio::time::timeout(Duration::from_secs(5), read_message(&mut reader))
+                    .await
+                    .expect("timed out waiting for correlated -32600 response to jsonrpc 1.0 session/load with error:null")
+                    .unwrap();
+            let ServerMessage::Acp {
+                payload: payload_v1_null_err,
+            } = msg_v1_null_err
+            else {
+                panic!("expected ServerMessage::Acp, got {msg_v1_null_err:?}");
+            };
+            let resp_v1_null_err: serde_json::Value =
+                serde_json::from_str(&payload_v1_null_err).unwrap();
+            assert_eq!(
+                j(&resp_v1_null_err, "/id"),
+                &serde_json::json!("load-v1-null-err-84")
+            );
+            assert_eq!(
+                j(&resp_v1_null_err, "/error/code"),
+                &serde_json::json!(-32600)
+            );
+            assert_eq!(
+                j(&resp_v1_null_err, "/error/data"),
+                &serde_json::json!("unsupported jsonrpc version")
+            );
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while handle.agent_busy.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect(
+                "agent_busy must return to false after jsonrpc 1.0 session/load with error:null",
+            );
+
+            agent_conn
+                .session_notification(acp::SessionNotification::new(
+                    "sess-1",
+                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                        acp::ContentBlock::Text(acp::TextContent::new(
+                            "live-after-v1-null-err-load",
+                        )),
+                    )),
+                ))
+                .await
+                .expect("emit live notification after v1 null-err load");
+
+            let live_msg2 = tokio::time::timeout(Duration::from_secs(5), read_message(&mut reader))
+                .await
+                .expect("live session/update must flow after jsonrpc 1.0 error:null load")
+                .unwrap();
+            let ServerMessage::Acp {
+                payload: live_payload2,
+            } = live_msg2
+            else {
+                panic!("expected ServerMessage::Acp, got {live_msg2:?}");
+            };
+            let live_val2: serde_json::Value = serde_json::from_str(&live_payload2).unwrap();
+            assert_eq!(
+                j(&live_val2, "/params/update/content/text"),
+                &serde_json::json!("live-after-v1-null-err-load")
+            );
+
+            // 3c. Send `"jsonrpc": "2.0"` `session/load` with conflicting non-null `"result": {}` —
+            //     must return correlated `-32600`, clear `agent_busy`, and keep live updates flowing.
+            write_message(
+                &mut writer,
+                &ClientMessage::Acp {
+                    payload: r#"{"jsonrpc":"2.0","id":"load-conflict-85","method":"session/load","params":{"sessionId":"sess-1","cwd":"/tmp","mcpServers":[]},"result":{}}"#
+                        .into(),
+                },
+            )
+            .await
+            .unwrap();
+
+            let msg_conflict =
+                tokio::time::timeout(Duration::from_secs(5), read_message(&mut reader))
+                    .await
+                    .expect("timed out waiting for correlated -32600 response to conflicting session/load")
+                    .unwrap();
+            let ServerMessage::Acp {
+                payload: payload_conflict,
+            } = msg_conflict
+            else {
+                panic!("expected ServerMessage::Acp, got {msg_conflict:?}");
+            };
+            let resp_conflict: serde_json::Value =
+                serde_json::from_str(&payload_conflict).unwrap();
+            assert_eq!(
+                j(&resp_conflict, "/id"),
+                &serde_json::json!("load-conflict-85")
+            );
+            assert_eq!(
+                j(&resp_conflict, "/error/code"),
+                &serde_json::json!(-32600)
+            );
+            assert_eq!(
+                j(&resp_conflict, "/error/data"),
+                &serde_json::json!("request must not include result or error")
+            );
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while handle.agent_busy.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect(
+                "agent_busy must return to false after conflicting-result session/load",
+            );
+
+            agent_conn
+                .session_notification(acp::SessionNotification::new(
+                    "sess-1",
+                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                        acp::ContentBlock::Text(acp::TextContent::new("live-after-conflict-load")),
+                    )),
+                ))
+                .await
+                .expect("emit live notification after conflicting-result load");
+
+            let live_msg3 = tokio::time::timeout(Duration::from_secs(5), read_message(&mut reader))
+                .await
+                .expect("live session/update must flow after conflicting-result load")
+                .unwrap();
+            let ServerMessage::Acp {
+                payload: live_payload3,
+            } = live_msg3
+            else {
+                panic!("expected ServerMessage::Acp, got {live_msg3:?}");
+            };
+            let live_val3: serde_json::Value = serde_json::from_str(&live_payload3).unwrap();
+            assert_eq!(
+                j(&live_val3, "/params/update/content/text"),
+                &serde_json::json!("live-after-conflict-load")
+            );
+
+            // 3d. Subsequent valid `"jsonrpc": "2.0"` request succeeds and returns to idle.
             write_message(
                 &mut writer,
                 &ClientMessage::Acp {

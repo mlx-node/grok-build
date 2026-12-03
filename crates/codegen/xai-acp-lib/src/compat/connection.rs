@@ -23,8 +23,8 @@ use std::{
 
 use agent_client_protocol::{self as sdk, v1::schema as v1};
 use futures::{
-    AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, FutureExt as _,
-    StreamExt as _, future::LocalBoxFuture,
+    AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, FutureExt as _, StreamExt as _,
+    future::LocalBoxFuture,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -39,6 +39,8 @@ const OUTBOUND_OP_CAPACITY: usize = 256;
 const MAX_QUEUED_OUTBOUND_FRAMES: usize = 256;
 const DEFAULT_EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_LINE_SIZE: usize = 64 * 1024 * 1024;
+const MAX_EOF_PEEK_BYTES: usize = 64 * 1024;
+const READ_CHUNK_SIZE: usize = 8 * 1024;
 
 #[derive(Clone, Copy)]
 enum ConnectionRole {
@@ -707,8 +709,11 @@ fn is_valid_non_null_request_id(value: &serde_json::Value) -> bool {
 /// 1. Backfills `"jsonrpc": "2.0"` on requests, notifications, and responses that omit
 ///    `"jsonrpc"` (messages that already carry `"jsonrpc"`, valid or invalid, keep their
 ///    value).
-/// 2. Strips a null companion `"error": null` or `"result": null` field from JSON-RPC 2.0
-///    (or newly backfilled) responses so strict 2.0 parsing does not drop legacy replies.
+/// 2. Strips null `"result": null` / `"error": null` placeholder keys from requests and
+///    notifications (which `0.10.4` tolerated).
+/// 3. Normalizes JSON-RPC 2.0 (or newly backfilled) responses: strips a null companion
+///    `"error": null` or `"result": null` field, and turns a legacy void response that
+///    only carries `"error": null` (with `"result"` omitted) into `"result": null`.
 fn normalize_legacy_jsonrpc_envelope(value: &mut serde_json::Value) -> bool {
     let Some(obj) = value.as_object_mut() else {
         return false;
@@ -725,9 +730,25 @@ fn normalize_legacy_jsonrpc_envelope(value: &mut serde_json::Value) -> bool {
         );
         normalized = true;
     }
+    if is_request_or_notification {
+        if obj.get("result").is_some_and(serde_json::Value::is_null) {
+            obj.remove("result");
+            normalized = true;
+        }
+        if obj.get("error").is_some_and(serde_json::Value::is_null) {
+            obj.remove("error");
+            normalized = true;
+        }
+    }
     if is_response && obj.get("jsonrpc").and_then(serde_json::Value::as_str) == Some("2.0") {
         if obj.contains_key("result") && obj.get("error").is_some_and(serde_json::Value::is_null) {
             obj.remove("error");
+            normalized = true;
+        } else if !obj.contains_key("result")
+            && obj.get("error").is_some_and(serde_json::Value::is_null)
+        {
+            obj.remove("error");
+            obj.insert("result".to_owned(), serde_json::Value::Null);
             normalized = true;
         } else if obj.get("result").is_some_and(serde_json::Value::is_null)
             && obj.get("error").is_some_and(|e| !e.is_null())
@@ -742,9 +763,11 @@ fn normalize_legacy_jsonrpc_envelope(value: &mut serde_json::Value) -> bool {
 /// Intercepts recognizable JSON-RPC requests that `agent-client-protocol` 5.6.1 would
 /// reject inside `TransportFrame::parse_json` with an uncorrelated `-32600` (`id: null`):
 ///
-/// 1. Explicit unsupported `"jsonrpc"` version (anything other than `"2.0"` after legacy
+/// 1. Conflicting non-null `"result"` or `"error"` fields on a request -> correlated
+///    `-32600` (`Invalid Request`).
+/// 2. Explicit unsupported `"jsonrpc"` version (anything other than `"2.0"` after legacy
 ///    versionless backfill) -> correlated `-32600` (`Invalid Request`).
-/// 2. Scalar `params` (`bool`, `number`, or `string`) -> correlated `-32602` / `-32601`.
+/// 3. Scalar `params` (`bool`, `number`, or `string`) -> correlated `-32602` / `-32601`.
 ///
 /// Returning a correlated error preserves request-ID routing and prevents leader
 /// pending-request counters and `session/load` live buffers from leaking.
@@ -753,14 +776,24 @@ fn pre_sdk_request_error_response(
     value: &serde_json::Value,
 ) -> Option<serde_json::Value> {
     let obj = value.as_object()?;
-    if obj.contains_key("result") || obj.contains_key("error") {
-        return None;
-    }
     let id = obj.get("id")?;
     if !is_valid_non_null_request_id(id) {
         return None;
     }
     let method = obj.get("method").and_then(serde_json::Value::as_str)?;
+    if obj.get("result").is_some_and(|v| !v.is_null())
+        || obj.get("error").is_some_and(|v| !v.is_null())
+    {
+        return Some(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32600,
+                "message": "Invalid Request",
+                "data": "request must not include result or error",
+            },
+        }));
+    }
     if obj.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0") {
         return Some(serde_json::json!({
             "jsonrpc": "2.0",
@@ -800,50 +833,135 @@ fn pre_sdk_request_error_response(
     }))
 }
 
-pub(crate) async fn read_next_line_cancel_safe<R: AsyncRead + Unpin>(
-    reader: &mut futures::io::BufReader<R>,
-    buf: &mut Vec<u8>,
-) -> io::Result<usize> {
-    read_next_line_cancel_safe_with_limit(reader, buf, MAX_LINE_SIZE).await
+pub(crate) struct PeekableLineReader<R> {
+    inner: R,
+    buf: Vec<u8>,
+    pos: usize,
+    eof_seen: bool,
+    scratch: Box<[u8]>,
 }
 
-pub(crate) async fn read_next_line_cancel_safe_with_limit<R: AsyncRead + Unpin>(
-    reader: &mut futures::io::BufReader<R>,
-    buf: &mut Vec<u8>,
-    max_line_size: usize,
-) -> io::Result<usize> {
-    loop {
-        let available = match reader.fill_buf().await {
-            Ok(chunk) => chunk,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        };
-        if available.is_empty() {
-            // EOF: if a partial final line without trailing '\n' was buffered
-            // (even across a prior `select_biased!` cancellation), return it now.
-            // The caller clears `buf` after consuming it so the next call returns `Ok(0)`.
-            return Ok(buf.len());
+impl<R> PeekableLineReader<R> {
+    pub(crate) fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buf: Vec::new(),
+            pos: 0,
+            eof_seen: false,
+            scratch: vec![0u8; READ_CHUNK_SIZE].into_boxed_slice(),
         }
+    }
 
-        let newline_pos = available.iter().position(|&b| b == b'\n');
-        let take = newline_pos.map_or(available.len(), |pos| pos + 1);
-        let new_len = buf.len().saturating_add(take);
-        if new_len > max_line_size {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("ACP incoming line exceeded maximum size of {max_line_size} bytes"),
-            ));
+    fn buffered(&self) -> &[u8] {
+        self.buf.get(self.pos..).unwrap_or(&[])
+    }
+
+    fn compact_if_empty(&mut self) {
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos >= MAX_EOF_PEEK_BYTES {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
         }
+    }
+}
 
-        let Some(chunk) = available.get(..take) else {
-            return Err(io::Error::other("buffer slice out of bounds"));
-        };
-        buf.extend_from_slice(chunk);
-        reader.consume_unpin(take);
+impl<R: AsyncRead + Unpin> PeekableLineReader<R> {
+    pub(crate) async fn read_next_line_cancel_safe(
+        &mut self,
+        out: &mut Vec<u8>,
+    ) -> io::Result<usize> {
+        self.read_next_line_cancel_safe_with_limit(out, MAX_LINE_SIZE)
+            .await
+    }
 
-        if newline_pos.is_some() {
-            return Ok(buf.len());
+    pub(crate) async fn read_next_line_cancel_safe_with_limit(
+        &mut self,
+        out: &mut Vec<u8>,
+        max_line_size: usize,
+    ) -> io::Result<usize> {
+        loop {
+            let available = self.buffered();
+            if !available.is_empty() {
+                let newline_pos = available.iter().position(|&b| b == b'\n');
+                let take = newline_pos.map_or(available.len(), |pos| pos + 1);
+                let new_len = out.len().saturating_add(take);
+                if new_len > max_line_size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("ACP incoming line exceeded maximum size of {max_line_size} bytes"),
+                    ));
+                }
+
+                let Some(chunk) = available.get(..take) else {
+                    return Err(io::Error::other("buffer slice out of bounds"));
+                };
+                out.extend_from_slice(chunk);
+                self.pos = self.pos.saturating_add(take);
+                self.compact_if_empty();
+
+                if newline_pos.is_some() {
+                    return Ok(out.len());
+                }
+                continue;
+            }
+
+            if self.eof_seen {
+                // EOF: if a partial final line without trailing '\n' was buffered
+                // (even across a prior `select_biased!` cancellation), return it now.
+                // The caller clears `out` after consuming it so the next call returns `Ok(0)`.
+                return Ok(out.len());
+            }
+
+            match self.inner.read(&mut self.scratch).await {
+                Ok(0) => {
+                    self.eof_seen = true;
+                    return Ok(out.len());
+                }
+                Ok(n) => {
+                    let Some(read_bytes) = self.scratch.get(..n) else {
+                        return Err(io::Error::other("read length exceeded buffer size"));
+                    };
+                    self.buf.extend_from_slice(read_bytes);
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
         }
+    }
+
+    /// Peeks `self.inner` for EOF while staging at most `MAX_EOF_PEEK_BYTES` unread
+    /// bytes in `self.buf` (without dispatching them). Returns `Ok(true)` once EOF is
+    /// observed (even behind buffered unread bytes), or `Ok(false)` once the staging
+    /// cap is reached while the stream is still open.
+    pub(crate) async fn peek_for_eof(&mut self) -> io::Result<bool> {
+        self.compact_if_empty();
+        while !self.eof_seen {
+            let staged = self.buffered().len();
+            if staged >= MAX_EOF_PEEK_BYTES {
+                return Ok(false);
+            }
+            let max_read = READ_CHUNK_SIZE.min(MAX_EOF_PEEK_BYTES - staged);
+            let Some(slice) = self.scratch.get_mut(..max_read) else {
+                return Err(io::Error::other("peek slice out of bounds"));
+            };
+            match self.inner.read(slice).await {
+                Ok(0) => {
+                    self.eof_seen = true;
+                    return Ok(true);
+                }
+                Ok(n) => {
+                    let Some(read_bytes) = slice.get(..n) else {
+                        return Err(io::Error::other("read length exceeded buffer size"));
+                    };
+                    self.buf.extend_from_slice(read_bytes);
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -874,38 +992,6 @@ async fn write_all_and_flush<W: Unpin + AsyncWrite>(
     Ok(())
 }
 
-async fn write_all_and_flush_with_stall_timeout<W: Unpin + AsyncWrite>(
-    outgoing_bytes: &mut W,
-    bytes: &[u8],
-    stall_timeout: Duration,
-) -> v1::Result<bool> {
-    let mut remaining = bytes;
-    while !remaining.is_empty() {
-        match tokio::time::timeout(stall_timeout, outgoing_bytes.write(remaining)).await {
-            Ok(Ok(0)) => {
-                return Err(v1::Error::into_internal_error(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "failed to write whole buffer",
-                )));
-            }
-            Ok(Ok(n)) => {
-                remaining = remaining.get(n..).unwrap_or(&[]);
-            }
-            Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Ok(Err(err)) => return Err(v1::Error::into_internal_error(err)),
-            Err(_) => return Ok(false),
-        }
-    }
-    loop {
-        match tokio::time::timeout(stall_timeout, outgoing_bytes.flush()).await {
-            Ok(Ok(())) => return Ok(true),
-            Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Ok(Err(err)) => return Err(v1::Error::into_internal_error(err)),
-            Err(_) => return Ok(false),
-        }
-    }
-}
-
 async fn close_outgoing<W: Unpin + AsyncWrite>(outgoing_bytes: &mut W) -> v1::Result<()> {
     if let Err(err) = outgoing_bytes.close().await
         && !matches!(
@@ -924,25 +1010,24 @@ enum WriteOutcome {
     EofTimedOut,
 }
 
-/// Writes `bytes` + flush to `outgoing_bytes`, timing out cleanly if the writer
-/// makes zero forward progress for `eof_drain_timeout` (even when unread incoming
-/// bytes are already buffered ahead of EOF). While the write is blocked, peeks
-/// `reader.fill_buf()` without consuming bytes so an incoming EOF still triggers
-/// `on_eof` and transitions to post-EOF drain, while any arriving incoming bytes
-/// stay buffered untouched to preserve pipe backpressure.
+/// Writes `bytes` + flush to `outgoing_bytes` without timing out a live connection
+/// (no EOF on `incoming_bytes`), so live reconnect stalls survive past
+/// `eof_drain_timeout`. While the write is blocked, peeks `reader.peek_for_eof()`
+/// (staging up to `MAX_EOF_PEEK_BYTES` unread bytes without dispatching them) so an
+/// incoming EOF — even behind buffered unread input — triggers `on_eof` and enforces
+/// `eof_drain_timeout`.
 async fn write_bytes_watching_eof<W, R>(
     outgoing_bytes: &mut W,
     bytes: &[u8],
-    reader: &mut futures::io::BufReader<R>,
+    reader: &mut PeekableLineReader<R>,
     eof_drain_timeout: Duration,
-    on_eof: impl FnOnce(),
+    on_eof: impl FnOnce(bool),
 ) -> v1::Result<WriteOutcome>
 where
     W: Unpin + AsyncWrite,
     R: Unpin + AsyncRead,
 {
-    let write_fut =
-        write_all_and_flush_with_stall_timeout(outgoing_bytes, bytes, eof_drain_timeout);
+    let write_fut = write_all_and_flush(outgoing_bytes, bytes);
     tokio::pin!(write_fut);
 
     let mut watch_eof = true;
@@ -950,47 +1035,41 @@ where
 
     loop {
         if !watch_eof {
-            return if write_fut.await? {
-                Ok(WriteOutcome::Written)
-            } else {
-                Ok(WriteOutcome::EofTimedOut)
-            };
+            write_fut.await?;
+            return Ok(WriteOutcome::Written);
         }
 
         tokio::select! {
             biased;
             res = &mut write_fut => {
-                return if res? {
-                    Ok(WriteOutcome::Written)
-                } else {
-                    Ok(WriteOutcome::EofTimedOut)
-                };
+                res?;
+                return Ok(WriteOutcome::Written);
             }
-            buf_res = reader.fill_buf() => {
-                match buf_res {
-                    Ok([]) => {
+            eof_res = reader.peek_for_eof() => {
+                match eof_res {
+                    Ok(true) => {
+                        let has_buffered_unread = !reader.buffered().is_empty();
                         if let Some(f) = on_eof.take() {
-                            f();
+                            f(has_buffered_unread);
                         }
                         let start = tokio::time::Instant::now();
                         match tokio::time::timeout(eof_drain_timeout, &mut write_fut).await {
-                            Ok(Ok(true)) => {
+                            Ok(res) => {
+                                res?;
                                 let remaining = eof_drain_timeout.saturating_sub(start.elapsed());
                                 return Ok(WriteOutcome::WrittenAfterEof { remaining });
                             }
-                            Ok(Ok(false)) | Err(_) => {
+                            Err(_) => {
                                 return Ok(WriteOutcome::EofTimedOut);
                             }
-                            Ok(Err(err)) => return Err(err),
                         }
                     }
-                    Ok(_) => {
-                        // Incoming bytes exist; keep them unconsumed in `BufReader`
-                        // and stop polling `reader` until the write finishes or
-                        // hits `eof_drain_timeout` with zero write progress.
+                    Ok(false) => {
+                        // Staging buffer hit `MAX_EOF_PEEK_BYTES` while the peer is still
+                        // live (no EOF). Stop reading `incoming_bytes` so OS pipe
+                        // backpressure halts the peer without killing a live connection.
                         watch_eof = false;
                     }
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Err(err) => return Err(v1::Error::into_internal_error(err)),
                 }
             }
@@ -1047,7 +1126,7 @@ where
     let (mut bridge_rx, bridge_tx) = bridge_channel.into_parts();
 
     let io_pump = async move {
-        let mut reader = futures::io::BufReader::new(incoming_bytes);
+        let mut reader = PeekableLineReader::new(incoming_bytes);
         let mut raw_line = Vec::new();
         let mut bridge_tx = Some(bridge_tx);
 
@@ -1071,14 +1150,14 @@ where
                     };
 
                     let bytes = encode_frame_line(&frame)?;
-                    let drop_on_eof = raw_line.is_empty();
+                    let has_partial_line = !raw_line.is_empty();
                     match write_bytes_watching_eof(
                         &mut outgoing_bytes,
                         &bytes,
                         &mut reader,
                         eof_drain_timeout,
-                        || {
-                            if drop_on_eof {
+                        |has_buffered_unread| {
+                            if !has_partial_line && !has_buffered_unread {
                                 drop(bridge_tx.take());
                             }
                         },
@@ -1090,7 +1169,7 @@ where
                         }
                         WriteOutcome::WrittenAfterEof { remaining } => {
                             outbound_budget.release_one();
-                            if !drop_on_eof {
+                            if !raw_line.is_empty() || !reader.buffered().is_empty() {
                                 continue;
                             }
                             return match drain_outgoing_with_timeout(
@@ -1111,7 +1190,7 @@ where
                         }
                     }
                 }
-                read_res = read_next_line_cancel_safe(&mut reader, &mut raw_line).fuse() => {
+                read_res = reader.read_next_line_cancel_safe(&mut raw_line).fuse() => {
                     let read = read_res.map_err(v1::Error::into_internal_error)?;
                     if read == 0 {
                         drop(bridge_tx.take());
@@ -1153,14 +1232,19 @@ where
                                 &bytes,
                                 &mut reader,
                                 eof_drain_timeout,
-                                || {
-                                    drop(bridge_tx.take());
+                                |has_buffered_unread| {
+                                    if !has_buffered_unread {
+                                        drop(bridge_tx.take());
+                                    }
                                 },
                             )
                             .await?
                             {
                                 WriteOutcome::Written => continue,
                                 WriteOutcome::WrittenAfterEof { remaining } => {
+                                    if !reader.buffered().is_empty() {
+                                        continue;
+                                    }
                                     return match drain_outgoing_with_timeout(
                                         &mut bridge_rx,
                                         &mut outgoing_bytes,
@@ -1207,7 +1291,7 @@ where
                     }
                     // Yield once after forwarding an incoming frame so `sdk_driver`
                     // and local handlers can enqueue responses into `bridge_rx`
-                    // before we pull another buffered line out of `BufReader`.
+                    // before we pull another buffered line out of `PeekableLineReader`.
                     tokio::task::yield_now().await;
                 }
             }
