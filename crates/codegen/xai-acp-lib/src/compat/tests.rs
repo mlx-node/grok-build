@@ -2993,3 +2993,814 @@ fn requests_with_null_or_conflicting_result_error_fields() {
         drop(agent_conn);
     });
 }
+
+// ── 12. Shared post-EOF deadline, legacy null-id notifications, and ID-only void replies ──
+
+struct FrameGatedWriterState {
+    permits: AtomicUsize,
+    flushed: AtomicUsize,
+    is_stalled: AtomicBool,
+    stalled: Notify,
+    waker: std::sync::Mutex<Option<std::task::Waker>>,
+}
+
+impl FrameGatedWriterState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            permits: AtomicUsize::new(0),
+            flushed: AtomicUsize::new(0),
+            is_stalled: AtomicBool::new(false),
+            stalled: Notify::new(),
+            waker: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn allow_one_frame(&self) {
+        self.is_stalled.store(false, Ordering::Release);
+        self.permits.fetch_add(1, Ordering::Release);
+        if let Some(waker) = self.waker.lock().expect("waker mutex").take() {
+            waker.wake();
+        }
+    }
+
+    async fn wait_stalled_after(&self, expected_flushed: usize) {
+        loop {
+            let notified = self.stalled.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.flushed.load(Ordering::Acquire) == expected_flushed
+                && self.is_stalled.load(Ordering::Acquire)
+            {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct FrameGatedWriter<W> {
+    inner: W,
+    state: Arc<FrameGatedWriterState>,
+    wrote_since_flush: bool,
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for FrameGatedWriter<W> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.state.permits.load(Ordering::Acquire) == 0 {
+            *this.state.waker.lock().expect("waker mutex") = Some(cx.waker().clone());
+            if this.state.permits.load(Ordering::Acquire) == 0 {
+                this.state.is_stalled.store(true, Ordering::Release);
+                this.state.stalled.notify_waiters();
+                return Poll::Pending;
+            }
+        }
+        this.state.is_stalled.store(false, Ordering::Release);
+        let res = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if matches!(res, Poll::Ready(Ok(n)) if n > 0) {
+            this.wrote_since_flush = true;
+        }
+        res
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let res = Pin::new(&mut this.inner).poll_flush(cx);
+        if matches!(res, Poll::Ready(Ok(()))) && this.wrote_since_flush {
+            this.wrote_since_flush = false;
+            this.state.permits.fetch_sub(1, Ordering::AcqRel);
+            this.state.flushed.fetch_add(1, Ordering::Release);
+        }
+        res
+    }
+
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_close(cx)
+    }
+}
+
+#[test]
+fn consecutive_slow_writes_after_eof_share_single_eof_deadline() {
+    run_local(async {
+        let drain_timeout = Duration::from_millis(120);
+
+        // Part 1: Frame 1 stalls while Frame 2 (a queued `session/update`) is already buffered
+        // in `bridge_rx` and an unread line sits ahead of EOF. Once Frame 1 finishes after 70ms,
+        // `io_pump` continues (unread input remains) and enters `write_bytes_watching_eof` for
+        // Frame 2 — which must share the same 120ms `eof_deadline` (~50ms remaining), not start
+        // a fresh 120ms timeout.
+        {
+            let (c2a_client, c2a_agent) = tokio::io::duplex(64 * 1024);
+            let (a2c_agent, a2c_client) = tokio::io::duplex(64 * 1024);
+
+            let gate = FrameGatedWriterState::new();
+            let handled = Arc::new(AtomicUsize::new(0));
+            let agent_dropped = Arc::new(AtomicBool::new(false));
+            let agent = CountingAgent {
+                handled_models: Arc::clone(&handled),
+                drop_flag: Some(Arc::clone(&agent_dropped)),
+                seen_init_versions: Rc::new(RefCell::new(Vec::new())),
+            };
+
+            let (agent_conn, agent_io) = acp::AgentSideConnection::new_with_eof_drain_timeout(
+                agent,
+                FrameGatedWriter {
+                    inner: a2c_agent.compat_write(),
+                    state: Arc::clone(&gate),
+                    wrote_since_flush: false,
+                },
+                c2a_agent.compat(),
+                |fut| {
+                    tokio::task::spawn_local(fut);
+                },
+                drain_timeout,
+            );
+            let agent_task = tokio::task::spawn_local(agent_io);
+
+            let mut writer = c2a_client;
+            writer
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/set_model\",\"params\":{\"sessionId\":\"s1\",\"modelId\":\"m1\"}}\n",
+                )
+                .await
+                .expect("write request 1");
+
+            tokio::time::timeout(Duration::from_secs(5), gate.wait_stalled_after(0))
+                .await
+                .expect("frame 1 should stall");
+
+            // Queue Frame 2 into `bridge_rx` behind stalled Frame 1.
+            agent_conn
+                .session_notification(acp::SessionNotification::new(
+                    "s1",
+                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                        acp::ContentBlock::Text(acp::TextContent::new("frame-2")),
+                    )),
+                ))
+                .await
+                .expect("queue frame 2 notification");
+
+            // Write an unread line and close stdin (EOF behind unread input), latching the single shared deadline.
+            let eof_at = tokio::time::Instant::now();
+            writer
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/set_model\",\"params\":{\"sessionId\":\"s1\",\"modelId\":\"m2\"}}\n",
+                )
+                .await
+                .expect("write unread request 2");
+            drop(writer);
+
+            // Let Frame 1 take 70ms after EOF before unblocking it.
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            gate.allow_one_frame();
+
+            // Wait until Frame 1 flushes and Frame 2 stalls in the next `write_bytes_watching_eof`.
+            tokio::time::timeout(Duration::from_secs(2), gate.wait_stalled_after(1))
+                .await
+                .expect("frame 2 should stall after frame 1 flushes");
+            let frame2_stalled_at = tokio::time::Instant::now();
+
+            // Schedule Frame 2 to unblock after 100ms (~170ms post-EOF): strictly AFTER the
+            // shared 120ms deadline, yet strictly BEFORE a buggy fresh 70ms + 120ms = 190ms deadline.
+            let release_frame2 = tokio::task::spawn_local({
+                let gate = Arc::clone(&gate);
+                async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    gate.allow_one_frame();
+                }
+            });
+
+            let io_res = tokio::time::timeout(Duration::from_secs(2), agent_task)
+                .await
+                .expect("io_task must terminate at shared eof_deadline")
+                .expect("join agent_task");
+            let total_elapsed = eof_at.elapsed();
+            let frame2_elapsed = frame2_stalled_at.elapsed();
+            release_frame2.abort();
+
+            assert!(
+                io_res.is_ok(),
+                "expected clean timeout termination: {io_res:?}"
+            );
+            assert_eq!(
+                gate.flushed.load(Ordering::Acquire),
+                1,
+                "frame 2 must time out on the shared deadline before its 100ms stall completes"
+            );
+            assert!(
+                total_elapsed >= Duration::from_millis(100),
+                "expected termination near 120ms shared deadline, finished too early in {total_elapsed:?}"
+            );
+            assert!(
+                total_elapsed < Duration::from_millis(180),
+                "consecutive writes must share one 120ms eof_deadline (not 190ms/240ms), took {total_elapsed:?}"
+            );
+            assert!(
+                frame2_elapsed < Duration::from_millis(100),
+                "frame 2 should only get remaining ~50ms budget (not a fresh 120ms), waited {frame2_elapsed:?}"
+            );
+
+            let mut reader = BufReader::new(a2c_client);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("read frame 1");
+            let resp1: Value = serde_json::from_str(&line).expect("json resp 1");
+            assert_eq!(resp1.get("id"), Some(&json!(1)));
+            assert!(resp1.get("result").is_some());
+
+            let mut trailing = Vec::new();
+            reader
+                .read_to_end(&mut trailing)
+                .await
+                .expect("read remaining bytes");
+            assert!(
+                trailing.is_empty(),
+                "expected EOF after frame 1 with no frame 2 written, got: {:?}",
+                String::from_utf8_lossy(&trailing)
+            );
+
+            tokio::task::yield_now().await;
+            assert!(
+                agent_dropped.load(Ordering::SeqCst),
+                "Agent must be dropped after shared EOF deadline expires"
+            );
+            drop(agent_conn);
+        }
+
+        // Part 2: Frame 1 stalls while an unread scalar-params request sits ahead of EOF.
+        // Once Frame 1 finishes after 70ms, `io_pump` reads the unread line and writes the
+        // pre-SDK `-32602` error response as Frame 2 — which must also share the same 120ms
+        // `eof_deadline` (~50ms remaining), not start a fresh 120ms timeout.
+        {
+            let (c2a_client, c2a_agent) = tokio::io::duplex(64 * 1024);
+            let (a2c_agent, a2c_client) = tokio::io::duplex(64 * 1024);
+
+            let gate = FrameGatedWriterState::new();
+            let agent_dropped = Arc::new(AtomicBool::new(false));
+            let agent = CountingAgent {
+                handled_models: Arc::new(AtomicUsize::new(0)),
+                drop_flag: Some(Arc::clone(&agent_dropped)),
+                seen_init_versions: Rc::new(RefCell::new(Vec::new())),
+            };
+
+            let (agent_conn, agent_io) = acp::AgentSideConnection::new_with_eof_drain_timeout(
+                agent,
+                FrameGatedWriter {
+                    inner: a2c_agent.compat_write(),
+                    state: Arc::clone(&gate),
+                    wrote_since_flush: false,
+                },
+                c2a_agent.compat(),
+                |fut| {
+                    tokio::task::spawn_local(fut);
+                },
+                drain_timeout,
+            );
+            let agent_task = tokio::task::spawn_local(agent_io);
+
+            let mut writer = c2a_client;
+            writer
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session/set_model\",\"params\":{\"sessionId\":\"s1\",\"modelId\":\"m1\"}}\n",
+                )
+                .await
+                .expect("write request 10");
+
+            tokio::time::timeout(Duration::from_secs(5), gate.wait_stalled_after(0))
+                .await
+                .expect("frame 1 should stall");
+
+            let eof_at = tokio::time::Instant::now();
+            writer
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"session/set_model\",\"params\":\"scalar\"}\n",
+                )
+                .await
+                .expect("write unread scalar-params request 11");
+            drop(writer);
+
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            gate.allow_one_frame();
+
+            tokio::time::timeout(Duration::from_secs(2), gate.wait_stalled_after(1))
+                .await
+                .expect("pre-sdk error frame 2 should stall after frame 1 flushes");
+            let frame2_stalled_at = tokio::time::Instant::now();
+
+            let release_frame2 = tokio::task::spawn_local({
+                let gate = Arc::clone(&gate);
+                async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    gate.allow_one_frame();
+                }
+            });
+
+            let io_res = tokio::time::timeout(Duration::from_secs(2), agent_task)
+                .await
+                .expect("io_task must terminate at shared eof_deadline")
+                .expect("join agent_task");
+            let total_elapsed = eof_at.elapsed();
+            let frame2_elapsed = frame2_stalled_at.elapsed();
+            release_frame2.abort();
+
+            assert!(
+                io_res.is_ok(),
+                "expected clean timeout termination: {io_res:?}"
+            );
+            assert_eq!(
+                gate.flushed.load(Ordering::Acquire),
+                1,
+                "pre-sdk error frame 2 must time out on the shared deadline"
+            );
+            assert!(
+                total_elapsed >= Duration::from_millis(100)
+                    && total_elapsed < Duration::from_millis(180),
+                "pre-sdk error write must share one 120ms eof_deadline, took {total_elapsed:?}"
+            );
+            assert!(
+                frame2_elapsed < Duration::from_millis(100),
+                "pre-sdk error frame 2 should only get remaining ~50ms budget, waited {frame2_elapsed:?}"
+            );
+
+            let mut reader = BufReader::new(a2c_client);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("read frame 1");
+            let resp1: Value = serde_json::from_str(&line).expect("json resp 10");
+            assert_eq!(resp1.get("id"), Some(&json!(10)));
+            assert!(resp1.get("result").is_some());
+
+            let mut trailing = Vec::new();
+            reader
+                .read_to_end(&mut trailing)
+                .await
+                .expect("read remaining bytes");
+            assert!(trailing.is_empty());
+
+            tokio::task::yield_now().await;
+            assert!(agent_dropped.load(Ordering::SeqCst));
+            drop(agent_conn);
+        }
+    });
+}
+
+struct CancelRecordingAgent {
+    cancels: Rc<RefCell<Vec<String>>>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl acp::Agent for CancelRecordingAgent {
+    async fn initialize(
+        &self,
+        _args: acp::InitializeRequest,
+    ) -> acp::Result<acp::InitializeResponse> {
+        Ok(acp::InitializeResponse::new(acp::ProtocolVersion::V1))
+    }
+
+    async fn authenticate(
+        &self,
+        _args: acp::AuthenticateRequest,
+    ) -> acp::Result<acp::AuthenticateResponse> {
+        Ok(acp::AuthenticateResponse::new())
+    }
+
+    async fn new_session(
+        &self,
+        _args: acp::NewSessionRequest,
+    ) -> acp::Result<acp::NewSessionResponse> {
+        Ok(acp::NewSessionResponse::new("sess-1"))
+    }
+
+    async fn prompt(&self, _args: acp::PromptRequest) -> acp::Result<acp::PromptResponse> {
+        Ok(acp::PromptResponse::new(acp::StopReason::EndTurn))
+    }
+
+    async fn cancel(&self, args: acp::CancelNotification) -> acp::Result<()> {
+        self.cancels
+            .borrow_mut()
+            .push(args.session_id.0.to_string());
+        Ok(())
+    }
+}
+
+#[test]
+fn legacy_null_id_notifications_reach_handlers_and_emit_zero_replies() {
+    run_local(async {
+        // 1. Client -> Agent: `session/cancel` carrying `"id": null` (both 2.0 and legacy versionless)
+        //    reaches `Agent::cancel` and emits zero JSON-RPC replies.
+        let (c2a_client, c2a_agent) = tokio::io::duplex(64 * 1024);
+        let (a2c_agent, a2c_client) = tokio::io::duplex(64 * 1024);
+
+        let cancels = Rc::new(RefCell::new(Vec::new()));
+        let agent = CancelRecordingAgent {
+            cancels: Rc::clone(&cancels),
+        };
+        let (agent_conn, agent_io) = acp::AgentSideConnection::new(
+            agent,
+            a2c_agent.compat_write(),
+            c2a_agent.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+        );
+        let agent_task = tokio::task::spawn_local(agent_io);
+
+        let mut writer = c2a_client;
+        let mut reader = BufReader::new(a2c_client);
+
+        writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"cancel-null-v2\"}}\n\
+                  {\"id\":null,\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"cancel-null-legacy\"}}\n",
+            )
+            .await
+            .expect("write null-id session/cancel notifications");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while cancels.borrow().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("both null-id session/cancel notifications should reach Agent::cancel");
+        assert_eq!(
+            cancels.borrow().as_slice(),
+            &["cancel-null-v2".to_owned(), "cancel-null-legacy".to_owned()]
+        );
+
+        // Send a follow-up request as a FIFO fence: its reply must be the very first line on the wire.
+        writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":501,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n",
+            )
+            .await
+            .expect("write fence request");
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("read fence response timeout")
+            .expect("read fence response");
+        let fence_resp: Value = serde_json::from_str(&line).expect("json fence resp");
+        assert_eq!(
+            fence_resp.get("id"),
+            Some(&json!(501)),
+            "null-id session/cancel must emit zero replies before fence response; saw: {fence_resp}"
+        );
+        assert_eq!(
+            fence_resp.pointer("/result/protocolVersion"),
+            Some(&json!(1))
+        );
+
+        drop(writer);
+        let res = tokio::time::timeout(Duration::from_secs(5), agent_task)
+            .await
+            .expect("agent eof")
+            .expect("join agent");
+        assert!(res.is_ok());
+
+        let mut trailing = Vec::new();
+        reader
+            .read_to_end(&mut trailing)
+            .await
+            .expect("read trailing agent bytes");
+        assert!(
+            trailing.is_empty(),
+            "expected zero extra bytes after fence response, got: {:?}",
+            String::from_utf8_lossy(&trailing)
+        );
+        drop(agent_conn);
+
+        // 2. Agent -> Client: `session/update` carrying `"id": null` (both 2.0 and legacy versionless)
+        //    reaches `Client::session_notification` and emits zero JSON-RPC replies.
+        let (c2a_client, c2a_raw) = tokio::io::duplex(64 * 1024);
+        let (a2c_raw, a2c_client) = tokio::io::duplex(64 * 1024);
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let client = MockClient {
+            events: Rc::clone(&events),
+            ext_notifications: Rc::new(RefCell::new(Vec::new())),
+        };
+        let (client_conn, client_io) = acp::ClientSideConnection::new(
+            client,
+            c2a_client.compat_write(),
+            a2c_client.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+        );
+        let client_task = tokio::task::spawn_local(client_io);
+
+        let mut raw_writer = a2c_raw;
+        let mut raw_reader = BufReader::new(c2a_raw);
+
+        raw_writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"update-null-v2\"}}}}\n\
+                  {\"id\":null,\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"update-null-legacy\"}}}}\n",
+            )
+            .await
+            .expect("write null-id session/update notifications");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while events.borrow().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect(
+            "both null-id session/update notifications should reach Client::session_notification",
+        );
+        assert_eq!(
+            events.borrow().as_slice(),
+            &["update-null-v2".to_owned(), "update-null-legacy".to_owned()]
+        );
+
+        // Send a follow-up request as a FIFO fence: its reply must be the very first line on the wire.
+        raw_writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":502,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"tc-1\"},\"options\":[]}}\n",
+            )
+            .await
+            .expect("write client fence request");
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), raw_reader.read_line(&mut line))
+            .await
+            .expect("read client fence response timeout")
+            .expect("read client fence response");
+        let client_fence: Value = serde_json::from_str(&line).expect("json client fence");
+        assert_eq!(
+            client_fence.get("id"),
+            Some(&json!(502)),
+            "null-id session/update must emit zero replies before fence response; saw: {client_fence}"
+        );
+        assert!(client_fence.get("result").is_some());
+
+        drop(raw_writer);
+        let res = tokio::time::timeout(Duration::from_secs(5), client_task)
+            .await
+            .expect("client eof")
+            .expect("join client");
+        assert!(res.is_ok());
+
+        let mut client_trailing = Vec::new();
+        raw_reader
+            .read_to_end(&mut client_trailing)
+            .await
+            .expect("read trailing client bytes");
+        assert!(
+            client_trailing.is_empty(),
+            "expected zero extra bytes after client fence response, got: {:?}",
+            String::from_utf8_lossy(&client_trailing)
+        );
+        drop(client_conn);
+    });
+}
+
+#[test]
+fn id_only_legacy_void_replies_resolve_while_peer_stays_open() {
+    run_local(async {
+        // 1. ClientSideConnection: keep raw peer OPEN across all ID-only replies so EOF
+        //    cannot mask a dropped response.
+        let (c2a_client, c2a_raw) = tokio::io::duplex(64 * 1024);
+        let (a2c_raw, a2c_client) = tokio::io::duplex(64 * 1024);
+        let client = MockClient {
+            events: Rc::new(RefCell::new(Vec::new())),
+            ext_notifications: Rc::new(RefCell::new(Vec::new())),
+        };
+        let (client_conn, client_io) = acp::ClientSideConnection::new(
+            client,
+            c2a_client.compat_write(),
+            a2c_client.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+        );
+        let client_task = tokio::task::spawn_local(client_io);
+
+        let (close_client_peer_tx, close_client_peer_rx) = oneshot::channel::<()>();
+        let client_peer_task = tokio::task::spawn_local(async move {
+            let mut peer_reader = BufReader::new(c2a_raw);
+            let mut peer_writer = a2c_raw;
+            let mut peer_line = String::new();
+
+            let replies = [
+                // 1a. Legacy versionless ID-only void reply for `ext_method`
+                |id: Value| json!({ "id": id }),
+                // 1b. JSON-RPC 2.0 ID-only void reply for `ext_method`
+                |id: Value| json!({ "jsonrpc": "2.0", "id": id }),
+                // 1c. Legacy versionless ID-only void reply for `session/load`
+                |id: Value| json!({ "id": id }),
+                // 1d. JSON-RPC 2.0 ID-only void reply for `session/load`
+                |id: Value| json!({ "jsonrpc": "2.0", "id": id }),
+            ];
+
+            for build_reply in replies {
+                peer_line.clear();
+                let n = peer_reader
+                    .read_line(&mut peer_line)
+                    .await
+                    .expect("read client request");
+                assert!(n > 0, "unexpected EOF while waiting for client request");
+                let req: Value = serde_json::from_str(&peer_line).expect("parse client request");
+                let id = req.get("id").cloned().expect("request id");
+                let reply = build_reply(id);
+                peer_writer
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .expect("write ID-only reply");
+                peer_writer.flush().await.expect("flush ID-only reply");
+            }
+
+            // 1e. Explicit invalid `"jsonrpc": "1.0"` ID-only frame must NOT be normalized
+            //     to `"result": null`; send it before the real 2.0 reply and verify the real
+            //     reply resolves the pending request.
+            peer_line.clear();
+            let n = peer_reader
+                .read_line(&mut peer_line)
+                .await
+                .expect("read client request 1e");
+            assert!(n > 0, "unexpected EOF waiting for request 1e");
+            let req: Value = serde_json::from_str(&peer_line).expect("parse client request 1e");
+            let id = req.get("id").cloned().expect("request id 1e");
+            let invalid_v1 = json!({ "jsonrpc": "1.0", "id": id });
+            let valid_v2 = json!({ "jsonrpc": "2.0", "id": id, "result": { "v2Fallback": true } });
+            peer_writer
+                .write_all(format!("{invalid_v1}\n{valid_v2}\n").as_bytes())
+                .await
+                .expect("write v1 + v2 replies");
+            peer_writer.flush().await.expect("flush v1 + v2 replies");
+
+            let _ = close_client_peer_rx.await;
+            drop(peer_writer);
+            drop(peer_reader);
+        });
+
+        let ext_legacy = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_conn.ext_method(acp::ExtRequest::new(
+                "x.ai/void_id_only_legacy",
+                serde_json::value::to_raw_value(&json!({}))
+                    .expect("raw")
+                    .into(),
+            )),
+        )
+        .await
+        .expect("versionless ID-only void reply must resolve while peer is open")
+        .expect("versionless ID-only void reply should succeed");
+        let ext_legacy_val: Value =
+            serde_json::from_str(ext_legacy.0.get()).expect("json ext_legacy");
+        assert_eq!(ext_legacy_val, Value::Null);
+
+        let ext_v2 = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_conn.ext_method(acp::ExtRequest::new(
+                "x.ai/void_id_only_v2",
+                serde_json::value::to_raw_value(&json!({}))
+                    .expect("raw")
+                    .into(),
+            )),
+        )
+        .await
+        .expect("2.0 ID-only void reply must resolve while peer is open")
+        .expect("2.0 ID-only void reply should succeed");
+        let ext_v2_val: Value = serde_json::from_str(ext_v2.0.get()).expect("json ext_v2");
+        assert_eq!(ext_v2_val, Value::Null);
+
+        let load_legacy = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_conn.load_session(acp::LoadSessionRequest::new("s1", "/tmp")),
+        )
+        .await
+        .expect("versionless ID-only session/load reply must resolve while peer is open")
+        .expect("versionless ID-only session/load reply should succeed");
+        assert_eq!(load_legacy, acp::LoadSessionResponse::default());
+
+        let load_v2 = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_conn.load_session(acp::LoadSessionRequest::new("s2", "/tmp")),
+        )
+        .await
+        .expect("2.0 ID-only session/load reply must resolve while peer is open")
+        .expect("2.0 ID-only session/load reply should succeed");
+        assert_eq!(load_v2, acp::LoadSessionResponse::default());
+
+        let v1_rejected = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_conn.ext_method(acp::ExtRequest::new(
+                "x.ai/v1_not_rewritten",
+                serde_json::value::to_raw_value(&json!({}))
+                    .expect("raw")
+                    .into(),
+            )),
+        )
+        .await
+        .expect("fallback 2.0 reply must resolve after ignored 1.0 ID-only frame")
+        .expect("fallback 2.0 reply should succeed");
+        let v1_rejected_val: Value =
+            serde_json::from_str(v1_rejected.0.get()).expect("json v1_rejected");
+        assert_eq!(
+            v1_rejected_val,
+            json!({ "v2Fallback": true }),
+            "explicit jsonrpc 1.0 ID-only frame must not be normalized into result:null"
+        );
+
+        let _ = close_client_peer_tx.send(());
+        client_peer_task.await.expect("join client peer");
+        let res = tokio::time::timeout(Duration::from_secs(5), client_task)
+            .await
+            .expect("client eof")
+            .expect("join client");
+        assert!(res.is_ok());
+        drop(client_conn);
+
+        // 2. AgentSideConnection outbound RPCs also resolve against ID-only replies while peer stays open.
+        let (c2a_raw, c2a_agent) = tokio::io::duplex(64 * 1024);
+        let (a2c_agent, a2c_raw) = tokio::io::duplex(64 * 1024);
+        let agent = MockAgent {
+            model: Rc::new(RefCell::new("initial".to_owned())),
+            client_conn: Rc::new(RefCell::new(None)),
+            ext_notifications: Rc::new(RefCell::new(Vec::new())),
+            init_calls: Rc::new(RefCell::new(0)),
+            init_barrier: None,
+            prompt_gate: None,
+            prompt_seen: None,
+            drop_flag: None,
+        };
+        let (agent_conn, agent_io) = acp::AgentSideConnection::new(
+            agent,
+            a2c_agent.compat_write(),
+            c2a_agent.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+        );
+        let agent_task = tokio::task::spawn_local(agent_io);
+
+        let (close_agent_peer_tx, close_agent_peer_rx) = oneshot::channel::<()>();
+        let agent_peer_task = tokio::task::spawn_local(async move {
+            let mut peer_reader = BufReader::new(a2c_raw);
+            let mut peer_writer = c2a_raw;
+            let mut peer_line = String::new();
+
+            let replies = [
+                |id: Value| json!({ "id": id }),
+                |id: Value| json!({ "jsonrpc": "2.0", "id": id }),
+            ];
+
+            for build_reply in replies {
+                peer_line.clear();
+                let n = peer_reader
+                    .read_line(&mut peer_line)
+                    .await
+                    .expect("read agent outbound request");
+                assert!(n > 0, "unexpected EOF waiting for agent request");
+                let req: Value = serde_json::from_str(&peer_line).expect("parse agent request");
+                let id = req.get("id").cloned().expect("request id");
+                let reply = build_reply(id);
+                peer_writer
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .expect("write agent ID-only reply");
+                peer_writer
+                    .flush()
+                    .await
+                    .expect("flush agent ID-only reply");
+            }
+
+            let _ = close_agent_peer_rx.await;
+            drop(peer_writer);
+            drop(peer_reader);
+        });
+
+        for method in [
+            "x.ai/agent_void_id_only_legacy",
+            "x.ai/agent_void_id_only_v2",
+        ] {
+            let resp = tokio::time::timeout(
+                Duration::from_secs(5),
+                agent_conn.ext_method(acp::ExtRequest::new(
+                    method,
+                    serde_json::value::to_raw_value(&json!({}))
+                        .expect("raw")
+                        .into(),
+                )),
+            )
+            .await
+            .expect("agent outbound ID-only reply must resolve while peer is open")
+            .expect("agent outbound ID-only reply should succeed");
+            let val: Value = serde_json::from_str(resp.0.get()).expect("json agent resp");
+            assert_eq!(val, Value::Null);
+        }
+
+        let _ = close_agent_peer_tx.send(());
+        agent_peer_task.await.expect("join agent peer");
+        let res = tokio::time::timeout(Duration::from_secs(5), agent_task)
+            .await
+            .expect("agent eof")
+            .expect("join agent");
+        assert!(res.is_ok());
+        drop(agent_conn);
+    });
+}
