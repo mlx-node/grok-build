@@ -36,7 +36,7 @@ use super::{
 };
 
 const OUTBOUND_OP_CAPACITY: usize = 256;
-const MAX_QUEUED_OUTBOUND_FRAMES: usize = 256;
+pub(crate) const MAX_QUEUED_OUTBOUND_FRAMES: usize = 256;
 const DEFAULT_EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_LINE_SIZE: usize = 64 * 1024 * 1024;
 /// Cap on unread incoming bytes staged by `PeekableLineReader::peek_for_eof` while
@@ -104,6 +104,7 @@ enum OutboundOp {
         responder: Box<sdk::Responder<serde_json::Value>>,
         result: sdk::Result<serde_json::Value>,
     },
+    Flush(oneshot::Sender<()>),
 }
 
 enum InboundItem {
@@ -228,13 +229,16 @@ impl AgentSideConnection {
         };
 
         let io_task = drive_connection_io(
-            ConnectionRole::Agent,
             sdk_fut,
             bridge_channel,
             outgoing_bytes,
             incoming_bytes,
-            outbound_budget,
-            eof_drain_timeout,
+            ConnectionIoOptions {
+                role: ConnectionRole::Agent,
+                out_tx: out_tx.clone(),
+                outbound_budget,
+                eof_drain_timeout,
+            },
         );
         (Self { out_tx }, io_task)
     }
@@ -442,13 +446,16 @@ impl ClientSideConnection {
         };
 
         let io_task = drive_connection_io(
-            ConnectionRole::Client,
             sdk_fut,
             bridge_channel,
             outgoing_bytes,
             incoming_bytes,
-            outbound_budget,
-            eof_drain_timeout,
+            ConnectionIoOptions {
+                role: ConnectionRole::Client,
+                out_tx: out_tx.clone(),
+                outbound_budget,
+                eof_drain_timeout,
+            },
         );
         (Self { out_tx }, io_task)
     }
@@ -651,6 +658,9 @@ async fn drive_outbound_ops<Peer>(
                     outbound_budget.release_one();
                 }
             }
+            OutboundOp::Flush(done) => {
+                let _ = done.send(());
+            }
         }
     }
 }
@@ -718,18 +728,19 @@ fn is_valid_non_null_request_id(value: &serde_json::Value) -> bool {
 /// 2. Strips `"id": null` (which `0.10.4` deserialized as `None`, i.e. a notification)
 ///    and null `"result": null` / `"error": null` placeholder keys from requests and
 ///    notifications.
-/// 3. Normalizes JSON-RPC 2.0 (or newly backfilled) responses: strips a null companion
-///    `"error": null` or `"result": null` field, and turns legacy void responses that
-///    omit `"result"` (either carrying only `"error": null` or neither `"result"` nor
-///    `"error"`) into `"result": null`.
+/// 3. Normalizes JSON-RPC 2.0 (or newly backfilled) responses: treats `"method": null`
+///    as absent (stripping it), strips a null companion `"error": null` or `"result": null`
+///    field, and turns legacy void responses that omit `"result"` (either carrying only
+///    `"error": null` or neither `"result"` nor `"error"`) into `"result": null`.
 fn normalize_legacy_jsonrpc_envelope(value: &mut serde_json::Value) -> bool {
     let Some(obj) = value.as_object_mut() else {
         return false;
     };
     let mut normalized = false;
     let is_request_or_notification = obj.get("method").is_some_and(serde_json::Value::is_string);
-    let is_response =
-        !obj.contains_key("method") && obj.get("id").is_some_and(is_valid_non_null_request_id);
+    let has_null_method = obj.get("method").is_some_and(serde_json::Value::is_null);
+    let is_response = (!obj.contains_key("method") || has_null_method)
+        && obj.get("id").is_some_and(is_valid_non_null_request_id);
     if !obj.contains_key("jsonrpc") && (is_request_or_notification || is_response) {
         obj.insert(
             "jsonrpc".to_owned(),
@@ -752,6 +763,10 @@ fn normalize_legacy_jsonrpc_envelope(value: &mut serde_json::Value) -> bool {
         }
     }
     if is_response && obj.get("jsonrpc").and_then(serde_json::Value::as_str) == Some("2.0") {
+        if has_null_method {
+            obj.remove("method");
+            normalized = true;
+        }
         if obj.contains_key("result") && obj.get("error").is_some_and(serde_json::Value::is_null) {
             obj.remove("error");
             normalized = true;
@@ -1024,7 +1039,7 @@ async fn close_outgoing<W: Unpin + AsyncWrite>(outgoing_bytes: &mut W) -> v1::Re
 
 enum WriteOutcome {
     Written,
-    WrittenAfterEof,
+    WrittenAfterEof { deadline: tokio::time::Instant },
     EofTimedOut,
 }
 
@@ -1039,17 +1054,17 @@ fn latch_eof_deadline(
 /// (no EOF on `incoming_bytes`), so live reconnect stalls survive past
 /// `eof_drain_timeout`. While the write is blocked, peeks `reader.peek_for_eof()`
 /// (staging up to `MAX_EOF_PEEK_BYTES` unread bytes without dispatching them) so an
-/// incoming EOF — even behind buffered unread input — triggers `on_eof` and latches
-/// the shared `eof_deadline`. Once `eof_deadline` is latched, every subsequent write
-/// shares the remaining budget until that single deadline rather than starting a
-/// fresh `eof_drain_timeout`.
+/// incoming EOF — even behind buffered unread input — latches the shared
+/// `eof_deadline` without dropping `bridge_tx` before queued `out_tx` operations
+/// have been drained. Once `eof_deadline` is latched, every subsequent write shares
+/// the remaining budget until that single deadline rather than starting a fresh
+/// `eof_drain_timeout`.
 async fn write_bytes_watching_eof<W, R>(
     outgoing_bytes: &mut W,
     bytes: &[u8],
     reader: &mut PeekableLineReader<R>,
     eof_drain_timeout: Duration,
     eof_deadline: &mut Option<tokio::time::Instant>,
-    on_eof: impl FnOnce(bool),
 ) -> v1::Result<WriteOutcome>
 where
     W: Unpin + AsyncWrite,
@@ -1058,21 +1073,14 @@ where
     let write_fut = write_all_and_flush(outgoing_bytes, bytes);
     tokio::pin!(write_fut);
 
-    let mut on_eof = Some(on_eof);
-
     if let Some(deadline) = *eof_deadline {
-        let has_buffered_unread = !reader.buffered().is_empty();
-        if let Some(f) = on_eof.take() {
-            f(has_buffered_unread);
-        }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
+        if deadline <= tokio::time::Instant::now() {
             return Ok(WriteOutcome::EofTimedOut);
         }
-        return match tokio::time::timeout(remaining, &mut write_fut).await {
+        return match tokio::time::timeout_at(deadline, &mut write_fut).await {
             Ok(res) => {
                 res?;
-                Ok(WriteOutcome::WrittenAfterEof)
+                Ok(WriteOutcome::WrittenAfterEof { deadline })
             }
             Err(_) => Ok(WriteOutcome::EofTimedOut),
         };
@@ -1095,20 +1103,14 @@ where
             eof_res = reader.peek_for_eof() => {
                 match eof_res {
                     Ok(true) => {
-                        let has_buffered_unread = !reader.buffered().is_empty();
-                        if let Some(f) = on_eof.take() {
-                            f(has_buffered_unread);
-                        }
                         let deadline = latch_eof_deadline(eof_deadline, eof_drain_timeout);
-                        let remaining =
-                            deadline.saturating_duration_since(tokio::time::Instant::now());
-                        if remaining.is_zero() {
+                        if deadline <= tokio::time::Instant::now() {
                             return Ok(WriteOutcome::EofTimedOut);
                         }
-                        match tokio::time::timeout(remaining, &mut write_fut).await {
+                        match tokio::time::timeout_at(deadline, &mut write_fut).await {
                             Ok(res) => {
                                 res?;
-                                return Ok(WriteOutcome::WrittenAfterEof);
+                                return Ok(WriteOutcome::WrittenAfterEof { deadline });
                             }
                             Err(_) => {
                                 return Ok(WriteOutcome::EofTimedOut);
@@ -1134,15 +1136,51 @@ enum DrainOutcome {
 }
 
 async fn drain_outgoing_with_timeout<W: Unpin + AsyncWrite>(
+    bridge_tx: &mut Option<futures::channel::mpsc::UnboundedSender<sdk::TransportFrame>>,
+    out_tx: &mpsc::Sender<OutboundOp>,
     bridge_rx: &mut futures::channel::mpsc::UnboundedReceiver<sdk::TransportFrame>,
     outgoing_bytes: &mut W,
     outbound_budget: &OutboundBudget,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
 ) -> v1::Result<DrainOutcome> {
-    if timeout.is_zero() {
+    if deadline <= tokio::time::Instant::now() {
+        drop(bridge_tx.take());
         return Ok(DrainOutcome::TimedOut);
     }
     let drain_fut = async {
+        if bridge_tx.is_some() {
+            let (flushed_tx, flushed_rx) = oneshot::channel();
+            let flush_fut = async {
+                if out_tx.send(OutboundOp::Flush(flushed_tx)).await.is_ok() {
+                    let _ = flushed_rx.await;
+                }
+            }
+            .fuse();
+            tokio::pin!(flush_fut);
+
+            while bridge_tx.is_some() {
+                futures::select_biased! {
+                    maybe_frame = bridge_rx.next().fuse() => {
+                        match maybe_frame {
+                            Some(frame) => {
+                                let bytes = encode_frame_line(&frame)?;
+                                write_all_and_flush(outgoing_bytes, &bytes).await?;
+                                outbound_budget.release_one();
+                            }
+                            None => {
+                                drop(bridge_tx.take());
+                                break;
+                            }
+                        }
+                    }
+                    _ = &mut flush_fut => {
+                        drop(bridge_tx.take());
+                        break;
+                    }
+                }
+            }
+        }
+
         while let Some(frame) = bridge_rx.next().await {
             let bytes = encode_frame_line(&frame)?;
             write_all_and_flush(outgoing_bytes, &bytes).await?;
@@ -1151,12 +1189,15 @@ async fn drain_outgoing_with_timeout<W: Unpin + AsyncWrite>(
         close_outgoing(outgoing_bytes).await?;
         Ok::<(), v1::Error>(())
     };
-    match tokio::time::timeout(timeout, drain_fut).await {
+    match tokio::time::timeout_at(deadline, drain_fut).await {
         Ok(res) => {
             res?;
             Ok(DrainOutcome::Drained)
         }
-        Err(_) => Ok(DrainOutcome::TimedOut),
+        Err(_) => {
+            drop(bridge_tx.take());
+            Ok(DrainOutcome::TimedOut)
+        }
     }
 }
 
@@ -1165,18 +1206,29 @@ enum IoPumpOutcome {
     TimedOut,
 }
 
-async fn drive_connection_io<F>(
+struct ConnectionIoOptions {
     role: ConnectionRole,
+    out_tx: mpsc::Sender<OutboundOp>,
+    outbound_budget: OutboundBudget,
+    eof_drain_timeout: Duration,
+}
+
+async fn drive_connection_io<F>(
     sdk_fut: F,
     bridge_channel: sdk::Channel,
     mut outgoing_bytes: impl Unpin + AsyncWrite,
     incoming_bytes: impl Unpin + AsyncRead,
-    outbound_budget: OutboundBudget,
-    eof_drain_timeout: Duration,
+    options: ConnectionIoOptions,
 ) -> v1::Result<()>
 where
     F: Future<Output = sdk::Result<()>>,
 {
+    let ConnectionIoOptions {
+        role,
+        out_tx,
+        outbound_budget,
+        eof_drain_timeout,
+    } = options;
     let (mut bridge_rx, bridge_tx) = bridge_channel.into_parts();
 
     let io_pump = async move {
@@ -1211,42 +1263,30 @@ where
                     };
 
                     let bytes = encode_frame_line(&frame)?;
-                    let has_partial_line = !raw_line.is_empty();
                     match write_bytes_watching_eof(
                         &mut outgoing_bytes,
                         &bytes,
                         &mut reader,
                         eof_drain_timeout,
                         &mut eof_deadline,
-                        |has_buffered_unread| {
-                            if !has_partial_line && !has_buffered_unread {
-                                drop(bridge_tx.take());
-                            }
-                        },
                     )
                     .await?
                     {
                         WriteOutcome::Written => {
                             outbound_budget.release_one();
                         }
-                        WriteOutcome::WrittenAfterEof => {
+                        WriteOutcome::WrittenAfterEof { deadline } => {
                             outbound_budget.release_one();
                             if !raw_line.is_empty() || !reader.buffered().is_empty() {
                                 continue;
                             }
-                            drop(bridge_tx.take());
-                            let deadline =
-                                latch_eof_deadline(&mut eof_deadline, eof_drain_timeout);
-                            let remaining =
-                                deadline.saturating_duration_since(tokio::time::Instant::now());
-                            if remaining.is_zero() {
-                                return Ok(IoPumpOutcome::TimedOut);
-                            }
                             return match drain_outgoing_with_timeout(
+                                &mut bridge_tx,
+                                &out_tx,
                                 &mut bridge_rx,
                                 &mut outgoing_bytes,
                                 &outbound_budget,
-                                remaining,
+                                deadline,
                             )
                             .await?
                             {
@@ -1266,18 +1306,14 @@ where
                         let _ = latch_eof_deadline(&mut eof_deadline, eof_drain_timeout);
                     }
                     if read == 0 {
-                        drop(bridge_tx.take());
                         let deadline = latch_eof_deadline(&mut eof_deadline, eof_drain_timeout);
-                        let remaining =
-                            deadline.saturating_duration_since(tokio::time::Instant::now());
-                        if remaining.is_zero() {
-                            return Ok(IoPumpOutcome::TimedOut);
-                        }
                         return match drain_outgoing_with_timeout(
+                            &mut bridge_tx,
+                            &out_tx,
                             &mut bridge_rx,
                             &mut outgoing_bytes,
                             &outbound_budget,
-                            remaining,
+                            deadline,
                         )
                         .await?
                         {
@@ -1312,32 +1348,21 @@ where
                                 &mut reader,
                                 eof_drain_timeout,
                                 &mut eof_deadline,
-                                |has_buffered_unread| {
-                                    if !has_buffered_unread {
-                                        drop(bridge_tx.take());
-                                    }
-                                },
                             )
                             .await?
                             {
                                 WriteOutcome::Written => continue,
-                                WriteOutcome::WrittenAfterEof => {
+                                WriteOutcome::WrittenAfterEof { deadline } => {
                                     if !reader.buffered().is_empty() {
                                         continue;
                                     }
-                                    drop(bridge_tx.take());
-                                    let deadline =
-                                        latch_eof_deadline(&mut eof_deadline, eof_drain_timeout);
-                                    let remaining = deadline
-                                        .saturating_duration_since(tokio::time::Instant::now());
-                                    if remaining.is_zero() {
-                                        return Ok(IoPumpOutcome::TimedOut);
-                                    }
                                     return match drain_outgoing_with_timeout(
+                                        &mut bridge_tx,
+                                        &out_tx,
                                         &mut bridge_rx,
                                         &mut outgoing_bytes,
                                         &outbound_budget,
-                                        remaining,
+                                        deadline,
                                     )
                                     .await?
                                     {
@@ -1365,17 +1390,14 @@ where
                         && tx.unbounded_send(frame).is_err()
                     {
                         drop(bridge_tx.take());
-                        let timeout = eof_deadline.map_or(eof_drain_timeout, |deadline| {
-                            deadline.saturating_duration_since(tokio::time::Instant::now())
-                        });
-                        if timeout.is_zero() {
-                            return Ok(IoPumpOutcome::TimedOut);
-                        }
+                        let deadline = latch_eof_deadline(&mut eof_deadline, eof_drain_timeout);
                         return match drain_outgoing_with_timeout(
+                            &mut bridge_tx,
+                            &out_tx,
                             &mut bridge_rx,
                             &mut outgoing_bytes,
                             &outbound_budget,
-                            timeout,
+                            deadline,
                         )
                         .await?
                         {

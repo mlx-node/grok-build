@@ -3804,3 +3804,656 @@ fn id_only_legacy_void_replies_resolve_while_peer_stays_open() {
         drop(agent_conn);
     });
 }
+
+// ── 13. Codex Round 6 regressions: EOF out_tx flush behind full budget, `"method": null` legacy replies ──
+
+struct FullBudgetReplyAgent {
+    client_conn: Rc<RefCell<Option<acp::AgentSideConnection>>>,
+    extra_queued: usize,
+    prompt_completed: Arc<Notify>,
+    drop_flag: Arc<AtomicBool>,
+}
+
+impl Drop for FullBudgetReplyAgent {
+    fn drop(&mut self) {
+        self.drop_flag.store(true, Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl acp::Agent for FullBudgetReplyAgent {
+    async fn initialize(
+        &self,
+        _args: acp::InitializeRequest,
+    ) -> acp::Result<acp::InitializeResponse> {
+        Ok(acp::InitializeResponse::new(acp::ProtocolVersion::V1))
+    }
+
+    async fn authenticate(
+        &self,
+        _args: acp::AuthenticateRequest,
+    ) -> acp::Result<acp::AuthenticateResponse> {
+        Ok(acp::AuthenticateResponse::new())
+    }
+
+    async fn new_session(
+        &self,
+        _args: acp::NewSessionRequest,
+    ) -> acp::Result<acp::NewSessionResponse> {
+        Ok(acp::NewSessionResponse::new("sess-budget"))
+    }
+
+    async fn prompt(&self, args: acp::PromptRequest) -> acp::Result<acp::PromptResponse> {
+        let client = self
+            .client_conn
+            .borrow()
+            .clone()
+            .expect("client_conn installed");
+
+        let budget_frames = super::connection::MAX_QUEUED_OUTBOUND_FRAMES;
+        for i in 0..budget_frames {
+            client
+                .session_notification(acp::SessionNotification::new(
+                    args.session_id.clone(),
+                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                        acp::ContentBlock::Text(acp::TextContent::new(format!("budget-{i}"))),
+                    )),
+                ))
+                .await?;
+        }
+
+        // Queue additional notifications into `out_tx` behind the full outbound
+        // budget before returning the completed `prompt` response (whose
+        // `OutboundOp::Respond` will queue strictly after them in `out_tx`).
+        for i in budget_frames..(budget_frames + self.extra_queued) {
+            let client = client.clone();
+            let session_id = args.session_id.clone();
+            let mut notif_fut = Box::pin(async move {
+                let _ = client
+                    .session_notification(acp::SessionNotification::new(
+                        session_id,
+                        acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                            acp::ContentBlock::Text(acp::TextContent::new(format!("budget-{i}"))),
+                        )),
+                    ))
+                    .await;
+            });
+            let _ = futures::poll!(notif_fut.as_mut());
+            tokio::task::spawn_local(notif_fut);
+        }
+
+        self.prompt_completed.notify_waiters();
+        Ok(acp::PromptResponse::new(acp::StopReason::EndTurn))
+    }
+
+    async fn cancel(&self, _args: acp::CancelNotification) -> acp::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn eof_drains_queued_reply_behind_full_outbound_budget_when_writer_recovers() {
+    run_local(async {
+        let (c2a_client, c2a_agent) = tokio::io::duplex(64 * 1024);
+        let (a2c_agent, a2c_client) = tokio::io::duplex(1024 * 1024);
+
+        let gate = GatedWriterState::new(false);
+        let client_slot = Rc::new(RefCell::new(None));
+        let prompt_completed = Arc::new(Notify::new());
+        let agent_dropped = Arc::new(AtomicBool::new(false));
+        let extra_queued = 4;
+        let total_notifs = super::connection::MAX_QUEUED_OUTBOUND_FRAMES + extra_queued;
+
+        let agent = FullBudgetReplyAgent {
+            client_conn: Rc::clone(&client_slot),
+            extra_queued,
+            prompt_completed: Arc::clone(&prompt_completed),
+            drop_flag: Arc::clone(&agent_dropped),
+        };
+
+        let drain_timeout = Duration::from_millis(500);
+        let (agent_conn, agent_io) = acp::AgentSideConnection::new_with_eof_drain_timeout(
+            agent,
+            GatedWriter {
+                inner: a2c_agent.compat_write(),
+                state: Arc::clone(&gate),
+            },
+            c2a_agent.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+            drain_timeout,
+        );
+        *client_slot.borrow_mut() = Some(agent_conn.clone());
+        let agent_task = tokio::task::spawn_local(agent_io);
+
+        let stalled = gate.stalled.notified();
+        tokio::pin!(stalled);
+        stalled.as_mut().enable();
+
+        let completed = prompt_completed.notified();
+        tokio::pin!(completed);
+        completed.as_mut().enable();
+
+        let mut writer = c2a_client;
+        writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":9001,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"sess-budget\",\"prompt\":[]}}\n",
+            )
+            .await
+            .expect("write prompt request");
+
+        tokio::time::timeout(Duration::from_secs(5), stalled)
+            .await
+            .expect("writer should stall on first notification");
+        tokio::time::timeout(Duration::from_secs(5), completed)
+            .await
+            .expect("prompt should fill outbound budget and return");
+
+        // Let the inbound request task enqueue `OutboundOp::Respond` into `out_tx`
+        // behind the full outbound budget while the writer remains stalled.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Half-close stdin (EOF) while the writer is still blocked and budget is full.
+        drop(writer);
+
+        // Pause briefly (well under 500ms `eof_drain_timeout`) so `write_bytes_watching_eof`
+        // observes EOF and latches `eof_deadline` before the writer recovers.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        gate.release();
+
+        let io_res = tokio::time::timeout(Duration::from_secs(5), agent_task)
+            .await
+            .expect("io_task should drain and finish cleanly")
+            .expect("join agent_task");
+        assert!(
+            io_res.is_ok(),
+            "expected clean EOF drain Ok(()), got {io_res:?}"
+        );
+
+        let mut reader = BufReader::new(a2c_client);
+        let mut received_chunks = Vec::with_capacity(total_notifs);
+        for idx in 0..total_notifs {
+            let mut line = String::new();
+            let n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+                .await
+                .expect("read notification timeout")
+                .expect("read notification");
+            assert!(
+                n > 0,
+                "unexpected EOF on outgoing wire after {idx} of {total_notifs} notifications"
+            );
+            let msg: Value = serde_json::from_str(&line).expect("json notification");
+            assert_eq!(
+                msg.get("method"),
+                Some(&json!("session/update")),
+                "line {idx} must be session/update before prompt response; saw: {msg}"
+            );
+            let text = msg
+                .pointer("/params/update/content/text")
+                .and_then(Value::as_str)
+                .expect("chunk text")
+                .to_owned();
+            received_chunks.push(text);
+        }
+        let expected_chunks: Vec<String> =
+            (0..total_notifs).map(|i| format!("budget-{i}")).collect();
+        assert_eq!(received_chunks, expected_chunks);
+
+        let mut resp_line = String::new();
+        let resp_n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut resp_line))
+            .await
+            .expect("read prompt response timeout")
+            .expect("read prompt response");
+        assert!(
+            resp_n > 0,
+            "completed prompt response queued behind full outbound budget must not be lost on EOF"
+        );
+        let resp: Value = serde_json::from_str(&resp_line).expect("json prompt response");
+        assert_eq!(resp.get("id"), Some(&json!(9001)));
+        assert_eq!(
+            resp.pointer("/result/stopReason"),
+            Some(&json!("end_turn")),
+            "expected prompt response after all notifications; saw: {resp}"
+        );
+
+        let mut trailing = Vec::new();
+        reader
+            .read_to_end(&mut trailing)
+            .await
+            .expect("read trailing outgoing bytes");
+        assert!(
+            trailing.is_empty(),
+            "expected EOF immediately after prompt response, got: {:?}",
+            String::from_utf8_lossy(&trailing)
+        );
+
+        tokio::task::yield_now().await;
+        assert!(
+            agent_dropped.load(Ordering::SeqCst),
+            "Agent must be dropped cleanly after EOF drain completes"
+        );
+        drop(agent_conn);
+    });
+}
+
+#[test]
+fn responses_with_null_method_resolve_while_peer_stays_open() {
+    run_local(async {
+        // 1. ClientSideConnection: keep raw peer OPEN across all replies so EOF cannot
+        //    mask a dropped response.
+        let (c2a_client, c2a_raw) = tokio::io::duplex(64 * 1024);
+        let (a2c_raw, a2c_client) = tokio::io::duplex(64 * 1024);
+        let client = MockClient {
+            events: Rc::new(RefCell::new(Vec::new())),
+            ext_notifications: Rc::new(RefCell::new(Vec::new())),
+        };
+        let (client_conn, client_io) = acp::ClientSideConnection::new(
+            client,
+            c2a_client.compat_write(),
+            a2c_client.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+        );
+        let client_task = tokio::task::spawn_local(client_io);
+
+        let (close_client_peer_tx, close_client_peer_rx) = oneshot::channel::<()>();
+        let client_peer_task = tokio::task::spawn_local(async move {
+            let mut peer_reader = BufReader::new(c2a_raw);
+            let mut peer_writer = a2c_raw;
+            let mut peer_line = String::new();
+
+            let replies = [
+                // 1a. Versionless success reply with `"method": null`
+                |id: Value| {
+                    json!({
+                        "id": id,
+                        "method": null,
+                        "result": { "ok": "legacy" }
+                    })
+                },
+                // 1b. JSON-RPC 2.0 success reply with `"method": null` and companion `"error": null`
+                |id: Value| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": null,
+                        "result": { "ok": "v2" },
+                        "error": null
+                    })
+                },
+                // 1c. Versionless error reply with `"method": null`
+                |id: Value| {
+                    json!({
+                        "id": id,
+                        "method": null,
+                        "error": { "code": -32000, "message": "legacy-null-method" }
+                    })
+                },
+                // 1d. JSON-RPC 2.0 error reply with `"method": null` and companion `"result": null`
+                |id: Value| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": null,
+                        "result": null,
+                        "error": { "code": -32001, "message": "v2-null-method" }
+                    })
+                },
+            ];
+
+            for build_reply in replies {
+                peer_line.clear();
+                let n = peer_reader
+                    .read_line(&mut peer_line)
+                    .await
+                    .expect("read client request");
+                assert!(n > 0, "unexpected EOF waiting for client request");
+                let req: Value = serde_json::from_str(&peer_line).expect("parse client request");
+                let id = req.get("id").cloned().expect("request id");
+                let reply = build_reply(id);
+                peer_writer
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .expect("write null-method reply");
+                peer_writer.flush().await.expect("flush null-method reply");
+            }
+
+            // 1e. Explicit `"jsonrpc": "1.0"` with `"method": null` must NOT be normalized
+            //     into a valid 2.0 reply; send it ahead of the real 2.0 reply and verify the
+            //     real 2.0 reply resolves the pending request.
+            peer_line.clear();
+            let n = peer_reader
+                .read_line(&mut peer_line)
+                .await
+                .expect("read client request 1e");
+            assert!(n > 0, "unexpected EOF waiting for request 1e");
+            let req: Value = serde_json::from_str(&peer_line).expect("parse client request 1e");
+            let id = req.get("id").cloned().expect("request id 1e");
+            let invalid_v1 = json!({
+                "jsonrpc": "1.0",
+                "id": id,
+                "method": null,
+                "result": { "shouldIgnore": true }
+            });
+            let valid_v2 = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "v2Fallback": true }
+            });
+            peer_writer
+                .write_all(format!("{invalid_v1}\n{valid_v2}\n").as_bytes())
+                .await
+                .expect("write v1 + v2 replies");
+            peer_writer.flush().await.expect("flush v1 + v2 replies");
+
+            let _ = close_client_peer_rx.await;
+            drop(peer_writer);
+            drop(peer_reader);
+        });
+
+        let ok_legacy = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_conn.ext_method(acp::ExtRequest::new(
+                "x.ai/null_method_ok_legacy",
+                serde_json::value::to_raw_value(&json!({}))
+                    .expect("raw")
+                    .into(),
+            )),
+        )
+        .await
+        .expect("versionless success reply with method:null must resolve while peer is open")
+        .expect("versionless success reply with method:null should succeed");
+        let ok_legacy_val: Value = serde_json::from_str(ok_legacy.0.get()).expect("json ok_legacy");
+        assert_eq!(ok_legacy_val, json!({ "ok": "legacy" }));
+
+        let ok_v2 = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_conn.ext_method(acp::ExtRequest::new(
+                "x.ai/null_method_ok_v2",
+                serde_json::value::to_raw_value(&json!({}))
+                    .expect("raw")
+                    .into(),
+            )),
+        )
+        .await
+        .expect("2.0 success reply with method:null must resolve while peer is open")
+        .expect("2.0 success reply with method:null should succeed");
+        let ok_v2_val: Value = serde_json::from_str(ok_v2.0.get()).expect("json ok_v2");
+        assert_eq!(ok_v2_val, json!({ "ok": "v2" }));
+
+        let err_legacy = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_conn.ext_method(acp::ExtRequest::new(
+                "x.ai/null_method_err_legacy",
+                serde_json::value::to_raw_value(&json!({}))
+                    .expect("raw")
+                    .into(),
+            )),
+        )
+        .await
+        .expect("versionless error reply with method:null must resolve while peer is open")
+        .expect_err("versionless error reply with method:null should return Err");
+        assert_eq!(i32::from(err_legacy.code), -32000);
+        assert_eq!(err_legacy.message, "legacy-null-method");
+
+        let err_v2 = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_conn.ext_method(acp::ExtRequest::new(
+                "x.ai/null_method_err_v2",
+                serde_json::value::to_raw_value(&json!({}))
+                    .expect("raw")
+                    .into(),
+            )),
+        )
+        .await
+        .expect("2.0 error reply with method:null must resolve while peer is open")
+        .expect_err("2.0 error reply with method:null should return Err");
+        assert_eq!(i32::from(err_v2.code), -32001);
+        assert_eq!(err_v2.message, "v2-null-method");
+
+        let v1_untouched = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_conn.ext_method(acp::ExtRequest::new(
+                "x.ai/null_method_v1_untouched",
+                serde_json::value::to_raw_value(&json!({}))
+                    .expect("raw")
+                    .into(),
+            )),
+        )
+        .await
+        .expect("fallback 2.0 reply must resolve after untouched 1.0 method:null frame")
+        .expect("fallback 2.0 reply should succeed");
+        let v1_untouched_val: Value =
+            serde_json::from_str(v1_untouched.0.get()).expect("json v1_untouched");
+        assert_eq!(
+            v1_untouched_val,
+            json!({ "v2Fallback": true }),
+            "explicit jsonrpc 1.0 frame with method:null must be left untouched"
+        );
+
+        let _ = close_client_peer_tx.send(());
+        client_peer_task.await.expect("join client peer");
+        let res = tokio::time::timeout(Duration::from_secs(5), client_task)
+            .await
+            .expect("client eof")
+            .expect("join client");
+        assert!(res.is_ok());
+        drop(client_conn);
+
+        // 2. AgentSideConnection outbound RPCs also resolve `"method": null` replies while
+        //    keeping the peer open and leaving `"jsonrpc": "1.0"` untouched.
+        let (c2a_raw, c2a_agent) = tokio::io::duplex(64 * 1024);
+        let (a2c_agent, a2c_raw) = tokio::io::duplex(64 * 1024);
+        let agent = MockAgent {
+            model: Rc::new(RefCell::new("initial".to_owned())),
+            client_conn: Rc::new(RefCell::new(None)),
+            ext_notifications: Rc::new(RefCell::new(Vec::new())),
+            init_calls: Rc::new(RefCell::new(0)),
+            init_barrier: None,
+            prompt_gate: None,
+            prompt_seen: None,
+            drop_flag: None,
+        };
+        let (agent_conn, agent_io) = acp::AgentSideConnection::new(
+            agent,
+            a2c_agent.compat_write(),
+            c2a_agent.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+        );
+        let agent_task = tokio::task::spawn_local(agent_io);
+
+        let (close_agent_peer_tx, close_agent_peer_rx) = oneshot::channel::<()>();
+        let agent_peer_task = tokio::task::spawn_local(async move {
+            let mut peer_reader = BufReader::new(a2c_raw);
+            let mut peer_writer = c2a_raw;
+            let mut peer_line = String::new();
+
+            let replies = [
+                // 2a. Versionless success reply with `"method": null`
+                |id: Value| {
+                    json!({
+                        "id": id,
+                        "method": null,
+                        "result": { "agentOk": "legacy" }
+                    })
+                },
+                // 2b. JSON-RPC 2.0 success reply with `"method": null` and companion `"error": null`
+                |id: Value| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": null,
+                        "result": { "agentOk": "v2" },
+                        "error": null
+                    })
+                },
+                // 2c. Versionless error reply with `"method": null`
+                |id: Value| {
+                    json!({
+                        "id": id,
+                        "method": null,
+                        "error": { "code": -32000, "message": "agent-legacy-null-method" }
+                    })
+                },
+                // 2d. JSON-RPC 2.0 error reply with `"method": null` and companion `"result": null`
+                |id: Value| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": null,
+                        "result": null,
+                        "error": { "code": -32001, "message": "agent-v2-null-method" }
+                    })
+                },
+            ];
+
+            for build_reply in replies {
+                peer_line.clear();
+                let n = peer_reader
+                    .read_line(&mut peer_line)
+                    .await
+                    .expect("read agent outbound request");
+                assert!(n > 0, "unexpected EOF waiting for agent request");
+                let req: Value = serde_json::from_str(&peer_line).expect("parse agent request");
+                let id = req.get("id").cloned().expect("request id");
+                let reply = build_reply(id);
+                peer_writer
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .expect("write agent null-method reply");
+                peer_writer
+                    .flush()
+                    .await
+                    .expect("flush agent null-method reply");
+            }
+
+            // 2e. Explicit `"jsonrpc": "1.0"` with `"method": null` left untouched on agent side too.
+            peer_line.clear();
+            let n = peer_reader
+                .read_line(&mut peer_line)
+                .await
+                .expect("read agent request 2e");
+            assert!(n > 0, "unexpected EOF waiting for agent request 2e");
+            let req: Value = serde_json::from_str(&peer_line).expect("parse agent request 2e");
+            let id = req.get("id").cloned().expect("request id 2e");
+            let invalid_v1 = json!({
+                "jsonrpc": "1.0",
+                "id": id,
+                "method": null,
+                "result": { "shouldIgnore": true }
+            });
+            let valid_v2 = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "v2Fallback": true }
+            });
+            peer_writer
+                .write_all(format!("{invalid_v1}\n{valid_v2}\n").as_bytes())
+                .await
+                .expect("write agent v1 + v2 replies");
+            peer_writer
+                .flush()
+                .await
+                .expect("flush agent v1 + v2 replies");
+
+            let _ = close_agent_peer_rx.await;
+            drop(peer_writer);
+            drop(peer_reader);
+        });
+
+        let agent_ok_legacy = tokio::time::timeout(
+            Duration::from_secs(5),
+            agent_conn.ext_method(acp::ExtRequest::new(
+                "x.ai/agent_null_method_ok_legacy",
+                serde_json::value::to_raw_value(&json!({}))
+                    .expect("raw")
+                    .into(),
+            )),
+        )
+        .await
+        .expect("agent versionless success with method:null must resolve while peer is open")
+        .expect("agent versionless success with method:null should succeed");
+        let agent_ok_legacy_val: Value =
+            serde_json::from_str(agent_ok_legacy.0.get()).expect("json agent_ok_legacy");
+        assert_eq!(agent_ok_legacy_val, json!({ "agentOk": "legacy" }));
+
+        let agent_ok_v2 = tokio::time::timeout(
+            Duration::from_secs(5),
+            agent_conn.ext_method(acp::ExtRequest::new(
+                "x.ai/agent_null_method_ok_v2",
+                serde_json::value::to_raw_value(&json!({}))
+                    .expect("raw")
+                    .into(),
+            )),
+        )
+        .await
+        .expect("agent 2.0 success with method:null must resolve while peer is open")
+        .expect("agent 2.0 success with method:null should succeed");
+        let agent_ok_v2_val: Value =
+            serde_json::from_str(agent_ok_v2.0.get()).expect("json agent_ok_v2");
+        assert_eq!(agent_ok_v2_val, json!({ "agentOk": "v2" }));
+
+        let agent_err_legacy = tokio::time::timeout(
+            Duration::from_secs(5),
+            agent_conn.ext_method(acp::ExtRequest::new(
+                "x.ai/agent_null_method_err_legacy",
+                serde_json::value::to_raw_value(&json!({}))
+                    .expect("raw")
+                    .into(),
+            )),
+        )
+        .await
+        .expect("agent versionless error with method:null must resolve while peer is open")
+        .expect_err("agent versionless error with method:null should return Err");
+        assert_eq!(i32::from(agent_err_legacy.code), -32000);
+        assert_eq!(agent_err_legacy.message, "agent-legacy-null-method");
+
+        let agent_err_v2 = tokio::time::timeout(
+            Duration::from_secs(5),
+            agent_conn.ext_method(acp::ExtRequest::new(
+                "x.ai/agent_null_method_err_v2",
+                serde_json::value::to_raw_value(&json!({}))
+                    .expect("raw")
+                    .into(),
+            )),
+        )
+        .await
+        .expect("agent 2.0 error with method:null must resolve while peer is open")
+        .expect_err("agent 2.0 error with method:null should return Err");
+        assert_eq!(i32::from(agent_err_v2.code), -32001);
+        assert_eq!(agent_err_v2.message, "agent-v2-null-method");
+
+        let agent_v1_untouched = tokio::time::timeout(
+            Duration::from_secs(5),
+            agent_conn.ext_method(acp::ExtRequest::new(
+                "x.ai/agent_null_method_v1_untouched",
+                serde_json::value::to_raw_value(&json!({}))
+                    .expect("raw")
+                    .into(),
+            )),
+        )
+        .await
+        .expect("agent fallback 2.0 reply must resolve after untouched 1.0 method:null frame")
+        .expect("agent fallback 2.0 reply should succeed");
+        let agent_v1_untouched_val: Value =
+            serde_json::from_str(agent_v1_untouched.0.get()).expect("json agent_v1_untouched");
+        assert_eq!(
+            agent_v1_untouched_val,
+            json!({ "v2Fallback": true }),
+            "agent explicit jsonrpc 1.0 frame with method:null must be left untouched"
+        );
+
+        let _ = close_agent_peer_tx.send(());
+        agent_peer_task.await.expect("join agent peer");
+        let res = tokio::time::timeout(Duration::from_secs(5), agent_task)
+            .await
+            .expect("agent eof")
+            .expect("join agent");
+        assert!(res.is_ok());
+        drop(agent_conn);
+    });
+}
