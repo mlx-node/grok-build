@@ -141,15 +141,15 @@ impl HunkTrackerActor {
             // (`Repository::prefix`), which is unrelated to this actor's working_dir. `literal` stops path bytes from being
             // interpreted as globs. Separators must be `/` for gix paths.
             let pathspecs: Vec<BString> = scope
-                .map(|rels| {
+                .and_then(|rels| {
                     rels.iter()
                         .map(|rel| {
                             let repo_rel = gix::path::to_unix_separators_on_windows(
-                                gix::path::into_bstr(prefix.join(rel)),
+                                gix::path::into_bstr(prefix.join(rel)).ok()?,
                             );
                             let mut spec = BString::from(":(top,literal)");
                             spec.extend_from_slice(&repo_rel);
-                            spec
+                            Some(spec)
                         })
                         .collect()
                 })

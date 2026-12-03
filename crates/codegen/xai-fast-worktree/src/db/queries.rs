@@ -188,17 +188,29 @@ pub fn list(conn: &Connection, filter: &ListFilter) -> Result<Vec<WorktreeRecord
 }
 
 pub fn stats(conn: &Connection) -> Result<DbStats> {
-    let total: u64 = conn.query_row("SELECT COUNT(*) FROM worktrees", [], |row| row.get(0))?;
-    let alive: u64 = conn.query_row(
-        "SELECT COUNT(*) FROM worktrees WHERE status = 'alive'",
-        [],
-        |row| row.get(0),
-    )?;
+    let total: u64 = conn
+        .query_row("SELECT COUNT(*) FROM worktrees", [], |row| {
+            row.get::<_, i64>(0)
+        })?
+        .try_into()
+        .unwrap_or(0);
+    let alive: u64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM worktrees WHERE status = 'alive'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?
+        .try_into()
+        .unwrap_or(0);
     let page_count: u64 = conn
-        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0))
+        .ok()
+        .and_then(|v| u64::try_from(v).ok())
         .unwrap_or(0);
     let page_size: u64 = conn
-        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .query_row("PRAGMA page_size", [], |row| row.get::<_, i64>(0))
+        .ok()
+        .and_then(|v| u64::try_from(v).ok())
         .unwrap_or(0);
 
     Ok(DbStats {

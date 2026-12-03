@@ -259,7 +259,7 @@ pub(crate) fn update_index_stats(
     let num_updated = updated_count;
 
     // Write the updated index
-    index.write(Default::default())?;
+    index.write(Default::default(), Default::default())?;
 
     tracing::debug!(
         path = %worktree_path.display(),

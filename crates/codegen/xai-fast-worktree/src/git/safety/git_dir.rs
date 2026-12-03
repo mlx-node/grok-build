@@ -125,7 +125,11 @@ fn lfs_objects_dir(repo: &gix::Repository) -> PathBuf {
     let config = repo.config_snapshot();
     let configured = config
         .string("lfs.storage")
-        .map(|storage| gix::path::from_bstr(storage.as_ref()).into_owned());
+        .and_then(|storage| {
+            gix::path::from_byte_slice(storage.as_ref())
+                .ok()
+                .map(Path::to_path_buf)
+        });
     match configured {
         Some(storage) if storage.is_absolute() => storage.join("objects"),
         Some(storage) => repo.common_dir().join(storage).join("objects"),

@@ -17,13 +17,13 @@ dashmap = { workspace = true }
 dunce = { workspace = true }
 xai-dirs = { workspace = true }
 gix = { workspace = true, features = ["status", "parallel"] }
-gix-status = { version = "0.30.0" }
+gix-status = { version = "0.38" }
 globset = { workspace = true }
 ignore = { workspace = true }
 num_cpus = { workspace = true }
 reflink-copy = { workspace = true }
 rapidhash = "4.2.0"
-rusqlite = { version = "0.37", features = ["bundled"], optional = true }
+rusqlite = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 strum = { workspace = true }
@@ -38,13 +38,13 @@ tempfile = { workspace = true }
 xai-test-utils = { workspace = true }
 # Unconditional because cargo doesn't support feature-gated dev-deps cleanly.
 # Only used by tests behind #[cfg(feature = "metadata")] in db/tests.rs.
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.30", features = ["fs"] }
+nix = { version = "0.32", features = ["fs"] }
 
 [lints]
 workspace = true

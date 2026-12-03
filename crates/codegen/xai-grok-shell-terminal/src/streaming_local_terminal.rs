@@ -877,7 +877,7 @@ fn spawn_with_argv(
                 .stderr(Stdio::piped());
         });
         // CreationFlags must precede JobObject per process-wrap docs.
-        cmd.wrap(CreationFlags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW));
+        cmd.wrap(CreationFlags((CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW).0));
         // JobObject and KillOnDrop: dropping terminates every descendant
         cmd.wrap(JobObject);
         cmd.wrap(KillOnDrop);

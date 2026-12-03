@@ -240,8 +240,7 @@ pub fn kill_process_with_signal(pid: u32, signal: KillSignal) -> std::io::Result
         let _ = signal;
         use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER};
         use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
-        use windows::core::HRESULT;
-        let no_such_process = HRESULT::from_win32(ERROR_INVALID_PARAMETER.0);
+        let no_such_process = ERROR_INVALID_PARAMETER.to_hresult();
         let handle = match unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
             Ok(h) => h,
             Err(e) if e.code() == no_such_process => return Ok(()),

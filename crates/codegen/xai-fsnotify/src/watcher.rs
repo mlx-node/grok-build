@@ -77,11 +77,15 @@ impl Watcher {
         self.stage("watcher_thread_started");
         self.stage("creating_debouncer");
         let mut debouncer = match new_debouncer_opt::<_, notify::RecommendedWatcher, _>(
-            self.debounce,
-            /*tick_rate*/ None,
+            notify_debouncer_full::Config::default()
+                .with_timeout(self.debounce)
+                .with_notify_config(
+                    notify::Config::default()
+                        .with_follow_symlinks(false)
+                        .with_event_kinds(notify::EventKindMask::CORE),
+                ),
             self.event_sink(),
             NoCache,
-            notify::Config::default().with_follow_symlinks(false),
         ) {
             Ok(debouncer) => debouncer,
             Err(e) => {

@@ -20,7 +20,7 @@ pub(crate) fn set_unix_mode(path: &std::path::Path, mode: u32) {
 /// session-actor entries into the real active-session registry.
 /// Runs pre-main so the redirect beats the lazily-opened writer.
 /// Integration binaries under `tests/` isolate via `TestSandbox` homes instead.
-#[ctor::ctor]
+#[ctor::ctor(unsafe)]
 fn redirect_unified_log_for_tests() {
     xai_grok_telemetry::unified_log::redirect_to_temp_for_tests();
     xai_grok_active_sessions::redirect_to_temp_for_tests();
@@ -28,7 +28,7 @@ fn redirect_unified_log_for_tests() {
 
 /// Test threads get the session thread's stack: a debug-build turn needs 3-4 MiB, libtest's threads get std's 2 MiB.
 /// std reads `RUST_MIN_STACK` once, at the first thread spawned without a size, so this runs pre-main.
-#[ctor::ctor]
+#[ctor::ctor(unsafe)]
 fn session_sized_test_thread_stacks() {
     if std::env::var_os("RUST_MIN_STACK").is_none() {
         // SAFETY: pre-main, before libtest or any test can start a thread, and the other ctor here starts none.

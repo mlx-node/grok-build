@@ -473,7 +473,7 @@ mod tests {
 
     /// Pre-main, so no test in this binary can race the lazily-opened
     /// writer onto the developer's real `~/.grok/logs/unified.jsonl`.
-    #[ctor::ctor]
+    #[ctor::ctor(unsafe)]
     fn redirect_for_tests() {
         redirect_to_temp_for_tests();
     }

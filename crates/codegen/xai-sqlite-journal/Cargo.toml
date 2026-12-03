@@ -7,7 +7,7 @@ description = "Filesystem-aware SQLite journal-mode selection: WAL on local disk
 
 [dependencies]
 # Matches the pinned rusqlite of every consumer (bundled = self-contained SQLite).
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { workspace = true }
 strum = { workspace = true }
 tracing = { workspace = true }
 
@@ -17,7 +17,7 @@ libc = { workspace = true }
 # Same per-crate pin as xai-crash-handler / xai-system-power / xai-grok-pager
 # (windows-sys has no workspace entry).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_WindowsProgramming",

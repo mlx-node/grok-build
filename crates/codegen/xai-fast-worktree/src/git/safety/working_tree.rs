@@ -109,9 +109,8 @@ pub(super) fn find_working_tree_content(
                     }
                     DirEntryStatus::Pruned
                         if entry.rela_path != ".git"
-                            && pruned_path_holds_something(
-                                &workdir.join(gix::path::from_byte_slice(&entry.rela_path)),
-                            ) =>
+                            && gix::path::from_byte_slice(&entry.rela_path)
+                                .map_or(true, |p| pruned_path_holds_something(&workdir.join(p))) =>
                     {
                         let holder = entry.rela_path.to_string();
                         let holder = holder.strip_suffix("/.git").unwrap_or(&holder);
@@ -138,7 +137,10 @@ pub(super) fn find_gitlink_content(repo: &gix::Repository) -> Option<KeepReason>
         }
     };
     for entry in index.entries().iter().filter(|e| e.mode.is_submodule()) {
-        let relative = gix::path::from_bstr(entry.path(&index)).into_owned();
+        let Ok(relative) = gix::path::from_bstr(entry.path(&index)) else {
+            return Some(KeepReason::CheckFailed);
+        };
+        let relative = relative.into_owned();
         let path = workdir.join(&relative);
         match has_any_file(&path) {
             Ok(false) => {}
