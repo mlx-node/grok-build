@@ -701,6 +701,33 @@ fn is_valid_non_null_request_id(value: &serde_json::Value) -> bool {
     }
 }
 
+/// Backfills `"jsonrpc": "2.0"` on recognizable legacy JSON-RPC messages that omit
+/// the `"jsonrpc"` field.
+///
+/// `agent-client-protocol` 0.10.4 accepted requests, notifications, and responses
+/// without `"jsonrpc"`, whereas 5.6.1 rejects them with `-32600` (`id: null`).
+/// Messages that already carry `"jsonrpc"` (valid or invalid) are left untouched.
+fn normalize_legacy_jsonrpc_envelope(value: &mut serde_json::Value) -> bool {
+    let Some(obj) = value.as_object_mut() else {
+        return false;
+    };
+    if obj.contains_key("jsonrpc") {
+        return false;
+    }
+    let is_request_or_notification = obj.get("method").is_some_and(serde_json::Value::is_string);
+    let is_response = obj.get("id").is_some_and(is_valid_non_null_request_id)
+        && (obj.contains_key("result") || obj.contains_key("error"));
+    if is_request_or_notification || is_response {
+        obj.insert(
+            "jsonrpc".to_owned(),
+            serde_json::Value::String("2.0".to_owned()),
+        );
+        true
+    } else {
+        false
+    }
+}
+
 /// Intercepts a recognizable JSON-RPC 2.0 request whose `params` is a scalar
 /// (`bool`, `number`, or `string`).
 ///
@@ -826,6 +853,38 @@ async fn write_all_and_flush<W: Unpin + AsyncWrite>(
     Ok(())
 }
 
+async fn write_all_and_flush_with_stall_timeout<W: Unpin + AsyncWrite>(
+    outgoing_bytes: &mut W,
+    bytes: &[u8],
+    stall_timeout: Duration,
+) -> v1::Result<bool> {
+    let mut remaining = bytes;
+    while !remaining.is_empty() {
+        match tokio::time::timeout(stall_timeout, outgoing_bytes.write(remaining)).await {
+            Ok(Ok(0)) => {
+                return Err(v1::Error::into_internal_error(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                )));
+            }
+            Ok(Ok(n)) => {
+                remaining = remaining.get(n..).unwrap_or(&[]);
+            }
+            Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(Err(err)) => return Err(v1::Error::into_internal_error(err)),
+            Err(_) => return Ok(false),
+        }
+    }
+    loop {
+        match tokio::time::timeout(stall_timeout, outgoing_bytes.flush()).await {
+            Ok(Ok(())) => return Ok(true),
+            Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(Err(err)) => return Err(v1::Error::into_internal_error(err)),
+            Err(_) => return Ok(false),
+        }
+    }
+}
+
 async fn close_outgoing<W: Unpin + AsyncWrite>(outgoing_bytes: &mut W) -> v1::Result<()> {
     if let Err(err) = outgoing_bytes.close().await
         && !matches!(
@@ -844,9 +903,11 @@ enum WriteOutcome {
     EofTimedOut,
 }
 
-/// Writes `bytes` + flush to `outgoing_bytes`. While the write is blocked, peeks
+/// Writes `bytes` + flush to `outgoing_bytes`, timing out cleanly if the writer
+/// makes zero forward progress for `eof_drain_timeout` (even when unread incoming
+/// bytes are already buffered ahead of EOF). While the write is blocked, peeks
 /// `reader.fill_buf()` without consuming bytes so an incoming EOF still triggers
-/// `eof_drain_timeout` instead of hanging forever, while any arriving incoming bytes
+/// `on_eof` and transitions to post-EOF drain, while any arriving incoming bytes
 /// stay buffered untouched to preserve pipe backpressure.
 async fn write_bytes_watching_eof<W, R>(
     outgoing_bytes: &mut W,
@@ -859,7 +920,8 @@ where
     W: Unpin + AsyncWrite,
     R: Unpin + AsyncRead,
 {
-    let write_fut = write_all_and_flush(outgoing_bytes, bytes);
+    let write_fut =
+        write_all_and_flush_with_stall_timeout(outgoing_bytes, bytes, eof_drain_timeout);
     tokio::pin!(write_fut);
 
     let mut watch_eof = true;
@@ -867,15 +929,21 @@ where
 
     loop {
         if !watch_eof {
-            write_fut.await?;
-            return Ok(WriteOutcome::Written);
+            return if write_fut.await? {
+                Ok(WriteOutcome::Written)
+            } else {
+                Ok(WriteOutcome::EofTimedOut)
+            };
         }
 
         tokio::select! {
             biased;
             res = &mut write_fut => {
-                res?;
-                return Ok(WriteOutcome::Written);
+                return if res? {
+                    Ok(WriteOutcome::Written)
+                } else {
+                    Ok(WriteOutcome::EofTimedOut)
+                };
             }
             buf_res = reader.fill_buf() => {
                 match buf_res {
@@ -885,19 +953,20 @@ where
                         }
                         let start = tokio::time::Instant::now();
                         match tokio::time::timeout(eof_drain_timeout, &mut write_fut).await {
-                            Ok(res) => {
-                                res?;
+                            Ok(Ok(true)) => {
                                 let remaining = eof_drain_timeout.saturating_sub(start.elapsed());
                                 return Ok(WriteOutcome::WrittenAfterEof { remaining });
                             }
-                            Err(_) => {
+                            Ok(Ok(false)) | Err(_) => {
                                 return Ok(WriteOutcome::EofTimedOut);
                             }
+                            Ok(Err(err)) => return Err(err),
                         }
                     }
                     Ok(_) => {
                         // Incoming bytes exist; keep them unconsumed in `BufReader`
-                        // and stop polling `reader` until the write finishes.
+                        // and stop polling `reader` until the write finishes or
+                        // hits `eof_drain_timeout` with zero write progress.
                         watch_eof = false;
                     }
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -1043,51 +1112,62 @@ where
                             raw_line.pop();
                         }
                     }
-                    let line = String::from_utf8(std::mem::take(&mut raw_line)).unwrap_or_else(|err| {
-                        tracing::debug!("Replaced invalid UTF-8 in incoming ACP line");
-                        String::from_utf8_lossy(err.as_bytes()).into_owned()
-                    });
+                    let line = String::from_utf8(std::mem::take(&mut raw_line)).map_err(|_| {
+                        v1::Error::into_internal_error(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "stream did not contain valid UTF-8",
+                        ))
+                    })?;
                     if line.trim().is_empty() {
                         continue;
                     }
 
-                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&line)
-                        && let Some(err_resp) = scalar_params_error_response(role, &parsed)
-                    {
-                        let bytes = encode_json_line(&err_resp)?;
-                        match write_bytes_watching_eof(
-                            &mut outgoing_bytes,
-                            &bytes,
-                            &mut reader,
-                            eof_drain_timeout,
-                            || {
-                                drop(bridge_tx.take());
-                            },
-                        )
-                        .await?
-                        {
-                            WriteOutcome::Written => continue,
-                            WriteOutcome::WrittenAfterEof { remaining } => {
-                                return match drain_outgoing_with_timeout(
-                                    &mut bridge_rx,
-                                    &mut outgoing_bytes,
-                                    &outbound_budget,
-                                    remaining,
-                                )
-                                .await?
-                                {
-                                    DrainOutcome::Drained => Ok(IoPumpOutcome::Drained),
-                                    DrainOutcome::TimedOut => Ok(IoPumpOutcome::TimedOut),
-                                };
+                    let mut normalized_line: Option<String> = None;
+                    if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&line) {
+                        let normalized = normalize_legacy_jsonrpc_envelope(&mut parsed);
+                        if let Some(err_resp) = scalar_params_error_response(role, &parsed) {
+                            let bytes = encode_json_line(&err_resp)?;
+                            match write_bytes_watching_eof(
+                                &mut outgoing_bytes,
+                                &bytes,
+                                &mut reader,
+                                eof_drain_timeout,
+                                || {
+                                    drop(bridge_tx.take());
+                                },
+                            )
+                            .await?
+                            {
+                                WriteOutcome::Written => continue,
+                                WriteOutcome::WrittenAfterEof { remaining } => {
+                                    return match drain_outgoing_with_timeout(
+                                        &mut bridge_rx,
+                                        &mut outgoing_bytes,
+                                        &outbound_budget,
+                                        remaining,
+                                    )
+                                    .await?
+                                    {
+                                        DrainOutcome::Drained => Ok(IoPumpOutcome::Drained),
+                                        DrainOutcome::TimedOut => Ok(IoPumpOutcome::TimedOut),
+                                    };
+                                }
+                                WriteOutcome::EofTimedOut => {
+                                    drop(bridge_tx.take());
+                                    return Ok(IoPumpOutcome::TimedOut);
+                                }
                             }
-                            WriteOutcome::EofTimedOut => {
-                                drop(bridge_tx.take());
-                                return Ok(IoPumpOutcome::TimedOut);
-                            }
+                        }
+                        if normalized {
+                            normalized_line = Some(
+                                serde_json::to_string(&parsed)
+                                    .map_err(v1::Error::into_internal_error)?,
+                            );
                         }
                     }
 
-                    let frame = sdk::TransportFrame::parse_json(&line);
+                    let frame =
+                        sdk::TransportFrame::parse_json(normalized_line.as_deref().unwrap_or(&line));
                     if let Some(tx) = &bridge_tx
                         && tx.unbounded_send(frame).is_err()
                     {

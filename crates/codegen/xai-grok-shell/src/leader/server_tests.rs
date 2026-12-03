@@ -5042,3 +5042,183 @@ async fn leader_scalar_params_returns_correlated_32602_and_clears_agent_busy() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn leader_legacy_requests_without_jsonrpc_return_correlated_responses_and_clear_agent_busy() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
+    use xai_acp_lib::acp;
+
+    struct LegacyCompatAgent;
+
+    #[async_trait::async_trait(?Send)]
+    impl acp::Agent for LegacyCompatAgent {
+        async fn initialize(
+            &self,
+            _args: acp::InitializeRequest,
+        ) -> acp::Result<acp::InitializeResponse> {
+            Ok(acp::InitializeResponse::new(acp::ProtocolVersion::V1))
+        }
+
+        async fn authenticate(
+            &self,
+            _args: acp::AuthenticateRequest,
+        ) -> acp::Result<acp::AuthenticateResponse> {
+            Ok(acp::AuthenticateResponse::new())
+        }
+
+        async fn new_session(
+            &self,
+            _args: acp::NewSessionRequest,
+        ) -> acp::Result<acp::NewSessionResponse> {
+            Ok(acp::NewSessionResponse::new("sess-1"))
+        }
+
+        async fn set_session_model(
+            &self,
+            _args: acp::SetSessionModelRequest,
+        ) -> acp::Result<acp::SetSessionModelResponse> {
+            Ok(acp::SetSessionModelResponse::new())
+        }
+
+        async fn prompt(&self, _args: acp::PromptRequest) -> acp::Result<acp::PromptResponse> {
+            Ok(acp::PromptResponse::new(acp::StopReason::EndTurn))
+        }
+
+        async fn cancel(&self, _args: acp::CancelNotification) -> acp::Result<()> {
+            Ok(())
+        }
+    }
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let temp = TempDir::new().unwrap();
+            let sock_path = temp.path().join("legacy_no_jsonrpc_roundtrip.sock");
+            let mut handle = spawn_leader_server(sock_path.clone()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // Wire leader's `acp_rx` / `response_tx` directly to a real `AgentSideConnection`.
+            let (agent_in_read, mut agent_in_write) = tokio::io::duplex(64 * 1024);
+            let (agent_out_write, agent_out_read) = tokio::io::duplex(64 * 1024);
+            let (_agent_conn, agent_io) = acp::AgentSideConnection::new(
+                LegacyCompatAgent,
+                agent_out_write.compat_write(),
+                agent_in_read.compat(),
+                |fut| {
+                    tokio::task::spawn_local(fut);
+                },
+            );
+            let agent_io_task = tokio::task::spawn_local(async move {
+                let _ = agent_io.await;
+            });
+
+            let req_pump = tokio::task::spawn_local(async move {
+                while let Some(line) = handle.acp_rx.recv().await {
+                    if agent_in_write.write_all(line.as_bytes()).await.is_err()
+                        || agent_in_write.write_all(b"\n").await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+
+            let response_tx = handle.response_tx.clone();
+            let resp_pump = tokio::task::spawn_local(async move {
+                let mut reader = BufReader::new(agent_out_read);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let msg = line.trim_end_matches(['\r', '\n']).to_string();
+                            if !msg.is_empty() && response_tx.send(msg).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
+            let (mut reader, mut writer) = connect_and_register(&sock_path, "test-client").await;
+
+            // 1. Valid legacy request WITHOUT `"jsonrpc"` — must return correlated success
+            //    response with original id 71 AND clear `agent_busy` (pending_requests == 0).
+            write_message(
+                &mut writer,
+                &ClientMessage::Acp {
+                    payload: r#"{"id":71,"method":"session/set_model","params":{"sessionId":"sess-1","modelId":"grok-4"}}"#
+                        .into(),
+                },
+            )
+            .await
+            .unwrap();
+
+            let msg = tokio::time::timeout(Duration::from_secs(5), read_message(&mut reader))
+                .await
+                .expect("timed out waiting for correlated response to legacy request without jsonrpc")
+                .unwrap();
+            let ServerMessage::Acp { payload } = msg else {
+                panic!("expected ServerMessage::Acp, got {msg:?}");
+            };
+            let resp: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(j(&resp, "/id"), &serde_json::json!(71));
+            assert!(
+                resp.get("result").is_some(),
+                "expected correlated success result for legacy request without jsonrpc, got: {resp}"
+            );
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while handle.agent_busy.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect(
+                "agent_busy must return to false (pending_requests == 0) after valid legacy request",
+            );
+
+            // 2. Scalar-params legacy request WITHOUT `"jsonrpc"` — must return correlated
+            //    `-32602` with original string id AND clear `agent_busy` (pending_requests == 0).
+            write_message(
+                &mut writer,
+                &ClientMessage::Acp {
+                    payload:
+                        r#"{"id":"legacy-scalar-72","method":"session/set_model","params":"bad"}"#
+                            .into(),
+                },
+            )
+            .await
+            .unwrap();
+
+            let msg2 = tokio::time::timeout(Duration::from_secs(5), read_message(&mut reader))
+                .await
+                .expect(
+                    "timed out waiting for correlated -32602 response to legacy scalar-params request",
+                )
+                .unwrap();
+            let ServerMessage::Acp { payload: payload2 } = msg2 else {
+                panic!("expected ServerMessage::Acp, got {msg2:?}");
+            };
+            let resp2: serde_json::Value = serde_json::from_str(&payload2).unwrap();
+            assert_eq!(j(&resp2, "/id"), &serde_json::json!("legacy-scalar-72"));
+            assert_eq!(j(&resp2, "/error/code"), &serde_json::json!(-32602));
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while handle.agent_busy.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect(
+                "agent_busy must return to false (pending_requests == 0) after legacy scalar-params request",
+            );
+
+            handle.cancel.cancel();
+            req_pump.abort();
+            resp_pump.abort();
+            agent_io_task.abort();
+        })
+        .await;
+}

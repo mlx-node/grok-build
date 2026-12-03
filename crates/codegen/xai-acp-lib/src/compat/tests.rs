@@ -15,7 +15,7 @@ use std::{
 use futures::{AsyncRead, AsyncWrite};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
+    io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
     sync::{Notify, oneshot},
 };
 use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
@@ -2000,5 +2000,359 @@ fn mixed_version_legacy_string_protocol_version_handshake() {
             .expect("join client");
         assert!(res.is_ok());
         drop(client_conn);
+    });
+}
+
+// ── 10. Codex Round 2 regressions: buffered-unread stalled writes, legacy missing-jsonrpc envelopes, invalid UTF-8 rejection ──
+
+#[test]
+fn blocked_writer_with_buffered_unread_input_and_half_close_terminates_within_deadline() {
+    run_local(async {
+        let (c2a_client, c2a_agent) = tokio::io::duplex(64 * 1024);
+        let (a2c_agent, _a2c_client) = tokio::io::duplex(64 * 1024);
+
+        let gate = GatedWriterState::new(false);
+        let handled = Arc::new(AtomicUsize::new(0));
+        let agent_dropped = Arc::new(AtomicBool::new(false));
+        let agent = CountingAgent {
+            handled_models: Arc::clone(&handled),
+            drop_flag: Some(Arc::clone(&agent_dropped)),
+            seen_init_versions: Rc::new(RefCell::new(Vec::new())),
+        };
+
+        let drain_timeout = Duration::from_millis(150);
+        let (agent_conn, agent_io) = acp::AgentSideConnection::new_with_eof_drain_timeout(
+            agent,
+            GatedWriter {
+                inner: a2c_agent.compat_write(),
+                state: Arc::clone(&gate),
+            },
+            c2a_agent.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+            drain_timeout,
+        );
+        let agent_task = tokio::task::spawn_local(agent_io);
+
+        let mut writer = c2a_client;
+        writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/set_model\",\"params\":{\"sessionId\":\"s1\",\"modelId\":\"m1\"}}\n",
+            )
+            .await
+            .expect("write request 1");
+
+        // Wait until Request #1's reply is actively blocked in `write_bytes_watching_eof`.
+        tokio::time::timeout(Duration::from_secs(5), gate.stalled.notified())
+            .await
+            .expect("writer should stall on request 1 reply");
+
+        // Queue an unread Request #2 into stdin AND half-close stdin so EOF sits
+        // behind unread buffered bytes in `BufReader` while the writer remains stalled.
+        let started = tokio::time::Instant::now();
+        writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/set_model\",\"params\":{\"sessionId\":\"s1\",\"modelId\":\"m2\"}}\n",
+            )
+            .await
+            .expect("write unread request 2");
+        drop(writer);
+
+        let io_res = tokio::time::timeout(Duration::from_secs(2), agent_task)
+            .await
+            .expect("io_task must terminate within stall timeout even with unread buffered input")
+            .expect("join agent_task");
+        assert!(
+            io_res.is_ok(),
+            "expected clean timeout termination: {io_res:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "expected termination near 150ms drain timeout, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            handled.load(Ordering::SeqCst),
+            1,
+            "unread request #2 should not have been dispatched while writer stayed stalled"
+        );
+
+        tokio::task::yield_now().await;
+        assert!(
+            agent_dropped.load(Ordering::SeqCst),
+            "Agent must be dropped after stalled-write timeout even while AgentSideConnection is alive"
+        );
+        drop(agent_conn);
+    });
+}
+
+#[test]
+fn legacy_jsonrpc_envelopes_without_jsonrpc_field_succeed_and_preserve_ids() {
+    run_local(async {
+        // 1. Agent side: valid request, scalar-params request, notification without "jsonrpc",
+        //    plus explicit invalid "jsonrpc": "1.0" (must NOT be rewritten).
+        let (c2a_client, c2a_agent) = tokio::io::duplex(64 * 1024);
+        let (a2c_agent, a2c_client) = tokio::io::duplex(64 * 1024);
+
+        let model = Rc::new(RefCell::new("initial".to_owned()));
+        let ext_notifications = Rc::new(RefCell::new(Vec::new()));
+        let agent = MockAgent {
+            model: Rc::clone(&model),
+            client_conn: Rc::new(RefCell::new(None)),
+            ext_notifications: Rc::clone(&ext_notifications),
+            init_calls: Rc::new(RefCell::new(0)),
+            init_barrier: None,
+            prompt_gate: None,
+            prompt_seen: None,
+            drop_flag: None,
+        };
+        let (agent_conn, agent_io) = acp::AgentSideConnection::new(
+            agent,
+            a2c_agent.compat_write(),
+            c2a_agent.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+        );
+        let agent_task = tokio::task::spawn_local(agent_io);
+
+        let mut writer = c2a_client;
+        let mut reader = BufReader::new(a2c_client);
+        let mut line = String::new();
+
+        // 1a. Valid legacy `session/set_model` missing `"jsonrpc"`
+        writer
+            .write_all(
+                b"{\"id\":101,\"method\":\"session/set_model\",\"params\":{\"sessionId\":\"s1\",\"modelId\":\"grok-legacy\"}}\n",
+            )
+            .await
+            .expect("write legacy set_model");
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("read resp 101 timeout")
+            .expect("read resp 101");
+        let resp1: Value = serde_json::from_str(&line).expect("json 101");
+        assert_eq!(resp1.get("id"), Some(&json!(101)));
+        assert!(resp1.get("result").is_some(), "expected ok resp: {resp1}");
+        assert_eq!(*model.borrow(), "grok-legacy");
+
+        // 1b. Legacy scalar-params `session/set_model` missing `"jsonrpc"` -> correlated -32602
+        writer
+            .write_all(
+                b"{\"id\":\"legacy-bad\",\"method\":\"session/set_model\",\"params\":\"scalar\"}\n",
+            )
+            .await
+            .expect("write legacy scalar set_model");
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("read resp legacy-bad timeout")
+            .expect("read resp legacy-bad");
+        let resp2: Value = serde_json::from_str(&line).expect("json legacy-bad");
+        assert_eq!(resp2.get("id"), Some(&json!("legacy-bad")));
+        assert_eq!(resp2.pointer("/error/code"), Some(&json!(-32602)));
+
+        // 1c. Legacy notification missing `"jsonrpc"` -> delivered to `ext_notification`
+        writer
+            .write_all(b"{\"method\":\"_x.ai/legacy_note\",\"params\":{\"seq\":7}}\n")
+            .await
+            .expect("write legacy notification");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ext_notifications.borrow().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("legacy notification should be dispatched");
+        assert_eq!(
+            *ext_notifications.borrow(),
+            vec![("x.ai/legacy_note".to_owned(), json!({ "seq": 7 }))]
+        );
+
+        // 1d. Explicit invalid `"jsonrpc": "1.0"` must NOT be overwritten to `"2.0"`
+        writer
+            .write_all(
+                b"{\"jsonrpc\":\"1.0\",\"id\":102,\"method\":\"session/set_model\",\"params\":{\"sessionId\":\"s1\",\"modelId\":\"should-not-apply\"}}\n",
+            )
+            .await
+            .expect("write invalid jsonrpc 1.0");
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("read resp 102 timeout")
+            .expect("read resp 102");
+        let resp4: Value = serde_json::from_str(&line).expect("json 102");
+        assert_eq!(resp4.pointer("/error/code"), Some(&json!(-32600)));
+        assert_eq!(
+            *model.borrow(),
+            "grok-legacy",
+            "explicit invalid jsonrpc 1.0 must not be dispatched"
+        );
+
+        drop(writer);
+        let res = tokio::time::timeout(Duration::from_secs(5), agent_task)
+            .await
+            .expect("agent eof")
+            .expect("join agent");
+        assert!(res.is_ok());
+        drop(agent_conn);
+
+        // 2. Client side: legacy response missing `"jsonrpc"` correlates and resolves request.
+        let (c2a_client, c2a_raw) = tokio::io::duplex(64 * 1024);
+        let (a2c_raw, a2c_client) = tokio::io::duplex(64 * 1024);
+        let client = MockClient {
+            events: Rc::new(RefCell::new(Vec::new())),
+            ext_notifications: Rc::new(RefCell::new(Vec::new())),
+        };
+        let (client_conn, client_io) = acp::ClientSideConnection::new(
+            client,
+            c2a_client.compat_write(),
+            a2c_client.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+        );
+        let client_task = tokio::task::spawn_local(client_io);
+
+        let peer_task = tokio::task::spawn_local(async move {
+            let mut peer_reader = BufReader::new(c2a_raw);
+            let mut peer_writer = a2c_raw;
+            let mut peer_line = String::new();
+            peer_reader
+                .read_line(&mut peer_line)
+                .await
+                .expect("read client init");
+            let req: Value = serde_json::from_str(&peer_line).expect("json");
+            let id = req.get("id").cloned().expect("id");
+            // Reply WITHOUT `"jsonrpc"` field.
+            let reply = json!({
+                "id": id,
+                "result": {
+                    "protocolVersion": 1,
+                    "serverCapabilities": {},
+                    "authMethods": []
+                }
+            });
+            peer_writer
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .expect("write legacy init reply");
+        });
+
+        let init_resp = client_conn
+            .initialize(acp::InitializeRequest::new(acp::ProtocolVersion::V1))
+            .await
+            .expect("legacy response missing jsonrpc should succeed");
+        assert_eq!(init_resp.protocol_version, acp::ProtocolVersion::V1);
+
+        peer_task.await.expect("peer join");
+        let res = tokio::time::timeout(Duration::from_secs(5), client_task)
+            .await
+            .expect("client eof")
+            .expect("join client");
+        assert!(res.is_ok());
+        drop(client_conn);
+    });
+}
+
+struct PromptCountingAgent {
+    prompt_calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl acp::Agent for PromptCountingAgent {
+    async fn initialize(
+        &self,
+        _args: acp::InitializeRequest,
+    ) -> acp::Result<acp::InitializeResponse> {
+        Ok(acp::InitializeResponse::new(acp::ProtocolVersion::V1))
+    }
+
+    async fn authenticate(
+        &self,
+        _args: acp::AuthenticateRequest,
+    ) -> acp::Result<acp::AuthenticateResponse> {
+        Ok(acp::AuthenticateResponse::new())
+    }
+
+    async fn new_session(
+        &self,
+        _args: acp::NewSessionRequest,
+    ) -> acp::Result<acp::NewSessionResponse> {
+        Ok(acp::NewSessionResponse::new("sess-1"))
+    }
+
+    async fn prompt(&self, _args: acp::PromptRequest) -> acp::Result<acp::PromptResponse> {
+        self.prompt_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(acp::PromptResponse::new(acp::StopReason::EndTurn))
+    }
+
+    async fn cancel(&self, _args: acp::CancelNotification) -> acp::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn invalid_utf8_in_quoted_prompt_is_rejected_before_handler() {
+    run_local(async {
+        let (c2a_client, c2a_agent) = tokio::io::duplex(64 * 1024);
+        let (a2c_agent, mut a2c_client) = tokio::io::duplex(64 * 1024);
+
+        let prompt_calls = Arc::new(AtomicUsize::new(0));
+        let agent = PromptCountingAgent {
+            prompt_calls: Arc::clone(&prompt_calls),
+        };
+        let (agent_conn, agent_io) = acp::AgentSideConnection::new(
+            agent,
+            a2c_agent.compat_write(),
+            c2a_agent.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+        );
+        let agent_task = tokio::task::spawn_local(agent_io);
+
+        let mut writer = c2a_client;
+        writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"s1\",\"prompt\":[{\"type\":\"text\",\"text\":\"hello\xffworld\"}]}}\n",
+            )
+            .await
+            .expect("write invalid utf8 prompt");
+
+        let io_res = tokio::time::timeout(Duration::from_secs(5), agent_task)
+            .await
+            .expect("io_task should fail promptly on invalid UTF-8")
+            .expect("join agent_task");
+        assert!(
+            io_res.is_err(),
+            "expected io_task error on invalid UTF-8 line, got Ok(())"
+        );
+
+        tokio::task::yield_now().await;
+        assert_eq!(
+            prompt_calls.load(Ordering::SeqCst),
+            0,
+            "invalid UTF-8 prompt must never reach Agent::prompt"
+        );
+
+        let mut outgoing = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            a2c_client.read_to_end(&mut outgoing),
+        )
+        .await
+        .expect("read outgoing timeout")
+        .expect("read outgoing");
+        assert!(
+            outgoing.is_empty(),
+            "expected zero responses written to outgoing_bytes, got: {:?}",
+            String::from_utf8_lossy(&outgoing)
+        );
+
+        drop(writer);
+        drop(agent_conn);
     });
 }
