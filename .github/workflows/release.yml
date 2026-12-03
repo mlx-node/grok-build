@@ -61,7 +61,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.94.0"
+          toolchain: "1.100.1"
           targets: ${{ matrix.target }}
 
       # musl targets need musl-gcc for the linker and for aws-lc-rs's C shim.
