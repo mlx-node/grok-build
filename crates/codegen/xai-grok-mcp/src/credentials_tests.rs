@@ -333,6 +333,7 @@ fn an_entry_in_the_rmcp_0_17_shape_still_decodes() {
 
 /// A token endpoint that rotates the refresh token on every use and rejects a spent one with
 /// `invalid_grant`, like IdPs with refresh-token rotation. Slow enough that two refreshers overlap.
+/// A request is answered in full even when its client hangs up, as an IdP does.
 async fn rotating_token_endpoint() -> (String, Arc<parking_lot::Mutex<Vec<String>>>) {
     use axum::response::IntoResponse as _;
 
@@ -344,7 +345,7 @@ async fn rotating_token_endpoint() -> (String, Arc<parking_lot::Mutex<Vec<String
         axum::routing::post(move |body: axum::body::Bytes| {
             let seen = Arc::clone(&seen);
             let current = Arc::clone(&current);
-            async move {
+            let answer = async move {
                 let refresh = url::form_urlencoded::parse(&body)
                     .find(|(k, _)| k == "refresh_token")
                     .map(|(_, v)| v.into_owned())
@@ -367,7 +368,8 @@ async fn rotating_token_endpoint() -> (String, Arc<parking_lot::Mutex<Vec<String
                     "refresh_token": format!("rt-{generation}"),
                 }))
                 .into_response()
-            }
+            };
+            async move { tokio::spawn(answer).await.unwrap() }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -494,6 +496,263 @@ async fn a_refresh_cancelled_during_its_save_keeps_the_refresh_lock_until_the_sa
         Some("rt-2")
     );
     drop(first);
+}
+
+fn shared(manager: AuthorizationManager) -> crate::token_task::SharedManager {
+    Arc::new(tokio::sync::Mutex::new(manager))
+}
+
+fn stored_refresh_token(store: &CredentialStore) -> Option<String> {
+    use oauth2::TokenResponse as _;
+    load_sign_in_in(store, "github", &server_url())
+        .unwrap()
+        .and_then(|c| c.token_response)
+        .and_then(|t| t.refresh_token().map(|r| r.secret().clone()))
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// Polls `work` until the token endpoint has received `requests` refresh requests, then drops it:
+/// the caller gives up while the identity provider is still answering.
+async fn cancel_once_the_endpoint_has(
+    work: impl std::future::Future,
+    spent: &parking_lot::Mutex<Vec<String>>,
+    requests: usize,
+) {
+    tokio::pin!(work);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while spent.lock().len() < requests {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the token request never arrived"
+        );
+        tokio::select! {
+            _ = &mut work => panic!("finished before the token endpoint answered"),
+            () = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+}
+
+/// The next refresher, in another process, must find the rotated token and spend it, not the
+/// spent one.
+async fn next_refresh_spends_the_rotated_token(
+    store: &CredentialStore,
+    token_endpoint: &str,
+    spent: &parking_lot::Mutex<Vec<String>>,
+) {
+    refresher(store, token_endpoint)
+        .await
+        .refresh_token()
+        .await
+        .expect("the next refresher spends the rotated token, not the spent one");
+    assert_eq!(
+        spent.lock().clone(),
+        vec!["rt-0".to_string(), "rt-1".to_string()]
+    );
+    assert_eq!(stored_refresh_token(store).as_deref(), Some("rt-2"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refresh_cancelled_during_its_token_request_still_saves_the_rotated_token() {
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    save_sign_in_in(
+        &store,
+        "github",
+        &server_url(),
+        &creds("at-0", Some("rt-0"), Some(1)),
+    )
+    .unwrap();
+    let (token_endpoint, spent) = rotating_token_endpoint().await;
+    let manager = shared(refresher(&store, &token_endpoint).await);
+
+    cancel_once_the_endpoint_has(crate::token_task::refresh(&manager), &spent, 1).await;
+
+    next_refresh_spends_the_rotated_token(&store, &token_endpoint, &spent).await;
+}
+
+/// An MCP endpoint that accepts one bearer token and answers every other with a 401 challenge.
+#[derive(Clone)]
+struct ChallengingEndpoint {
+    accepts: &'static str,
+    seen: Arc<parking_lot::Mutex<Vec<Option<String>>>>,
+}
+
+impl ChallengingEndpoint {
+    fn new(accepts: &'static str) -> Self {
+        Self {
+            accepts,
+            seen: Arc::default(),
+        }
+    }
+
+    fn answer(
+        &self,
+        auth_token: Option<String>,
+    ) -> Result<(), rmcp::transport::streamable_http_client::StreamableHttpError<std::io::Error>>
+    {
+        use rmcp::transport::streamable_http_client::{AuthRequiredError, StreamableHttpError};
+        let accepted = auth_token.as_deref() == Some(self.accepts);
+        self.seen.lock().push(auth_token);
+        if accepted {
+            Ok(())
+        } else {
+            Err(StreamableHttpError::AuthRequired(AuthRequiredError::new(
+                "Bearer".to_string(),
+            )))
+        }
+    }
+}
+
+impl rmcp::transport::streamable_http_client::StreamableHttpClient for ChallengingEndpoint {
+    type Error = std::io::Error;
+
+    async fn post_message(
+        &self,
+        _uri: Arc<str>,
+        _message: rmcp::model::ClientJsonRpcMessage,
+        _session_id: Option<Arc<str>>,
+        auth_token: Option<String>,
+        _custom_headers: std::collections::HashMap<http::HeaderName, http::HeaderValue>,
+    ) -> Result<
+        rmcp::transport::streamable_http_client::StreamableHttpPostResponse,
+        rmcp::transport::streamable_http_client::StreamableHttpError<Self::Error>,
+    > {
+        self.answer(auth_token)
+            .map(|()| rmcp::transport::streamable_http_client::StreamableHttpPostResponse::Accepted)
+    }
+
+    async fn delete_session(
+        &self,
+        _uri: Arc<str>,
+        _session_id: Arc<str>,
+        auth_token: Option<String>,
+        _custom_headers: std::collections::HashMap<http::HeaderName, http::HeaderValue>,
+    ) -> Result<(), rmcp::transport::streamable_http_client::StreamableHttpError<Self::Error>> {
+        self.answer(auth_token)
+    }
+
+    async fn get_stream(
+        &self,
+        _uri: Arc<str>,
+        _session_id: Option<Arc<str>>,
+        _last_event_id: Option<String>,
+        auth_token: Option<String>,
+        _custom_headers: std::collections::HashMap<http::HeaderName, http::HeaderValue>,
+    ) -> Result<
+        futures::stream::BoxStream<'static, Result<sse_stream::Sse, sse_stream::Error>>,
+        rmcp::transport::streamable_http_client::StreamableHttpError<Self::Error>,
+    > {
+        self.answer(auth_token)
+            .map(|()| Box::pin(futures::stream::empty()) as _)
+    }
+}
+
+fn ping() -> rmcp::model::ClientJsonRpcMessage {
+    rmcp::model::ClientJsonRpcMessage::request(
+        rmcp::model::ClientRequest::PingRequest(Default::default()),
+        rmcp::model::RequestId::Number(1),
+    )
+}
+
+async fn post(
+    client: &crate::oauth_http_client::OAuthHttpClient<ChallengingEndpoint>,
+) -> Result<(), rmcp::transport::streamable_http_client::StreamableHttpError<std::io::Error>> {
+    use rmcp::transport::streamable_http_client::StreamableHttpClient as _;
+    client
+        .post_message(
+            Arc::from("http://localhost/mcp"),
+            ping(),
+            None,
+            None,
+            Default::default(),
+        )
+        .await
+        .map(drop)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rejected_token_is_refreshed_once_and_the_request_retried_with_the_new_one() {
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    save_sign_in_in(
+        &store,
+        "github",
+        &server_url(),
+        &creds("at-0", Some("rt-0"), Some(now_secs())),
+    )
+    .unwrap();
+    let (token_endpoint, spent) = rotating_token_endpoint().await;
+    let endpoint = ChallengingEndpoint::new("at-1");
+    let client = crate::oauth_http_client::OAuthHttpClient::new(
+        endpoint.clone(),
+        shared(refresher(&store, &token_endpoint).await),
+    );
+
+    post(&client)
+        .await
+        .expect("the retry with at-1 is accepted");
+
+    assert_eq!(
+        endpoint.seen.lock().clone(),
+        vec![Some("at-0".to_string()), Some("at-1".to_string())]
+    );
+    assert_eq!(spent.lock().clone(), vec!["rt-0".to_string()]);
+    assert_eq!(stored_refresh_token(&store).as_deref(), Some("rt-1"));
+}
+
+/// The server rejected the access token; the request is cancelled while its refresh waits for the
+/// token endpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_cancelled_during_its_refresh_after_a_401_still_saves_the_rotated_token() {
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    save_sign_in_in(
+        &store,
+        "github",
+        &server_url(),
+        &creds("at-0", Some("rt-0"), Some(now_secs())),
+    )
+    .unwrap();
+    let (token_endpoint, spent) = rotating_token_endpoint().await;
+    let client = crate::oauth_http_client::OAuthHttpClient::new(
+        ChallengingEndpoint::new("at-1"),
+        shared(refresher(&store, &token_endpoint).await),
+    );
+
+    cancel_once_the_endpoint_has(post(&client), &spent, 1).await;
+
+    next_refresh_spends_the_rotated_token(&store, &token_endpoint, &spent).await;
+}
+
+/// The stored access token expired; the request is cancelled while the refresh it starts before
+/// sending waits for the token endpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_cancelled_during_its_refresh_of_an_expired_token_still_saves_the_rotated_token()
+{
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    save_sign_in_in(
+        &store,
+        "github",
+        &server_url(),
+        &creds("at-0", Some("rt-0"), Some(1)),
+    )
+    .unwrap();
+    let (token_endpoint, spent) = rotating_token_endpoint().await;
+    let client = crate::oauth_http_client::OAuthHttpClient::new(
+        ChallengingEndpoint::new("at-1"),
+        shared(refresher(&store, &token_endpoint).await),
+    );
+
+    cancel_once_the_endpoint_has(post(&client), &spent, 1).await;
+
+    next_refresh_spends_the_rotated_token(&store, &token_endpoint, &spent).await;
 }
 
 #[tokio::test]

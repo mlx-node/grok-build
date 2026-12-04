@@ -13,6 +13,7 @@
 //!      It also owns client lifecycle, tool invocation, error classification, and managed-MCP refresh.
 //!    - [`mcp_http_client`]: backoff wrapper around the HTTP client handed to rmcp's streamable-HTTP transport.
 //!      It works around rmcp's zero-backoff SSE reconnect loop.
+//!    - [`oauth_http_client`]: the OAuth client under it; token refreshes finish even when their request is cancelled.
 
 #![deny(clippy::indexing_slicing)]
 
@@ -45,8 +46,10 @@ pub mod liveness;
 pub mod mcp_http_client;
 pub mod oauth;
 pub mod oauth_config;
+pub mod oauth_http_client;
 pub mod owned_clients;
 pub mod servers;
 pub mod shared_mcp_state;
+mod token_task;
 mod tool_name;
 pub mod wire;

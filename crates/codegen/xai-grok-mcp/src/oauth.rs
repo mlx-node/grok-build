@@ -277,16 +277,24 @@ async fn try_token_refresh(
     auth_manager: &Arc<Mutex<AuthorizationManager>>,
     readiness: Option<OauthReadiness>,
 ) -> bool {
-    let mut mgr = auth_manager.lock().await;
-    let hydrated = match readiness {
-        Some(r) => r.hydrated,
-        None => ensure_oauth_ready(server_name, &mut mgr).await.hydrated,
-    };
-    if !hydrated {
-        return false;
-    }
-    match mgr.refresh_token().await {
-        Ok(_) => {
+    let name = server_name.to_string();
+    let hydrated_before = readiness.map(|r| r.hydrated);
+    let refreshed = crate::token_task::run(auth_manager, move |mgr| {
+        Box::pin(async move {
+            let hydrated = match hydrated_before {
+                Some(hydrated) => hydrated,
+                None => ensure_oauth_ready(&name, mgr).await.hydrated,
+            };
+            if !hydrated {
+                return Ok(false);
+            }
+            mgr.refresh_token().await.map(|_| true)
+        })
+    })
+    .await;
+    match refreshed {
+        Ok(false) => false,
+        Ok(true) => {
             tracing::info!(
                 server = server_name,
                 "Token refreshed successfully (no browser)"

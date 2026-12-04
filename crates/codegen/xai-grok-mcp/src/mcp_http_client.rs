@@ -136,7 +136,7 @@ pub struct McpHttpClient<C> {
     state: Arc<parking_lot::Mutex<ThrottleState>>,
     bearer_token_file: Option<BearerTokenFile>,
 }
-// No `Debug` derive: rmcp's `AuthClient` (an inner type) is not `Debug`.
+// No `Debug` derive: the inner `OAuthHttpClient` is not `Debug`.
 
 impl<C> McpHttpClient<C> {
     pub fn new(inner: C, server_name: impl Into<Arc<str>>, warn_budget: WarnBudget) -> Self {

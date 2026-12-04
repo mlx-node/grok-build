@@ -2253,7 +2253,7 @@ async fn stored_token_disk_gate(
             HttpAuthDecision::ManagerReady { manager, observed },
         )),
         OauthInteractivity::NonInteractive => {
-            let usable = manager.lock().await.get_access_token().await;
+            let usable = crate::token_task::access_token(&manager).await;
             match usable {
                 Ok(_) => Some(OauthProbeOutcome::Resolved(
                     HttpAuthDecision::ManagerReady { manager, observed },
@@ -2298,8 +2298,9 @@ async fn discover_and_prepare_auth(
 
     let ready = crate::oauth::ensure_oauth_ready(server_name, &mut manager).await;
     if ready.hydrated {
+        let manager = Arc::new(tokio::sync::Mutex::new(manager));
         if mode == OauthInteractivity::NonInteractive
-            && let Err(e) = manager.get_access_token().await
+            && let Err(e) = crate::token_task::access_token(&manager).await
         {
             tracing::warn!(
                 server = server_name,
@@ -2309,10 +2310,7 @@ async fn discover_and_prepare_auth(
             return OauthProbeOutcome::Resolved(HttpAuthDecision::NeedsInteractiveLogin);
         }
         tracing::info!(server = server_name, "Loaded stored OAuth credentials");
-        return OauthProbeOutcome::Resolved(HttpAuthDecision::ManagerReady {
-            manager: Arc::new(tokio::sync::Mutex::new(manager)),
-            observed,
-        });
+        return OauthProbeOutcome::Resolved(HttpAuthDecision::ManagerReady { manager, observed });
     }
 
     match ready.discovery {
@@ -3172,7 +3170,7 @@ pub struct McpClient {
     /// See [`McpServerMetaConfig::expose_image_base64`].
     expose_image_base64: bool,
     /// Shared `AuthorizationManager` for OAuth-enabled servers.
-    /// `AuthClient` inside the transport holds a clone of this Arc so token updates are visible to both the transport and the re-auth path.
+    /// `OAuthHttpClient` inside the transport holds a clone of this Arc so token updates are visible to both the transport and the re-auth path.
     auth_manager: Option<Arc<tokio::sync::Mutex<rmcp::transport::auth::AuthorizationManager>>>,
     observed_token: Option<crate::credentials::ObservedAccessToken>,
     /// Stored for OAuth clients so we can rebuild the transport after re-auth.
@@ -3370,10 +3368,7 @@ impl McpClient {
             }
         }
 
-        let refresh_ok = {
-            let mgr = auth_mgr.lock().await;
-            mgr.refresh_token().await.is_ok()
-        };
+        let refresh_ok = crate::token_task::refresh(auth_mgr).await.is_ok();
 
         if refresh_ok {
             self.replace_state(ClientState::Pending(PendingTransport::HttpAuth {
@@ -3418,10 +3413,7 @@ impl McpClient {
         };
 
         if ready {
-            let refresh_result = {
-                let mgr = auth_mgr.lock().await;
-                mgr.refresh_token().await
-            };
+            let refresh_result = crate::token_task::refresh(auth_mgr).await;
 
             match refresh_result {
                 Ok(_) => {
@@ -3760,7 +3752,7 @@ impl McpClient {
         let handshake_elapsed = handshake_start.elapsed().as_micros() as u64;
         tracing::info!(target: xai_grok_telemetry::instrumentation::TARGET, event = "timing", name = "mcp_try_handshake", server_name = %self.server_name, elapsed_us = handshake_elapsed);
         // On handshake failure, if we have an auth_manager, try refreshing the token and retrying once
-        // Handles expired access tokens loaded from disk: the handshake fails at the transport layer before rmcp's transparent 401 refresh kicks in We attempt refresh on any failure (not just auth errors): the cost is low
+        // Handles expired access tokens loaded from disk: the handshake fails at the transport layer before the transport's 401 refresh kicks in We attempt refresh on any failure (not just auth errors): the cost is low
         // Also, error strings from different MCP servers are not reliable to match
         if result.is_err()
             && let (Some(auth_mgr), Some(config)) = (&self.auth_manager, &self.http_config)
@@ -3769,13 +3761,17 @@ impl McpClient {
                 server = %self.server_name,
                 "Handshake failed, attempting token refresh and retry"
             );
-            let refresh_ok = {
-                let mut mgr = auth_mgr.lock().await;
-                crate::oauth::ensure_oauth_ready(&self.server_name, &mut mgr)
-                    .await
-                    .hydrated
-                    && mgr.refresh_token().await.is_ok()
-            };
+            let server_name = self.server_name.to_string();
+            let refresh_ok = crate::token_task::run(auth_mgr, move |mgr| {
+                Box::pin(async move {
+                    Ok(crate::oauth::ensure_oauth_ready(&server_name, mgr)
+                        .await
+                        .hydrated
+                        && mgr.refresh_token().await.is_ok())
+                })
+            })
+            .await
+            .unwrap_or(false);
             if refresh_ok {
                 let retry_transport = PendingTransport::HttpAuth {
                     config: config.clone(),
@@ -3881,7 +3877,7 @@ impl McpClient {
                 config,
                 auth_manager,
             } => {
-                let http_client = self.build_oauth_http_client(&config, &auth_manager).await?;
+                let http_client = self.build_oauth_http_client(&config, &auth_manager)?;
                 self.probe_then_legacy(|| {
                     StreamableHttpClientTransport::with_client(
                         http_client.clone(),
@@ -4067,13 +4063,15 @@ impl McpClient {
 
     /// OAuth flavor of [`Self::build_http_client`]: one shared, cloneable
     /// client for both handshake phases, with per-request `Authorization`
-    /// injected by the shared [`rmcp::transport::auth::AuthClient`].
-    async fn build_oauth_http_client(
+    /// injected by the shared [`crate::oauth_http_client::OAuthHttpClient`].
+    fn build_oauth_http_client(
         &self,
         config: &HttpConfig,
         auth_manager: &Arc<tokio::sync::Mutex<rmcp::transport::auth::AuthorizationManager>>,
     ) -> Result<
-        crate::mcp_http_client::McpHttpClient<rmcp::transport::auth::AuthClient<reqwest::Client>>,
+        crate::mcp_http_client::McpHttpClient<
+            crate::oauth_http_client::OAuthHttpClient<reqwest::Client>,
+        >,
         McpError,
     > {
         let name = &self.server_name;
@@ -4082,7 +4080,7 @@ impl McpClient {
             !config.local_agent_endpoint,
             "a local agent endpoint must not reach the OAuth transport"
         );
-        // Authorization is injected per-request by `AuthClient`, never
+        // Authorization is injected per-request by `OAuthHttpClient`, never
         // carried in `default_headers`.
         let mut headers = parse_config_headers(
             name,
@@ -4099,15 +4097,8 @@ impl McpClient {
         )
         .build()
         .map_err(|e| McpError::ClientError(format!("Failed to build HTTP client: {e}")))?;
-        // `AuthClient::new` wants an owned manager, but ours is shared (`Arc`) with the OAuth flow
-        // The struct is non_exhaustive, so build with a throwaway manager and swap in the shared one
-        let placeholder_manager =
-            rmcp::transport::auth::AuthorizationManager::new(config.url.as_str())
-                .await
-                .map_err(|e| McpError::ClientError(format!("Failed to build OAuth client: {e}")))?;
-        let mut auth_client =
-            rmcp::transport::auth::AuthClient::new(http_client, placeholder_manager);
-        auth_client.auth_manager = auth_manager.clone();
+        let auth_client =
+            crate::oauth_http_client::OAuthHttpClient::new(http_client, auth_manager.clone());
         let mcp_http_client = crate::mcp_http_client::McpHttpClient::new(
             auth_client,
             name.as_str(),
