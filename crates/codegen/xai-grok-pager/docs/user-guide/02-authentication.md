@@ -237,11 +237,14 @@ Configuration rules enforced for `mtls_cert_dir`:
 
 ## MCP Server Authentication
 
-Remote HTTP and SSE MCP servers configured under `[mcp_servers.<name>]` support three authentication modes:
+Remote HTTP and SSE MCP servers configured under `[mcp_servers.<name>]` support four authentication modes:
 
+- **Stored header (`mlx-agent mcp add -H Authorization`):** The value goes to the credential store and `config.toml` holds a `secret:` ref that resolves only for that server, config file, and URL scheme, host, and port.
 - **Environment variable token (`bearer_token_env_var` or `${VAR}` in `headers`):** Reads a static token from your environment.
 - **Token file (`bearer_token_file`):** Points to an absolute or `~/` file path that `mlx-agent` re-reads on every request (whitespace trimmed), allowing an external credential helper or sidecar to rotate short-lived tokens atomically without restarting.
-- **MCP OAuth:** For OAuth-enabled remote MCP servers, `mlx-agent` stores tokens in `~/.mlx-agent/mcp_credentials.json` with owner-only permissions (`0600` on Unix). Keep `$HOME` / `$GROK_HOME` private and avoid copying `mcp_credentials.json` into shared directories.
+- **MCP OAuth:** For OAuth-enabled remote MCP servers, `mlx-agent` keeps tokens in the credential store.
+
+The credential store is `credentials.enc` in the agent home, encrypted with a key held in the macOS keychain or Windows Credential Manager, and `credentials.json` (owner-only, `0600`) on Linux. `[credentials] store` and `MLX_AGENT_CREDENTIALS_STORE` choose it. Configured headers are not sent on a redirect to another scheme, host, or port. See [Secrets and the credential store](07-mcp-servers.md#secrets-and-the-credential-store).
 
 See [MCP Servers](07-mcp-servers.md) for full MCP authentication examples.
 

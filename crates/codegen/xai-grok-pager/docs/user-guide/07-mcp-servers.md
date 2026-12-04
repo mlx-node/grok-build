@@ -28,7 +28,7 @@ To distribute MCP servers across machines, or to restrict which servers users ma
 [mcp_servers.my-server]
 command = "/path/to/server"           # Server executable
 args = ["--flag", "value"]            # Command arguments
-env = { API_KEY = "sk-..." }          # Environment variables
+env = { LOG_LEVEL = "info" }          # Environment variables (secrets: see below)
 enabled = true                        # Enable or disable the server (default: true)
 startup_timeout_sec = 30              # Server startup timeout, seconds (default: 30)
 tool_timeout_sec = 6000               # Per-tool-call timeout fallback, seconds (default: 6000)
@@ -68,8 +68,10 @@ For remote MCP servers accessible over HTTP:
 ```toml
 [mcp_servers.remote-api]
 url = "https://mcp.example.com/api"
-headers = { "Authorization" = "Bearer token" }
+headers = { "Authorization" = "Bearer ${MCP_API_TOKEN}" }
 ```
+
+Keep API keys and tokens out of `env` and `headers` text: add them with `mlx-agent mcp add -e` / `-H` so they go to the credential store, or reference an environment variable. See [Secrets and the credential store](#secrets-and-the-credential-store).
 
 MCP data-plane requests (JSON-RPC and SSE) and the anonymous-access probe carry a
 default `User-Agent: grok-cli/<version>` header, where `<version>` is the `mlx-agent` binary
@@ -114,14 +116,22 @@ mlx-agent mcp list --json          # Machine-readable output
 # like -y reach the server instead of being parsed by mlx-agent.
 mlx-agent mcp add filesystem -- npx -y @modelcontextprotocol/server-filesystem /path/to/dir
 
-# Add a stdio server with environment variables (-e is repeatable)
-mlx-agent mcp add postgres -e DATABASE_URL=postgres://localhost/mydb -- npx -y @modelcontextprotocol/server-postgres
+# Add a stdio server with a secret. -e KEY with no value asks for it without
+# showing it; the value goes to the credential store (-e is repeatable)
+mlx-agent mcp add github -e GITHUB_TOKEN -- npx -y @modelcontextprotocol/server-github
+
+# The same, with the value read from stdin
+printf %s "$TOKEN" | mlx-agent mcp add github -e GITHUB_TOKEN --secret-stdin -- npx -y @modelcontextprotocol/server-github
+
+# A value that is not secret goes into config.toml as it is
+mlx-agent mcp add postgres --env-plain DATABASE_URL=postgres://localhost/mydb -- npx -y @modelcontextprotocol/server-postgres
 
 # Add a remote HTTP server
 mlx-agent mcp add --transport http context7 https://mcp.context7.com/mcp
 
-# Add a remote server with an authentication header (--header is repeatable)
-mlx-agent mcp add --transport http api https://mcp.example.com/mcp --header "Authorization: Bearer YOUR_TOKEN"
+# Add a remote server with an authentication header, stored like -e values
+# (-H / --header is repeatable; NAME alone asks for the value)
+mlx-agent mcp add --transport http api https://mcp.example.com/mcp --header Authorization
 
 # Add a remote SSE server
 mlx-agent mcp add --transport sse linear https://mcp.linear.app/sse
@@ -137,13 +147,20 @@ mlx-agent mcp disable github
 mlx-agent mcp doctor               # Check every configured server
 mlx-agent mcp doctor github        # Check one server
 mlx-agent mcp doctor --json        # Machine-readable output
+
+# Manage secret values and the credential store
+mlx-agent mcp secrets migrate      # Move env/header text in config.toml into the store
+mlx-agent mcp secrets rekey        # Use a store copied from another agent home
+mlx-agent mcp secrets reset        # Delete the encrypted store and its key
 ```
 
 The transport defaults to `stdio`; pass `--transport http` or `--transport sse` for remote servers.
 
-By default `mlx-agent mcp add` writes to `~/.mlx-agent/config.toml` (`--scope user`). Use `--scope project` to write to `.mlx-agent/config.toml` in the current directory instead, which can be committed and shared with your team (see [Project-Scoped MCP Servers](#project-scoped-mcp-servers)). Header and environment variable values are stored verbatim, so reference secrets as `${VAR}` instead of pasting them into a committed project config (see [Example Configurations](#example-configurations)). `mlx-agent mcp list` shows servers from both scopes, marking project-scoped ones with `(project)` and disabled ones with `(disabled)`.
+By default `mlx-agent mcp add` writes to `~/.mlx-agent/config.toml` (`--scope user`). Use `--scope project` to write to `.mlx-agent/config.toml` in the current directory instead, which can be committed and shared with your team (see [Project-Scoped MCP Servers](#project-scoped-mcp-servers)). `-e` and `-H` values go to the credential store and `config.toml` gets a `secret:` ref in their place, so a committed project config never holds the value; `--env-plain` and `--header-plain` write the value into `config.toml` as it is. An empty value, a `${VAR}` reference, or a `secret:` ref is always written as it is. A value typed on the command line (`-e KEY=VALUE`) can stay in your shell history: give only the name to type it unseen, or pass `--secret-stdin` to read the one valueless name from stdin. With no value, no terminal, and no `--secret-stdin`, `mcp add` fails. Error messages name the key, never the value. See [Secrets and the credential store](#secrets-and-the-credential-store). `mlx-agent mcp list` shows servers from both scopes, marking project-scoped ones with `(project)` and disabled ones with `(disabled)`.
 
-`mlx-agent mcp remove` searches both scopes and exits 0 after removing the server. It exits 1 when the name is not found, or when the name is defined in both user and project scope — pass `--scope` to say which one to remove.
+`mlx-agent mcp list` warns when your `config.toml` files still hold env or header values as text. `mlx-agent mcp list --json` describes each env and header value (`kind`: `literal`, `env-ref`, or `secret-ref`, plus whether a ref is stored) without printing it; add `--show-values` to also print the `literal` values. Stored secrets and values taken from environment variables are never printed.
+
+`mlx-agent mcp remove` searches both scopes and exits 0 after removing the server. It also deletes the server's OAuth sign-ins and stored secret values. When a name is in no config but an earlier remove left its sign-ins in the store, `mcp remove <name>` (with no `--scope`) deletes them. It exits 1 when the name is not found, or when the name is defined in both user and project scope — pass `--scope` to say which one to remove.
 
 `mlx-agent mcp enable` / `disable` persist the personal on/off state to user `~/.mlx-agent/config.toml` (`disabled_mcp_servers`, and `[mcp_servers.<name>].enabled` when that entry exists). Scope:
 
@@ -151,7 +168,7 @@ By default `mlx-agent mcp add` writes to `~/.mlx-agent/config.toml` (`--scope us
 - **Enable only:** if the cwd-nearest project definition has sticky `enabled = false`, that single key is cleared (comments preserved); `disable` never rewrites project configs.
 - **Exit behavior:** idempotent; unknown names exit 1.
 
-Note on flag syntax: `--env` / `-e` takes one `KEY=value` per flag (use `-e A=1 -e B=2`, not `--env A=1 B=2`), and server names may only contain letters, numbers, hyphens, and underscores.
+Note on flag syntax: `--env` / `-e` takes one `KEY` or `KEY=value` per flag (use `-e A=1 -e B=2`, not `--env A=1 B=2`), `--header` / `-H` takes one `NAME` or `NAME: value`, a key may be given only once, and server names may only contain letters, numbers, hyphens, and underscores.
 
 ---
 
@@ -305,7 +322,84 @@ The Claude and Cursor MCP sources are scanned by default. To disable scanning fo
 
 ## MCP OAuth
 
-For MCP servers that require OAuth authentication, `mlx-agent` handles the credential flow automatically. When an MCP server requests OAuth credentials, `mlx-agent` opens a browser-based authorization flow and stores the resulting tokens for future use.
+For MCP servers that require OAuth authentication, `mlx-agent` handles the credential flow automatically. When an MCP server requests OAuth credentials, `mlx-agent` opens a browser-based authorization flow and stores the resulting tokens in the credential store (see below). Refreshes are serialized across `mlx-agent` processes, so two sessions never spend the same refresh token.
+
+---
+
+## Secrets and the credential store
+
+OAuth tokens and the secret values of `env` and `headers` live in one credential store in the agent home (`~/.mlx-agent`, or `$GROK_HOME`):
+
+| Platform | Default store | Files |
+|----------|---------------|-------|
+| macOS | Keychain | `credentials.enc`, encrypted (ChaCha20-Poly1305) with a 32-byte key kept in the login keychain (service `mlx-agent`, account `credentials-key:v1:<id of this agent home>`, not synced to iCloud) |
+| Windows | Keychain | `credentials.enc`, with the key in Windows Credential Manager (generic credential `mlx-agent:credentials-key:v1:<id>`, local machine) |
+| Linux | File | `credentials.json`, plaintext JSON with owner-only permissions (`0600`) |
+
+`credentials.lock` beside them serializes every write across processes. The keychain store needs a build with the `os-keychain` cargo feature: the released macOS and Windows binaries have it, a plain `cargo build` does not, and such a build uses `credentials.json` on every platform. An agent home inside a temp directory (the system temp dir such as `$TMPDIR` or `%TEMP%`, `/tmp`, `/var/folders`) never uses the keychain.
+
+The old `mcp_credentials.json` is not read. The first time the store opens, it deletes that file and tells you once (in the terminal UI and in `x.ai/mcp/auth_status`): "MCP sign-ins were reset by the credential store change; sign in again."
+
+### Choosing the store
+
+```toml
+# ~/.mlx-agent/config.toml (also read from managed_config.toml and requirements.toml)
+[credentials]
+store = "auto"        # "auto" (default), "keychain", or "file"
+```
+
+- `auto` uses the keychain on macOS and Windows and `credentials.json` on Linux. On the first run, when the keychain does not answer (for example a locked keychain over SSH), `auto` uses `credentials.json`; once the keychain answers later, the entries in `credentials.json` are moved into `credentials.enc` and the plain file is deleted. If `credentials.json` was a symlink or had other hard links, only that name is removed; the file it pointed to (or its other names) still holds the plaintext, and the log names it: delete it yourself.
+- `keychain` fails with an error when the keychain cannot be used (Linux, a build without `os-keychain`, a temp-dir home). It never falls back to a file.
+- `file` keeps everything in `credentials.json`. While a `credentials.enc` exists, a `file` store refuses to read or write and names `mlx-agent mcp secrets reset`; reset (or remove the setting) first.
+- The environment variable `MLX_AGENT_CREDENTIALS_STORE=keychain|file` overrides the setting (`memory` exists for tests). Project `.mlx-agent/config.toml` files and `GROK_CONFIG` cannot set the store.
+
+Once `credentials.enc` exists, a locked keychain or a refused access prompt is an error (`credentials_locked`), never a quiet switch to a plaintext file. Unlock the keychain and retry.
+
+On macOS the key item's access list names the `mlx-agent` program that created it, by its code signature; another program that asks for the key gets a keychain prompt.
+
+### Secret refs
+
+A stored value appears in `config.toml` as a whole-value ref:
+
+```toml
+[mcp_servers.github]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_TOKEN = "secret:mcp.github.env.GITHUB_TOKEN.3f9a1c07" }
+
+[mcp_servers.api]
+url = "https://mcp.example.com/mcp"
+headers = { Authorization = "secret:mcp.api.header.Authorization.b41e0d92" }
+```
+
+The form is `secret:mcp.<server>.<env|header>.<NAME>.<8 hex digits>`. `mlx-agent` replaces it with the stored value only when the server starts, and only when all of these match what the value was stored for:
+
+- the server name and the `env` / `headers` key the ref sits in;
+- the config file: your user `config.toml`, the same project folder's `.mlx-agent/config.toml`, or the same installed plugin;
+- the destination: for HTTP and SSE servers the URL's scheme, host, and port; for stdio servers the command and its arguments.
+
+So a ref copied into another project, another server, or a `.mcp.json`, Claude, or Cursor file does not resolve, and changing a server's host or command needs the value set again (`mlx-agent mcp add ... -e KEY`). A ref is never resolved inside `${VAR}` expansion: a variable whose value looks like a ref stays text. Servers that an ACP client sends resolve refs only when the definition is identical to one `mlx-agent` loaded itself.
+
+A server whose ref cannot be resolved does not start and reports a status; other servers start normally:
+
+| Status | Meaning | What to do |
+|--------|---------|------------|
+| `needs_secret` | No stored value matches the ref (other file, server, or destination) | Set the value again with `mlx-agent mcp add` |
+| `credentials_locked` | The keychain is locked, refused access, or did not answer in 8 s | Unlock the keychain and retry |
+| `credentials_moved` | `credentials.enc` was written by another agent home (copied or moved) | `mlx-agent mcp secrets rekey` (or `reset` if that home's key is gone) |
+| `credentials_reset` | The keychain lost the key; the unreadable file was set aside as `credentials.enc.orphan-<time>` | Sign in and set the values again |
+| `credentials_store_changed` | `credentials.enc` exists but this process uses the file store | Restart, or `mlx-agent mcp secrets reset` when you chose `file` |
+| `credentials_error` | Any other store failure (an invalid setting, an unreadable file, the keychain failed) | Read the message: it names the file or setting |
+
+Servers that use no stored value and offer no OAuth keep working while the store cannot be read. `mlx-agent mcp doctor` prints a **Credential store** section (store, protection, state, and how many values are still written as text) and warns when a server's arguments or URL look like they carry a secret, without printing it.
+
+### `mlx-agent mcp secrets`
+
+- `migrate [--scope user|project]` moves env and header values that your own `config.toml` files hold as text (the user file and the project files from the current folder up to the repo root) into the store and writes refs in their place. Values with `${VAR}` and existing refs stay; values it cannot bind (for example a server with no command or URL host, or a server or key name with characters other than letters, digits, `-`, and `_`) stay and are listed. Running it twice changes nothing. Files other tools own (`.mcp.json`, `~/.claude.json`, Cursor, plugins) are listed but never changed; their literal values keep working and count as plaintext. If git tracks a migrated project file, the old values remain in its history: rotate them.
+- `rekey` opens a `credentials.enc` copied or moved from another agent home with that home's key and re-encrypts it with this home's key. The other home's key item is left in place.
+- `reset [-y]` deletes `credentials.enc`, the `credentials.enc.orphan-*` copies, and this home's keychain key, after a `y` answer at the terminal (or with `--yes`). Every MCP sign-in and stored value in them is lost. Without a terminal it needs `--yes`.
+
+ACP clients see the same rules: `x.ai/mcp/list` describes env and header values (`kind`, `stored`, `plaintext`) without sending them, `x.ai/mcp/upsert` takes each env or header entry as `"keep"`, `{"set": "<value>"}` (stored), `{"set_plain": "<value>"}` (written as text), or `"delete"`, and `x.ai/credentials/status` returns `{store, reason, locked, protection, plaintextValues}`.
 
 ---
 
@@ -315,7 +409,7 @@ Use the `url` form for hosted MCP servers and the `command` / `args` form for lo
 
 ### Native HTTP (hosted services)
 
-You must authenticate OAuth-based MCP servers before you can use them. `mlx-agent` stores the resulting tokens under `~/.mlx-agent/mcp_credentials.json` as local plaintext with owner-only file permissions (`0600` on Unix). Prefer full-disk encryption on the host. After you edit `config.toml`, press `r` in the `/mcps` modal to refresh the server list.
+You must authenticate OAuth-based MCP servers before you can use them. `mlx-agent` keeps the resulting tokens in the [credential store](#secrets-and-the-credential-store). After you edit `config.toml`, press `r` in the `/mcps` modal to refresh the server list.
 
 ```toml
 [mcp_servers.linear]
@@ -331,15 +425,10 @@ url = "https://mcp.context7.com/mcp"
 enabled = true
 ```
 
-For internal or self-hosted servers that authenticate with a static bearer token rather than OAuth, set the `Authorization` header explicitly:
+For internal or self-hosted servers that authenticate with a static bearer token rather than OAuth, set the `Authorization` header. Add it with the CLI so the token goes to the credential store (type `Bearer <token>` at the prompt):
 
-```toml
-[mcp_servers.internal-tools]
-url = "https://mcp.internal.example.com/mcp"
-enabled = true
-
-[mcp_servers.internal-tools.headers]
-Authorization = "Bearer <token>"
+```bash
+mlx-agent mcp add --transport http internal-tools https://mcp.internal.example.com/mcp -H Authorization
 ```
 
 To avoid putting secrets in the config file, reference an environment variable with `${VAR}` (or `${VAR:-default}`). `mlx-agent` expands string fields in `[mcp_servers.*]` — `url`, `command`, `args`, and the values in `env` and `headers` — at load time:
@@ -439,7 +528,7 @@ npx -y @modelcontextprotocol/server-filesystem /path
 startup_timeout_sec = 30
 ```
 
-For stdio servers, `mlx-agent` captures the process's standard error to `~/.mlx-agent/logs/mcp/<server>.stderr.log`, truncated on each launch. Check this file when a server starts but fails to handshake:
+For stdio servers, `mlx-agent` captures the process's standard error to `~/.mlx-agent/logs/mcp/<server>.stderr.log`, truncated on each launch, owner-only (`0600`), with the server's stored secret values (8 characters or longer) and `Authorization` / bearer token values replaced by `[REDACTED]`. Check this file when a server starts but fails to handshake:
 
 ```bash
 tail -f ~/.mlx-agent/logs/mcp/filesystem.stderr.log

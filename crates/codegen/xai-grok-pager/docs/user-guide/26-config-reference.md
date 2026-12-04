@@ -108,6 +108,12 @@ User-level configuration lives in `$GROK_HOME/config.toml` (default `$HOME/.mlx-
 | `compat.cursor.rules` | `boolean` | `yes` | `user` | Scan `.cursor/rules/`. Also GROK_CURSOR_RULES_ENABLED. |
 | `compat.cursor.skills` | `boolean` | `yes` | `user` | Scan Cursor skills directories. Also GROK_CURSOR_SKILLS_ENABLED. |
 
+### `credentials`
+
+| Key | Type / Values | Requirements | Managed | Details |
+| --- | --- | --- | --- | --- |
+| `credentials.store` | `auto / keychain / file` | `yes` | `user` | Where MCP OAuth tokens and secret env/header values live: `auto` (default) = `credentials.enc` with its key in the macOS keychain / Windows Credential Manager, `credentials.json` on Linux; `keychain` errors instead of falling back; `file` = `credentials.json` (`0600`). `MLX_AGENT_CREDENTIALS_STORE` overrides it. Not read from project files or `GROK_CONFIG`. |
+
 ### `dashboard`
 
 | Key | Type / Values | Requirements | Managed | Details |
