@@ -381,3 +381,43 @@ fn a_refresh_lock_waits_for_the_holder_of_the_same_entry_only() {
     drop(held);
     assert!(waiter.join().unwrap() >= Duration::from_millis(250));
 }
+
+#[test]
+fn a_removal_waits_a_bounded_time_for_a_refresh_of_its_entry() {
+    const KEY: &str = "github:https://api.github.com/mcp";
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    let refresh = store.lock_oauth_refresh(KEY).unwrap();
+
+    let err = store
+        .lock_oauth_refresh_for_removal(KEY, Duration::from_millis(100))
+        .unwrap_err();
+    assert!(err.to_string().contains("timed out"), "{err}");
+
+    let waiter = {
+        let store = store.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let removal = store.lock_oauth_refresh_for_removal(KEY, Duration::from_secs(30));
+            (started.elapsed(), removal.map(drop))
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    drop(refresh);
+    let (waited, removal) = waiter.join().unwrap();
+    removal.unwrap();
+    assert!(waited >= Duration::from_millis(250));
+
+    let removal = store
+        .lock_oauth_refresh_for_removal(KEY, Duration::from_secs(30))
+        .unwrap();
+    let started = Instant::now();
+    let refresh = std::thread::spawn({
+        let store = store.clone();
+        move || store.lock_oauth_refresh(KEY).map(drop)
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    drop(removal);
+    refresh.join().unwrap().unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(250));
+}

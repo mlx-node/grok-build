@@ -87,6 +87,26 @@ impl RefreshLock {
     }
 }
 
+impl RefreshLock {
+    /// The refresh lock of `oauth_key` alone, waiting at most `wait` for a refresh in flight: held
+    /// by a removal of the entry, so no refresh of it loads, runs or saves meanwhile. The removal
+    /// saves nothing into `credentials.json`, so it takes no file-store save lock.
+    pub(crate) fn acquire_for_removal(
+        home: &Path,
+        oauth_key: &str,
+        wait: Duration,
+    ) -> Result<Self> {
+        let refresh = lock_file(
+            &refresh_lock_path(home, oauth_key)?,
+            &LockOptions::new().with_poll(wait, REFRESH_POLL),
+        )?;
+        Ok(Self {
+            _file_store_save: None,
+            _refresh: refresh,
+        })
+    }
+}
+
 /// Whether a file-store refresh of one entry may still save into `credentials.json`.
 #[derive(Debug)]
 pub(crate) enum FileStoreSave {

@@ -5,6 +5,7 @@
 //! `spawn_blocking`. Every failure is an error: an unreadable store never reads as "no sign-in".
 
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use rmcp::transport::auth::{AuthError, CredentialRefreshGuard, StoredCredentials};
 use url::Url;
@@ -45,6 +46,10 @@ impl McpCredentialError {
 }
 
 type Result<T, E = McpCredentialError> = std::result::Result<T, E>;
+
+/// How long a removal of sign-ins waits for a token refresh of one of them to save. Past it the
+/// removal goes ahead; the refresh's save then finds the entry gone and does not store it again.
+const REMOVAL_REFRESH_WAIT: Duration = Duration::from_secs(10);
 
 /// The store key of one server's sign-in.
 pub fn oauth_key(server_name: &str, server_url: &Url) -> String {
@@ -88,14 +93,14 @@ pub fn remove_server_sign_ins_with<E>(
     commit: impl FnOnce() -> Result<(), E>,
 ) -> Result<usize, SignInRemovalError<E>> {
     let store = open_store().map_err(SignInRemovalError::NotRemoved)?;
-    remove_server_sign_ins_with_in(&store, server_name, commit)
+    remove_server_sign_ins_with_in(&store, server_name, REMOVAL_REFRESH_WAIT, commit)
 }
 
 /// Remove every sign-in of `server_name` (any URL) that a remove left behind when its config
 /// write landed and its store write failed. The store keys carry no scope, so the caller must
 /// first check that no config still defines the server. Returns the URLs of the removed sign-ins.
 pub fn remove_leftover_sign_ins(server_name: &str) -> Result<Vec<String>> {
-    remove_leftover_sign_ins_in(&open_store()?, server_name)
+    remove_leftover_sign_ins_in(&open_store()?, server_name, REMOVAL_REFRESH_WAIT)
 }
 
 /// The access token of the stored sign-in, if any. Off the async runtime.
@@ -127,6 +132,16 @@ fn load_sign_in_in(
         .transpose()
 }
 
+/// What a save ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveOf {
+    /// A sign-in or token exchange: the entry is created or replaced.
+    SignIn,
+    /// A refresh, which started from the stored entry: it only replaces that entry, so a removal
+    /// that ran while the refresh was in flight stays removed.
+    Refresh,
+}
+
 /// A save older than the stored entry (by `token_received_at`) is skipped: a slow writer must not
 /// roll a rotated refresh token back (`invalid_grant` on its next use).
 fn save_sign_in_in(
@@ -134,6 +149,7 @@ fn save_sign_in_in(
     server_name: &str,
     server_url: &Url,
     credentials: &StoredCredentials,
+    save_of: SaveOf,
 ) -> Result<()> {
     let key = oauth_key(server_name, server_url);
     let entry = OAuthEntry::from_value(credentials).map_err(|e| McpCredentialError::Encode {
@@ -141,6 +157,13 @@ fn save_sign_in_in(
         detail: json_error_detail(&e),
     })?;
     store.update(|document| {
+        if save_of == SaveOf::Refresh && !document.oauth.contains_key(&key) {
+            tracing::info!(
+                server = server_name,
+                "mcp credentials: skipping the save of a refresh whose sign-in was removed"
+            );
+            return Ok(());
+        }
         let stored = match document.oauth.get(&key).map(|e| decode(server_name, e)) {
             Some(Ok(stored)) => Some(stored),
             Some(Err(e)) => {
@@ -172,6 +195,7 @@ fn clear_sign_in_in(store: &CredentialStore, server_name: &str, server_url: &Url
 fn remove_server_sign_ins_with_in<E>(
     store: &CredentialStore,
     server_name: &str,
+    refresh_wait: Duration,
     commit: impl FnOnce() -> Result<(), E>,
 ) -> Result<usize, SignInRemovalError<E>> {
     enum Step<E> {
@@ -184,6 +208,7 @@ fn remove_server_sign_ins_with_in<E>(
         }
     }
 
+    let _refreshes = hold_refreshes_of(store, server_name, refresh_wait);
     let mut committed = false;
     let result = store.update(|document| {
         let removed = drop_sign_ins_of(document, server_name).len();
@@ -198,8 +223,48 @@ fn remove_server_sign_ins_with_in<E>(
     })
 }
 
-fn remove_leftover_sign_ins_in(store: &CredentialStore, server_name: &str) -> Result<Vec<String>> {
+fn remove_leftover_sign_ins_in(
+    store: &CredentialStore,
+    server_name: &str,
+    refresh_wait: Duration,
+) -> Result<Vec<String>> {
+    let _refreshes = hold_refreshes_of(store, server_name, refresh_wait);
     Ok(store.update(|document| Ok::<_, SecretsError>(drop_sign_ins_of(document, server_name)))?)
+}
+
+/// The refresh locks of the stored sign-ins of `server_name`, taken before the update that removes
+/// them (refresh lock, then `credentials.lock`, as a refresh takes them), waiting at most `wait` in
+/// all. A refresh in flight saves first; one that is still running when the wait ends, or whose
+/// lock cannot be taken, saves after the removal and finds its entry gone ([`save_sign_in_in`]).
+/// An unreadable store holds nothing: the update reports it.
+fn hold_refreshes_of(
+    store: &CredentialStore,
+    server_name: &str,
+    wait: Duration,
+) -> Vec<RefreshLock> {
+    let Ok(document) = store.load() else {
+        return Vec::new();
+    };
+    let deadline = Instant::now() + wait;
+    document
+        .oauth
+        .keys()
+        .filter(|key| sign_in_url_of(key, server_name).is_some())
+        .filter_map(|key| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match store.lock_oauth_refresh_for_removal(key, left) {
+                Ok(lock) => Some(lock),
+                Err(e) => {
+                    tracing::warn!(
+                        server = server_name,
+                        error = %e,
+                        "removing an MCP sign-in while its refresh may still run"
+                    );
+                    None
+                }
+            }
+        })
+        .collect()
 }
 
 /// Drop the entries of `server_name` and return their URLs. A key is `"<server>:<url>"` and the
@@ -351,9 +416,15 @@ impl rmcp::transport::auth::CredentialStore for McpCredentialStoreAdapter {
     }
 
     async fn save(&self, credentials: StoredCredentials) -> std::result::Result<(), AuthError> {
-        let refresh_lock = self.refresh_lock.lock().upgrade();
+        // rmcp saves once per refresh guard; any other save is a sign-in.
+        let refresh_lock = std::mem::take(&mut *self.refresh_lock.lock()).upgrade();
+        let save_of = if refresh_lock.is_some() {
+            SaveOf::Refresh
+        } else {
+            SaveOf::SignIn
+        };
         self.blocking(move |store, name, url| {
-            let saved = save_sign_in_in(store, name, url, &credentials);
+            let saved = save_sign_in_in(store, name, url, &credentials, save_of);
             drop(refresh_lock);
             saved
         })

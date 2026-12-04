@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use xai_grok_config::CredentialStoreSetting;
@@ -118,6 +118,17 @@ impl CredentialStore {
     /// the load through the token request and the save.
     pub fn lock_oauth_refresh(&self, oauth_key: &str) -> Result<RefreshLock> {
         RefreshLock::acquire(&self.inner.home, oauth_key, self.kind() == StoreKind::File)
+    }
+
+    /// Hold the refresh lock of one `"<server>:<url>"` entry for its removal, waiting at most
+    /// `wait` for a refresh in flight to save. Take it before the update that removes the entry
+    /// (the refresh path's order: refresh lock, then `credentials.lock`).
+    pub fn lock_oauth_refresh_for_removal(
+        &self,
+        oauth_key: &str,
+        wait: Duration,
+    ) -> Result<RefreshLock> {
+        RefreshLock::acquire_for_removal(&self.inner.home, oauth_key, wait)
     }
 
     /// The current document, without the lock. Whole-document atomic replaces keep this consistent.

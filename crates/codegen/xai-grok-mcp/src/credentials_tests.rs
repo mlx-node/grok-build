@@ -39,7 +39,16 @@ fn adapter(store: &CredentialStore, server: &str) -> McpCredentialStoreAdapter {
 }
 
 fn remove(store: &CredentialStore, server: &str) -> Result<usize, SignInRemovalError<()>> {
-    remove_server_sign_ins_with_in(store, server, || Ok(()))
+    remove_server_sign_ins_with_in(store, server, REMOVAL_REFRESH_WAIT, || Ok(()))
+}
+
+fn sign_in(
+    store: &CredentialStore,
+    server: &str,
+    url: &Url,
+    credentials: &StoredCredentials,
+) -> Result<()> {
+    save_sign_in_in(store, server, url, credentials, SaveOf::SignIn)
 }
 
 fn access(creds: &StoredCredentials) -> String {
@@ -218,7 +227,7 @@ async fn removing_a_server_drops_every_url_of_that_server_only() {
         ("gh:x", "https://a.example.com/mcp"),
     ] {
         let url = Url::parse(url).unwrap();
-        save_sign_in_in(&store, server, &url, &creds("at", None, None)).unwrap();
+        sign_in(&store, server, &url, &creds("at", None, None)).unwrap();
     }
     assert_eq!(remove(&store, "gh").unwrap(), 2);
     let keys: Vec<String> = store.load().unwrap().oauth.keys().cloned().collect();
@@ -243,10 +252,10 @@ fn leftover_sign_ins_go_for_every_url_of_that_name_only() {
         ("gh:x", "https://a.example.com/mcp"),
     ] {
         let url = Url::parse(url).unwrap();
-        save_sign_in_in(&store, server, &url, &creds("at", None, None)).unwrap();
+        sign_in(&store, server, &url, &creds("at", None, None)).unwrap();
     }
     assert_eq!(
-        remove_leftover_sign_ins_in(&store, "gh").unwrap(),
+        remove_leftover_sign_ins_in(&store, "gh", REMOVAL_REFRESH_WAIT).unwrap(),
         vec![
             "https://a.example.com/mcp".to_string(),
             "https://b.example.com/mcp".to_string()
@@ -262,7 +271,7 @@ fn leftover_sign_ins_go_for_every_url_of_that_name_only() {
     );
     let written = std::fs::read(home.path().join(PLAINTEXT_FILE)).unwrap();
     assert!(
-        remove_leftover_sign_ins_in(&store, "gh")
+        remove_leftover_sign_ins_in(&store, "gh", REMOVAL_REFRESH_WAIT)
             .unwrap()
             .is_empty()
     );
@@ -277,21 +286,115 @@ fn leftover_sign_ins_of_an_unreadable_store_are_an_error() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join(PLAINTEXT_FILE), b"{").unwrap();
     let store = file_store(home.path());
-    assert!(remove_leftover_sign_ins_in(&store, "gh").is_err());
+    assert!(remove_leftover_sign_ins_in(&store, "gh", REMOVAL_REFRESH_WAIT).is_err());
     assert_eq!(
         std::fs::read(home.path().join(PLAINTEXT_FILE)).unwrap(),
         b"{"
     );
 }
 
+/// A refresh holds its refresh lock from its load through its save. The removal waits for it, so
+/// the refresh saves first and the removal takes the saved sign-in too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_waits_for_a_refresh_in_flight_and_removes_what_it_saved() {
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    let refresher = adapter(&store, "gh");
+    refresher
+        .save(creds("at-1", Some("rt-1"), Some(10)))
+        .await
+        .unwrap();
+    let guard = refresher.acquire_refresh_guard().await.unwrap();
+    assert!(refresher.load().await.unwrap().is_some());
+
+    let (removed_tx, mut removed_rx) = tokio::sync::oneshot::channel();
+    let removal = {
+        let store = store.clone();
+        std::thread::spawn(move || {
+            let removed = remove(&store, "gh");
+            let _ = removed_tx.send(());
+            removed
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        removed_rx.try_recv().is_err(),
+        "the removal must wait for the refresh in flight"
+    );
+
+    refresher
+        .save(creds("at-2", Some("rt-2"), Some(20)))
+        .await
+        .unwrap();
+    drop(guard);
+    assert_eq!(removal.join().unwrap().unwrap(), 1);
+    assert!(refresher.load().await.unwrap().is_none());
+}
+
+/// A refresh that outlasts the removal's wait saves after the removal: the sign-in stays gone,
+/// for a delete and for a leftover removal alike. A new sign-in (no refresh) still saves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_that_saves_after_a_removal_never_brings_the_sign_in_back() {
+    type Removal = fn(&CredentialStore) -> usize;
+    let removals: [Removal; 2] = [
+        |store| {
+            remove_server_sign_ins_with_in(store, "gh", Duration::from_millis(100), || {
+                Ok::<_, ()>(())
+            })
+            .unwrap()
+        },
+        |store| {
+            remove_leftover_sign_ins_in(store, "gh", Duration::from_millis(100))
+                .unwrap()
+                .len()
+        },
+    ];
+    for removal in removals {
+        let home = tempfile::tempdir().unwrap();
+        let store = file_store(home.path());
+        let refresher = adapter(&store, "gh");
+        refresher
+            .save(creds("at-1", Some("rt-1"), Some(10)))
+            .await
+            .unwrap();
+        let guard = refresher.acquire_refresh_guard().await.unwrap();
+        assert!(refresher.load().await.unwrap().is_some());
+
+        let removed = {
+            let store = store.clone();
+            tokio::task::spawn_blocking(move || removal(&store))
+                .await
+                .unwrap()
+        };
+        assert_eq!(removed, 1);
+        refresher
+            .save(creds("at-2", Some("rt-2"), Some(20)))
+            .await
+            .unwrap();
+        drop(guard);
+        assert!(
+            refresher.load().await.unwrap().is_none(),
+            "the refresh's save brought a removed sign-in back"
+        );
+
+        refresher
+            .save(creds("at-3", Some("rt-3"), Some(30)))
+            .await
+            .unwrap();
+        assert_eq!(access(&refresher.load().await.unwrap().unwrap()), "at-3");
+    }
+}
+
 #[test]
 fn a_failed_commit_keeps_every_sign_in() {
     let home = tempfile::tempdir().unwrap();
     let store = file_store(home.path());
-    save_sign_in_in(&store, "gh", &server_url(), &creds("at", None, None)).unwrap();
+    sign_in(&store, "gh", &server_url(), &creds("at", None, None)).unwrap();
     let before = std::fs::read(home.path().join(PLAINTEXT_FILE)).unwrap();
 
-    let result = remove_server_sign_ins_with_in(&store, "gh", || Err("config not written"));
+    let result = remove_server_sign_ins_with_in(&store, "gh", REMOVAL_REFRESH_WAIT, || {
+        Err("config not written")
+    });
     assert!(
         matches!(
             result,
@@ -316,7 +419,7 @@ fn an_unreadable_store_never_runs_the_commit() {
     std::fs::write(home.path().join(PLAINTEXT_FILE), b"{").unwrap();
     let store = file_store(home.path());
     let mut ran = false;
-    let result = remove_server_sign_ins_with_in(&store, "gh", || {
+    let result = remove_server_sign_ins_with_in(&store, "gh", REMOVAL_REFRESH_WAIT, || {
         ran = true;
         Ok::<_, ()>(())
     });
@@ -336,8 +439,8 @@ fn a_store_write_that_fails_after_the_commit_is_kept_not_not_removed() {
 
     let home = tempfile::tempdir().unwrap();
     let store = file_store(home.path());
-    save_sign_in_in(&store, "gh", &server_url(), &creds("at", None, None)).unwrap();
-    let result = remove_server_sign_ins_with_in(&store, "gh", || {
+    sign_in(&store, "gh", &server_url(), &creds("at", None, None)).unwrap();
+    let result = remove_server_sign_ins_with_in(&store, "gh", REMOVAL_REFRESH_WAIT, || {
         std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
         Ok::<_, ()>(())
     });
@@ -459,7 +562,7 @@ async fn refresher(store: &CredentialStore, token_endpoint: &str) -> Authorizati
 async fn two_concurrent_refreshers_spend_the_rotating_refresh_token_once() {
     let home = tempfile::tempdir().unwrap();
     let store = file_store(home.path());
-    save_sign_in_in(
+    sign_in(
         &store,
         "github",
         &server_url(),
@@ -497,7 +600,7 @@ async fn two_concurrent_refreshers_spend_the_rotating_refresh_token_once() {
 async fn a_refresh_cancelled_during_its_save_keeps_the_refresh_lock_until_the_save_lands() {
     let home = tempfile::tempdir().unwrap();
     let store = file_store(home.path());
-    save_sign_in_in(
+    sign_in(
         &store,
         "github",
         &server_url(),
@@ -620,7 +723,7 @@ async fn next_refresh_spends_the_rotated_token(
 async fn a_refresh_cancelled_during_its_token_request_still_saves_the_rotated_token() {
     let home = tempfile::tempdir().unwrap();
     let store = file_store(home.path());
-    save_sign_in_in(
+    sign_in(
         &store,
         "github",
         &server_url(),
@@ -739,7 +842,7 @@ async fn post(
 async fn a_rejected_token_is_refreshed_once_and_the_request_retried_with_the_new_one() {
     let home = tempfile::tempdir().unwrap();
     let store = file_store(home.path());
-    save_sign_in_in(
+    sign_in(
         &store,
         "github",
         &server_url(),
@@ -771,7 +874,7 @@ async fn a_rejected_token_is_refreshed_once_and_the_request_retried_with_the_new
 async fn a_request_cancelled_during_its_refresh_after_a_401_still_saves_the_rotated_token() {
     let home = tempfile::tempdir().unwrap();
     let store = file_store(home.path());
-    save_sign_in_in(
+    sign_in(
         &store,
         "github",
         &server_url(),
@@ -796,7 +899,7 @@ async fn a_request_cancelled_during_its_refresh_of_an_expired_token_still_saves_
 {
     let home = tempfile::tempdir().unwrap();
     let store = file_store(home.path());
-    save_sign_in_in(
+    sign_in(
         &store,
         "github",
         &server_url(),
