@@ -8,6 +8,7 @@ use xai_grok_agent::prompt::skills::SkillsConfig;
 use xai_grok_tools::types::compat::{CompatConfig, CompatConfigToml};
 
 use xai_grok_config::ClaudeImport;
+use xai_grok_config::config_write::ConfigWriteLock;
 pub(crate) use xai_grok_config::mcp_servers::{
     MCP_SCOPE_PROJECT, McpEnabledFilter, get_mcp_server_config, load_mcp_json_file,
     load_mcp_preferences, materialize_mcp_config, parse_mcp_servers_from_toml,
@@ -481,6 +482,7 @@ fn apply_mcp_rmw(
 }
 
 fn rmw_mcp_toml_user(
+    lock: &ConfigWriteLock,
     path: &std::path::Path,
     f: impl FnOnce(&mut TomlMap<String, TomlValue>) -> Result<bool>,
     skip_if_unchanged: bool,
@@ -493,19 +495,25 @@ fn rmw_mcp_toml_user(
         &original,
         f,
         skip_if_unchanged,
-        |s| super::persist::atomic_write_follow_bound(path, &dest, s),
+        |s| super::persist::atomic_write_follow_bound(lock, path, &dest, s),
         commit,
     )
 }
 
 fn rmw_mcp_toml_project(
+    lock: &ConfigWriteLock,
     path: &std::path::Path,
     missing: McpMissing,
     f: impl FnOnce(&mut TomlMap<String, TomlValue>) -> Result<bool>,
     skip_if_unchanged: bool,
     commit: impl McpCommit,
 ) -> Result<bool> {
-    let original = match std::fs::read_to_string(path) {
+    let dest = xai_grok_config::config_write::bind_config(
+        path,
+        xai_grok_config::config_write::ConfigLeaf::Replace,
+    )
+    .map_err(|e| anyhow::anyhow!("failed to read {}: {e}", path.display()))?;
+    let original = match std::fs::read_to_string(dest.as_path()) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => match missing {
             McpMissing::Skip => return Ok(false),
@@ -520,7 +528,7 @@ fn rmw_mcp_toml_project(
         &original,
         f,
         skip_if_unchanged,
-        |s| super::persist::atomic_replace_string(path, s),
+        |s| lock.publish_to(path, &dest, s),
         commit,
     )
 }
@@ -544,19 +552,17 @@ async fn rmw_mcp_toml_committing(
 ) -> Result<bool> {
     let is_user = is_user_config_path(path);
     let path = path.to_path_buf();
-    if is_user {
-        let guard = super::persist::lock_config_writes().await?;
-        guard
-            .run_blocking(move || rmw_mcp_toml_user(&path, f, skip_if_unchanged, commit))
-            .await
-            .map_err(|e| anyhow::anyhow!("config write task failed: {e}"))?
-    } else {
-        tokio::task::spawn_blocking(move || {
-            rmw_mcp_toml_project(&path, missing, f, skip_if_unchanged, commit)
+    let guard = super::persist::lock_config_writes().await?;
+    guard
+        .run_blocking(move |lock| {
+            if is_user {
+                rmw_mcp_toml_user(lock, &path, f, skip_if_unchanged, commit)
+            } else {
+                rmw_mcp_toml_project(lock, &path, missing, f, skip_if_unchanged, commit)
+            }
         })
         .await
         .map_err(|e| anyhow::anyhow!("config write task failed: {e}"))?
-    }
 }
 
 /// Production MCP saves go through [`rmw_mcp_toml`]; this remains for the
@@ -566,23 +572,18 @@ async fn persist_mcp_toml(path: &std::path::Path, toml_str: &str) -> Result<()> 
     let is_user = is_user_config_path(path);
     let path = path.to_path_buf();
     let toml_str = toml_str.to_string();
-    if is_user {
-        let guard = super::persist::lock_config_writes().await?;
-        guard
-            .run_blocking(move || {
-                super::persist::atomic_write_string(&path, &toml_str)
-                    .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", path.display()))
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("config write task failed: {e}"))?
-    } else {
-        tokio::task::spawn_blocking(move || {
-            super::persist::atomic_replace_string(&path, &toml_str)
-                .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", path.display()))
+    let guard = super::persist::lock_config_writes().await?;
+    guard
+        .run_blocking(move |lock| {
+            if is_user {
+                super::persist::atomic_write_string(lock, &path, &toml_str)
+            } else {
+                super::persist::atomic_replace_string(lock, &path, &toml_str)
+            }
+            .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", path.display()))
         })
         .await
         .map_err(|e| anyhow::anyhow!("config write task failed: {e}"))?
-    }
 }
 
 async fn write_toml_table_if_changed(
@@ -606,79 +607,59 @@ async fn clear_sticky_project_disabled_at(
     path: &std::path::Path,
     server_name: &str,
 ) -> Result<bool> {
-    let original = match tokio::fs::read_to_string(path).await {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => {
-            return Err(anyhow::anyhow!("failed to read {}: {e}", path.display()));
-        }
-    };
-    let mut doc: toml_edit::DocumentMut = original
-        .parse()
-        .map_err(|e| anyhow::anyhow!("refusing to rewrite unparseable {}: {e}", path.display()))?;
-
-    let Some(servers) = doc
-        .get_mut("mcp_servers")
-        .and_then(|item| item.as_table_like_mut())
-    else {
-        return Ok(false);
-    };
-    let Some(entry) = servers.get_mut(server_name) else {
-        return Ok(false);
-    };
-    let Some(server_table) = entry.as_table_like_mut() else {
-        return Ok(false);
-    };
-    if server_table.get("enabled").and_then(|v| v.as_bool()) != Some(false) {
-        return Ok(false);
-    }
-    server_table.insert("enabled", toml_edit::value(true));
-
-    let updated = doc.to_string();
-    if updated == original {
-        return Ok(false);
-    }
-    super::persist::atomic_replace_string(path, &updated)
-        .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", path.display()))?;
-    Ok(true)
+    set_project_server_enabled_field(path, server_name, false, true).await
 }
 
 async fn set_sticky_project_disabled_at(path: &std::path::Path, server_name: &str) -> Result<bool> {
-    let original = match tokio::fs::read_to_string(path).await {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => {
-            return Err(anyhow::anyhow!("failed to read {}: {e}", path.display()));
-        }
-    };
-    let mut doc: toml_edit::DocumentMut = original
-        .parse()
-        .map_err(|e| anyhow::anyhow!("refusing to rewrite unparseable {}: {e}", path.display()))?;
+    set_project_server_enabled_field(path, server_name, true, false).await
+}
 
-    let Some(servers) = doc
-        .get_mut("mcp_servers")
-        .and_then(|item| item.as_table_like_mut())
-    else {
-        return Ok(false);
-    };
-    let Some(entry) = servers.get_mut(server_name) else {
-        return Ok(false);
-    };
-    let Some(server_table) = entry.as_table_like_mut() else {
-        return Ok(false);
-    };
-    if server_table.get("enabled").and_then(|v| v.as_bool()) != Some(true) {
-        return Ok(false);
-    }
-    server_table.insert("enabled", toml_edit::value(false));
-
-    let updated = doc.to_string();
-    if updated == original {
-        return Ok(false);
-    }
-    super::persist::atomic_replace_string(path, &updated)
-        .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", path.display()))?;
-    Ok(true)
+/// Flip `[mcp_servers.<name>].enabled` from `from` to `to` in a project file, under the config
+/// lock. A missing file, entry, or a field that is not `from` leaves the file as it is.
+async fn set_project_server_enabled_field(
+    path: &std::path::Path,
+    server_name: &str,
+    from: bool,
+    to: bool,
+) -> Result<bool> {
+    let path = path.to_path_buf();
+    let server_name = server_name.to_owned();
+    let guard = super::persist::lock_config_writes().await?;
+    guard
+        .run_blocking(move |lock| {
+            let (dest, original) = xai_grok_config::config_write::read_config(
+                &path,
+                xai_grok_config::config_write::ConfigLeaf::Replace,
+            )
+            .map_err(|e| anyhow::anyhow!("failed to read {}: {e}", path.display()))?;
+            if original.is_empty() {
+                return Ok(false);
+            }
+            let mut doc: toml_edit::DocumentMut = original.parse().map_err(|e| {
+                anyhow::anyhow!("refusing to rewrite unparseable {}: {e}", path.display())
+            })?;
+            let Some(server_table) = doc
+                .get_mut("mcp_servers")
+                .and_then(|item| item.as_table_like_mut())
+                .and_then(|servers| servers.get_mut(&server_name))
+                .and_then(|entry| entry.as_table_like_mut())
+            else {
+                return Ok(false);
+            };
+            if server_table.get("enabled").and_then(|v| v.as_bool()) != Some(from) {
+                return Ok(false);
+            }
+            server_table.insert("enabled", toml_edit::value(to));
+            let updated = doc.to_string();
+            if updated == original {
+                return Ok(false);
+            }
+            lock.publish_to(&path, &dest, &updated)
+                .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", path.display()))?;
+            Ok(true)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("config write task failed: {e}"))?
 }
 
 fn apply_mcp_server_enabled(

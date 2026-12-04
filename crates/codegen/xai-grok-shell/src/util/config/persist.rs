@@ -5,6 +5,7 @@ use std::path::Path;
 use toml::Value as TomlValue;
 use toml::map::Map as TomlMap;
 use xai_grok_agent::prompt::skills::SkillsConfig;
+use xai_grok_config::config_write::ConfigWriteLock;
 use xai_grok_config::fs_atomic::BoundDest;
 /// Process-wide write lock for `~/.grok/config.toml`.
 /// Serializes the read-modify-write in `save_config` so two rapid settings toggles can't interleave and clobber each other.
@@ -78,17 +79,17 @@ async fn save_config_locked(
     let toml_str = toml::to_string_pretty(&root)?;
     let dest = require_same_user_config_dest(slot, &dest)?;
     guard
-        .run_blocking(move || atomic_write_resolved_string(&dest, &toml_str))
+        .run_blocking(move |lock| atomic_write_resolved_string(lock, &dest, &toml_str))
         .await
         .map_err(|e| anyhow::anyhow!("config write task failed: {e}"))??;
     Ok(())
 }
-/// Guard for a user `config.toml` read-modify-write: [`SAVE_LOCK`] plus the config-init flock —
-/// without the flock leg, a SAVE_LOCK writer and a flock writer silently drop each other's edits.
+/// Guard for a user `config.toml` read-modify-write: [`SAVE_LOCK`] plus the config lock —
+/// without the lock leg, a SAVE_LOCK writer and a lock-only writer silently drop each other's edits.
 #[must_use]
 pub(crate) struct ConfigWriteGuard {
     _save: tokio::sync::MutexGuard<'static, ()>,
-    _flock: std::fs::File,
+    lock: ConfigWriteLock,
 }
 impl ConfigWriteGuard {
     /// Run `f` on the blocking pool with this guard living in that task.
@@ -96,55 +97,27 @@ impl ConfigWriteGuard {
     pub(crate) async fn run_blocking<T, F>(self, f: F) -> Result<T, tokio::task::JoinError>
     where
         T: Send + 'static,
-        F: FnOnce() -> T + Send + 'static,
+        F: FnOnce(&ConfigWriteLock) -> T + Send + 'static,
     {
         tokio::task::spawn_blocking(move || {
-            let _guard = self;
-            f()
+            let guard = self;
+            f(&guard.lock)
         })
         .await
     }
 }
-/// Acquire the user `config.toml` write guard (SAVE_LOCK ⊃ init flock) on the blocking pool;
+/// Acquire the user `config.toml` write guard (SAVE_LOCK ⊃ config lock) on the blocking pool;
 /// fails closed — callers must not fall back to an unguarded write.
-/// `SAVE_LOCK` moves into that task so a cancelled await cannot release it while flock is still being acquired.
+/// `SAVE_LOCK` moves into that task so a cancelled await cannot release it while the lock is still being acquired.
 pub(crate) async fn lock_config_writes() -> std::io::Result<ConfigWriteGuard> {
     let save = SAVE_LOCK.lock().await;
     let grok_home = crate::util::grok_home::grok_home();
     tokio::task::spawn_blocking(move || {
-        let flock = acquire_init_lock(&grok_home)?;
-        Ok(ConfigWriteGuard {
-            _save: save,
-            _flock: flock,
-        })
+        let lock = ConfigWriteLock::acquire(&grok_home)?;
+        Ok(ConfigWriteGuard { _save: save, lock })
     })
     .await
     .map_err(|e| std::io::Error::other(format!("config lock task failed: {e}")))?
-}
-/// Exclusive advisory `flock` on `<grok_home>/.config-init.lock`, retried briefly, serializing
-/// `config.toml` read-modify-writes; only `WouldBlock` retries, and the file is never removed.
-pub fn acquire_init_lock(grok_home: &std::path::Path) -> std::io::Result<std::fs::File> {
-    use fs2::FileExt;
-    let _ = std::fs::create_dir_all(grok_home);
-    let lock_path = grok_home.join(".config-init.lock");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)?;
-    for _ in 0..50 {
-        match file.try_lock_exclusive() {
-            Ok(()) => return Ok(file),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::WouldBlock,
-        format!("timed out waiting for {} after 1s", lock_path.display()),
-    ))
 }
 /// Read a file, treating only `NotFound` as empty.
 /// Hard read errors (EACCES, EIO) propagate so callers don't clobber an unreadable file on the next write.
@@ -203,39 +176,34 @@ fn require_same_user_config_dest_with(
 }
 /// Publish onto `dest` only if `slot` still resolves to it.
 pub fn atomic_write_follow_bound(
+    lock: &ConfigWriteLock,
     slot: &std::path::Path,
     dest: &BoundDest,
     content: &str,
 ) -> std::io::Result<()> {
     let dest = require_same_user_config_dest(slot, dest)?;
-    atomic_write_resolved_string(&dest, content)
+    atomic_write_resolved_string(lock, &dest, content)
 }
 /// Atomic write via temp file then `rename`. Follows a leaf symlink.
 /// Project `.grok/config.toml` must use [`atomic_replace_string`].
 /// User-config RMW must bind dest before load ([`read_follow_bound`] + [`atomic_write_follow_bound`]).
-pub fn atomic_write_string(path: &std::path::Path, content: &str) -> std::io::Result<()> {
-    atomic_write_string_inner(path, content, true)
-}
-/// Like [`atomic_write_string`], but `rename` replaces a leaf symlink inode.
-pub fn atomic_replace_string(path: &std::path::Path, content: &str) -> std::io::Result<()> {
-    atomic_write_string_inner(path, content, false)
-}
-/// Follow-leaf bind + read. Caller already classified `path` as user `config.toml`.
-pub fn read_follow_leaf(path: &std::path::Path) -> std::io::Result<(BoundDest, String)> {
-    let dest = xai_grok_config::fs_atomic::bind_follow_destination(path)?;
-    let content = read_to_string_or_empty(dest.as_path())?;
-    Ok((dest, content))
-}
-/// Follow-leaf publish if `slot` still resolves to `dest`.
-pub fn atomic_write_follow_leaf(
-    slot: &std::path::Path,
-    dest: &BoundDest,
+pub fn atomic_write_string(
+    lock: &ConfigWriteLock,
+    path: &std::path::Path,
     content: &str,
 ) -> std::io::Result<()> {
-    let dest = xai_grok_config::fs_atomic::require_same_bound_destination(slot, dest)?;
-    atomic_write_resolved_string(&dest, content)
+    atomic_write_string_inner(lock, path, content, true)
+}
+/// Like [`atomic_write_string`], but `rename` replaces a leaf symlink inode.
+pub fn atomic_replace_string(
+    lock: &ConfigWriteLock,
+    path: &std::path::Path,
+    content: &str,
+) -> std::io::Result<()> {
+    atomic_write_string_inner(lock, path, content, false)
 }
 fn atomic_write_string_inner(
+    lock: &ConfigWriteLock,
     path: &std::path::Path,
     content: &str,
     follow_leaf: bool,
@@ -246,14 +214,15 @@ fn atomic_write_string_inner(
     } else {
         xai_grok_config::fs_atomic::bind_slot_destination(path)?
     };
-    atomic_write_resolved_string(&dest, content)
+    atomic_write_resolved_string(lock, &dest, content)
 }
-/// Publish onto an already-bound destination. Temp inherits the current dest mode.
-pub(crate) fn atomic_write_resolved_string(dest: &BoundDest, content: &str) -> std::io::Result<()> {
-    if let Some(parent) = dest.as_path().parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    xai_grok_config::fs_atomic::write_atomically_bound(dest, content, None)
+/// Publish onto an already-bound destination, mode 0600.
+pub(crate) fn atomic_write_resolved_string(
+    lock: &ConfigWriteLock,
+    dest: &BoundDest,
+    content: &str,
+) -> std::io::Result<()> {
+    lock.publish(dest, content)
 }
 /// Merge `[toolset.ask_user_question]` into the root table.
 /// `[toolset]` is deliberately NOT merged wholesale, so only this settings-writable sub-table round-trips.

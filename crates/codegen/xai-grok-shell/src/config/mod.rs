@@ -1232,7 +1232,7 @@ fn update_config_toml_locked(
     mutate: impl FnOnce(&mut toml::value::Table) -> Result<bool, Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config_path = grok_home.join("config.toml");
-    let _flock = crate::util::config::acquire_init_lock(grok_home)?;
+    let lock = xai_grok_config::config_write::ConfigWriteLock::acquire(grok_home)?;
     let (dest, content) = crate::util::config::read_follow_bound(&config_path)?;
     let mut config: toml::Value = if content.is_empty() {
         toml::Value::Table(toml::map::Map::new())
@@ -1246,6 +1246,7 @@ fn update_config_toml_locked(
         return Ok(());
     }
     crate::util::config::atomic_write_follow_bound(
+        &lock,
         &config_path,
         &dest,
         &toml::to_string_pretty(&config)?,

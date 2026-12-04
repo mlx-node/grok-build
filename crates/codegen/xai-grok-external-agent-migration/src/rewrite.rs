@@ -13,25 +13,27 @@ use super::error::MigrationError;
 use super::hooks_cla::apply_hooks_to_dir;
 use super::mcp::merge_mcp_servers;
 use super::scope::find_project_root;
-use xai_grok_config::fs_atomic;
+use xai_grok_config::config_write::{CONFIG_LOCK_FILE, ConfigLeaf, ConfigWriteLock, read_config};
 use xai_grok_config::{USER_CONFIG_FILENAME, grok_home, user_config_file};
 
 pub fn write_import_marker(grok_home: &Path) -> Result<(), MigrationError> {
     let config_path = user_config_file(grok_home);
-    let mut root = read_toml_root(&config_path, "refusing to write import marker")?;
-    let table = root.as_table_mut().ok_or(MigrationError::NotATable {
-        section: "config root",
-    })?;
-
-    let compat = table
-        .entry("claude_compat")
-        .or_insert_with(|| TomlValue::Table(TomlMap::new()));
-    let compat_table = compat.as_table_mut().ok_or(MigrationError::NotATable {
-        section: "[claude_compat]",
-    })?;
-    compat_table.insert("imported".to_string(), TomlValue::Boolean(true));
-
-    write_toml_root(&config_path, &root, ImportScope::Global)?;
+    edit_config_root(
+        grok_home,
+        &config_path,
+        ImportScope::Global,
+        "refusing to write import marker",
+        |table| {
+            let compat = table
+                .entry("claude_compat")
+                .or_insert_with(|| TomlValue::Table(TomlMap::new()));
+            let compat_table = compat.as_table_mut().ok_or(MigrationError::NotATable {
+                section: "[claude_compat]",
+            })?;
+            compat_table.insert("imported".to_string(), TomlValue::Boolean(true));
+            Ok(1)
+        },
+    )?;
     Ok(())
 }
 
@@ -71,9 +73,11 @@ fn apply_import_in(
         )
     };
 
+    let lock_home = grok_home();
     if !plan.global_items.is_empty() {
         result.global_count = apply_items_to_grok_dir(
-            &grok_home(),
+            &lock_home,
+            &lock_home,
             &plan.global_items,
             ImportScope::Global,
             &mut result.modified_files,
@@ -84,6 +88,7 @@ fn apply_import_in(
         xai_dirs::ensure_project_agent_dir_in(project_root, home, agent_home)
             .map_err(|source| MigrationError::io("create directory", &project_dir, source))?;
         result.project_count = apply_items_to_grok_dir(
+            &lock_home,
             &project_dir,
             &plan.project_items,
             ImportScope::Project,
@@ -95,13 +100,14 @@ fn apply_import_in(
 }
 
 fn apply_items_to_grok_dir(
+    agent_home: &Path,
     grok_dir: &Path,
     items: &[ImportableItem],
     scope: ImportScope,
     modified_files: &mut Vec<String>,
 ) -> Result<usize, MigrationError> {
     let config_path = grok_dir.join(USER_CONFIG_FILENAME);
-    let mut count = apply_items_to_config(&config_path, items, scope)?;
+    let mut count = apply_items_to_config(agent_home, &config_path, items, scope)?;
     if count > 0 {
         modified_files.push(config_path.to_string_lossy().to_string());
     }
@@ -121,55 +127,53 @@ fn apply_items_to_grok_dir(
     Ok(count)
 }
 
-// A config.toml that does not parse stays unchanged.
-// Rewriting it would drop the sections this import does not write.
-fn read_toml_root(config_path: &Path, action: &'static str) -> Result<TomlValue, MigrationError> {
-    match std::fs::read_to_string(config_path) {
-        Ok(contents) => toml::from_str(&contents).map_err(|source| MigrationError::InvalidToml {
+/// Lock the config of `agent_home`, read `config_path`, and write it back when `edit` changed
+/// something (a non-zero count). A global write follows a symlink at `config_path`; a project
+/// write replaces it. A config.toml that does not parse stays unchanged: rewriting it would drop
+/// the sections this import does not write.
+fn edit_config_root(
+    agent_home: &Path,
+    config_path: &Path,
+    scope: ImportScope,
+    action: &'static str,
+    edit: impl FnOnce(&mut TomlMap<String, TomlValue>) -> Result<usize, MigrationError>,
+) -> Result<usize, MigrationError> {
+    let lock = ConfigWriteLock::acquire(agent_home)
+        .map_err(|source| MigrationError::io("lock", &agent_home.join(CONFIG_LOCK_FILE), source))?;
+    let leaf = match scope {
+        ImportScope::Global => ConfigLeaf::Follow,
+        ImportScope::Project => ConfigLeaf::Replace,
+    };
+    let (dest, contents) = read_config(config_path, leaf)
+        .map_err(|source| MigrationError::io("read", config_path, source))?;
+    let mut root: TomlValue =
+        toml::from_str(&contents).map_err(|source| MigrationError::InvalidToml {
             action,
             path: config_path.to_path_buf(),
             source,
-        }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(TomlValue::Table(TomlMap::new()))
-        }
-        Err(source) => Err(MigrationError::io("read", config_path, source)),
+        })?;
+    let table = root.as_table_mut().ok_or(MigrationError::NotATable {
+        section: "config root",
+    })?;
+    let count = edit(table)?;
+    if count > 0 {
+        let toml_str =
+            toml::to_string_pretty(&root).map_err(|source| MigrationError::TomlSerialize {
+                path: config_path.to_path_buf(),
+                source,
+            })?;
+        lock.publish_to(config_path, &dest, &toml_str)
+            .map_err(|source| MigrationError::io("write", config_path, source))?;
     }
-}
-
-// A global write follows a symlink at `path`.
-// A project write replaces that symlink.
-fn write_scoped(path: &Path, contents: &str, scope: ImportScope) -> Result<(), MigrationError> {
-    let dest = match scope {
-        ImportScope::Global => {
-            let first = fs_atomic::bind_follow_destination(path)
-                .map_err(|source| MigrationError::io("resolve", path, source))?;
-            fs_atomic::require_same_bound_destination(path, &first)
-                .map_err(|source| MigrationError::io("resolve", path, source))?
-        }
-        ImportScope::Project => fs_atomic::bind_slot_destination(path)
-            .map_err(|source| MigrationError::io("resolve", path, source))?,
-    };
-
-    if let Some(parent) = dest.as_path().parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|source| MigrationError::io("create directory", parent, source))?;
-    }
-    fs_atomic::write_atomically_bound(&dest, contents, None)
-        .map_err(|source| MigrationError::io("write", path, source))?;
-    Ok(())
+    Ok(count)
 }
 
 fn apply_items_to_config(
+    agent_home: &Path,
     config_path: &Path,
     items: &[ImportableItem],
     scope: ImportScope,
 ) -> Result<usize, MigrationError> {
-    let mut root = read_toml_root(config_path, "refusing to import")?;
-    let table = root.as_table_mut().ok_or(MigrationError::NotATable {
-        section: "config root",
-    })?;
-
     let mut permissions = Vec::new();
     let mut env_vars = Vec::new();
     let mut mcp_servers = Vec::new();
@@ -190,46 +194,39 @@ fn apply_items_to_config(
         }
     }
 
-    let mut count = 0usize;
-    if !permissions.is_empty() {
-        count += merge_permissions(table, &permissions)?;
-    }
-    if !skill_dirs.is_empty() {
-        count += merge_paths(table, "extra_skill_dirs", &skill_dirs)?;
-    }
-    if !rule_dirs.is_empty() {
-        count += merge_paths(table, "extra_rule_dirs", &rule_dirs)?;
-    }
-    if !env_vars.is_empty() {
-        count += merge_env_vars(table, &env_vars);
-    }
-    if !mcp_servers.is_empty() {
-        count += merge_mcp_servers(table, &mcp_servers)?;
-    }
-
+    let count = edit_config_root(
+        agent_home,
+        config_path,
+        scope,
+        "refusing to import",
+        |table| {
+            let mut count = 0usize;
+            if !permissions.is_empty() {
+                count += merge_permissions(table, &permissions)?;
+            }
+            if !skill_dirs.is_empty() {
+                count += merge_paths(table, "extra_skill_dirs", &skill_dirs)?;
+            }
+            if !rule_dirs.is_empty() {
+                count += merge_paths(table, "extra_rule_dirs", &rule_dirs)?;
+            }
+            if !env_vars.is_empty() {
+                count += merge_env_vars(table, &env_vars);
+            }
+            if !mcp_servers.is_empty() {
+                count += merge_mcp_servers(table, &mcp_servers)?;
+            }
+            Ok(count)
+        },
+    )?;
     if count > 0 {
-        write_toml_root(config_path, &root, scope)?;
         info!(
             path = %config_path.display(),
             count,
             "Wrote imported settings to config.toml"
         );
     }
-
     Ok(count)
-}
-
-fn write_toml_root(
-    config_path: &Path,
-    root: &TomlValue,
-    scope: ImportScope,
-) -> Result<(), MigrationError> {
-    let toml_str =
-        toml::to_string_pretty(root).map_err(|source| MigrationError::TomlSerialize {
-            path: config_path.to_path_buf(),
-            source,
-        })?;
-    write_scoped(config_path, &toml_str, scope)
 }
 
 fn merge_permissions(

@@ -1474,8 +1474,8 @@ pub enum Effect {
     /// config-init flock, so it must run off the render path.
     PersistPluginCtaDismissed { plugin_id: String },
     /// Persist the dashboard's `[dashboard]` configuration to `~/.grok/config.toml`.
-    /// Multi-pager safe via `config_toml_edit::read_config_document_for_edit`, which loads, modifies, then writes the whole document.
-    /// Concurrent pagers may produce last-writer-wins behaviour but never corrupt the file.
+    /// Multi-pager safe via `config_toml_edit::edit_user_config_document`: the whole read-modify-write
+    /// runs under the config lock, so concurrent writers keep each other's edits.
     PersistDashboard(crate::views::dashboard::PersistedDashboard),
     /// Persist a per-command worktree mode preference to `[hints]` in config.toml.
     /// `config_key` is the TOML key under `[hints]` (`"new_session_worktree_mode"` or `"fork_worktree_mode"`).

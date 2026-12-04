@@ -9,7 +9,7 @@ use xai_hooks_plugins_types::{
 
 use crate::agent::MvpAgent;
 use crate::plugin::add_marketplace_source;
-use crate::util::config::acquire_init_lock;
+use xai_grok_config::config_write::ConfigWriteLock;
 
 type ExtResult = Result<acp::ExtResponse, acp::Error>;
 
@@ -791,7 +791,9 @@ async fn handle_add_source(url: &str) -> xai_hooks_plugins_types::ActionOutcome 
     let write = {
         let name = name.clone();
         save_guard
-            .run_blocking(move || add_marketplace_source(&config_path, &name, &input, is_official))
+            .run_blocking(move |lock| {
+                add_marketplace_source(lock, &config_path, &name, &input, is_official)
+            })
             .await
     };
     match write {
@@ -840,7 +842,7 @@ async fn handle_remove_source(source_url_or_path: &str) -> xai_hooks_plugins_typ
         }
     };
     match save_guard
-        .run_blocking(move || remove_source_locked(&src))
+        .run_blocking(move |lock| remove_source_locked(lock, &src))
         .await
     {
         Ok(outcome) => outcome,
@@ -855,7 +857,10 @@ async fn handle_remove_source(source_url_or_path: &str) -> xai_hooks_plugins_typ
 
 /// Sync body of [`handle_remove_source`]; the caller holds the config write
 /// guard across this whole read-modify-write.
-fn remove_source_locked(source_url_or_path: &str) -> xai_hooks_plugins_types::ActionOutcome {
+fn remove_source_locked(
+    lock: &ConfigWriteLock,
+    source_url_or_path: &str,
+) -> xai_hooks_plugins_types::ActionOutcome {
     use crate::plugin;
     use xai_hooks_plugins_types::{ActionOutcome, OutcomeStatus};
 
@@ -876,7 +881,7 @@ fn remove_source_locked(source_url_or_path: &str) -> xai_hooks_plugins_types::Ac
     };
 
     let config_path = grok_home.join("config.toml");
-    match plugin::remove_marketplace_source_from_stores(&config_path, source_url_or_path) {
+    match plugin::remove_marketplace_source_from_stores(lock, &config_path, source_url_or_path) {
         Ok(plugin::MarketplaceSourceRemoval::NotFound) => {
             return ActionOutcome {
                 status: OutcomeStatus::NotFound,
@@ -954,8 +959,11 @@ fn default_skills_repo_keys<'a>(
         .collect()
 }
 
-fn set_default_skills_installs_purged(config_path: &std::path::Path) -> std::io::Result<()> {
-    set_marketplace_bool_flag(config_path, "default_skills_installs_purged")
+fn set_default_skills_installs_purged(
+    lock: &ConfigWriteLock,
+    config_path: &std::path::Path,
+) -> std::io::Result<()> {
+    set_marketplace_bool_flag(lock, config_path, "default_skills_installs_purged")
 }
 
 fn read_default_skills_installs_purged(config_path: &std::path::Path) -> bool {
@@ -993,7 +1001,7 @@ fn purge_default_skills_installs_impl(
         return;
     }
 
-    let _lock = match acquire_init_lock(grok_home) {
+    let lock = match ConfigWriteLock::acquire(grok_home) {
         Ok(f) => f,
         Err(e) => {
             tracing::warn!(
@@ -1072,7 +1080,7 @@ fn purge_default_skills_installs_impl(
         );
     }
 
-    if let Err(e) = set_default_skills_installs_purged(&config_path) {
+    if let Err(e) = set_default_skills_installs_purged(&lock, &config_path) {
         tracing::warn!(
             error = %e,
             path = %config_path.display(),
@@ -1124,9 +1132,10 @@ mod official_source_tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let input = crate::plugin::MarketplaceAddInput::LocalPath(dir.clone());
-        add_marketplace_source(&config_path, "my-plugins", &input, false).unwrap();
+        let lock = ConfigWriteLock::acquire(tmp.path()).unwrap();
+        add_marketplace_source(&lock, &config_path, "my-plugins", &input, false).unwrap();
         // Idempotent on the same path.
-        add_marketplace_source(&config_path, "my-plugins", &input, false).unwrap();
+        add_marketplace_source(&lock, &config_path, "my-plugins", &input, false).unwrap();
 
         let sources = read_sources(&config_path);
         assert_eq!(sources.len(), 1);
@@ -1153,10 +1162,11 @@ mod official_source_tests {
         let original = crate::plugin::MarketplaceAddInput::GitUrl(
             "https://github.com/org/repo.git".to_string(),
         );
-        add_marketplace_source(&config_path, "org", &original, false).unwrap();
+        let lock = ConfigWriteLock::acquire(tmp.path()).unwrap();
+        add_marketplace_source(&lock, &config_path, "org", &original, false).unwrap();
         let respelled =
             crate::plugin::MarketplaceAddInput::GitUrl("https://GitHub.com/org/repo".to_string());
-        add_marketplace_source(&config_path, "org-respelled", &respelled, false).unwrap();
+        add_marketplace_source(&lock, &config_path, "org-respelled", &respelled, false).unwrap();
 
         let sources = read_sources(&config_path);
         assert_eq!(

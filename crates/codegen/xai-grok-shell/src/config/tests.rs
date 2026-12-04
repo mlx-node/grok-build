@@ -3284,7 +3284,7 @@ fn plugin_config_writes_keep_the_caller_local_set_live() {
     use std::rc::Rc;
     use std::time::Duration;
     let home = tempfile::tempdir().unwrap();
-    let held = crate::util::config::acquire_init_lock(home.path()).unwrap();
+    let held = xai_grok_config::config_write::ConfigWriteLock::acquire(home.path()).unwrap();
     let holder = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(300));
         drop(held);

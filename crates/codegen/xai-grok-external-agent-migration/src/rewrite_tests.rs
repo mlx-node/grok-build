@@ -206,7 +206,7 @@ fn apply_items_to_config_writes_path_entries() {
         },
     ];
 
-    let count = apply_items_to_config(&path, &items, ImportScope::Global).unwrap();
+    let count = apply_items_to_config(dir.path(), &path, &items, ImportScope::Global).unwrap();
     assert_eq!(count, 2);
 
     let content = std::fs::read_to_string(&path).unwrap();
@@ -347,7 +347,7 @@ fn global_import_writes_through_user_config_symlink() {
         path: "/foo/skills".into(),
     }];
 
-    let count = apply_items_to_config(&slot, &items, ImportScope::Global).unwrap();
+    let count = apply_items_to_config(home.path(), &slot, &items, ImportScope::Global).unwrap();
     assert_eq!(count, 1);
 
     assert!(

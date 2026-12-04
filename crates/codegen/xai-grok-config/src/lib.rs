@@ -19,6 +19,7 @@ pub mod compat;
 mod config_layers;
 pub mod config_override;
 mod config_requirements;
+pub mod config_write;
 mod credentials_store;
 pub mod deserialize;
 mod display_refresh;
