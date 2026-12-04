@@ -82,6 +82,20 @@ fn a_value_named_without_one_and_no_terminal_fails_and_writes_nothing() {
 }
 
 #[test]
+fn a_value_for_a_relative_command_is_refused_and_nothing_is_written() {
+    let home = tempfile::tempdir().expect("home");
+    let pair = format!("TOKEN={SENTINEL}");
+    let output = mcp_add(home.path(), &["local", "-e", &pair, "--", "./server"], None);
+    let printed = all_output(&output);
+    assert!(!output.status.success(), "{printed}");
+    assert!(printed.contains("--env-plain"), "{printed}");
+    assert!(!printed.contains(SENTINEL), "{printed}");
+    let agent_home = home.path().join(".mlx-agent");
+    assert!(!agent_home.join("config.toml").exists());
+    assert!(!agent_home.join("credentials.json").exists());
+}
+
+#[test]
 fn a_refused_add_does_not_echo_the_value() {
     let home = tempfile::tempdir().expect("home");
     let pair = format!("TOKEN={SENTINEL}");

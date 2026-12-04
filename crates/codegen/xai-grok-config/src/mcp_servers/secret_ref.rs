@@ -218,13 +218,16 @@ fn project_root_of_config(config: &Path) -> PathBuf {
 }
 
 /// Where a server sends its values: `url:<scheme>://<host>:<port>` for HTTP, `cmd:<blake3 of the
-/// command and args>` for stdio. `None` when the URL has no host, or the transport is unknown.
+/// command and args>` for stdio. `None` when the URL has no host, the command is a relative path
+/// (`./x`, `bin/x`: it runs whatever file is there in the agent's cwd), or the transport is
+/// unknown.
 pub fn secret_dest(server: &acp::McpServer) -> Option<String> {
     match server {
         acp::McpServer::Http(acp::McpServerHttp { url, .. })
         | acp::McpServer::Sse(acp::McpServerSse { url, .. }) => http_secret_dest(url),
         acp::McpServer::Stdio(acp::McpServerStdio { command, args, .. }) => {
-            Some(stdio_secret_dest(command, args))
+            (!(command.is_relative() && command.components().count() > 1))
+                .then(|| stdio_secret_dest(command, args))
         }
         // `McpServer` is #[non_exhaustive]; an unknown transport has no destination.
         _ => None,

@@ -258,6 +258,10 @@ env = { KEY = "bad-name" }
 
 [mcp_servers.broken]
 env = { KEY = "no-command" }
+
+[mcp_servers.relative]
+command = "./server"
+env = { KEY = "cwd-dependent" }
 "#;
     home.write(config);
 
@@ -270,6 +274,7 @@ env = { KEY = "no-command" }
         vec![
             (moved("broken", "KEY"), McpMigrateSkip::UnreadableDefinition),
             (moved("dotted.name", "KEY"), McpMigrateSkip::InvalidName),
+            (moved("relative", "KEY"), McpMigrateSkip::NoDestination),
             (moved("setup-server", "KEY"), McpMigrateSkip::NeedsSetup),
             (
                 moved("stdio-with-headers", "X-Key"),

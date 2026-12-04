@@ -542,16 +542,7 @@ async fn run_add(args: AddArgs) -> Result<()> {
         }
     };
 
-    let config = McpServerConfig {
-        transport: resolved.transport,
-        enabled: true,
-        oauth: None,
-        setup: None,
-        startup_timeout_sec: None,
-        tool_timeout_sec: None,
-        tool_timeouts: None,
-        expose_image_base64: None,
-    };
+    let config = added_server(resolved.transport);
 
     // Policy check BEFORE persist (the same gate as the TUI Add): a denied
     // server must not be written under a success message.
@@ -576,6 +567,50 @@ async fn run_add(args: AddArgs) -> Result<()> {
     }
     println!("File modified: {}", scope_display(args.scope, &path));
     Ok(())
+}
+
+/// The definition `mcp add` writes for `transport`.
+fn added_server(transport: McpServerTransportConfig) -> McpServerConfig {
+    McpServerConfig {
+        transport,
+        enabled: true,
+        oauth: None,
+        setup: None,
+        startup_timeout_sec: None,
+        tool_timeout_sec: None,
+        tool_timeouts: None,
+        expose_image_base64: None,
+    }
+}
+
+/// Refuse values to store when the server has no fixed destination to bind them to, before one is
+/// asked for or anything is written. Names keys only.
+fn check_secret_destination(name: &str, resolved: &ResolvedAdd) -> Result<()> {
+    let keys: Vec<&str> = resolved
+        .values
+        .iter()
+        .filter(|(_, value)| !matches!(value, CliValue::Plain(_)))
+        .map(|(key, _)| key.as_str())
+        .collect();
+    if keys.is_empty()
+        || added_server(resolved.transport.clone())
+            .secret_dest(name)
+            .is_some()
+    {
+        return Ok(());
+    }
+    let keys = keys.join(", ");
+    match &resolved.transport {
+        McpServerTransportConfig::Stdio { command, .. } => bail!(
+            "{keys} cannot be stored as a secret: the command '{command}' is a relative path, so \
+             it runs whatever file is at that path in the current folder. Give the command as an \
+             absolute path, or pass the value with --env-plain to write it as text."
+        ),
+        McpServerTransportConfig::StreamableHttp { .. } => bail!(
+            "{keys} cannot be stored as a secret: the URL names no host to bind it to. Pass the \
+             value with --header-plain to write it as text."
+        ),
+    }
 }
 
 /// The upsert for `config` and the filled `values`, and the names stored as secrets.
@@ -605,6 +640,12 @@ fn into_upsert(
 /// An explicit transport flag fully determines how `command_or_url` is interpreted.
 /// Without one, a bare positional http(s):// URL is inferred to be an HTTP server; other URL-looking commands stay stdio with a warning.
 fn resolve_add(args: &AddArgs) -> Result<ResolvedAdd> {
+    let resolved = resolve_add_transport(args)?;
+    check_secret_destination(&args.name, &resolved)?;
+    Ok(resolved)
+}
+
+fn resolve_add_transport(args: &AddArgs) -> Result<ResolvedAdd> {
     validate_server_name(&args.name)?;
 
     // Extra args or --env mean the user is describing a command, and the legacy --command/--url flags keep their own rules
@@ -1466,7 +1507,7 @@ mod tests {
             "mcp",
             "add",
             "api",
-            "-e",
+            "--env-plain",
             "K=v",
             "https://mcp.example.com/mcp",
         ]);
@@ -1755,6 +1796,39 @@ mod tests {
             err.to_string().contains("TOKEN is given more than once"),
             "{err}"
         );
+    }
+
+    /// A relative command runs whatever file is at that path in the current folder, so values
+    /// for it are refused before one is asked for; plain values and absolute commands are not.
+    #[test]
+    fn a_relative_command_takes_plain_values_only() {
+        let add = |extra: &[&str]| {
+            let mut argv = vec!["grok", "mcp", "add", "local"];
+            argv.extend_from_slice(extra);
+            resolve_add(&parse_add(&argv))
+        };
+        let pair = format!("TOKEN={SENTINEL}");
+        for command in ["./server", "bin/server", "../server"] {
+            for values in [["-e", pair.as_str()], ["-e", "TOKEN"]] {
+                let mut extra = values.to_vec();
+                extra.extend(["--", command]);
+                let err = add(&extra).expect_err("a value for a relative command");
+                let text = format!("{err:#}");
+                assert!(!text.contains(SENTINEL), "echoed: {text}");
+                for part in ["TOKEN", "relative path", "--env-plain", "absolute path"] {
+                    assert!(text.contains(part), "{command}: {text}");
+                }
+            }
+        }
+        add(&["--env-plain", &pair, "--", "./server"]).expect("a plain value is written as text");
+        add(&["-e", "HOME_DIR=${HOME}", "--", "./server"]).expect("a variable is written as text");
+        let absolute = if cfg!(windows) {
+            "C:\\tools\\server.exe"
+        } else {
+            "/usr/local/bin/server"
+        };
+        add(&["-e", &pair, "--", absolute]).expect("an absolute command");
+        add(&["-e", &pair, "--", "npx"]).expect("a command on PATH");
     }
 
     #[derive(Default)]

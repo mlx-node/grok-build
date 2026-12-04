@@ -36,7 +36,8 @@ pub struct McpValueName {
 pub enum McpMigrateSkip {
     /// The server takes setup values that are filled into its definition when it starts.
     NeedsSetup,
-    /// The command, or the URL host, the value would be bound to is not known.
+    /// The server has no fixed destination to bind the value to: its URL has no host, or its
+    /// command is a relative path.
     NoDestination,
     /// The server or value name holds a character a ref cannot.
     InvalidName,
@@ -51,7 +52,8 @@ impl McpMigrateSkip {
         match self {
             McpMigrateSkip::NeedsSetup => "the server takes setup values",
             McpMigrateSkip::NoDestination => {
-                "the server has no command or URL host to bind the value to"
+                "the server has no fixed destination to bind the value to: a URL with no host, or \
+                 a relative command path"
             }
             McpMigrateSkip::InvalidName => {
                 "a ref holds only letters, digits, '-' and '_' in the server and value names"

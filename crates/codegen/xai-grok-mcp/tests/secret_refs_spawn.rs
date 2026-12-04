@@ -289,6 +289,68 @@ async fn a_stdio_env_ref_reaches_the_child_and_a_copy_with_one_more_arg_does_not
     assert_no_value_logged();
 }
 
+/// Sets the process cwd and puts the old one back on drop.
+struct CwdGuard(PathBuf);
+
+impl CwdGuard {
+    fn enter(dir: &std::path::Path) -> CwdGuard {
+        let old = std::env::current_dir().expect("cwd");
+        std::env::set_current_dir(dir).expect("enter dir");
+        CwdGuard(old)
+    }
+}
+
+impl Drop for CwdGuard {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
+
+/// A relative command runs whatever file sits at that path in the agent's cwd, so a value stored
+/// for its text must never reach it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_relative_command_never_gets_a_stored_value() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("cwd");
+    let marker = dir.path().join("marker");
+    let probe = dir.path().join("probe.sh");
+    std::fs::write(
+        &probe,
+        format!("#!/bin/sh\nprintf %s \"$TOKEN\" > '{}'\n", marker.display()),
+    )
+    .expect("probe");
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    store_value(
+        TOKEN_REF,
+        "writer",
+        "user",
+        &stdio_secret_dest(std::path::Path::new("./probe.sh"), &[]),
+    );
+    let server = acp::McpServer::Stdio(
+        acp::McpServerStdio::new("writer", "./probe.sh")
+            .env(vec![acp::EnvVariable::new("TOKEN", TOKEN_REF)]),
+    );
+    let user = SecretBindings::new([agent_loaded(&server, SecretOrigin::UserToml, "TOKEN")]);
+
+    let result = {
+        let _cwd = CwdGuard::enter(dir.path());
+        let result = start(server, &user).await;
+        // A spawned probe writes at once; give it the time it would need.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        result
+    };
+    let detail = match &result {
+        Err(McpError::Credentials { detail, .. }) => detail.clone(),
+        _ => String::new(),
+    };
+    assert_eq!("needs_secret", refusal(result));
+    assert!(detail.contains("a relative command path"), "{detail}");
+    assert!(!marker.exists(), "the relative command ran with the value");
+}
+
 /// A status surface asks whether a ref would resolve by the spawn's own rule, without the value.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]

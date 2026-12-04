@@ -117,7 +117,9 @@ fn plan(
     let Some(dest) = secret_dest(server) else {
         return Err(needs_secret(
             server,
-            "it uses stored secret values, but its URL names no host to bind them to".to_owned(),
+            "it uses stored secret values, but it has no fixed destination to bind them to: a \
+             URL with no host, or a relative command path"
+                .to_owned(),
         ));
     };
     Ok(Some(Plan { origin, dest, refs }))

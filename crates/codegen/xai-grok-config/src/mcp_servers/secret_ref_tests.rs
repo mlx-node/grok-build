@@ -307,6 +307,30 @@ fn secret_dest_follows_the_transport() {
 }
 
 #[test]
+fn a_relative_command_path_has_no_destination() {
+    let stdio = |command: &str| acp::McpServer::Stdio(acp::McpServerStdio::new("s", command));
+    let mut relative = vec!["./server", "bin/server", "../x/server"];
+    if cfg!(windows) {
+        relative.extend([".\\server", "bin\\server", "C:server"]);
+    }
+    for command in relative {
+        assert_eq!(None, secret_dest(&stdio(command)), "{command}");
+    }
+    let absolute = if cfg!(windows) {
+        "C:\\tools\\server.exe"
+    } else {
+        "/usr/local/bin/server"
+    };
+    for command in ["npx", absolute] {
+        assert_eq!(
+            Some(stdio_secret_dest(Path::new(command), &[])),
+            secret_dest(&stdio(command)),
+            "{command}"
+        );
+    }
+}
+
+#[test]
 fn has_secret_refs_sees_only_whole_value_refs() {
     let with_env = |value: &str| {
         acp::McpServer::Stdio(

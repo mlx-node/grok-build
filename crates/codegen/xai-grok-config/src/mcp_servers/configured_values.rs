@@ -189,8 +189,8 @@ pub(crate) fn written_toml_values(path: &Path) -> HashMap<String, HashMap<String
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpServerValues {
     pub origin: SecretOrigin,
-    /// Where the server sends its values; `None` when that is not known yet (setup needed) or the
-    /// URL names no host.
+    /// Where the server sends its values; `None` when that is not known yet (setup needed), the
+    /// URL names no host, or the command is a relative path.
     pub dest: Option<String>,
     /// `env` for stdio, `header` for HTTP.
     pub ref_kind: SecretRefKind,

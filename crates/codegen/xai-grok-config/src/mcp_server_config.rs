@@ -1,9 +1,9 @@
-use xai_acp_lib::acp;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::path::PathBuf;
+use xai_acp_lib::acp;
 
 use crate::mcp_servers::{McpServerOAuth, McpServerTransport, SecretRef};
 
@@ -300,7 +300,8 @@ impl McpServerConfig {
 
     /// Where `name`'s stored values are sent, as the agent computes it when it starts the server:
     /// `${VAR}` expanded from this process's environment. `None` for a definition that needs
-    /// setup (its command or URL is not known yet) or whose URL has no host.
+    /// setup (its command or URL is not known yet), whose URL has no host, or whose command is a
+    /// relative path.
     pub fn secret_dest(&self, name: &str) -> Option<String> {
         if self.setup.is_some() {
             return None;

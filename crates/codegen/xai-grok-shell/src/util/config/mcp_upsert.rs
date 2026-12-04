@@ -86,8 +86,8 @@ pub enum McpUpsertError {
     )]
     InvalidSecretName { key: String },
     #[error(
-        "secret values need a server whose command, or URL host, is known to bind them to; store \
-         them as plain values instead"
+        "secret values need a fixed destination to bind them to (a command on PATH or given as an \
+         absolute path, or a URL with a host); store them as plain values instead"
     )]
     NoDestination,
     #[error("{0}")]
