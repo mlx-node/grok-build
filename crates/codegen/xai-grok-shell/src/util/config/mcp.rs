@@ -787,7 +787,8 @@ pub enum McpServerDeletion {
 /// The server's OAuth sign-ins are removed under the credential store lock, around the config
 /// write: the config is published with the store read and locked, and the sign-ins are dropped
 /// only once it is written. Then the stored secret values its entry referred to are dropped,
-/// unless another entry of the file still refers to them. When the store cannot be read the config is left as it was; when the
+/// unless another entry of the file still refers to them or they belong to another config file
+/// (a copied ref). When the store cannot be read the config is left as it was; when the
 /// config cannot be written the sign-ins stay. Sign-ins are keyed by server name, so this also
 /// drops those of a same-named server in another config file.
 pub async fn delete_mcp_server_config_at(

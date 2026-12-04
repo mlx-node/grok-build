@@ -82,3 +82,36 @@ fn removing_values_counts_only_the_stored_ones() {
     assert!(credentials.values.contains_key(&kept.id()));
     assert!(!credentials.values.contains_key(&dropped_id));
 }
+
+#[test]
+fn removing_values_of_an_origin_leaves_other_origins_values() {
+    let mut credentials = Credentials::default();
+    let a = new_ref("github", SecretRefKind::Env, "TOKEN").unwrap();
+    let b = new_ref("github", SecretRefKind::Env, "TOKEN").unwrap();
+    credentials.insert_value(
+        &a,
+        Zeroizing::new("a".into()),
+        ValueBinding {
+            origin: "project:/a",
+            ..BINDING
+        },
+    );
+    credentials.insert_value(
+        &b,
+        Zeroizing::new("b".into()),
+        ValueBinding {
+            origin: "project:/b",
+            ..BINDING
+        },
+    );
+    let (a_id, b_id) = (a.id(), b.id());
+    assert_eq!(
+        1,
+        credentials.remove_values_of_origin(
+            [a_id.as_str(), b_id.as_str(), "mcp.github.env.C.00000000"],
+            "project:/b"
+        )
+    );
+    assert_eq!("a", credentials.values.get(&a_id).unwrap().value.as_str());
+    assert!(!credentials.values.contains_key(&b_id));
+}

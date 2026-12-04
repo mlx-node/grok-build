@@ -76,4 +76,25 @@ impl Credentials {
             .filter(|id| self.values.remove(*id).is_some())
             .count()
     }
+
+    /// Drop the values with these ids that are bound to `origin`; a value of another origin
+    /// stays, even when a copied ref names it. Returns how many were removed.
+    pub fn remove_values_of_origin<'a>(
+        &mut self,
+        ids: impl IntoIterator<Item = &'a str>,
+        origin: &str,
+    ) -> usize {
+        let mut removed = 0;
+        for id in ids {
+            if self
+                .values
+                .get(id)
+                .is_some_and(|value| value.origin == origin)
+            {
+                self.values.remove(id);
+                removed += 1;
+            }
+        }
+        removed
+    }
 }

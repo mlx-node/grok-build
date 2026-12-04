@@ -281,11 +281,20 @@ fn commit_with_store(
 }
 
 /// After `path` was written: drop the values of `ids` that no server entry in it refers to any
-/// more. Best effort: a value left behind is unreachable without a ref, and is only logged.
+/// more and that are bound to `path`'s origin. A ref copied from another config file names a
+/// value of that file, which stays. Best effort: a value left behind is unreachable without a
+/// ref, and is only logged.
 pub(super) fn drop_unused_values(store: &CredentialStore, path: &Path, ids: BTreeSet<String>) {
     if ids.is_empty() {
         return;
     }
+    let Some(origin) = config_file_origin(path) else {
+        tracing::warn!(
+            path = %path.display(),
+            "config file has no secret origin; replaced secret values stay stored"
+        );
+        return;
+    };
     let in_use = match std::fs::read_to_string(path)
         .map_err(anyhow::Error::from)
         .and_then(|text| {
@@ -306,7 +315,15 @@ pub(super) fn drop_unused_values(store: &CredentialStore, path: &Path, ids: BTre
         .filter(|id| !in_use.contains(*id))
         .map(String::as_str)
         .collect();
-    remove_values(store, unused);
+    if unused.is_empty() {
+        return;
+    }
+    if let Err(e) = store.update(|credentials| {
+        credentials.remove_values_of_origin(unused.iter().copied(), &origin);
+        Ok::<_, SecretsError>(())
+    }) {
+        tracing::warn!(error = %e, "secret values could not be removed from the credential store");
+    }
 }
 
 /// The store, opened for [`drop_unused_values`] after a delete.

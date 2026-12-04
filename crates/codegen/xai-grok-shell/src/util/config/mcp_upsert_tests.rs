@@ -306,6 +306,73 @@ async fn a_value_another_entry_still_refers_to_stays_stored() {
     assert!(home.store().values.contains_key(&id), "copy still uses it");
 }
 
+/// Two project config files; `gh` in the first holds a stored `TOKEN`, and its ref text is
+/// copied into the second, as when a project's agent folder is copied into a new worktree.
+/// Returns the store id of the first project's value and the second file.
+async fn ref_copied_into_another_project(
+    first: &tempfile::TempDir,
+    second: &tempfile::TempDir,
+) -> (String, PathBuf) {
+    let first = first.path().join(".mlx-agent").join("config.toml");
+    let second = second.path().join(".mlx-agent").join("config.toml");
+    for path in [&first, &second] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
+    upsert_mcp_server_at(
+        &first,
+        "gh",
+        upsert(stdio(&[]), vec![("TOKEN", set(SENTINEL))]),
+    )
+    .await
+    .unwrap();
+    let root: TomlValue = toml::from_str(&std::fs::read_to_string(&first).unwrap()).unwrap();
+    let copied = env_value(root.get("mcp_servers").unwrap().get("gh").unwrap(), "TOKEN");
+    std::fs::write(
+        &second,
+        format!("[mcp_servers.gh]\ncommand = \"npx\"\nenv = {{ TOKEN = \"{copied}\" }}\n"),
+    )
+    .unwrap();
+    (SecretRef::parse(&copied).unwrap().id(), second)
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn replacing_a_ref_copied_from_another_project_keeps_that_projects_value() {
+    let home = Home::new();
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (id, copy) = ref_copied_into_another_project(&first, &second).await;
+
+    upsert_mcp_server_at(
+        &copy,
+        "gh",
+        upsert(stdio(&[]), vec![("TOKEN", set("other"))]),
+    )
+    .await
+    .unwrap();
+    let store = home.store();
+    assert_eq!(
+        SENTINEL,
+        store.values.get(&id).expect("kept").value.as_str()
+    );
+    assert_eq!(2, store.values.len(), "the copy's new value is stored too");
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn deleting_a_ref_copied_from_another_project_keeps_that_projects_value() {
+    let home = Home::new();
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (id, copy) = ref_copied_into_another_project(&first, &second).await;
+
+    delete_mcp_server_config_at(&copy, "gh").await.unwrap();
+    assert!(!std::fs::read_to_string(&copy).unwrap().contains("gh"));
+    let store = home.store();
+    assert_eq!(
+        SENTINEL,
+        store.values.get(&id).expect("kept").value.as_str()
+    );
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn a_header_name_a_ref_cannot_hold_is_refused_before_any_write() {
