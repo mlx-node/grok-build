@@ -65,11 +65,12 @@ fn user_config_writers_write_through_a_symlink() {
                 "the link target must hold every edit: {written}"
             );
 
-            assert!(
+            assert!(matches!(
                 xai_grok_shell::util::config::delete_mcp_server_config_at(&link, "qa-echo")
                     .await
-                    .expect("mcp remove")
-            );
+                    .expect("mcp remove"),
+                xai_grok_shell::util::config::McpServerDeletion::Removed
+            ));
             assert!(is_symlink(&link), "mcp remove must keep the link");
             let written = std::fs::read_to_string(&target).unwrap();
             assert!(
@@ -95,11 +96,12 @@ fn user_config_writers_write_through_a_symlink() {
             let project_link = repo.path().join(".mlx-agent").join("config.toml");
             std::fs::create_dir_all(project_link.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(&outside, &project_link).unwrap();
-            assert!(
+            assert!(matches!(
                 xai_grok_shell::util::config::delete_mcp_server_config_at(&project_link, "planted")
                     .await
-                    .expect("project mcp remove")
-            );
+                    .expect("project mcp remove"),
+                xai_grok_shell::util::config::McpServerDeletion::Removed
+            ));
             assert!(
                 !is_symlink(&project_link),
                 "the committed link must be replaced by a regular file"

@@ -43,6 +43,7 @@ pub mod mcp_methods {
 }
 use crate::agent::MvpAgent;
 use crate::session::mcp_servers::{MCP_TOOL_NAME_DELIMITER, McpClient, McpState, SharedMcpState};
+use crate::util::config::McpServerDeletion;
 
 // ── Wire types: mcp/list ────────────────────────────────────────────
 
@@ -2254,32 +2255,52 @@ async fn handle_delete(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     let acp_id = acp::SessionId::new(req.session_id.clone());
 
     // Verify the server exists in local config (not managed).
-    let existed = crate::util::config::delete_mcp_server_config(&req.server_name)
+    let deletion = crate::util::config::delete_mcp_server_config(&req.server_name)
         .await
         .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
+    let kept = match deletion {
+        McpServerDeletion::NotFound => {
+            return Err(acp::Error::invalid_params().data(format!(
+                "server '{}' not found in config.toml (only locally-configured servers can be deleted)",
+                req.server_name
+            )));
+        }
+        McpServerDeletion::Removed => None,
+        McpServerDeletion::SignInsKept(e) => Some(e),
+    };
 
-    if !existed {
-        return Err(acp::Error::invalid_params().data(format!(
-            "server '{}' not found in config.toml (only locally-configured servers can be deleted)",
-            req.server_name
-        )));
+    // Live teardown: the server is gone from the config even when its sign-ins stayed.
+    let teardown = async {
+        let handle = agent
+            .get_session_handle(&acp_id)
+            .ok_or_else(|| acp::Error::invalid_params().data("session not found"))?;
+        handle
+            .toggle_mcp_server(req.server_name.clone(), false, None)
+            .await
+            .map_err(|e| acp::Error::internal_error().data(e.to_string()))
+    }
+    .await;
+
+    if teardown.is_ok() {
+        // The toggle path spawns a task that adds the server to `disabled_mcp_servers`
+        // Clear the user list only; leave any project-level disable in place
+        let _ = crate::util::config::save_user_mcp_server_enabled(&req.server_name, true).await;
     }
 
-    // Live teardown: disable the server in the running session.
-    let handle = agent
-        .get_session_handle(&acp_id)
-        .ok_or_else(|| acp::Error::invalid_params().data("session not found"))?;
-
-    handle
-        .toggle_mcp_server(req.server_name.clone(), false, None)
-        .await
-        .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
-
-    // The toggle path spawns a task that adds the server to `disabled_mcp_servers`
-    // Clear the user list only; leave any project-level disable in place
-    let _ = crate::util::config::save_user_mcp_server_enabled(&req.server_name, true).await;
-
-    to_ext_response(Ok(McpToggleResponse { ok: true }))
+    match (teardown, kept) {
+        (Ok(()), None) => to_ext_response(Ok(McpToggleResponse { ok: true })),
+        (Err(e), None) => Err(e),
+        (teardown, Some(kept)) => {
+            if let Err(e) = teardown {
+                tracing::warn!(
+                    server = %req.server_name,
+                    error = ?e,
+                    "removed MCP server could not be stopped in the session"
+                );
+            }
+            Err(acp::Error::internal_error().data(kept.to_string()))
+        }
+    }
 }
 
 #[cfg(test)]

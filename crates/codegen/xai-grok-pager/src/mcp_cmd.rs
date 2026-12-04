@@ -707,7 +707,7 @@ async fn run_set_enabled(name: &str, enabled: bool) -> Result<()> {
 
 async fn run_remove(name: &str, requested_scope: Option<McpScope>) -> Result<()> {
     use xai_grok_shell::util::config::{
-        delete_mcp_server_config_at, mcp_server_defined_at, user_config_path,
+        McpServerDeletion, delete_mcp_server_config_at, mcp_server_defined_at, user_config_path,
     };
 
     let cwd = current_dir_or_exit();
@@ -741,12 +741,15 @@ async fn run_remove(name: &str, requested_scope: Option<McpScope>) -> Result<()>
         }
     };
 
-    let existed = delete_mcp_server_config_at(&path, name).await?;
-    if !existed {
-        // Race guard: the entry vanished between the existence check and the delete.
-        eprintln!("No MCP server named '{name}' in {} config", scope.label());
-        std::process::exit(1);
-    }
+    let kept = match delete_mcp_server_config_at(&path, name).await? {
+        McpServerDeletion::NotFound => {
+            // Race guard: the entry vanished between the existence check and the delete.
+            eprintln!("No MCP server named '{name}' in {} config", scope.label());
+            std::process::exit(1);
+        }
+        McpServerDeletion::Removed => None,
+        McpServerDeletion::SignInsKept(e) => Some(e),
+    };
 
     println!("Removed MCP server '{name}' from {} config", scope.label());
     println!("File modified: {}", scope_display(scope, &path));
@@ -762,7 +765,7 @@ async fn run_remove(name: &str, requested_scope: Option<McpScope>) -> Result<()>
         );
     }
 
-    Ok(())
+    kept.map_or(Ok(()), Err)
 }
 
 async fn run_doctor(json: bool, name: Option<String>) -> Result<()> {

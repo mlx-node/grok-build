@@ -766,8 +766,20 @@ pub async fn save_mcp_server_config_at(
     Ok(())
 }
 
-pub(crate) async fn delete_mcp_server_config(server_name: &str) -> Result<bool> {
+pub(crate) async fn delete_mcp_server_config(server_name: &str) -> Result<McpServerDeletion> {
     delete_mcp_server_config_at(&config_path(), server_name).await
+}
+
+/// What [`delete_mcp_server_config_at`] did to a config file and the credential store.
+#[derive(Debug)]
+pub enum McpServerDeletion {
+    /// The file defines no server by that name; nothing changed.
+    NotFound,
+    /// The server and its sign-ins are removed.
+    Removed,
+    /// The server is removed from the file, but the store write failed and its sign-ins are
+    /// still stored. The error says so; a running session must still stop the server.
+    SignInsKept(anyhow::Error),
 }
 
 /// The server's OAuth sign-ins are removed under the credential store lock, around the config
@@ -778,23 +790,27 @@ pub(crate) async fn delete_mcp_server_config(server_name: &str) -> Result<bool> 
 pub async fn delete_mcp_server_config_at(
     path: &std::path::Path,
     server_name: &str,
-) -> Result<bool> {
+) -> Result<McpServerDeletion> {
     use xai_grok_mcp::credentials::{SignInRemovalError, remove_server_sign_ins_with};
 
     let name = server_name.to_string();
     let removal = name.clone();
-    let commit = move |publish: Publish<'_>| {
-        remove_server_sign_ins_with(&removal, publish)
-            .map(drop)
-            .map_err(|e| match e {
-                SignInRemovalError::NotRemoved(e) => anyhow::anyhow!(
-                    "MCP server '{removal}' was not removed because its sign-ins could not be removed: {e}"
-                ),
-                SignInRemovalError::Commit(e) => e,
-                SignInRemovalError::Kept(e) => anyhow::anyhow!(
-                    "MCP server '{removal}' was removed, but its sign-ins could not be removed: {e}"
-                ),
-            })
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let kept_by_commit = kept.clone();
+    let commit = move |publish: Publish<'_>| match remove_server_sign_ins_with(&removal, publish) {
+        Ok(_) => Ok(()),
+        Err(SignInRemovalError::NotRemoved(e)) => Err(anyhow::anyhow!(
+            "MCP server '{removal}' was not removed because its sign-ins could not be removed: {e}"
+        )),
+        Err(SignInRemovalError::Commit(e)) => Err(e),
+        Err(SignInRemovalError::Kept(e)) => {
+            *kept_by_commit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(anyhow::anyhow!(
+                "MCP server '{removal}' was removed, but its sign-ins could not be removed: {e}"
+            ));
+            Ok(())
+        }
     };
     let edit = move |table: &mut TomlMap<String, TomlValue>| {
         let existed = table
@@ -837,7 +853,14 @@ pub async fn delete_mcp_server_config_at(
 
         Ok(true)
     };
-    rmw_mcp_toml_committing(path, McpMissing::Skip, false, edit, commit).await
+    if !rmw_mcp_toml_committing(path, McpMissing::Skip, false, edit, commit).await? {
+        return Ok(McpServerDeletion::NotFound);
+    }
+    let kept = kept
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    Ok(kept.map_or(McpServerDeletion::Removed, McpServerDeletion::SignInsKept))
 }
 
 pub(crate) fn get_all_mcp_disabled_tools(
@@ -1041,6 +1064,49 @@ pub fn session_registry_local_override_sourced(
 
 pub(crate) fn session_registry_local_override(root: Option<&TomlValue>) -> Option<bool> {
     session_registry_local_override_sourced(root).map(|(v, _)| v)
+}
+
+/// `config.toml` links to a writable folder and the store's lock files exist, so the config
+/// write and both locks succeed in a read-only agent home while the store's atomic write
+/// (temp file beside `credentials.json`) fails. Returns the config target and the store path.
+#[cfg(all(test, unix))]
+pub(crate) fn removed_server_with_an_unwritable_store(
+    home: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dotfiles = home.join("dotfiles");
+    std::fs::create_dir_all(&dotfiles).unwrap();
+    let outside = dotfiles.join("config.toml");
+    std::fs::write(
+        &outside,
+        "[mcp_servers.keep]\ncommand = \"true\"\n[mcp_servers.svc]\ncommand = \"true\"\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&outside, home.join("config.toml")).unwrap();
+    let store = home.join("credentials.json");
+    std::fs::write(
+        &store,
+        r#"{"oauth": {"svc:https://a.example.com/mcp": {"client_id": "c"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(home.join(".config-init.lock"), "").unwrap();
+    std::fs::write(home.join("credentials.lock"), "").unwrap();
+    std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o555)).unwrap();
+    (outside, store)
+}
+
+/// Makes the agent home writable again, also when the test panics.
+#[cfg(all(test, unix))]
+pub(crate) fn restore_writable(home: &std::path::Path) -> impl Drop + use<> {
+    struct Writable(std::path::PathBuf);
+    impl Drop for Writable {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    Writable(home.to_path_buf())
 }
 
 #[cfg(test)]
@@ -1717,11 +1783,12 @@ enabled = false
         let slot = home.path().join("config.toml");
         std::os::unix::fs::symlink(&outside, &slot).unwrap();
 
-        assert!(
+        assert!(matches!(
             delete_mcp_server_config_at(&config_path(), "svc")
                 .await
-                .unwrap()
-        );
+                .unwrap(),
+            McpServerDeletion::Removed
+        ));
         assert!(
             std::fs::symlink_metadata(&slot)
                 .unwrap()
@@ -1774,11 +1841,12 @@ enabled = false
         )
         .unwrap();
 
-        assert!(
+        assert!(matches!(
             delete_mcp_server_config_at(&config_path(), "svc")
                 .await
-                .unwrap()
-        );
+                .unwrap(),
+            McpServerDeletion::Removed
+        ));
         let document: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
         let mut keys: Vec<&str> = document["oauth"]
@@ -1857,6 +1925,39 @@ enabled = false
                 .get("svc:https://a.example.com/mcp")
                 .is_some(),
             "the sign-in of a server that is still configured was removed: {document}"
+        );
+    }
+
+    /// The config is written, then the store write fails: the server is gone from the config, so
+    /// the delete reports it removed and carries the sign-in failure beside it.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn delete_mcp_server_config_at_reports_kept_sign_ins_of_a_removed_server() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+        let (outside, store) = removed_server_with_an_unwritable_store(home.path());
+        let _writable = restore_writable(home.path());
+
+        let result = delete_mcp_server_config_at(&config_path(), "svc").await;
+
+        let McpServerDeletion::SignInsKept(err) = result.unwrap() else {
+            panic!("expected SignInsKept");
+        };
+        assert!(
+            err.to_string().starts_with(
+                "MCP server 'svc' was removed, but its sign-ins could not be removed: "
+            ),
+            "{err}"
+        );
+        let body = std::fs::read_to_string(&outside).unwrap();
+        assert!(!body.contains("[mcp_servers.svc]"), "{body}");
+        assert!(body.contains("[mcp_servers.keep]"), "{body}");
+        assert!(
+            std::fs::read_to_string(store)
+                .unwrap()
+                .contains("svc:https://a.example.com/mcp"),
+            "the failed store write must leave the sign-in in place"
         );
     }
 
