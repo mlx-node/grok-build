@@ -1857,32 +1857,39 @@ mod tests {
         assert!(found, "a write must still be detected after read filtering");
     }
 
+    /// The first event is awaited with a long deadline instead of a fixed window: while the rest of the suite churns temp files, macOS FSEvents delivers a watched write over 3 s late (notify 8 and 9 alike; ~15 ms when the machine is idle).
     #[test]
     fn watcher_debounces_rapid_writes() {
         let tmp = TempDir::new().unwrap();
 
-        // Use a long debounce (500ms) so all rapid writes (50ms total) land in a single debounce window regardless of platform
-        let (_w, mut rx) =
-            ConfigFileWatcher::start(tmp.path(), &[], None, Some(Duration::from_millis(500)))
-                .expect("watcher should start");
+        // Five writes 50ms apart (200ms total) land in one 500ms debounce window; 50ms is far enough apart that FSEvents on an idle machine reports each write separately, so only the debouncer can coalesce them
+        let debounce = Duration::from_millis(500);
+        let (_w, mut rx) = ConfigFileWatcher::start(tmp.path(), &[], None, Some(debounce))
+            .expect("watcher should start");
 
         wait_ms(200);
 
-        // 5 rapid writes, ~50ms total, well within the 500ms debounce window
         for i in 0..5 {
             fs::write(tmp.path().join("config.toml"), format!("version = {i}")).unwrap();
+            wait_ms(50);
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut count = 0;
+        while count == 0 && std::time::Instant::now() < deadline {
+            while rx.try_recv().is_ok() {
+                count += 1;
+            }
             wait_ms(10);
         }
-        // Wait for the single debounce tick to fire
-        wait_ms(800);
-
-        let mut count = 0;
+        assert!(count >= 1, "expected at least 1 event, got {count}");
+        // Late batches of the same writes land within two debounce windows of the first
+        std::thread::sleep(2 * debounce);
         while rx.try_recv().is_ok() {
             count += 1;
         }
         // All writes should coalesce into a small number of events
         // That is 1 per debounce tick, or a few if the OS delivers events in separate batches within the window
-        assert!(count >= 1, "expected at least 1 event, got {count}");
         assert!(count <= 3, "expected coalesced events (<=3), got {count}");
     }
 
