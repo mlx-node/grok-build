@@ -31,6 +31,7 @@ windows = { workspace = true, optional = true, features = ["Win32_Foundation", "
 
 [dev-dependencies]
 tempfile = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["fmt"] }
 
 [features]
 # Lets `auto` and `keychain` use the OS key store (macOS Keychain, Windows Credential Manager).

@@ -799,3 +799,99 @@ fn the_move_run_inside_a_refresh_of_this_process_does_not_wait_on_it() {
     assert_eq!(access_token(&doc, REFRESHED), "rt2");
     assert_eq!(access_token(&doc, "b:https://b/"), "b");
 }
+
+/// Log output at WARN and above while `f` runs on this thread.
+fn warnings_of<T>(f: impl FnOnce() -> T) -> (T, String) {
+    #[derive(Clone, Default)]
+    struct Logs(Arc<parking_lot::Mutex<Vec<u8>>>);
+    impl std::io::Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let output = tracing::subscriber::with_default(subscriber, f);
+    let text = String::from_utf8(logs.0.lock().clone()).unwrap();
+    (output, text)
+}
+
+#[cfg(unix)]
+fn plaintext_elsewhere(dir: &Path) -> std::path::PathBuf {
+    let path = dir.join("creds.json");
+    let mut doc = Credentials::default();
+    doc.oauth
+        .insert("s:https://s/".to_owned(), oauth_entry(1, SECRET));
+    std::fs::write(&path, &*doc.to_json().unwrap()).unwrap();
+    path
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_plaintext_store_moves_and_names_the_copy_it_leaves() {
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let target = plaintext_elsewhere(outside.path());
+    std::os::unix::fs::symlink(&target, home.path().join(PLAINTEXT_FILE)).unwrap();
+
+    let (doc, warnings) = warnings_of(|| process(home.path(), &keys).load().unwrap());
+    assert_eq!(access_token(&doc, "s:https://s/"), SECRET);
+    assert_eq!(
+        std::fs::symlink_metadata(home.path().join(PLAINTEXT_FILE))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound,
+        "the link is gone"
+    );
+    assert!(
+        std::fs::read_to_string(&target).unwrap().contains(SECRET),
+        "the file the link pointed at is never deleted"
+    );
+    let target = dunce::canonicalize(&target).unwrap();
+    assert!(
+        warnings.contains(&target.display().to_string()),
+        "the copy left behind is named: {warnings}"
+    );
+    assert!(!warnings.contains(SECRET), "{warnings}");
+    let doc = process(home.path(), &keys).load().unwrap();
+    assert_eq!(access_token(&doc, "s:https://s/"), SECRET);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hard_linked_plaintext_store_moves_and_warns_of_its_other_name() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let other = plaintext_elsewhere(home.path());
+    std::fs::hard_link(&other, home.path().join(PLAINTEXT_FILE)).unwrap();
+
+    let (doc, warnings) = warnings_of(|| process(home.path(), &keys).load().unwrap());
+    assert_eq!(access_token(&doc, "s:https://s/"), SECRET);
+    assert!(!home.path().join(PLAINTEXT_FILE).exists());
+    assert!(std::fs::read_to_string(&other).unwrap().contains(SECRET));
+    assert!(
+        warnings.contains("other_names=1"),
+        "the other name is reported: {warnings}"
+    );
+    assert!(!warnings.contains(SECRET), "{warnings}");
+}
+
+#[test]
+fn a_plain_plaintext_store_moves_without_a_warning() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    sign_in(&file_process(home.path()), "s:https://s/", 1, SECRET);
+    let (doc, warnings) = warnings_of(|| process(home.path(), &keys).load().unwrap());
+    assert_eq!(access_token(&doc, "s:https://s/"), SECRET);
+    assert_eq!(warnings, "");
+}
