@@ -1946,6 +1946,15 @@ pub enum Effect {
         target: DoctorFixTarget,
         plan: Box<crate::diagnostics::FixPlan>,
     },
+    /// Write the Claude settings selected in the import modal (config files, and secret values
+    /// into the credential store, which can wait on the system keychain) on the blocking pool.
+    ApplyClaudeImport {
+        plan: Box<xai_grok_external_agent_migration::ImportPlan>,
+        cwd: std::path::PathBuf,
+        /// What the modal listed for import, reported with the result.
+        summary: String,
+        total_in_modal: usize,
+    },
 }
 /// Wire params for `x.ai/session/rename`.
 /// Shared with the effect executor so dispatch tests can pin the exact camelCase payload.
@@ -2686,6 +2695,12 @@ pub enum TaskResult {
     DoctorFixApplied {
         target: DoctorFixTarget,
         result: Result<crate::diagnostics::FixOutcome, String>,
+    },
+    ClaudeImportApplied {
+        cwd: std::path::PathBuf,
+        summary: String,
+        total_in_modal: usize,
+        result: Result<xai_grok_external_agent_migration::ImportResult, String>,
     },
 }
 #[cfg(test)]

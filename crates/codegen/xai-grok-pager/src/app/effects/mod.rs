@@ -1957,6 +1957,25 @@ pub(crate) fn execute(
                     }
                 });
         }
+        Effect::ApplyClaudeImport { plan, cwd, summary, total_in_modal } => {
+            tasks
+                .spawn(async move {
+                    let import_cwd = cwd.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                            xai_grok_external_agent_migration::apply_import(&plan, &import_cwd)
+                                .map_err(|error| error.to_string())
+                        })
+                        .await
+                        .map_err(|error| format!("the import task failed: {error}"))
+                        .and_then(|result| result);
+                    TaskResult::ClaudeImportApplied {
+                        cwd,
+                        summary,
+                        total_in_modal,
+                        result,
+                    }
+                });
+        }
         Effect::PersistPluginCtaDismissed { plugin_id } => {
             tasks
                 .spawn(async move {

@@ -2899,3 +2899,40 @@ fn a_failed_rewind_points_reply_names_the_failure(
         other => panic!("{other:?}"),
     }
 }
+/// The Claude import runs on the blocking pool and comes back as one task result. An empty
+/// selection writes nothing.
+#[tokio::test]
+#[serial_test::serial(GROK_HOME)]
+async fn a_claude_import_runs_as_a_task_and_reports_its_result() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut tasks = JoinSet::new();
+    let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
+    execute(
+        Effect::ApplyClaudeImport {
+            plan: Box::default(),
+            cwd: cwd.path().to_path_buf(),
+            summary: "Found Claude settings to import:".into(),
+            total_in_modal: 3,
+        },
+        &mut tasks,
+        &tx,
+        Path::new("."),
+        &SessionFlags::default(),
+        &progress_tx,
+    );
+    let result = tasks
+        .join_next()
+        .await
+        .expect("task should complete")
+        .expect("task should not panic");
+    let TaskResult::ClaudeImportApplied { cwd: reported_cwd, summary, total_in_modal, result } = result else {
+        panic!("expected ClaudeImportApplied, got {result:?}");
+    };
+    assert_eq!(reported_cwd, cwd.path());
+    assert_eq!(summary, "Found Claude settings to import:");
+    assert_eq!(total_in_modal, 3);
+    let imported = result.expect("the import succeeds");
+    assert_eq!(imported.total(), 0);
+    assert!(imported.modified_files.is_empty());
+}

@@ -1,6 +1,7 @@
 //! Tests for the dispatch module tree: shared fixtures and per-domain test modules.
 mod cta_e2e;
 mod dashboard;
+mod import_claude;
 mod jump;
 mod mid_text_btw;
 mod mid_text_goal;
