@@ -21,6 +21,9 @@
 //! - An explicit `keychain` request that cannot be met is an error, never the file.
 //! - A file-store process refuses to write once `credentials.enc` exists.
 //! - Errors and `Debug` output never carry a secret value.
+//! - The old `mcp_credentials.json` is deleted, unread, on the first open of a home; the store
+//!   reports that reset once.
+//! - OAuth refreshes of one entry run one at a time across processes (`locks/mcp-refresh/`).
 
 #![deny(clippy::indexing_slicing)]
 
@@ -28,6 +31,7 @@ mod backend;
 mod enc;
 mod error;
 mod key;
+mod legacy;
 mod lock;
 mod model;
 pub mod os;
@@ -35,7 +39,8 @@ mod select;
 mod store;
 
 pub use error::{Result, SecretsError};
-pub use lock::LOCK_FILE;
+pub use legacy::{LEGACY_OAUTH_FILE, LEGACY_RESET_NOTICE};
+pub use lock::{LOCK_FILE, REFRESH_LOCK_DIR, RefreshLock};
 pub use model::{Credentials, OAuthEntry, StoredValue};
 pub use select::{
     STORE_ENV, Selection, SelectionReason, StoreKind, UnavailableReason, allow_os_store,

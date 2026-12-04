@@ -32,3 +32,36 @@ impl StoreLock {
         Ok(Self { _file: file })
     }
 }
+
+/// Directory of the per-server OAuth refresh locks inside the agent home.
+pub const REFRESH_LOCK_DIR: &str = "locks/mcp-refresh";
+
+/// A token request is a network round trip; the holder may sit through slow IdP answers.
+const REFRESH_WAIT: Duration = Duration::from_secs(60);
+const REFRESH_POLL: Duration = Duration::from_millis(50);
+
+/// Held from loading an OAuth entry through its token refresh and save, so two processes never
+/// spend one rotating refresh token twice. Released on drop.
+#[derive(Debug)]
+pub struct RefreshLock {
+    _file: LockedFile,
+}
+
+impl RefreshLock {
+    pub(crate) fn acquire(home: &Path, oauth_key: &str) -> Result<Self> {
+        let dir = home.join(REFRESH_LOCK_DIR);
+        std::fs::create_dir_all(&dir).map_err(|e| SecretsError::io(&dir, e))?;
+        let file = lock_file(
+            &dir.join(refresh_lock_name(oauth_key)),
+            &LockOptions::new().with_poll(REFRESH_WAIT, REFRESH_POLL),
+        )?;
+        Ok(Self { _file: file })
+    }
+}
+
+/// The key holds the server URL, which can carry secrets; the file name is a hash of it.
+pub(crate) fn refresh_lock_name(oauth_key: &str) -> String {
+    let hex = blake3::hash(oauth_key.as_bytes()).to_hex();
+    let short = hex.get(..32).unwrap_or(hex.as_str());
+    format!("{short}.lock")
+}

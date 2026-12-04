@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use parking_lot::Mutex;
@@ -7,7 +8,8 @@ use xai_grok_config::CredentialStoreSetting;
 
 use crate::backend::{Backend, FileBackend, KeychainBackend, MemoryBackend};
 use crate::error::{Result, SecretsError};
-use crate::lock::StoreLock;
+use crate::legacy::{LEGACY_RESET_NOTICE, remove_legacy_oauth_file};
+use crate::lock::{RefreshLock, StoreLock};
 use crate::model::Credentials;
 use crate::select::{Backing, Selection, StoreKind, canonical_home, select};
 
@@ -30,6 +32,8 @@ struct Inner {
     home: PathBuf,
     selection: Selection,
     backend: Box<dyn Backend>,
+    /// This process deleted the old OAuth file and has not reported it yet.
+    legacy_reset: AtomicBool,
 }
 
 impl CredentialStore {
@@ -44,6 +48,7 @@ impl CredentialStore {
                 home: home.to_path_buf(),
                 selection,
                 backend,
+                legacy_reset: AtomicBool::new(false),
             }),
         }
     }
@@ -65,6 +70,21 @@ impl CredentialStore {
     /// (status `credentials_reset`): the sign-ins and values in it are gone from the store.
     pub fn set_aside(&self) -> Option<PathBuf> {
         self.inner.backend.set_aside()
+    }
+
+    /// [`LEGACY_RESET_NOTICE`] the first time it is asked for after this process deleted the old
+    /// OAuth file; `None` after that and in every other process.
+    pub fn take_reset_notice(&self) -> Option<&'static str> {
+        self.inner
+            .legacy_reset
+            .swap(false, Ordering::SeqCst)
+            .then_some(LEGACY_RESET_NOTICE)
+    }
+
+    /// Serialize OAuth refreshes of one `"<server>:<url>"` entry across processes. Hold it from
+    /// the load through the token request and the save.
+    pub fn lock_oauth_refresh(&self, oauth_key: &str) -> Result<RefreshLock> {
+        RefreshLock::acquire(&self.inner.home, oauth_key)
     }
 
     /// The current document, without the lock. Whole-document atomic replaces keep this consistent.
@@ -115,6 +135,8 @@ fn open_with(
         return Ok(store.clone());
     }
     let (backing, selection) = select(&home, setting)?;
+    // Before pinning: a failed delete leaves the home unpinned, so the next open tries again.
+    let legacy_reset = remove_legacy_oauth_file(&home)?;
     let backend: Box<dyn Backend> = match backing {
         Backing::Keychain(key) => Box::new(KeychainBackend::new(&home, key)),
         Backing::File => Box::new(FileBackend::new(&home)),
@@ -125,6 +147,7 @@ fn open_with(
             home: home.clone(),
             selection,
             backend,
+            legacy_reset: AtomicBool::new(legacy_reset),
         }),
     };
     pinned.insert(home, store.clone());

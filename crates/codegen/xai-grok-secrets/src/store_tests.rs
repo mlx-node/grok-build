@@ -8,7 +8,8 @@ use zeroize::Zeroizing;
 use super::{CredentialStore, open_at};
 use crate::backend::MemoryBackend;
 use crate::error::SecretsError;
-use crate::lock::{LOCK_FILE, StoreLock};
+use crate::legacy::{LEGACY_OAUTH_FILE, LEGACY_RESET_NOTICE};
+use crate::lock::{LOCK_FILE, REFRESH_LOCK_DIR, RefreshLock, StoreLock, refresh_lock_name};
 use crate::model::{OAuthEntry, StoredValue};
 use crate::select::{Selection, SelectionReason, StoreKind, UnavailableReason};
 use crate::{ENCRYPTED_FILE, PLAINTEXT_FILE};
@@ -234,4 +235,87 @@ fn memory_store_round_trips_under_the_lock() {
     let doc = store.load().unwrap();
     assert_eq!(doc.oauth["s:https://x/"].json(), r#"{"client_id":"c"}"#);
     assert!(!home.path().join(PLAINTEXT_FILE).exists());
+}
+
+#[test]
+fn the_first_open_deletes_the_legacy_oauth_file_unread_and_reports_it_once() {
+    let home = tempfile::tempdir().unwrap();
+    let legacy = home.path().join(LEGACY_OAUTH_FILE);
+    std::fs::write(&legacy, b"{\"s:https://x/\": {\"client_id\": \"c\"}}").unwrap();
+
+    let store = file_store(home.path());
+    assert!(!legacy.exists());
+    assert!(
+        store.load().unwrap().is_empty(),
+        "its tokens are not absorbed"
+    );
+    assert!(
+        home.path().join(LOCK_FILE).exists(),
+        "deleted under the store lock"
+    );
+    assert_eq!(store.take_reset_notice(), Some(LEGACY_RESET_NOTICE));
+    assert_eq!(store.take_reset_notice(), None);
+
+    // A file an old binary writes after the first open stays until the next process.
+    std::fs::write(&legacy, b"{}").unwrap();
+    let again = open_at(home.path(), CredentialStoreSetting::File).unwrap();
+    assert_eq!(again.take_reset_notice(), None);
+    assert!(legacy.exists());
+}
+
+#[test]
+fn an_open_with_no_legacy_file_has_no_notice() {
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    assert_eq!(store.take_reset_notice(), None);
+    assert!(!home.path().join(LOCK_FILE).exists());
+}
+
+#[test]
+fn a_legacy_file_that_cannot_be_deleted_fails_the_open_and_pins_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let legacy = home.path().join(LEGACY_OAUTH_FILE);
+    std::fs::create_dir(&legacy).unwrap();
+    std::fs::write(legacy.join("keep"), b"x").unwrap();
+    let err = open_at(home.path(), CredentialStoreSetting::File).unwrap_err();
+    assert!(matches!(err, SecretsError::Io { .. }), "{err:?}");
+
+    std::fs::remove_dir_all(&legacy).unwrap();
+    let store = file_store(home.path());
+    assert_eq!(store.take_reset_notice(), None);
+}
+
+#[test]
+fn a_refresh_lock_waits_for_the_holder_of_the_same_entry_only() {
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    let held = store
+        .lock_oauth_refresh("github:https://api.github.com/mcp")
+        .unwrap();
+    let path = home
+        .path()
+        .join(REFRESH_LOCK_DIR)
+        .join(refresh_lock_name("github:https://api.github.com/mcp"));
+    assert!(path.exists());
+    assert!(
+        !path.to_string_lossy().contains("github.com"),
+        "the URL is hashed out of the file name"
+    );
+
+    let other = store.lock_oauth_refresh("linear:https://mcp.linear.app/mcp");
+    assert!(other.is_ok(), "another entry is not blocked: {other:?}");
+
+    let waiter = {
+        let store = store.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let _lock: RefreshLock = store
+                .lock_oauth_refresh("github:https://api.github.com/mcp")
+                .unwrap();
+            started.elapsed()
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    drop(held);
+    assert!(waiter.join().unwrap() >= Duration::from_millis(250));
 }
