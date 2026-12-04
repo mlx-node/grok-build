@@ -67,9 +67,27 @@ pub fn load_sign_in(server_name: &str, server_url: &Url) -> Result<Option<Stored
     load_sign_in_in(&open_store()?, server_name, server_url)
 }
 
-/// Remove every sign-in of `server_name` (any URL) under the store lock. Returns how many.
-pub fn remove_server_sign_ins(server_name: &str) -> Result<usize> {
-    remove_server_sign_ins_in(&open_store()?, server_name)
+/// Why [`remove_server_sign_ins_with`] failed, and whether `commit` took effect.
+#[derive(Debug)]
+pub enum SignInRemovalError<E> {
+    /// The store could not be locked or read; `commit` did not run and nothing changed.
+    NotRemoved(McpCredentialError),
+    /// `commit` failed; the sign-ins are still stored.
+    Commit(E),
+    /// `commit` took effect, but the store could not be written: the sign-ins are still stored.
+    Kept(McpCredentialError),
+}
+
+/// Remove every sign-in of `server_name` (any URL), but only if `commit` succeeds. `commit` runs
+/// under the store lock after the store was read and before it is written, so a failed `commit`
+/// leaves every sign-in in place and no sign-in of that server can be saved in between.
+/// Returns how many were removed.
+pub fn remove_server_sign_ins_with<E>(
+    server_name: &str,
+    commit: impl FnOnce() -> Result<(), E>,
+) -> Result<usize, SignInRemovalError<E>> {
+    let store = open_store().map_err(SignInRemovalError::NotRemoved)?;
+    remove_server_sign_ins_with_in(&store, server_name, commit)
 }
 
 /// The access token of the stored sign-in, if any. Off the async runtime.
@@ -143,12 +161,34 @@ fn clear_sign_in_in(store: &CredentialStore, server_name: &str, server_url: &Url
     })
 }
 
-fn remove_server_sign_ins_in(store: &CredentialStore, server_name: &str) -> Result<usize> {
+fn remove_server_sign_ins_with_in<E>(
+    store: &CredentialStore,
+    server_name: &str,
+    commit: impl FnOnce() -> Result<(), E>,
+) -> Result<usize, SignInRemovalError<E>> {
+    enum Step<E> {
+        Store(SecretsError),
+        Commit(E),
+    }
+    impl<E> From<SecretsError> for Step<E> {
+        fn from(e: SecretsError) -> Self {
+            Self::Store(e)
+        }
+    }
+
     let prefix = format!("{server_name}:");
-    store.update(|document| {
+    let mut committed = false;
+    let result = store.update(|document| {
         let before = document.oauth.len();
         document.oauth.retain(|key, _| !key.starts_with(&prefix));
-        Ok(before - document.oauth.len())
+        commit().map_err(Step::Commit)?;
+        committed = true;
+        Ok::<_, Step<E>>(before - document.oauth.len())
+    });
+    result.map_err(|step| match step {
+        Step::Commit(e) => SignInRemovalError::Commit(e),
+        Step::Store(e) if committed => SignInRemovalError::Kept(e.into()),
+        Step::Store(e) => SignInRemovalError::NotRemoved(e.into()),
     })
 }
 

@@ -38,6 +38,10 @@ fn adapter(store: &CredentialStore, server: &str) -> McpCredentialStoreAdapter {
     McpCredentialStoreAdapter::with_store(server, &server_url(), store.clone())
 }
 
+fn remove(store: &CredentialStore, server: &str) -> Result<usize, SignInRemovalError<()>> {
+    remove_server_sign_ins_with_in(store, server, || Ok(()))
+}
+
 fn access(creds: &StoredCredentials) -> String {
     access_token_secret(Some(creds)).unwrap()
 }
@@ -129,7 +133,10 @@ async fn a_lock_that_cannot_be_taken_fails_the_write_and_writes_nothing() {
         let err = result.unwrap_err();
         assert!(matches!(err, AuthError::CredentialStoreError(_)), "{err:?}");
     }
-    assert!(remove_server_sign_ins_in(&store, "github").is_err());
+    assert!(matches!(
+        remove(&store, "github"),
+        Err(SignInRemovalError::NotRemoved(_))
+    ));
     assert!(!home.path().join(PLAINTEXT_FILE).exists());
 }
 
@@ -148,7 +155,10 @@ async fn a_corrupt_store_fails_loudly_and_is_left_as_it_is() {
     assert!(!err.to_string().contains("at-linear-secret"), "{err}");
     assert!(github.save(creds("at-1", None, None)).await.is_err());
     assert!(github.clear().await.is_err());
-    assert!(remove_server_sign_ins_in(&store, "linear").is_err());
+    assert!(matches!(
+        remove(&store, "linear"),
+        Err(SignInRemovalError::NotRemoved(_))
+    ));
     assert!(
         github.acquire_refresh_guard().await.is_ok(),
         "the refresh lock is not the store"
@@ -209,10 +219,79 @@ async fn removing_a_server_drops_every_url_of_that_server_only() {
         let url = Url::parse(url).unwrap();
         save_sign_in_in(&store, server, &url, &creds("at", None, None)).unwrap();
     }
-    assert_eq!(remove_server_sign_ins_in(&store, "gh").unwrap(), 2);
+    assert_eq!(remove(&store, "gh").unwrap(), 2);
     let keys: Vec<String> = store.load().unwrap().oauth.keys().cloned().collect();
     assert_eq!(keys, vec!["ghx:https://a.example.com/mcp".to_string()]);
-    assert_eq!(remove_server_sign_ins_in(&store, "gh").unwrap(), 0);
+    assert_eq!(remove(&store, "gh").unwrap(), 0);
+}
+
+#[test]
+fn a_failed_commit_keeps_every_sign_in() {
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    save_sign_in_in(&store, "gh", &server_url(), &creds("at", None, None)).unwrap();
+    let before = std::fs::read(home.path().join(PLAINTEXT_FILE)).unwrap();
+
+    let result = remove_server_sign_ins_with_in(&store, "gh", || Err("config not written"));
+    assert!(
+        matches!(
+            result,
+            Err(SignInRemovalError::Commit("config not written"))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        std::fs::read(home.path().join(PLAINTEXT_FILE)).unwrap(),
+        before
+    );
+    assert!(
+        load_sign_in_in(&store, "gh", &server_url())
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn an_unreadable_store_never_runs_the_commit() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join(PLAINTEXT_FILE), b"{").unwrap();
+    let store = file_store(home.path());
+    let mut ran = false;
+    let result = remove_server_sign_ins_with_in(&store, "gh", || {
+        ran = true;
+        Ok::<_, ()>(())
+    });
+    assert!(
+        matches!(result, Err(SignInRemovalError::NotRemoved(_))),
+        "{result:?}"
+    );
+    assert!(!ran);
+}
+
+/// The commit took effect, then the store write failed: the caller must learn that the commit
+/// happened while the sign-ins stayed.
+#[cfg(unix)]
+#[test]
+fn a_store_write_that_fails_after_the_commit_is_kept_not_not_removed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    save_sign_in_in(&store, "gh", &server_url(), &creds("at", None, None)).unwrap();
+    let result = remove_server_sign_ins_with_in(&store, "gh", || {
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        Ok::<_, ()>(())
+    });
+    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        matches!(result, Err(SignInRemovalError::Kept(_))),
+        "{result:?}"
+    );
+    assert!(
+        load_sign_in_in(&store, "gh", &server_url())
+            .unwrap()
+            .is_some()
+    );
 }
 
 /// Entries keep the JSON shape rmcp 0.17 wrote; it must keep decoding across rmcp upgrades.
