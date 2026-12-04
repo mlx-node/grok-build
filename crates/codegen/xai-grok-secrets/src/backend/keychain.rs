@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use parking_lot::Mutex;
 
 use super::file::read_plaintext;
-use super::{Backend, ForUpdate};
+use super::{Backend, ForUpdate, sync_parent_dir};
 use crate::enc::{self, Envelope};
 use crate::error::{Result, SecretsError};
 use crate::key::KeyFetcher;
@@ -450,6 +450,7 @@ impl KeychainBackend {
             .to_json()
             .map_err(|e| invalid_data(&self.path, e.to_string()))?;
         write(&self.path, &text, Some(0o600)).map_err(|e| SecretsError::io(&self.path, e))?;
+        sync_parent_dir(&self.path);
         let metadata =
             std::fs::metadata(&self.path).map_err(|e| SecretsError::io(&self.path, e))?;
         *self.cache.lock() = Some(Cached {

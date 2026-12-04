@@ -427,3 +427,46 @@ fn a_removal_waits_a_bounded_time_for_a_refresh_of_its_entry() {
     refresh.join().unwrap().unwrap();
     assert!(started.elapsed() >= Duration::from_millis(250));
 }
+
+/// A file-store write syncs the directory of `credentials.json` before the update returns, and a
+/// sync the filesystem refuses is logged while the write stands.
+#[cfg(unix)]
+#[test]
+fn a_file_store_write_syncs_its_directory_and_survives_a_refused_sync() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::backend::with_dir_sync_hook;
+    use crate::test_logs::warnings_of;
+
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    let file = home.path().join(PLAINTEXT_FILE);
+    let synced = Arc::new(Mutex::new(Vec::new()));
+    let seen = synced.clone();
+
+    let (written, warnings) = warnings_of(|| {
+        with_dir_sync_hook(
+            move |dir, result| {
+                let landed = std::fs::read_to_string(&file).unwrap().contains("secret-a");
+                seen.lock()
+                    .unwrap()
+                    .push((dir.to_path_buf(), landed, result.is_ok()));
+                Err(std::io::Error::other("directory sync refused"))
+            },
+            || insert(&store, "a", "secret-a"),
+        )
+    });
+
+    written.unwrap();
+    let home_dir = dunce::canonicalize(home.path()).unwrap();
+    assert_eq!(
+        *synced.lock().unwrap(),
+        vec![(home_dir.clone(), true, true)]
+    );
+    assert!(
+        warnings.contains("directory sync refused")
+            && warnings.contains(&home_dir.display().to_string()),
+        "{warnings}"
+    );
+    assert_eq!(store.load().unwrap().values["a"].value.as_str(), "secret-a");
+}

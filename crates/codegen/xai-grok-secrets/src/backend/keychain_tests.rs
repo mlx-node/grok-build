@@ -975,3 +975,39 @@ fn a_plain_plaintext_store_moves_without_a_warning() {
     assert_eq!(access_token(&doc, "s:https://s/"), SECRET);
     assert_eq!(warnings, "");
 }
+
+/// Each sealed write syncs the directory its file was renamed into before the update returns:
+/// at that point the file on disk already holds the new write.
+#[cfg(unix)]
+#[test]
+fn a_sealed_write_syncs_its_directory_before_the_update_returns() {
+    use std::sync::Mutex;
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let store = process(home.path(), &keys);
+    let synced = Arc::new(Mutex::new(Vec::new()));
+    let seen = synced.clone();
+    let file = home.path().join(ENCRYPTED_FILE);
+
+    crate::backend::with_dir_sync_hook(
+        move |dir, result| {
+            let generation = Envelope::parse(&std::fs::read(&file).unwrap())
+                .unwrap()
+                .generation;
+            seen.lock()
+                .unwrap()
+                .push((dir.to_path_buf(), generation, result.is_ok()));
+            result
+        },
+        || {
+            put(&store, "a", SECRET).unwrap();
+            put(&store, "b", SECRET).unwrap();
+        },
+    );
+
+    let home = canonical_home(home.path()).unwrap();
+    assert_eq!(
+        *synced.lock().unwrap(),
+        vec![(home.clone(), 1, true), (home, 2, true)]
+    );
+}

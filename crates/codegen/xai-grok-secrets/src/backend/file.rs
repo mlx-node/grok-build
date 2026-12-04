@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
 
-use super::Backend;
+use super::{Backend, sync_parent_dir};
 use crate::error::{Result, SecretsError};
 use crate::lock::StoreLock;
 use crate::model::Credentials;
@@ -69,7 +69,9 @@ impl Backend for FileBackend {
             SecretsError::io(&self.path, std::io::Error::new(ErrorKind::InvalidData, e))
         })?;
         xai_grok_config::fs_atomic::write_user_file_atomically(&self.path, text, Some(0o600))
-            .map_err(|e| SecretsError::io(&self.path, e))
+            .map_err(|e| SecretsError::io(&self.path, e))?;
+        sync_parent_dir(&self.path);
+        Ok(())
     }
 
     fn rekey(&self, _lock: &StoreLock) -> Result<Rekeyed> {

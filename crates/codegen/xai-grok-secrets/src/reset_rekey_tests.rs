@@ -396,8 +396,21 @@ fn a_write_follows_a_link_to_this_homes_own_store() {
     std::fs::rename(&link, &target).unwrap();
     std::os::unix::fs::symlink(&target, &link).unwrap();
 
-    put(&store, "b", "second").unwrap();
+    let synced = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let seen = synced.clone();
+    crate::backend::with_dir_sync_hook(
+        move |dir, result| {
+            seen.lock().push(dir.to_path_buf());
+            result
+        },
+        || put(&store, "b", "second").unwrap(),
+    );
 
+    assert_eq!(
+        *synced.lock(),
+        vec![managed.clone()],
+        "the directory the rename landed in"
+    );
     assert!(
         std::fs::symlink_metadata(&link)
             .unwrap()

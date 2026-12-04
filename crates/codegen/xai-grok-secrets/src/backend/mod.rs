@@ -9,7 +9,7 @@ pub(crate) use file::FileBackend;
 pub(crate) use keychain::KeychainBackend;
 pub(crate) use memory::MemoryBackend;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::error::Result;
 use crate::lock::StoreLock;
@@ -56,4 +56,61 @@ pub(crate) enum ForUpdate {
     /// move into the encrypted store before that refresh saved: the path of the lock it holds
     /// until then. The caller drops the store lock, waits for that one, and reads again.
     FileStoreSavePending(PathBuf),
+}
+
+/// Make the rename that just replaced the store file at `path` durable before the update returns:
+/// a config published next may refer to what it stored, and the temp file's own sync covers its
+/// bytes, not its name. The directory synced is that of the file `path` resolves to (a link under
+/// the agent home is written through). A failed sync is logged and the write stands: some
+/// filesystems (SMB, exFAT) refuse to sync a directory. Windows has no directory handle to sync;
+/// NTFS journals the rename.
+pub(crate) fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        let real = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let Some(dir) = real.parent() else {
+            return;
+        };
+        let synced = std::fs::File::open(dir).and_then(|dir| dir.sync_all());
+        #[cfg(test)]
+        let synced = DIR_SYNC.with_borrow_mut(|hook| match hook {
+            Some(hook) => hook(dir, synced),
+            None => synced,
+        });
+        if let Err(e) = synced {
+            tracing::warn!(
+                dir = %dir.display(),
+                error = %e,
+                "credentials: the directory of the store could not be synced; the write may not survive a power loss"
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+#[cfg(all(test, unix))]
+type DirSyncHook = Box<dyn FnMut(&Path, std::io::Result<()>) -> std::io::Result<()>>;
+
+#[cfg(all(test, unix))]
+thread_local! {
+    /// Sees each directory sync on this thread and its result, and returns the result to use.
+    static DIR_SYNC: std::cell::RefCell<Option<DirSyncHook>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with `hook` seeing every directory sync on this thread.
+#[cfg(all(test, unix))]
+pub(crate) fn with_dir_sync_hook<T>(
+    hook: impl FnMut(&Path, std::io::Result<()>) -> std::io::Result<()> + 'static,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            DIR_SYNC.with_borrow_mut(|hook| *hook = None);
+        }
+    }
+    DIR_SYNC.with_borrow_mut(|slot| *slot = Some(Box::new(hook)));
+    let _clear = Clear;
+    f()
 }
