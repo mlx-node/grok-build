@@ -464,6 +464,39 @@ async fn a_refresh_never_replaces_a_sign_in_made_during_it() {
     );
 }
 
+/// An entry that turned unreadable while a refresh was in flight was written by someone else
+/// meanwhile: the refresh's save leaves it as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_never_replaces_an_entry_that_turned_unreadable_during_it() {
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    let refresher = adapter(&store, "gh");
+    refresher
+        .save(creds("at-1", Some("rt-1"), Some(10)))
+        .await
+        .unwrap();
+    let guard = refresher.acquire_refresh_guard().await.unwrap();
+    assert!(refresher.load().await.unwrap().is_some());
+
+    store
+        .update(|document| {
+            document.oauth.insert(
+                oauth_key("gh", &server_url()),
+                OAuthEntry::from_value(&serde_json::json!({"client_id": 7})).unwrap(),
+            );
+            Ok::<_, SecretsError>(())
+        })
+        .unwrap();
+    refresher
+        .save(creds("at-2", Some("rt-2"), Some(30)))
+        .await
+        .unwrap();
+    drop(guard);
+
+    let err = load_sign_in_in(&store, "gh", &server_url()).unwrap_err();
+    assert!(matches!(err, McpCredentialError::Entry { .. }), "{err:?}");
+}
+
 #[test]
 fn a_failed_commit_keeps_every_sign_in() {
     let home = tempfile::tempdir().unwrap();
