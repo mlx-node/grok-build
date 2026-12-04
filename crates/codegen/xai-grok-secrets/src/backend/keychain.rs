@@ -11,7 +11,7 @@ use super::{Backend, ForUpdate};
 use crate::enc::{self, Envelope};
 use crate::error::{Result, SecretsError};
 use crate::key::KeyFetcher;
-use crate::lock::{RefreshLock, StoreLock, TryRefreshLock};
+use crate::lock::{FileStoreSave, StoreLock, try_hold_file_store_save};
 use crate::model::Credentials;
 use crate::os::{DataKey, is_key_account};
 use crate::select::StoreKind;
@@ -26,9 +26,9 @@ mod tests;
 ///
 /// ```text
 /// read   credentials.json there ─► under the lock its entries are moved in (newer token wins),
-///                                  sealed, and only then the plaintext file is deleted; while
-///                                  another process refreshes one of them, nothing moves: a read
-///                                  sees both merged, an update waits for that refresh to save
+///                                  sealed, and only then the plaintext file is deleted; while a
+///                                  file-store process refreshes one of them, nothing moves: a
+///                                  read sees both merged, an update waits for that refresh to save
 ///        no file ─► empty
 ///        account ≠ this home's ─► credentials_moved
 ///        (gen, mtime, len) as last seen ─► cached document
@@ -73,11 +73,11 @@ struct Cached {
 enum Moved {
     /// Nothing to move, or moved: sealed and `credentials.json` deleted.
     Done(Credentials),
-    /// Not moved, because another process is refreshing an entry of `credentials.json`; both
-    /// files are as they were. `merged` is what the store holds once it moves.
-    Busy {
+    /// Not moved, because a file-store process is refreshing an entry of `credentials.json`;
+    /// both files are as they were. `merged` is what the store holds once it moves.
+    SavePending {
         merged: Credentials,
-        refresh_lock: PathBuf,
+        save_lock: PathBuf,
     },
 }
 
@@ -85,7 +85,7 @@ impl Moved {
     fn into_document(self) -> Credentials {
         match self {
             Self::Done(document)
-            | Self::Busy {
+            | Self::SavePending {
                 merged: document, ..
             } => document,
         }
@@ -229,25 +229,23 @@ impl KeychainBackend {
     ///
     /// A process pinned to the file store may be refreshing one of those entries: it spent the
     /// refresh token it read and saves the rotated one into `credentials.json`, which it can only
-    /// do while no encrypted store exists. So the move runs only while it holds the refresh lock
-    /// of every entry there (same order as a refresh: refresh lock, then store lock; tried, never
-    /// waited for under the store lock). One this process holds is its own refresh, which saves
-    /// into this store.
+    /// do while no encrypted store exists. So the move runs only while it holds the file-store
+    /// save lock of every entry there (taken after the store lock, so only tried, never waited
+    /// for here; a refresh takes it before the store lock).
     fn move_plaintext_in(&self, mut document: Credentials, lock: &StoreLock) -> Result<Moved> {
         let copy = self.plaintext_copy()?;
         let Some(plaintext) = read_plaintext(&self.plaintext)? else {
             return Ok(Moved::Done(document));
         };
-        let mut refreshes = Vec::new();
+        let mut saves = Vec::new();
         for oauth_key in plaintext.oauth.keys() {
-            match RefreshLock::try_acquire(&self.home, oauth_key)? {
-                TryRefreshLock::Locked(refresh) => refreshes.push(refresh),
-                TryRefreshLock::HeldHere => {}
-                TryRefreshLock::Busy(refresh_lock) => {
+            match try_hold_file_store_save(&self.home, oauth_key)? {
+                FileStoreSave::Held(save) => saves.push(save),
+                FileStoreSave::Pending(save_lock) => {
                     document.absorb(plaintext);
-                    return Ok(Moved::Busy {
+                    return Ok(Moved::SavePending {
                         merged: document,
-                        refresh_lock,
+                        save_lock,
                     });
                 }
             }
@@ -262,7 +260,7 @@ impl KeychainBackend {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(SecretsError::io(&self.plaintext, e)),
         }
-        drop(refreshes);
+        drop(saves);
         match copy {
             None => tracing::info!(
                 from = %self.plaintext.display(),
@@ -345,7 +343,7 @@ impl Backend for KeychainBackend {
     fn read_for_update(&self, lock: &StoreLock) -> Result<ForUpdate> {
         Ok(match self.read_locked(lock)? {
             Moved::Done(document) => ForUpdate::Ready(document),
-            Moved::Busy { refresh_lock, .. } => ForUpdate::RefreshBusy(refresh_lock),
+            Moved::SavePending { save_lock, .. } => ForUpdate::FileStoreSavePending(save_lock),
         })
     }
 

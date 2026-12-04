@@ -677,8 +677,7 @@ fn a_plaintext_store_beside_a_file_whose_key_is_gone_moves_into_the_new_file() {
     assert_eq!(access_token(&doc, "s:https://s/"), SECRET);
 }
 
-/// The refresh lock of `oauth_key` as another process holds it: its own open file, unknown to
-/// this one.
+/// The refresh lock of `oauth_key` as another keychain-store process holds it.
 fn hold_refresh_elsewhere(home: &Path, oauth_key: &str) -> LockedFile {
     let dir = canonical_home(home).unwrap().join(REFRESH_LOCK_DIR);
     std::fs::create_dir_all(&dir).unwrap();
@@ -709,7 +708,7 @@ fn a_read_during_a_file_process_refresh_moves_nothing_and_the_rotated_token_move
         let (granted, read_done) = (Arc::clone(&granted), Arc::clone(&read_done));
         std::thread::spawn(move || {
             let file = file_process(&home);
-            let refresh = hold_refresh_elsewhere(&home, REFRESHED);
+            let refresh = file.lock_oauth_refresh(REFRESHED).unwrap();
             assert_eq!(access_token(&file.load().unwrap(), REFRESHED), "rt1");
             // The token endpoint answered: rt1 is spent, rt2 is the only live refresh token.
             granted.wait();
@@ -750,7 +749,7 @@ fn an_update_during_a_file_process_refresh_waits_for_its_save_then_moves() {
     let keys = FakeKeyStore::new();
     let file = file_process(home.path());
     sign_in(&file, REFRESHED, 100, "rt1");
-    let refresh = hold_refresh_elsewhere(home.path(), REFRESHED);
+    let refresh = file.lock_oauth_refresh(REFRESHED).unwrap();
     assert_eq!(access_token(&file.load().unwrap(), REFRESHED), "rt1");
 
     let writer = {
@@ -798,6 +797,44 @@ fn the_move_run_inside_a_refresh_of_this_process_does_not_wait_on_it() {
     let doc = process(home.path(), &keys).load().unwrap();
     assert_eq!(access_token(&doc, REFRESHED), "rt2");
     assert_eq!(access_token(&doc, "b:https://b/"), "b");
+}
+
+/// Two keychain processes refresh two entries of `credentials.json` at once. Each holds its
+/// refresh lock until its save lands, so a save that waited for the other refresh would hold both
+/// until the wait gave up, and both rotated tokens would be lost. A keychain process's save goes
+/// into the encrypted store, so its refresh never has to hold the move back.
+#[test]
+fn a_save_never_waits_for_another_keychain_process_refresh() {
+    const OTHER: &str = "github:https://api.githubcopilot.com/mcp/";
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let file = file_process(home.path());
+    sign_in(&file, REFRESHED, 100, "rt1");
+    sign_in(&file, OTHER, 100, "other-rt1");
+    // The other keychain process's refresh of OTHER, whose save waits until this one's lands.
+    let other = hold_refresh_elsewhere(home.path(), OTHER);
+    let keychain = process(home.path(), &keys);
+    let own = keychain.lock_oauth_refresh(REFRESHED).unwrap();
+    assert_eq!(access_token(&keychain.load().unwrap(), REFRESHED), "rt1");
+
+    let (saved, landed) = std::sync::mpsc::channel();
+    let saver = std::thread::spawn(move || {
+        save_sign_in(&keychain, REFRESHED, 200, "rt2");
+        drop(own);
+        saved.send(()).unwrap();
+    });
+    let landed = landed.recv_timeout(Duration::from_secs(10)).is_ok();
+    drop(other);
+    saver.join().unwrap();
+    assert!(
+        landed,
+        "the save waited for another keychain process's refresh"
+    );
+
+    let doc = process(home.path(), &keys).load().unwrap();
+    assert_eq!(access_token(&doc, REFRESHED), "rt2");
+    assert_eq!(access_token(&doc, OTHER), "other-rt1");
+    assert!(!home.path().join(PLAINTEXT_FILE).exists());
 }
 
 /// Log output at WARN and above while `f` runs on this thread.

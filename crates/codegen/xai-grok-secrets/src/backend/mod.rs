@@ -52,8 +52,8 @@ pub(crate) trait Backend: Send + Sync + std::fmt::Debug {
 #[derive(Debug)]
 pub(crate) enum ForUpdate {
     Ready(Credentials),
-    /// Another process is refreshing an OAuth entry of `credentials.json`, which must not move
-    /// into the encrypted store before that refresh saved: the path of its refresh lock. The
-    /// caller drops the store lock, waits for that one, and reads again.
-    RefreshBusy(PathBuf),
+    /// A file-store process is refreshing an OAuth entry of `credentials.json`, which must not
+    /// move into the encrypted store before that refresh saved: the path of the lock it holds
+    /// until then. The caller drops the store lock, waits for that one, and reads again.
+    FileStoreSavePending(PathBuf),
 }

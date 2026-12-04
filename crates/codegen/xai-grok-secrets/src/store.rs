@@ -11,7 +11,7 @@ use crate::ENCRYPTED_FILE;
 use crate::backend::{Backend, FileBackend, ForUpdate, KeychainBackend, MemoryBackend};
 use crate::error::{Result, SecretsError};
 use crate::legacy::{LEGACY_RESET_NOTICE, remove_legacy_oauth_file};
-use crate::lock::{RefreshLock, StoreLock};
+use crate::lock::{RefreshLock, StoreLock, wait_for_file_store_save};
 use crate::model::Credentials;
 use crate::os::{KeyDelete, key_account};
 use crate::select::{
@@ -117,7 +117,7 @@ impl CredentialStore {
     /// Serialize OAuth refreshes of one `"<server>:<url>"` entry across processes. Hold it from
     /// the load through the token request and the save.
     pub fn lock_oauth_refresh(&self, oauth_key: &str) -> Result<RefreshLock> {
-        RefreshLock::acquire(&self.inner.home, oauth_key)
+        RefreshLock::acquire(&self.inner.home, oauth_key, self.kind() == StoreKind::File)
     }
 
     /// The current document, without the lock. Whole-document atomic replaces keep this consistent.
@@ -127,8 +127,8 @@ impl CredentialStore {
 
     /// Read-modify-write under `credentials.lock`. `f` sees the latest document; it is written
     /// back only when `f` succeeds and changed it. A lock, read or write failure fails the call.
-    /// While another process refreshes an entry that `credentials.json` still holds, the update
-    /// waits for that refresh to save (up to 60 s in all, then a busy lock error).
+    /// While a file-store process refreshes an entry that `credentials.json` still holds, the
+    /// update waits for that refresh to save (up to 60 s in all, then a busy lock error).
     pub fn update<R, E>(&self, f: impl FnOnce(&mut Credentials) -> Result<R, E>) -> Result<R, E>
     where
         E: From<SecretsError>,
@@ -139,9 +139,9 @@ impl CredentialStore {
             match self.inner.backend.read_for_update(&lock)? {
                 ForUpdate::Ready(document) => break (lock, document),
                 // The refresher takes the store lock to save, so it is let go before the wait.
-                ForUpdate::RefreshBusy(refresh_lock) => {
+                ForUpdate::FileStoreSavePending(save_lock) => {
                     drop(lock);
-                    RefreshLock::wait_free(&refresh_lock, started)?;
+                    wait_for_file_store_save(&save_lock, started)?;
                 }
             }
         };
