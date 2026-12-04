@@ -1,0 +1,219 @@
+use std::fs::File;
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
+
+use super::Backend;
+use crate::ENCRYPTED_FILE;
+use crate::enc::{self, Envelope};
+use crate::error::{Result, SecretsError};
+use crate::key::KeyFetcher;
+use crate::lock::StoreLock;
+use crate::model::Credentials;
+use crate::select::StoreKind;
+
+#[cfg(test)]
+#[path = "keychain_tests.rs"]
+mod tests;
+
+/// `$GROK_HOME/credentials.enc`, sealed with the data key held in the OS key store.
+///
+/// ```text
+/// read   no file ─► empty
+///        account ≠ this home's ─► credentials_moved
+///        (gen, mtime, len) as last seen ─► cached document
+///        key Found ─► decrypt (tag fails ─► corrupt, left as it is)
+///        key NotFound ─► credentials_reset; under the lock the file is set aside and the store
+///                        starts empty
+///        Locked / Denied / TimedOut ─► credentials_locked, never the file store
+/// write  file exists ─► its key, never a new one
+///        no file ─► the existing key item, or an add-only new one after an explicit NotFound
+/// ```
+#[derive(Debug)]
+pub(crate) struct KeychainBackend {
+    path: PathBuf,
+    key: Arc<KeyFetcher>,
+    cache: Mutex<Option<Cached>>,
+    set_aside: Mutex<Option<PathBuf>>,
+}
+
+/// What identifies one write of the file: the envelope's counter plus the file's own stamp, so a
+/// replace by another process is seen even if it reused a counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    generation: u64,
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+#[derive(Debug)]
+struct Cached {
+    stamp: Stamp,
+    document: Credentials,
+}
+
+enum Loaded {
+    Missing,
+    Document(Credentials),
+    /// The file exists, but the key item that sealed it is gone.
+    KeyGone,
+}
+
+impl KeychainBackend {
+    pub(crate) fn new(home: &Path, key: Arc<KeyFetcher>) -> Self {
+        Self {
+            path: home.join(ENCRYPTED_FILE),
+            key,
+            cache: Mutex::new(None),
+            set_aside: Mutex::new(None),
+        }
+    }
+
+    /// The file and its envelope, read through one handle so the stamp and the bytes agree.
+    fn envelope(&self) -> Result<Option<(Envelope, Stamp)>> {
+        let mut file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(SecretsError::io(&self.path, e)),
+        };
+        let metadata = file
+            .metadata()
+            .map_err(|e| SecretsError::io(&self.path, e))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|e| SecretsError::io(&self.path, e))?;
+        let envelope = Envelope::parse(&bytes).map_err(|detail| self.corrupt(detail))?;
+        if envelope.account != self.key.account() {
+            return Err(SecretsError::Moved);
+        }
+        let stamp = Stamp {
+            generation: envelope.generation,
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+        };
+        Ok(Some((envelope, stamp)))
+    }
+
+    fn load(&self) -> Result<Loaded> {
+        let Some((envelope, stamp)) = self.envelope()? else {
+            return Ok(Loaded::Missing);
+        };
+        if let Some(cached) = &*self.cache.lock()
+            && cached.stamp == stamp
+        {
+            return Ok(Loaded::Document(cached.document.clone()));
+        }
+        let Some(key) = self.key.fetch()? else {
+            return Ok(Loaded::KeyGone);
+        };
+        let document = enc::open(&key, self.key.account(), &envelope)
+            .map_err(|detail| self.corrupt(detail))?;
+        *self.cache.lock() = Some(Cached {
+            stamp,
+            document: document.clone(),
+        });
+        Ok(Loaded::Document(document))
+    }
+
+    /// Move the unreadable file to `credentials.enc.orphan-<unix seconds>` so the store can start
+    /// again. Renamed, not deleted: a restored key item would make it readable again.
+    fn set_file_aside(&self, _lock: &StoreLock) -> Result<PathBuf> {
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or_default();
+        let base = format!("{ENCRYPTED_FILE}.orphan-{seconds}");
+        let mut orphan = self.path.with_file_name(&base);
+        let mut n = 1u32;
+        while std::fs::symlink_metadata(&orphan).is_ok() {
+            orphan = self.path.with_file_name(format!("{base}-{n}"));
+            n = n.saturating_add(1);
+        }
+        std::fs::rename(&self.path, &orphan).map_err(|e| SecretsError::io(&self.path, e))?;
+        tracing::warn!(
+            orphan = %orphan.display(),
+            "credentials: the keychain key of the encrypted store is gone; set the file aside and started empty"
+        );
+        *self.cache.lock() = None;
+        *self.set_aside.lock() = Some(orphan.clone());
+        Ok(orphan)
+    }
+
+    fn corrupt(&self, detail: String) -> SecretsError {
+        SecretsError::Corrupt {
+            path: self.path.clone(),
+            detail,
+        }
+    }
+}
+
+impl Backend for KeychainBackend {
+    fn kind(&self) -> StoreKind {
+        StoreKind::Keychain
+    }
+
+    fn read(&self) -> Result<Credentials> {
+        match self.load()? {
+            Loaded::Missing => Ok(Credentials::default()),
+            Loaded::Document(document) => Ok(document),
+            Loaded::KeyGone => Err(SecretsError::Reset {
+                enc: self.path.clone(),
+            }),
+        }
+    }
+
+    fn read_for_update(&self, lock: &StoreLock) -> Result<Credentials> {
+        match self.load()? {
+            Loaded::Missing => Ok(Credentials::default()),
+            Loaded::Document(document) => Ok(document),
+            Loaded::KeyGone => {
+                self.set_file_aside(lock)?;
+                Ok(Credentials::default())
+            }
+        }
+    }
+
+    fn write(&self, credentials: &Credentials, lock: &StoreLock) -> Result<()> {
+        let current = self.envelope()?;
+        let key = match (&current, self.key.fetch()?) {
+            (_, Some(key)) => key,
+            // The file was sealed with a key that no longer exists; a new key would not open it.
+            (Some(_), None) => {
+                return Err(SecretsError::Reset {
+                    enc: self.path.clone(),
+                });
+            }
+            (None, None) => self.key.create(lock)?,
+        };
+        let generation = current.map_or(1, |(envelope, _)| envelope.generation.wrapping_add(1));
+        let envelope = enc::seal(&key, self.key.account(), generation, credentials)
+            .map_err(|detail| invalid_data(&self.path, detail))?;
+        let text = envelope
+            .to_json()
+            .map_err(|e| invalid_data(&self.path, e.to_string()))?;
+        xai_grok_config::fs_atomic::write_user_file_atomically(&self.path, &text, Some(0o600))
+            .map_err(|e| SecretsError::io(&self.path, e))?;
+        let metadata =
+            std::fs::metadata(&self.path).map_err(|e| SecretsError::io(&self.path, e))?;
+        *self.cache.lock() = Some(Cached {
+            stamp: Stamp {
+                generation,
+                modified: metadata.modified().ok(),
+                len: metadata.len(),
+            },
+            document: credentials.clone(),
+        });
+        Ok(())
+    }
+
+    fn set_aside(&self) -> Option<PathBuf> {
+        self.set_aside.lock().clone()
+    }
+}
+
+fn invalid_data(path: &Path, detail: String) -> SecretsError {
+    SecretsError::io(path, std::io::Error::new(ErrorKind::InvalidData, detail))
+}

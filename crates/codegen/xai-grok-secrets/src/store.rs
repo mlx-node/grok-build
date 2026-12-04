@@ -5,11 +5,11 @@ use std::sync::{Arc, LazyLock};
 use parking_lot::Mutex;
 use xai_grok_config::CredentialStoreSetting;
 
-use crate::backend::{Backend, FileBackend, MemoryBackend};
+use crate::backend::{Backend, FileBackend, KeychainBackend, MemoryBackend};
 use crate::error::{Result, SecretsError};
 use crate::lock::StoreLock;
 use crate::model::Credentials;
-use crate::select::{Selection, StoreKind, UnavailableReason, canonical_home, select};
+use crate::select::{Backing, Selection, StoreKind, canonical_home, select};
 
 #[cfg(test)]
 #[path = "store_tests.rs"]
@@ -33,6 +33,21 @@ struct Inner {
 }
 
 impl CredentialStore {
+    #[cfg(test)]
+    pub(crate) fn with_backend(
+        home: &Path,
+        selection: Selection,
+        backend: Box<dyn Backend>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                home: home.to_path_buf(),
+                selection,
+                backend,
+            }),
+        }
+    }
+
     pub fn kind(&self) -> StoreKind {
         self.inner.backend.kind()
     }
@@ -44,6 +59,12 @@ impl CredentialStore {
     /// The canonical agent home the store belongs to.
     pub fn home(&self) -> &Path {
         &self.inner.home
+    }
+
+    /// The encrypted file this process set aside because the keychain no longer holds its key
+    /// (status `credentials_reset`): the sign-ins and values in it are gone from the store.
+    pub fn set_aside(&self) -> Option<PathBuf> {
+        self.inner.backend.set_aside()
     }
 
     /// The current document, without the lock. Whole-document atomic replaces keep this consistent.
@@ -58,7 +79,7 @@ impl CredentialStore {
         E: From<SecretsError>,
     {
         let lock = StoreLock::acquire(&self.inner.home)?;
-        let mut document = self.inner.backend.read()?;
+        let mut document = self.inner.backend.read_for_update(&lock)?;
         let before = document.clone();
         let output = f(&mut document)?;
         if document != before {
@@ -93,16 +114,11 @@ fn open_with(
     if let Some(store) = pinned.get(&home) {
         return Ok(store.clone());
     }
-    let selection = select(&home, setting)?;
-    let backend: Box<dyn Backend> = match selection.kind {
-        StoreKind::File => Box::new(FileBackend::new(&home)),
-        StoreKind::Memory => Box::new(MemoryBackend::default()),
-        // Selection names the keychain only when an OS key store is linked, and none is yet.
-        StoreKind::Keychain => {
-            return Err(SecretsError::KeychainUnavailable {
-                reason: UnavailableReason::NotBuilt,
-            });
-        }
+    let (backing, selection) = select(&home, setting)?;
+    let backend: Box<dyn Backend> = match backing {
+        Backing::Keychain(key) => Box::new(KeychainBackend::new(&home, key)),
+        Backing::File => Box::new(FileBackend::new(&home)),
+        Backing::Memory => Box::new(MemoryBackend::default()),
     };
     let store = CredentialStore {
         inner: Arc::new(Inner {

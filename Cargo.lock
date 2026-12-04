@@ -10462,14 +10462,20 @@ dependencies = [
 name = "xai-grok-secrets"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "blake3",
+ "core-foundation",
  "dunce",
  "parking_lot 0.13.0",
+ "ring",
+ "security-framework",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "windows 0.101.0",
  "xai-dirs",
  "xai-grok-config",
  "xai-grok-file-lock",

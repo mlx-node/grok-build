@@ -2,10 +2,14 @@
 //! detection and selection live in [`crate::CredentialStore`].
 
 mod file;
+mod keychain;
 mod memory;
 
 pub(crate) use file::FileBackend;
+pub(crate) use keychain::KeychainBackend;
 pub(crate) use memory::MemoryBackend;
+
+use std::path::PathBuf;
 
 use crate::error::Result;
 use crate::lock::StoreLock;
@@ -19,6 +23,17 @@ pub(crate) trait Backend: Send + Sync + std::fmt::Debug {
     /// be read is an error, never an empty store: the next write would drop every entry in it.
     fn read(&self) -> Result<Credentials>;
 
+    /// [`Self::read`] for a read-modify-write. With the lock held a backend may repair a state
+    /// that [`Self::read`] can only report.
+    fn read_for_update(&self, _lock: &StoreLock) -> Result<Credentials> {
+        self.read()
+    }
+
     /// Replace the stored document. Only callable with the store lock held.
     fn write(&self, credentials: &Credentials, lock: &StoreLock) -> Result<()>;
+
+    /// The stored file this process moved aside because it can never be read again, if any.
+    fn set_aside(&self) -> Option<PathBuf> {
+        None
+    }
 }

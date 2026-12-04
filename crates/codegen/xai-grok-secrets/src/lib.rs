@@ -12,7 +12,12 @@
 //!
 //! Invariants:
 //! - Every write holds `$GROK_HOME/credentials.lock`. A lock that cannot be taken fails the write.
-//! - A document that exists but cannot be read is an error, never an empty store.
+//! - A document that exists but cannot be read is an error, never an empty store. The one
+//!   exception: `credentials.enc` whose key item is gone can never be read again; reads report
+//!   `credentials_reset`, and the next update renames the file aside and starts empty.
+//! - The data key is created only after an explicit `NotFound`, under the lock, add-only; a failed
+//!   or slow keychain read never leads to a new key.
+//! - OS key store calls run on their own thread; a caller waits at most 8 s.
 //! - An explicit `keychain` request that cannot be met is an error, never the file.
 //! - A file-store process refuses to write once `credentials.enc` exists.
 //! - Errors and `Debug` output never carry a secret value.
@@ -20,7 +25,9 @@
 #![deny(clippy::indexing_slicing)]
 
 mod backend;
+mod enc;
 mod error;
+mod key;
 mod lock;
 mod model;
 pub mod os;

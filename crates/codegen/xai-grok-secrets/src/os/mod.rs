@@ -4,8 +4,16 @@
 
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 
 use zeroize::Zeroizing;
+
+#[cfg(test)]
+pub(crate) mod fake;
+#[cfg(all(feature = "os-keychain", target_os = "macos"))]
+pub(crate) mod macos;
+#[cfg(all(feature = "os-keychain", windows))]
+pub(crate) mod windows;
 
 /// Service name of the key item.
 pub const KEY_SERVICE: &str = "mlx-agent";
@@ -31,7 +39,7 @@ impl fmt::Debug for DataKey {
 }
 
 /// What a read of the key item found. Only `NotFound` may lead to creating a key.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum KeyRead {
     Found(DataKey),
     NotFound,
@@ -55,11 +63,13 @@ impl KeyRead {
 }
 
 /// What an add-only create of the key item did.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum KeyAdd {
     Added,
     /// Another process created the item first; read it again and use that key.
     Duplicate,
+    Locked,
+    Denied,
     Failed {
         detail: String,
     },
@@ -91,9 +101,21 @@ pub trait OsKeyStore: Send + Sync {
     fn protection(&self) -> Protection;
 }
 
-/// The OS key store this build links. No build links one yet, so every store selection lands on
-/// the file or memory backend.
-pub(crate) fn platform_key_store() -> Option<&'static dyn OsKeyStore> {
+/// The OS key store this build links: the login keychain on macOS, Credential Manager on Windows.
+#[cfg(all(feature = "os-keychain", target_os = "macos"))]
+pub(crate) fn platform_key_store() -> Option<Arc<dyn OsKeyStore>> {
+    Some(Arc::new(self::macos::MacKeyStore::login()))
+}
+
+/// The OS key store this build links: the login keychain on macOS, Credential Manager on Windows.
+#[cfg(all(feature = "os-keychain", windows))]
+pub(crate) fn platform_key_store() -> Option<Arc<dyn OsKeyStore>> {
+    Some(Arc::new(self::windows::WindowsKeyStore))
+}
+
+/// No OS key store is linked: built without `os-keychain`, or a platform without one.
+#[cfg(not(all(feature = "os-keychain", any(target_os = "macos", windows))))]
+pub(crate) fn platform_key_store() -> Option<Arc<dyn OsKeyStore>> {
     None
 }
 

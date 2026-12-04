@@ -33,6 +33,14 @@ pub enum SecretsError {
     )]
     Moved,
     #[error(
+        "the system keychain no longer holds the key of {}; the MCP sign-ins and secret values in \
+         it cannot be read and are set aside at the next change: sign in and set them again",
+        .enc.display()
+    )]
+    Reset { enc: PathBuf },
+    #[error("the system keychain failed: {detail}")]
+    KeyStore { detail: String },
+    #[error(
         "{} exists, but this process uses the file store; restart the agent so it opens the \
          keychain store",
         .enc.display()
@@ -56,11 +64,13 @@ impl SecretsError {
         match self {
             Self::Locked | Self::Denied | Self::TimedOut { .. } => "credentials_locked",
             Self::Moved => "credentials_moved",
+            Self::Reset { .. } => "credentials_reset",
             Self::StoreChanged { .. } => "credentials_store_changed",
             Self::NoHome
             | Self::Setting(_)
             | Self::InvalidEnv { .. }
             | Self::KeychainUnavailable { .. }
+            | Self::KeyStore { .. }
             | Self::Corrupt { .. }
             | Self::Io { .. }
             | Self::Lock(_) => "credentials_error",

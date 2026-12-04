@@ -1,0 +1,253 @@
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use zeroize::Zeroizing;
+
+use super::KeychainBackend;
+use crate::enc::Envelope;
+use crate::error::SecretsError;
+use crate::key::KeyFetcher;
+use crate::model::StoredValue;
+use crate::os::fake::FakeKeyStore;
+use crate::os::{DataKey, KeyRead, key_account};
+use crate::select::{Selection, SelectionReason, StoreKind, canonical_home};
+use crate::store::CredentialStore;
+use crate::{ENCRYPTED_FILE, PLAINTEXT_FILE};
+
+const SECRET: &str = "lin_api_SECRET_0123456789";
+
+/// One process's view of `home`: its own key fetcher and backend over the shared fake key store.
+fn process(home: &Path, keys: &Arc<FakeKeyStore>) -> CredentialStore {
+    process_with_wait(home, keys, Duration::from_secs(5))
+}
+
+fn process_with_wait(home: &Path, keys: &Arc<FakeKeyStore>, wait: Duration) -> CredentialStore {
+    let home = canonical_home(home).unwrap();
+    let key = KeyFetcher::new(keys.clone(), key_account(&home), wait);
+    CredentialStore::with_backend(
+        &home,
+        Selection {
+            kind: StoreKind::Keychain,
+            reason: SelectionReason::Default,
+        },
+        Box::new(KeychainBackend::new(&home, key)),
+    )
+}
+
+fn account(home: &Path) -> String {
+    key_account(&canonical_home(home).unwrap())
+}
+
+fn put(store: &CredentialStore, id: &str, text: &str) -> Result<(), SecretsError> {
+    store.update(|doc| {
+        doc.values.insert(
+            id.to_owned(),
+            StoredValue {
+                value: Zeroizing::new(text.to_owned()),
+                origin: "user".to_owned(),
+                server: "linear".to_owned(),
+                dest: "https://mcp.linear.app:443".to_owned(),
+                created_at: 1,
+            },
+        );
+        Ok::<_, SecretsError>(())
+    })
+}
+
+fn envelope(home: &Path) -> Envelope {
+    Envelope::parse(&std::fs::read(home.join(ENCRYPTED_FILE)).unwrap()).unwrap()
+}
+
+#[test]
+fn a_fresh_home_creates_one_key_on_the_first_write_and_seals_every_write() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let store = process(home.path(), &keys);
+
+    assert!(store.load().unwrap().is_empty());
+    assert_eq!(keys.reads(), 0, "no file, no key needed");
+
+    put(&store, "a", SECRET).unwrap();
+    assert_eq!(keys.adds(), 1);
+    let path = home.path().join(ENCRYPTED_FILE);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains(SECRET), "{text}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let first = envelope(home.path());
+    assert_eq!(first.account, account(home.path()));
+    assert_eq!(first.generation, 1);
+    assert!(!home.path().join(PLAINTEXT_FILE).exists());
+
+    put(&store, "b", "second").unwrap();
+    assert_eq!(envelope(home.path()).generation, 2);
+    assert_eq!(keys.adds(), 1, "the key is made once");
+    let doc = store.load().unwrap();
+    assert_eq!(doc.values["a"].value.as_str(), SECRET);
+    assert_eq!(doc.values["b"].value.as_str(), "second");
+}
+
+#[test]
+fn another_process_reads_the_document_and_sees_later_writes() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let first = process(home.path(), &keys);
+    let second = process(home.path(), &keys);
+
+    put(&first, "a", SECRET).unwrap();
+    assert_eq!(second.load().unwrap().values["a"].value.as_str(), SECRET);
+
+    put(&second, "b", "from-second").unwrap();
+    let seen = first.load().unwrap();
+    assert_eq!(seen.values["b"].value.as_str(), "from-second");
+    assert_eq!(seen.values.len(), 2);
+    assert_eq!(keys.adds(), 1);
+}
+
+#[test]
+fn a_file_from_another_home_is_moved_and_never_overwritten() {
+    let keys = FakeKeyStore::new();
+    let a = tempfile::tempdir().unwrap();
+    put(&process(a.path(), &keys), "a", SECRET).unwrap();
+    let b = tempfile::tempdir().unwrap();
+    std::fs::copy(a.path().join(ENCRYPTED_FILE), b.path().join(ENCRYPTED_FILE)).unwrap();
+    let before = std::fs::read(b.path().join(ENCRYPTED_FILE)).unwrap();
+
+    let store = process(b.path(), &keys);
+    let err = store.load().unwrap_err();
+    assert!(matches!(err, SecretsError::Moved), "{err:?}");
+    assert_eq!(err.status(), "credentials_moved");
+    let err = put(&store, "x", "y").unwrap_err();
+    assert!(matches!(err, SecretsError::Moved), "{err:?}");
+    assert_eq!(
+        std::fs::read(b.path().join(ENCRYPTED_FILE)).unwrap(),
+        before
+    );
+    assert!(keys.key(&account(b.path())).is_none(), "no key made for b");
+}
+
+#[test]
+fn a_tampered_file_is_corrupt_and_left_as_it_is() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    put(&process(home.path(), &keys), "a", SECRET).unwrap();
+    let path = home.path().join(ENCRYPTED_FILE);
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let ct = value["ct"].as_str().unwrap().to_owned();
+    let flipped = if ct.starts_with('A') { "B" } else { "A" };
+    value["ct"] = format!("{flipped}{}", &ct[1..]).into();
+    std::fs::write(&path, value.to_string()).unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let store = process(home.path(), &keys);
+    let err = store.load().unwrap_err();
+    assert!(matches!(err, SecretsError::Corrupt { .. }), "{err:?}");
+    assert!(!err.to_string().contains(SECRET), "{err}");
+    let err = put(&store, "b", "x").unwrap_err();
+    assert!(matches!(err, SecretsError::Corrupt { .. }), "{err:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn a_lost_key_reports_reset_then_sets_the_file_aside_on_the_next_change() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    put(&process(home.path(), &keys), "old", SECRET).unwrap();
+    let sealed = std::fs::read(home.path().join(ENCRYPTED_FILE)).unwrap();
+    keys.remove(&account(home.path()));
+
+    let store = process(home.path(), &keys);
+    let err = store.load().unwrap_err();
+    assert!(matches!(err, SecretsError::Reset { .. }), "{err:?}");
+    assert_eq!(err.status(), "credentials_reset");
+    assert_eq!(store.set_aside(), None, "a plain read changes nothing");
+    assert_eq!(
+        std::fs::read(home.path().join(ENCRYPTED_FILE)).unwrap(),
+        sealed
+    );
+
+    put(&store, "new", "fresh").unwrap();
+    let orphan = store
+        .set_aside()
+        .expect("the unreadable file was set aside");
+    assert!(
+        orphan
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("credentials.enc.orphan-"),
+        "{orphan:?}"
+    );
+    assert_eq!(std::fs::read(&orphan).unwrap(), sealed);
+    assert_eq!(keys.adds(), 2, "a new key for the new file");
+    let doc = process(home.path(), &keys).load().unwrap();
+    assert!(!doc.values.contains_key("old"));
+    assert_eq!(doc.values["new"].value.as_str(), "fresh");
+}
+
+#[test]
+fn a_locked_denied_or_silent_keychain_is_an_error_and_never_creates_or_falls_back() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    put(&process(home.path(), &keys), "a", SECRET).unwrap();
+    let sealed = std::fs::read(home.path().join(ENCRYPTED_FILE)).unwrap();
+
+    for answer in [KeyRead::Locked, KeyRead::Denied, KeyRead::TimedOut] {
+        keys.answer_reads(Some(answer));
+        let store = process(home.path(), &keys);
+        let err = store.load().unwrap_err();
+        assert_eq!(err.status(), "credentials_locked", "{err:?}");
+        let err = put(&store, "b", "x").unwrap_err();
+        assert_eq!(err.status(), "credentials_locked", "{err:?}");
+    }
+    keys.answer_reads(None);
+    keys.delay_reads(Duration::from_millis(300));
+    let store = process_with_wait(home.path(), &keys, Duration::from_millis(20));
+    let err = store.load().unwrap_err();
+    assert!(matches!(err, SecretsError::TimedOut { .. }), "{err:?}");
+
+    assert_eq!(keys.adds(), 1);
+    assert_eq!(
+        std::fs::read(home.path().join(ENCRYPTED_FILE)).unwrap(),
+        sealed
+    );
+    assert!(!home.path().join(PLAINTEXT_FILE).exists());
+}
+
+#[test]
+fn a_locked_keychain_on_a_fresh_home_writes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    keys.answer_reads(Some(KeyRead::Locked));
+    let store = process(home.path(), &keys);
+    let err = put(&store, "a", SECRET).unwrap_err();
+    assert!(matches!(err, SecretsError::Locked), "{err:?}");
+    assert_eq!(keys.adds(), 0, "a failed read never leads to a new key");
+    assert!(!home.path().join(ENCRYPTED_FILE).exists());
+    assert!(!home.path().join(PLAINTEXT_FILE).exists());
+}
+
+#[test]
+fn a_key_added_by_another_process_between_read_and_add_is_used() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let theirs = DataKey::new([4; 32]);
+    keys.insert(&account(home.path()), theirs.clone());
+    keys.script_reads([KeyRead::NotFound]);
+
+    put(&process(home.path(), &keys), "a", SECRET).unwrap();
+    assert_eq!(keys.adds(), 1);
+    assert_eq!(
+        keys.key(&account(home.path())).unwrap().as_bytes(),
+        theirs.as_bytes(),
+        "their key was not replaced"
+    );
+    let doc = process(home.path(), &keys).load().unwrap();
+    assert_eq!(doc.values["a"].value.as_str(), SECRET);
+}

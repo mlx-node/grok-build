@@ -8,12 +8,14 @@
 use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use xai_grok_config::CredentialStoreSetting;
 
 use crate::ENCRYPTED_FILE;
 use crate::error::{Result, SecretsError};
+use crate::key::{KEY_WAIT, KeyFetcher};
 use crate::os::{OsKeyStore, key_account, platform_key_store};
 
 #[cfg(test)]
@@ -115,6 +117,13 @@ impl SelectionReason {
     }
 }
 
+/// The backend to build, with the key access the keychain backend needs.
+pub(crate) enum Backing {
+    Keychain(Arc<KeyFetcher>),
+    File,
+    Memory,
+}
+
 /// The pinned decision for one agent home.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Selection {
@@ -159,7 +168,7 @@ fn env_request(raw: Option<OsString>) -> Result<Option<Request>> {
 pub(crate) fn select(
     canonical_home: &Path,
     setting: impl FnOnce() -> Result<CredentialStoreSetting>,
-) -> Result<Selection> {
+) -> Result<(Backing, Selection)> {
     let (request, explicit) = match env_request(std::env::var_os(STORE_ENV))? {
         Some(request) => (request, SelectionReason::Env),
         None => (Request::from(setting()?), SelectionReason::Setting),
@@ -169,29 +178,24 @@ pub(crate) fn select(
         platform_key_store(),
         os_store_allowed(),
         is_under_temp_dir(canonical_home),
-    );
+    )
+    .map(|store| KeyFetcher::new(store, key_account(canonical_home), KEY_WAIT));
     let encrypted = canonical_home.join(ENCRYPTED_FILE);
     let encrypted_exists = match std::fs::symlink_metadata(&encrypted) {
         Ok(_) => true,
         Err(e) if e.kind() == ErrorKind::NotFound => false,
         Err(e) => return Err(SecretsError::io(encrypted, e)),
     };
-    decide(
-        request,
-        explicit,
-        availability,
-        encrypted_exists,
-        &key_account(canonical_home),
-    )
+    decide(request, explicit, availability, encrypted_exists)
 }
 
 /// The OS key store if this process may use it, checked in a fixed order so the reason is stable.
-fn os_availability<'a>(
+fn os_availability(
     platform_supported: bool,
-    store: Option<&'a dyn OsKeyStore>,
+    store: Option<Arc<dyn OsKeyStore>>,
     allowed: bool,
     temp_home: bool,
-) -> Result<&'a dyn OsKeyStore, UnavailableReason> {
+) -> Result<Arc<dyn OsKeyStore>, UnavailableReason> {
     if !platform_supported {
         return Err(UnavailableReason::Platform);
     }
@@ -210,29 +214,38 @@ fn os_availability<'a>(
 fn decide(
     request: Request,
     explicit: SelectionReason,
-    availability: Result<&dyn OsKeyStore, UnavailableReason>,
+    availability: Result<Arc<KeyFetcher>, UnavailableReason>,
     encrypted_exists: bool,
-    account: &str,
-) -> Result<Selection> {
-    let selection = |kind, reason| Ok(Selection { kind, reason });
+) -> Result<(Backing, Selection)> {
+    let chosen = |backing: Backing, reason| {
+        let kind = match &backing {
+            Backing::Keychain(_) => StoreKind::Keychain,
+            Backing::File => StoreKind::File,
+            Backing::Memory => StoreKind::Memory,
+        };
+        Ok((backing, Selection { kind, reason }))
+    };
     match request {
-        Request::Memory => selection(StoreKind::Memory, explicit),
-        Request::File => selection(StoreKind::File, explicit),
+        Request::Memory => chosen(Backing::Memory, explicit),
+        Request::File => chosen(Backing::File, explicit),
         // An explicit request is never quietly turned into plaintext.
         Request::Keychain => match availability {
-            Ok(_) => selection(StoreKind::Keychain, explicit),
+            Ok(key) => chosen(Backing::Keychain(key), explicit),
             Err(reason) => Err(SecretsError::KeychainUnavailable { reason }),
         },
         Request::Auto => match availability {
-            Err(reason) => selection(StoreKind::File, SelectionReason::Unavailable(reason)),
+            Err(reason) => chosen(Backing::File, SelectionReason::Unavailable(reason)),
             // Once the encrypted store exists, a locked or denied keychain is the backend's error to
             // report; falling back here would hide those secrets behind an empty plaintext store.
-            Ok(_) if encrypted_exists => selection(StoreKind::Keychain, SelectionReason::Default),
-            Ok(store) => {
-                if store.read(account).is_reachable() {
-                    selection(StoreKind::Keychain, SelectionReason::Default)
+            Ok(key) if encrypted_exists => chosen(Backing::Keychain(key), SelectionReason::Default),
+            // First run: one read, waited on for at most `KEY_WAIT`. A found key or an explicit
+            // NotFound proves the store answers; the key is kept for the backend, so a found key
+            // is never read (and prompted for) twice.
+            Ok(key) => {
+                if key.read().is_reachable() {
+                    chosen(Backing::Keychain(key), SelectionReason::Default)
                 } else {
-                    selection(StoreKind::File, SelectionReason::KeychainUnreachable)
+                    chosen(Backing::File, SelectionReason::KeychainUnreachable)
                 }
             }
         },

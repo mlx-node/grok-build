@@ -1,12 +1,15 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use super::{
-    Request, Selection, SelectionReason, StoreKind, UnavailableReason, canonical_home, decide,
-    env_request, is_under_any, is_under_temp_dir, os_availability,
+    Backing, Request, Selection, SelectionReason, StoreKind, UnavailableReason, canonical_home,
+    decide, env_request, is_under_any, is_under_temp_dir, os_availability,
 };
 use crate::error::SecretsError;
+use crate::key::KeyFetcher;
 use crate::os::{DataKey, KeyAdd, KeyRead, OsKeyStore, Protection, key_account};
 
 /// Answers every read with a fixed state and counts reads; never creates anything.
@@ -16,11 +19,15 @@ struct FakeStore {
 }
 
 impl FakeStore {
-    fn new(answer: fn() -> KeyRead) -> Self {
-        Self {
+    fn new(answer: fn() -> KeyRead) -> Arc<Self> {
+        Arc::new(Self {
             answer,
             reads: AtomicU32::new(0),
-        }
+        })
+    }
+
+    fn reads(&self) -> u32 {
+        self.reads.load(Ordering::SeqCst)
     }
 }
 
@@ -42,18 +49,22 @@ impl OsKeyStore for FakeStore {
 
 const ACCOUNT: &str = "credentials-key:v1:00";
 
+fn fetcher(store: &Arc<FakeStore>, wait: Duration) -> Arc<KeyFetcher> {
+    KeyFetcher::new(store.clone(), ACCOUNT.to_owned(), wait)
+}
+
 fn pick(
     request: Request,
-    availability: Result<&dyn OsKeyStore, UnavailableReason>,
+    availability: Result<&Arc<FakeStore>, UnavailableReason>,
     encrypted_exists: bool,
 ) -> Result<Selection, SecretsError> {
     decide(
         request,
         SelectionReason::Setting,
-        availability,
+        availability.map(|store| fetcher(store, Duration::from_secs(5))),
         encrypted_exists,
-        ACCOUNT,
     )
+    .map(|(_, selection)| selection)
 }
 
 fn selected(kind: StoreKind, reason: SelectionReason) -> Selection {
@@ -87,10 +98,9 @@ fn env_values_parse_and_empty_counts_as_unset() {
 
 #[test]
 fn availability_reasons_come_in_a_fixed_order() {
-    let store = FakeStore::new(|| KeyRead::NotFound);
-    let store: &dyn OsKeyStore = &store;
+    let store: Arc<dyn OsKeyStore> = FakeStore::new(|| KeyRead::NotFound);
     let reason = |platform, linked: bool, allowed, temp| {
-        os_availability(platform, linked.then_some(store), allowed, temp)
+        os_availability(platform, linked.then(|| store.clone()), allowed, temp)
             .err()
             .map(UnavailableReason::as_str)
     };
@@ -113,7 +123,7 @@ fn file_and_memory_requests_never_touch_the_os_store() {
             selected(kind, SelectionReason::Setting)
         );
     }
-    assert_eq!(store.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(store.reads(), 0);
 }
 
 #[test]
@@ -137,7 +147,7 @@ fn explicit_keychain_fails_instead_of_falling_to_the_file() {
         selected(StoreKind::Keychain, SelectionReason::Setting)
     );
     assert_eq!(
-        store.reads.load(Ordering::SeqCst),
+        store.reads(),
         0,
         "the backend reports a locked keychain when it is used"
     );
@@ -165,7 +175,7 @@ fn auto_with_an_encrypted_store_stays_on_the_keychain_without_probing() {
         pick(Request::Auto, Ok(&store), true).unwrap(),
         selected(StoreKind::Keychain, SelectionReason::Default)
     );
-    assert_eq!(store.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(store.reads(), 0);
 }
 
 #[test]
@@ -180,7 +190,7 @@ fn auto_on_a_fresh_home_probes_once() {
             pick(Request::Auto, Ok(&store), false).unwrap(),
             selected(StoreKind::Keychain, SelectionReason::Default)
         );
-        assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(store.reads(), 1);
     }
     let unreachable: [fn() -> KeyRead; 4] = [
         || KeyRead::Locked,
@@ -196,8 +206,51 @@ fn auto_on_a_fresh_home_probes_once() {
             pick(Request::Auto, Ok(&store), false).unwrap(),
             selected(StoreKind::File, SelectionReason::KeychainUnreachable)
         );
-        assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(store.reads(), 1);
     }
+}
+
+#[test]
+fn a_first_run_probe_that_hangs_falls_to_the_file_after_the_wait() {
+    let store = FakeStore::new(|| {
+        std::thread::sleep(Duration::from_millis(600));
+        KeyRead::NotFound
+    });
+    let started = Instant::now();
+    let (backing, selection) = decide(
+        Request::Auto,
+        SelectionReason::Setting,
+        Ok(fetcher(&store, Duration::from_millis(50))),
+        false,
+    )
+    .unwrap();
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(matches!(backing, Backing::File));
+    assert_eq!(
+        selection,
+        selected(StoreKind::File, SelectionReason::KeychainUnreachable)
+    );
+}
+
+#[test]
+fn a_key_found_by_the_probe_is_handed_to_the_backend_and_never_read_again() {
+    let store = FakeStore::new(|| KeyRead::Found(DataKey::new([7; 32])));
+    let (backing, _) = decide(
+        Request::Auto,
+        SelectionReason::Setting,
+        Ok(fetcher(&store, Duration::from_secs(5))),
+        false,
+    )
+    .unwrap();
+    let Backing::Keychain(key) = backing else {
+        panic!("expected the keychain backend");
+    };
+    assert!(matches!(key.read(), KeyRead::Found(k) if k.as_bytes() == &[7; 32]));
+    assert_eq!(
+        store.reads(),
+        1,
+        "one OS read for probe and backend together"
+    );
 }
 
 #[test]

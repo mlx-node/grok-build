@@ -1,13 +1,12 @@
 use std::path::Path;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use xai_grok_config::CredentialStoreSetting;
 use xai_grok_file_lock::LockError;
 use zeroize::Zeroizing;
 
-use super::{CredentialStore, Inner, open_at};
-use crate::backend::{Backend, MemoryBackend};
+use super::{CredentialStore, open_at};
+use crate::backend::MemoryBackend;
 use crate::error::SecretsError;
 use crate::lock::{LOCK_FILE, StoreLock};
 use crate::model::{OAuthEntry, StoredValue};
@@ -45,6 +44,7 @@ fn file_store_writes_an_owner_only_document_and_reads_it_back() {
 
     insert(&store, "a", "secret-a").unwrap();
     let path = home.path().join(PLAINTEXT_FILE);
+    assert!(path.exists());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -180,10 +180,12 @@ fn a_home_keeps_its_first_selection_for_the_process() {
 fn auto_in_a_test_process_uses_the_file() {
     let home = tempfile::tempdir().unwrap();
     let store = open_at(&home.path().join("auto"), CredentialStoreSetting::Auto).unwrap();
-    let expected = if cfg!(any(target_os = "macos", target_os = "windows")) {
-        UnavailableReason::NotBuilt
-    } else {
+    let expected = if !cfg!(any(target_os = "macos", target_os = "windows")) {
         UnavailableReason::Platform
+    } else if cfg!(feature = "os-keychain") {
+        UnavailableReason::NotAllowed
+    } else {
+        UnavailableReason::NotBuilt
     };
     assert_eq!(
         store.selection(),
@@ -211,16 +213,14 @@ fn explicit_keychain_in_a_test_process_is_an_error() {
 #[test]
 fn memory_store_round_trips_under_the_lock() {
     let home = tempfile::tempdir().unwrap();
-    let store = CredentialStore {
-        inner: Arc::new(Inner {
-            home: home.path().to_path_buf(),
-            selection: Selection {
-                kind: StoreKind::Memory,
-                reason: SelectionReason::Env,
-            },
-            backend: Box::new(MemoryBackend::default()) as Box<dyn Backend>,
-        }),
-    };
+    let store = CredentialStore::with_backend(
+        home.path(),
+        Selection {
+            kind: StoreKind::Memory,
+            reason: SelectionReason::Env,
+        },
+        Box::new(MemoryBackend::default()),
+    );
     assert_eq!(store.kind(), StoreKind::Memory);
     store
         .update(|doc| {
