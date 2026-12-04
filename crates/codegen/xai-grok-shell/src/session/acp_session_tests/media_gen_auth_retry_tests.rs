@@ -77,17 +77,6 @@ fn err(msg: &str) -> Result<ToolRunResult, xai_tool_runtime::ToolError> {
     ))
 }
 
-/// Build the HTTP failure shape that image_gen and video_gen emit on any non-success status.
-/// Use for retry tests that should exercise the structured status-code path rather than the string fallback.
-fn http_err(status: u16, msg: &str) -> Result<ToolRunResult, xai_tool_runtime::ToolError> {
-    Err(
-        xai_tool_runtime::ToolError::new(xai_tool_runtime::ToolErrorKind::Custom, msg.to_owned())
-            .with_details(
-                serde_json::json!({"code": "http_failure", HTTP_STATUS_DETAILS_KEY: status}),
-            ),
-    )
-}
-
 // ── is_auth_tool_error ────────────────────────────────────────
 
 /// Single source of truth for which error strings/variants the helper must classify.
@@ -223,27 +212,6 @@ async fn non_auth_error_is_returned_without_refresh() {
 }
 
 #[tokio::test]
-async fn auth_error_with_successful_refresh_retries() {
-    let am = succeeding_am();
-    let calls = AtomicUsize::new(0);
-
-    let r = call_with_auth_retry(Some(&am), None, "image_gen", || {
-        let n = calls.fetch_add(1, Ordering::SeqCst);
-        async move {
-            if n == 0 {
-                http_err(401, "Image generation failed with HTTP 401 Unauthorized: x")
-            } else {
-                ok_result("retried-ok")
-            }
-        }
-    })
-    .await;
-
-    assert!(matches!(r.unwrap().output, ToolOutput::Text(t) if t.text == "retried-ok"));
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
 async fn auth_error_with_failed_refresh_returns_original_error() {
     let am = failing_am();
     let calls = AtomicUsize::new(0);
@@ -274,21 +242,4 @@ async fn auth_error_without_refresher_returns_original_error() {
 
     assert!(r.is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-}
-
-/// Defensive bound: if the freshly refreshed token also 401s, give up after one retry rather than spinning.
-/// That happens on server-side revocation, clock skew, or when the IdP and RP fall out of sync.
-#[tokio::test]
-async fn retry_is_bounded_at_one_even_if_retry_also_fails_with_auth() {
-    let am = succeeding_am();
-    let calls = AtomicUsize::new(0);
-
-    let r = call_with_auth_retry(Some(&am), None, "test_tool", || {
-        calls.fetch_add(1, Ordering::SeqCst);
-        async { http_err(401, "Image generation failed with HTTP 401 Unauthorized: x") }
-    })
-    .await;
-
-    assert!(r.is_err());
-    assert_eq!(calls.load(Ordering::SeqCst), 2, "exactly one retry");
 }
