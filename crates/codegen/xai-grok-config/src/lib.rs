@@ -19,6 +19,7 @@ pub mod compat;
 mod config_layers;
 pub mod config_override;
 mod config_requirements;
+mod credentials_store;
 pub mod deserialize;
 mod display_refresh;
 mod distribution;
@@ -57,6 +58,10 @@ pub use claude_import::{ClaudeImport, is_claude_import_marked, user_config_file}
 pub use config_layers::{
     CampaignsState, ConfigLayers, campaigns_application_disabled, campaigns_state_path,
     load_dismissed_ids, load_dismissed_ids_from_home, load_effective_config_disk_only,
+};
+pub use credentials_store::{
+    CREDENTIALS_STORE_CONFIG_PATH, CredentialStoreSetting, CredentialStoreSettingError,
+    credential_store_setting, load_credential_store_setting,
 };
 pub use display_refresh::DisplayRefreshSettings;
 pub use distribution::{Capability, Distribution};

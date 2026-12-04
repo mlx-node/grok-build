@@ -614,6 +614,13 @@ pub struct ShellEnvironmentPolicyKnownKeys {
     pub set: Option<toml::Value>,
     pub include_only: Option<toml::Value>,
 }
+/// `[credentials]` known keys, for the unrecognized-key scan only.
+/// The value is read by `xai_grok_secrets` through [`xai_grok_config::load_credential_store_setting`].
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct CredentialsKnownKeys {
+    pub store: Option<toml::Value>,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     pub features: Features,
@@ -754,6 +761,9 @@ pub struct Config {
     /// `[diagnostics]`: crash handler toggle (`load_crash_handler_enabled_sync`).
     #[serde(default, skip_serializing)]
     pub diagnostics: DiagnosticsConfig,
+    /// `[credentials]`: consumed out-of-band; see [`CredentialsKnownKeys`].
+    #[serde(default, skip_serializing)]
+    pub credentials: CredentialsKnownKeys,
     /// When running in relay/headless mode, this should be set to Writeback.
     /// Defaults to reading from GROK_STORAGE_MODE env var.
     #[serde(skip)]
@@ -1068,6 +1078,7 @@ impl Default for Config {
             storage: StorageConfig::default(),
             marketplace: MarketplaceConfig::default(),
             diagnostics: DiagnosticsConfig::default(),
+            credentials: CredentialsKnownKeys::default(),
             storage_mode: StorageMode::resolve(None, None),
             default_model_override: None,
             reasoning_effort_override: None,

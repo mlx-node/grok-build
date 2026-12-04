@@ -5954,6 +5954,8 @@ fn config_warns_on_field_typos() {
             yoloo = true
             [features]
             telmetry = true
+            [credentials]
+            stroe = "file"
         "#,
     );
     assert!(
@@ -5963,6 +5965,10 @@ fn config_warns_on_field_typos() {
     assert!(unused.iter().any(|k| k == "ui.yoloo"), "got: {unused:?}");
     assert!(
         unused.iter().any(|k| k == "features.telmetry"),
+        "got: {unused:?}"
+    );
+    assert!(
+        unused.iter().any(|k| k == "credentials.stroe"),
         "got: {unused:?}"
     );
 }
@@ -6043,6 +6049,8 @@ fn config_accepts_all_known_sections() {
             some_key = "value"
             [file_acceleration]
             routes = "fuse=on"
+            [credentials]
+            store = "file"
         "#,
     );
     assert!(
