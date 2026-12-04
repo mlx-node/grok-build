@@ -3,6 +3,7 @@
 
 use std::process::Stdio;
 
+use xai_dirs::AGENT_DIR_NAME;
 use xai_grok_pager_pty_harness::pager_binary;
 use xai_grok_test_support::{AgentEnvClear as _, agent_command_at};
 
@@ -233,7 +234,7 @@ fn enable_refuses_denied_server_from_project_path_plugin() {
     // Under $HOME so the config-path plugin is auto-trusted (folder trust is inert in dev builds).
     let project = env.home.join("project");
     let plugin = project.join("tools").join("plugin");
-    std::fs::create_dir_all(project.join(".grok")).expect("create project .grok");
+    std::fs::create_dir_all(project.join(AGENT_DIR_NAME)).expect("create project agent folder");
     std::fs::create_dir_all(&plugin).expect("create plugin dir");
     git2::Repository::init(&project).expect("git init");
     std::fs::write(plugin.join("plugin.json"), r#"{"name": "corp-plugin"}"#).expect("manifest");
@@ -243,7 +244,7 @@ fn enable_refuses_denied_server_from_project_path_plugin() {
     )
     .expect("plugin .mcp.json");
     std::fs::write(
-        project.join(".grok").join("config.toml"),
+        project.join(AGENT_DIR_NAME).join("config.toml"),
         format!("[plugins]\npaths = [\"{}\"]\n", plugin.display()),
     )
     .expect("project config.toml");
@@ -266,8 +267,8 @@ fn enable_refuses_denied_project_server_in_untrusted_folder() {
     ] {
         let mut env = blocked_env(user_config);
         env.extra_env.push(("GROK_TEST_VERSION", "1.0.0"));
-        let project_config = env.cwd.join(".grok").join("config.toml");
-        std::fs::create_dir_all(env.cwd.join(".grok")).expect("create project .grok");
+        let project_config = env.cwd.join(AGENT_DIR_NAME).join("config.toml");
+        std::fs::create_dir_all(env.cwd.join(AGENT_DIR_NAME)).expect("create project agent folder");
         std::fs::write(
             &project_config,
             format!("[mcp_servers.corp]\nurl = \"{BLOCKED_URL}\"\n{project_extra}"),
@@ -300,9 +301,9 @@ fn enable_refuses_denied_project_server_in_untrusted_folder() {
 #[ignore = "spawns the real pager binary; CI/Bazel provides PAGER_BINARY"]
 fn disable_persists_personal_disable_over_project_tier_disable() {
     let env = toggle_env("");
-    std::fs::create_dir_all(env.cwd.join(".grok")).expect("create project .grok");
+    std::fs::create_dir_all(env.cwd.join(AGENT_DIR_NAME)).expect("create project agent folder");
     std::fs::write(
-        env.cwd.join(".grok").join("config.toml"),
+        env.cwd.join(AGENT_DIR_NAME).join("config.toml"),
         "[mcp_servers.x]\nurl = \"https://x.example.test/sse\"\nenabled = false\n",
     )
     .expect("project config.toml");
@@ -400,7 +401,7 @@ fn add_refuses_denied_server_before_any_write() {
     let output = run_mcp(&env, &["add", "--transport", "http", "svc", BLOCKED_URL]);
     assert_refused_without_write(&env, &output, &env.config, &before);
 
-    let project_config = env.cwd.join(".grok").join("config.toml");
+    let project_config = env.cwd.join(AGENT_DIR_NAME).join("config.toml");
     let output = run_mcp(
         &env,
         &[

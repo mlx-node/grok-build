@@ -10288,6 +10288,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-width",
+ "xai-dirs",
  "xai-grok-test-support",
  "xai-interjection-core",
  "xai-tty-utils",
