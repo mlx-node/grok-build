@@ -429,6 +429,73 @@ async fn two_concurrent_refreshers_spend_the_rotating_refresh_token_once() {
     );
 }
 
+/// rmcp keeps the refresh guard in its future and the save runs on the blocking pool: a caller
+/// that gives up during the save drops the guard while the rotated token is still unsaved. The
+/// next refresher must wait for that save, not spend the old refresh token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refresh_cancelled_during_its_save_keeps_the_refresh_lock_until_the_save_lands() {
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    save_sign_in_in(
+        &store,
+        "github",
+        &server_url(),
+        &creds("at-0", Some("rt-0"), Some(1)),
+    )
+    .unwrap();
+    let (token_endpoint, spent) = rotating_token_endpoint().await;
+    let first = refresher(&store, &token_endpoint).await;
+    let second = refresher(&store, &token_endpoint).await;
+
+    // Hold the store lock so the first refresher's save waits inside its blocking task.
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let blocker_store = store.clone();
+    let blocker = std::thread::spawn(move || {
+        blocker_store.update(|_| {
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Ok::<_, SecretsError>(())
+        })
+    });
+    locked_rx.recv().unwrap();
+
+    // The token request takes 200 ms; the caller gives up while the save waits for the lock.
+    let cancelled = tokio::time::timeout(Duration::from_millis(600), first.refresh_token()).await;
+    assert!(
+        cancelled.is_err(),
+        "the first refresh was cancelled in its save"
+    );
+    assert_eq!(spent.lock().clone(), vec!["rt-0".to_string()]);
+
+    let second_refresh = tokio::spawn(async move { second.refresh_token().await.map(drop) });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    release_tx.send(()).unwrap();
+    blocker.join().unwrap().unwrap();
+    second_refresh
+        .await
+        .unwrap()
+        .expect("the second refresher spends the rotated token, not the spent one");
+
+    assert_eq!(
+        spent.lock().clone(),
+        vec!["rt-0".to_string(), "rt-1".to_string()]
+    );
+    use oauth2::TokenResponse as _;
+    let stored = load_sign_in_in(&store, "github", &server_url())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored
+            .token_response
+            .as_ref()
+            .and_then(|t| t.refresh_token())
+            .map(|t| t.secret().as_str()),
+        Some("rt-2")
+    );
+    drop(first);
+}
+
 #[tokio::test]
 async fn a_refresh_lock_that_cannot_be_taken_is_a_store_error() {
     let home = tempfile::tempdir().unwrap();

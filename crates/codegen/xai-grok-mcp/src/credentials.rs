@@ -4,11 +4,11 @@
 //! The plain functions block (store lock, disk, OS key store); async code calls them through
 //! `spawn_blocking`. Every failure is an error: an unreadable store never reads as "no sign-in".
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use rmcp::transport::auth::{AuthError, CredentialRefreshGuard, StoredCredentials};
 use url::Url;
-use xai_grok_secrets::{CredentialStore, OAuthEntry, SecretsError};
+use xai_grok_secrets::{CredentialStore, OAuthEntry, RefreshLock, SecretsError};
 
 use crate::rmcp;
 
@@ -253,6 +253,10 @@ pub struct McpCredentialStoreAdapter {
     observed: ObservedAccessToken,
     /// `None`: the store of the live agent home, opened on each call.
     store: Option<CredentialStore>,
+    /// The refresh lock behind the guard rmcp holds now. rmcp drops its guard when its future is
+    /// dropped, but the save runs on the blocking pool and outlives that; the save holds the lock
+    /// until the rotated token is stored.
+    refresh_lock: parking_lot::Mutex<Weak<RefreshLock>>,
 }
 
 impl McpCredentialStoreAdapter {
@@ -262,6 +266,7 @@ impl McpCredentialStoreAdapter {
             server_url,
             observed: ObservedAccessToken::default(),
             store: None,
+            refresh_lock: parking_lot::Mutex::new(Weak::new()),
         }
     }
 
@@ -272,6 +277,7 @@ impl McpCredentialStoreAdapter {
             server_url: server_url.clone(),
             observed: ObservedAccessToken::default(),
             store: Some(store),
+            refresh_lock: parking_lot::Mutex::new(Weak::new()),
         }
     }
 
@@ -311,8 +317,13 @@ impl rmcp::transport::auth::CredentialStore for McpCredentialStoreAdapter {
     }
 
     async fn save(&self, credentials: StoredCredentials) -> std::result::Result<(), AuthError> {
-        self.blocking(move |store, name, url| save_sign_in_in(store, name, url, &credentials))
-            .await
+        let refresh_lock = self.refresh_lock.lock().upgrade();
+        self.blocking(move |store, name, url| {
+            let saved = save_sign_in_in(store, name, url, &credentials);
+            drop(refresh_lock);
+            saved
+        })
+        .await
     }
 
     async fn clear(&self) -> std::result::Result<(), AuthError> {
@@ -322,9 +333,11 @@ impl rmcp::transport::auth::CredentialStore for McpCredentialStoreAdapter {
     async fn acquire_refresh_guard(
         &self,
     ) -> std::result::Result<Option<CredentialRefreshGuard>, AuthError> {
-        let lock = self
-            .blocking(|store, name, url| Ok(store.lock_oauth_refresh(&oauth_key(name, url))?))
-            .await?;
+        let lock = Arc::new(
+            self.blocking(|store, name, url| Ok(store.lock_oauth_refresh(&oauth_key(name, url))?))
+                .await?,
+        );
+        *self.refresh_lock.lock() = Arc::downgrade(&lock);
         Ok(Some(CredentialRefreshGuard::new(lock)))
     }
 }
