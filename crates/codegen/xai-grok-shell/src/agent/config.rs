@@ -616,10 +616,46 @@ pub struct ShellEnvironmentPolicyKnownKeys {
 }
 /// `[credentials]` known keys, for the unrecognized-key scan only.
 /// The value is read by `xai_grok_secrets` through [`xai_grok_config::load_credential_store_setting`].
-#[derive(Clone, Default, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Default)]
 pub struct CredentialsKnownKeys {
     pub store: Option<toml::Value>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct CredentialsTable {
+    store: Option<toml::Value>,
+}
+
+/// `credentials = "${VAR}"` reaches serde already expanded: the error for a string names its type, never
+/// its value. A table goes through the derived [`CredentialsTable`] on the caller's `MapAccess`, so
+/// `serde_ignored` still reports unknown keys.
+impl<'de> Deserialize<'de> for CredentialsKnownKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TableVisitor;
+        impl<'de> serde::de::Visitor<'de> for TableVisitor {
+            type Value = CredentialsKnownKeys;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a [credentials] table")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let table = CredentialsTable::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                Ok(CredentialsKnownKeys { store: table.store })
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Err(E::invalid_type(
+                    serde::de::Unexpected::Other("string"),
+                    &self,
+                ))
+            }
+        }
+        deserializer.deserialize_any(TableVisitor)
+    }
 }
 
 /// The value went through `${VAR}` expansion and may be a secret.
