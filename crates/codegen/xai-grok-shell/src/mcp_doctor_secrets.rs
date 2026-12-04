@@ -202,7 +202,7 @@ fn scan_command(command: &str, args: &[String]) -> TargetScan {
 /// `url` with secret-looking parts replaced, and what each finding is ("password", "path",
 /// "query parameter `key`"). A URL that does not parse is shown whole only when nothing in it
 /// starts like a token ("text").
-fn scan_url(url: &str) -> (String, Vec<String>) {
+pub(super) fn scan_url(url: &str) -> (String, Vec<String>) {
     let Ok(mut parsed) = url::Url::parse(url) else {
         return if url.split(['/', '?', '&', '=', '#']).any(looks_like_token) {
             (REDACTED.to_owned(), vec!["text".to_owned()])

@@ -91,11 +91,11 @@ pub fn remove_server_sign_ins_with<E>(
     remove_server_sign_ins_with_in(&store, server_name, commit)
 }
 
-/// Remove every sign-in of `server_name` (any URL) that a delete left behind when its config
+/// Remove every sign-in of `server_name` (any URL) that a remove left behind when its config
 /// write landed and its store write failed. The store keys carry no scope, so the caller must
-/// first check that no config still defines the server. Returns how many were removed.
-pub fn remove_orphaned_sign_ins(server_name: &str) -> Result<usize> {
-    remove_orphaned_sign_ins_in(&open_store()?, server_name)
+/// first check that no config still defines the server. Returns the URLs of the removed sign-ins.
+pub fn remove_leftover_sign_ins(server_name: &str) -> Result<Vec<String>> {
+    remove_leftover_sign_ins_in(&open_store()?, server_name)
 }
 
 /// The access token of the stored sign-in, if any. Off the async runtime.
@@ -186,7 +186,7 @@ fn remove_server_sign_ins_with_in<E>(
 
     let mut committed = false;
     let result = store.update(|document| {
-        let removed = drop_sign_ins_of(document, server_name);
+        let removed = drop_sign_ins_of(document, server_name).len();
         commit().map_err(Step::Commit)?;
         committed = true;
         Ok::<_, Step<E>>(removed)
@@ -198,15 +198,32 @@ fn remove_server_sign_ins_with_in<E>(
     })
 }
 
-fn remove_orphaned_sign_ins_in(store: &CredentialStore, server_name: &str) -> Result<usize> {
+fn remove_leftover_sign_ins_in(store: &CredentialStore, server_name: &str) -> Result<Vec<String>> {
     Ok(store.update(|document| Ok::<_, SecretsError>(drop_sign_ins_of(document, server_name)))?)
 }
 
-fn drop_sign_ins_of(document: &mut xai_grok_secrets::Credentials, server_name: &str) -> usize {
-    let prefix = format!("{server_name}:");
-    let before = document.oauth.len();
-    document.oauth.retain(|key, _| !key.starts_with(&prefix));
-    before - document.oauth.len()
+/// Drop the entries of `server_name` and return their URLs. A key is `"<server>:<url>"` and the
+/// URL starts with its HTTP scheme, so a server named `"<server>:<more>"` keeps its entries.
+fn drop_sign_ins_of(
+    document: &mut xai_grok_secrets::Credentials,
+    server_name: &str,
+) -> Vec<String> {
+    let mut removed = Vec::new();
+    document
+        .oauth
+        .retain(|key, _| match sign_in_url_of(key, server_name) {
+            Some(url) => {
+                removed.push(url.to_string());
+                false
+            }
+            None => true,
+        });
+    removed
+}
+
+fn sign_in_url_of<'k>(key: &'k str, server_name: &str) -> Option<&'k str> {
+    let url = key.strip_prefix(server_name)?.strip_prefix(':')?;
+    (url.starts_with("https://") || url.starts_with("http://")).then_some(url)
 }
 
 fn decode(server_name: &str, entry: &OAuthEntry) -> Result<StoredCredentials> {

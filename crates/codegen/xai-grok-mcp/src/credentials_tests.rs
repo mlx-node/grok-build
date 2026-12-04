@@ -215,33 +215,57 @@ async fn removing_a_server_drops_every_url_of_that_server_only() {
         ("gh", "https://a.example.com/mcp"),
         ("gh", "https://b.example.com/mcp"),
         ("ghx", "https://a.example.com/mcp"),
+        ("gh:x", "https://a.example.com/mcp"),
     ] {
         let url = Url::parse(url).unwrap();
         save_sign_in_in(&store, server, &url, &creds("at", None, None)).unwrap();
     }
     assert_eq!(remove(&store, "gh").unwrap(), 2);
     let keys: Vec<String> = store.load().unwrap().oauth.keys().cloned().collect();
-    assert_eq!(keys, vec!["ghx:https://a.example.com/mcp".to_string()]);
+    assert_eq!(
+        keys,
+        vec![
+            "gh:x:https://a.example.com/mcp".to_string(),
+            "ghx:https://a.example.com/mcp".to_string()
+        ]
+    );
     assert_eq!(remove(&store, "gh").unwrap(), 0);
 }
 
 #[test]
-fn orphaned_sign_ins_go_for_every_url_of_that_server_only() {
+fn leftover_sign_ins_go_for_every_url_of_that_name_only() {
     let home = tempfile::tempdir().unwrap();
     let store = file_store(home.path());
     for (server, url) in [
         ("gh", "https://a.example.com/mcp"),
         ("gh", "https://b.example.com/mcp"),
         ("ghx", "https://a.example.com/mcp"),
+        ("gh:x", "https://a.example.com/mcp"),
     ] {
         let url = Url::parse(url).unwrap();
         save_sign_in_in(&store, server, &url, &creds("at", None, None)).unwrap();
     }
-    assert_eq!(remove_orphaned_sign_ins_in(&store, "gh").unwrap(), 2);
+    assert_eq!(
+        remove_leftover_sign_ins_in(&store, "gh").unwrap(),
+        vec![
+            "https://a.example.com/mcp".to_string(),
+            "https://b.example.com/mcp".to_string()
+        ]
+    );
     let keys: Vec<String> = store.load().unwrap().oauth.keys().cloned().collect();
-    assert_eq!(keys, vec!["ghx:https://a.example.com/mcp".to_string()]);
+    assert_eq!(
+        keys,
+        vec![
+            "gh:x:https://a.example.com/mcp".to_string(),
+            "ghx:https://a.example.com/mcp".to_string()
+        ]
+    );
     let written = std::fs::read(home.path().join(PLAINTEXT_FILE)).unwrap();
-    assert_eq!(remove_orphaned_sign_ins_in(&store, "gh").unwrap(), 0);
+    assert!(
+        remove_leftover_sign_ins_in(&store, "gh")
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         std::fs::read(home.path().join(PLAINTEXT_FILE)).unwrap(),
         written
@@ -249,11 +273,11 @@ fn orphaned_sign_ins_go_for_every_url_of_that_server_only() {
 }
 
 #[test]
-fn orphaned_sign_ins_of_an_unreadable_store_are_an_error() {
+fn leftover_sign_ins_of_an_unreadable_store_are_an_error() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join(PLAINTEXT_FILE), b"{").unwrap();
     let store = file_store(home.path());
-    assert!(remove_orphaned_sign_ins_in(&store, "gh").is_err());
+    assert!(remove_leftover_sign_ins_in(&store, "gh").is_err());
     assert_eq!(
         std::fs::read(home.path().join(PLAINTEXT_FILE)).unwrap(),
         b"{"

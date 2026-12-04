@@ -825,7 +825,8 @@ pub async fn delete_mcp_server_config_at(
             *kept_by_commit
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(anyhow::anyhow!(
-                "MCP server '{removal}' was removed, but its sign-ins could not be removed: {e}"
+                "MCP server '{removal}' was removed, but its sign-ins could not be removed: {e}. \
+                 Remove them later with `mlx agent mcp remove {removal} --leftover-sign-ins`"
             ));
             Ok(())
         }
@@ -883,13 +884,13 @@ pub async fn delete_mcp_server_config_at(
     Ok(kept.map_or(McpServerDeletion::Removed, McpServerDeletion::SignInsKept))
 }
 
-/// After a delete found no entry: remove the sign-ins of `server_name` that an earlier delete left
-/// in the store (its config write landed, its store write failed). Only for a name that no config
-/// defines any more; the store keys carry no scope. Returns how many were removed.
-pub async fn remove_leftover_sign_ins(server_name: &str) -> Result<usize> {
+/// Remove the sign-ins of `server_name` that an earlier delete left in the store (its config write
+/// landed, its store write failed). Only for a name that no config defines any more; the store
+/// keys carry no scope. Returns the URLs of the removed sign-ins.
+pub async fn remove_leftover_sign_ins(server_name: &str) -> Result<Vec<String>> {
     let name = server_name.to_string();
     let removed = tokio::task::spawn_blocking(move || {
-        xai_grok_mcp::credentials::remove_orphaned_sign_ins(&name)
+        xai_grok_mcp::credentials::remove_leftover_sign_ins(&name)
     })
     .await??;
     Ok(removed)
@@ -1988,6 +1989,11 @@ enabled = false
             err.to_string().starts_with(
                 "MCP server 'svc' was removed, but its sign-ins could not be removed: "
             ),
+            "{err}"
+        );
+        assert!(
+            err.to_string()
+                .ends_with("`mlx agent mcp remove svc --leftover-sign-ins`"),
             "{err}"
         );
         let body = std::fs::read_to_string(&outside).unwrap();

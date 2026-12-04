@@ -98,6 +98,11 @@ pub enum McpCommand {
         /// Config to remove from. When omitted, all scopes are searched.
         #[arg(short = 's', long, value_enum)]
         scope: Option<McpScope>,
+
+        /// Remove only the sign-ins a removed server left in the credential store (its config
+        /// entry is already gone). Refused while any config of this folder defines the name.
+        #[arg(long, conflicts_with = "scope")]
+        leftover_sign_ins: bool,
     },
     /// Enable an MCP server
     Enable {
@@ -188,7 +193,12 @@ pub async fn run(mcp_args: McpArgs) -> Result<()> {
     match mcp_args.command {
         McpCommand::List { json, show_values } => run_list(json, show_values).await,
         McpCommand::Add(args) => run_add(*args).await,
-        McpCommand::Remove { name, scope } => run_remove(&name, scope).await,
+        McpCommand::Remove {
+            name,
+            leftover_sign_ins: true,
+            ..
+        } => run_remove_leftover_sign_ins(&name).await,
+        McpCommand::Remove { name, scope, .. } => run_remove(&name, scope).await,
         McpCommand::Enable { name } => run_set_enabled(&name, true).await,
         McpCommand::Disable { name } => run_set_enabled(&name, false).await,
         McpCommand::Secrets { command } => secrets::run(command).await,
@@ -1073,12 +1083,6 @@ async fn run_remove(name: &str, requested_scope: Option<McpScope>) -> Result<()>
     {
         Ok(site) => site,
         Err(RemoveError::NotFound) => {
-            // The store keys carry no scope: only an unscoped remove of a name that no config
-            // defines may clear what an earlier remove's failed store write left behind.
-            if requested_scope.is_none() && remove_leftover_sign_ins(name, &cwd).await {
-                println!("Removed leftover sign-ins of '{name}'");
-                return Ok(());
-            }
             let searched = requested_scope.map_or("user or project", McpScope::label);
             eprintln!("No MCP server named '{name}' in {searched} config");
             std::process::exit(1);
@@ -1124,27 +1128,45 @@ async fn run_remove(name: &str, requested_scope: Option<McpScope>) -> Result<()>
     kept.map_or(Ok(()), Err)
 }
 
-/// `true` when sign-ins of `name` were removed: no config `mcp remove` or a session in `cwd` reads
-/// names it (user and project `config.toml`, `.mcp.json` and other tools' files, plugins, the
-/// disabled list), so a sign-in under that name belongs to a server that is gone.
-async fn remove_leftover_sign_ins(name: &str, cwd: &Path) -> bool {
+/// `mcp remove <name> --leftover-sign-ins`: the sign-ins a remove left in the store when its config
+/// write landed and its store write failed. Sign-ins are keyed by name and URL for the whole agent
+/// home, so they go only while no config this folder reads defines the name (user and project
+/// `config.toml`, `.mcp.json` and other tools' files, plugins, the disabled list).
+async fn run_remove_leftover_sign_ins(name: &str) -> Result<()> {
+    let cwd = current_dir_or_exit();
     let known_name = name.to_string();
-    let cwd = cwd.to_path_buf();
     let known = tokio::task::spawn_blocking(move || {
         xai_grok_shell::util::config::cli_known_mcp_server_names(&cwd).contains(&known_name)
     })
-    .await
-    .unwrap_or(true);
+    .await?;
     if known {
-        return false;
+        eprintln!(
+            "MCP server '{name}' is still defined in a config this folder reads; its sign-ins \
+             belong to it and were not removed."
+        );
+        std::process::exit(1);
     }
-    match xai_grok_shell::util::config::remove_leftover_sign_ins(name).await {
-        Ok(removed) => removed > 0,
+    let removed = match xai_grok_shell::util::config::remove_leftover_sign_ins(name).await {
+        Ok(removed) => removed,
         Err(e) => {
-            eprintln!("The sign-ins of '{name}' could not be checked: {e}");
-            false
+            eprintln!("The sign-ins of '{name}' could not be removed: {e}");
+            std::process::exit(1);
         }
+    };
+    if removed.is_empty() {
+        println!("No leftover sign-ins of '{name}'");
+        return Ok(());
     }
+    let noun = if removed.len() == 1 {
+        "sign-in"
+    } else {
+        "sign-ins"
+    };
+    println!("Removed {} leftover {noun} of '{name}':", removed.len());
+    for url in &removed {
+        println!("  {}", xai_grok_shell::mcp_doctor::displayed_url(url));
+    }
+    Ok(())
 }
 
 async fn run_doctor(json: bool, name: Option<String>) -> Result<()> {
@@ -1932,13 +1954,47 @@ mod tests {
             .expect("remove with scope parses");
         match args.command {
             Some(Command::Mcp(McpArgs {
-                command: McpCommand::Remove { name, scope },
+                command:
+                    McpCommand::Remove {
+                        name,
+                        scope,
+                        leftover_sign_ins,
+                    },
             })) => {
                 assert_eq!(name, "fs");
                 assert_eq!(scope, Some(McpScope::Project));
+                assert!(!leftover_sign_ins);
             }
             other => panic!("expected mcp remove, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn remove_of_leftover_sign_ins_takes_no_scope() {
+        let args =
+            PagerArgs::try_parse_from(["grok", "mcp", "remove", "fs", "--leftover-sign-ins"])
+                .expect("remove --leftover-sign-ins parses");
+        assert!(matches!(
+            args.command,
+            Some(Command::Mcp(McpArgs {
+                command: McpCommand::Remove {
+                    scope: None,
+                    leftover_sign_ins: true,
+                    ..
+                },
+            }))
+        ));
+        let err = PagerArgs::try_parse_from([
+            "grok",
+            "mcp",
+            "remove",
+            "fs",
+            "--leftover-sign-ins",
+            "-s",
+            "user",
+        ])
+        .expect_err("a scope does not apply to leftover sign-ins");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]

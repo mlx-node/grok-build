@@ -15,6 +15,12 @@ use crate::session::mcp_servers;
 #[path = "mcp_doctor_secrets.rs"]
 mod secrets;
 
+/// `url` as the doctor shows it: a password, token-like path segments and secret-looking query
+/// values replaced.
+pub fn displayed_url(url: &str) -> String {
+    secrets::scan_url(url).0
+}
+
 // ── Report types ────────────────────────────────────────────────
 
 #[derive(Debug, Serialize)]
