@@ -5,12 +5,13 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 use super::KeychainBackend;
+use crate::backend::FileBackend;
 use crate::enc::Envelope;
 use crate::error::SecretsError;
 use crate::key::KeyFetcher;
-use crate::model::StoredValue;
+use crate::model::{Credentials, OAuthEntry, StoredValue};
 use crate::os::fake::FakeKeyStore;
-use crate::os::{DataKey, KeyRead, key_account};
+use crate::os::{DataKey, KeyAdd, KeyRead, key_account};
 use crate::select::{Selection, SelectionReason, StoreKind, canonical_home};
 use crate::store::{CredentialStore, KEY_RESET_NOTICE};
 use crate::{ENCRYPTED_FILE, PLAINTEXT_FILE};
@@ -354,4 +355,229 @@ fn a_key_add_the_caller_stopped_waiting_for_keeps_the_store_lock_until_it_lands(
         .expect("the key item still opens the file");
     assert_eq!(doc.values["b"].value.as_str(), "from-the-second-writer");
     assert_eq!(keys.adds(), 1, "the second writer found the first key");
+}
+
+/// A process that pinned the file store for `home` before the keychain store was used there.
+fn file_process(home: &Path) -> CredentialStore {
+    let home = canonical_home(home).unwrap();
+    CredentialStore::with_backend(
+        &home,
+        Selection {
+            kind: StoreKind::File,
+            reason: SelectionReason::Unavailable(crate::select::UnavailableReason::NotBuilt),
+        },
+        Box::new(FileBackend::new(&home)),
+    )
+}
+
+fn sign_in(store: &CredentialStore, key: &str, received_at: u64, token: &str) {
+    store
+        .update(|doc| {
+            doc.oauth
+                .insert(key.to_owned(), oauth_entry(received_at, token));
+            Ok::<_, SecretsError>(())
+        })
+        .unwrap();
+}
+
+fn oauth_entry(received_at: u64, token: &str) -> OAuthEntry {
+    OAuthEntry::from_value(&serde_json::json!({
+        "client_id": "c",
+        "token_response": { "access_token": token, "token_type": "bearer" },
+        "token_received_at": received_at,
+    }))
+    .unwrap()
+}
+
+fn access_token(doc: &Credentials, key: &str) -> String {
+    doc.oauth[key].to_value::<serde_json::Value>().unwrap()["token_response"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn write_plaintext(home: &Path, doc: &Credentials) {
+    std::fs::write(home.join(PLAINTEXT_FILE), &*doc.to_json().unwrap()).unwrap();
+}
+
+#[test]
+fn the_file_store_moves_into_the_keychain_store_and_a_warm_file_process_is_fenced_off() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let file = file_process(home.path());
+    sign_in(&file, "linear:https://mcp.linear.app/mcp", 100, SECRET);
+    put(&file, "v", "value-from-the-file-store").unwrap();
+    assert!(file.load().unwrap().values.contains_key("v"), "warm");
+    let plaintext = home.path().join(PLAINTEXT_FILE);
+    assert!(plaintext.exists());
+
+    let keychain = process(home.path(), &keys);
+    let doc = keychain.load().unwrap();
+    assert_eq!(
+        access_token(&doc, "linear:https://mcp.linear.app/mcp"),
+        SECRET
+    );
+    assert_eq!(
+        doc.values["v"].value.as_str(),
+        "value-from-the-file-store",
+        "values keep their ids"
+    );
+    assert!(!plaintext.exists(), "deleted after the move");
+    let sealed = std::fs::read_to_string(home.path().join(ENCRYPTED_FILE)).unwrap();
+    assert!(!sealed.contains(SECRET), "{sealed}");
+    assert_eq!(keys.adds(), 1);
+
+    let err = file.load().unwrap_err();
+    assert!(matches!(err, SecretsError::StoreChanged { .. }), "{err:?}");
+    assert_eq!(err.status(), "credentials_store_changed");
+    let err = put(&file, "late", "never-in-plaintext").unwrap_err();
+    assert!(matches!(err, SecretsError::StoreChanged { .. }), "{err:?}");
+    assert!(
+        !plaintext.exists(),
+        "the retired file is never written again"
+    );
+
+    let doc = process(home.path(), &keys).load().unwrap();
+    assert!(!doc.values.contains_key("late"));
+    assert_eq!(doc.values.len(), 1);
+    assert_eq!(doc.oauth.len(), 1);
+}
+
+#[test]
+fn the_move_keeps_the_newer_token_of_each_server_and_runs_on_an_update_too() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let keychain = process(home.path(), &keys);
+    sign_in(&keychain, "a:https://a/", 200, "a-sealed-200");
+    sign_in(&keychain, "b:https://b/", 100, "b-sealed-100");
+    let mut plaintext = Credentials::default();
+    plaintext
+        .oauth
+        .insert("a:https://a/".to_owned(), oauth_entry(150, "a-plain-150"));
+    plaintext
+        .oauth
+        .insert("b:https://b/".to_owned(), oauth_entry(300, "b-plain-300"));
+    plaintext
+        .oauth
+        .insert("c:https://c/".to_owned(), oauth_entry(1, "c-plain"));
+    write_plaintext(home.path(), &plaintext);
+
+    put(&process(home.path(), &keys), "new", "added-by-the-update").unwrap();
+    assert!(!home.path().join(PLAINTEXT_FILE).exists());
+    let doc = keychain.load().unwrap();
+    assert_eq!(access_token(&doc, "a:https://a/"), "a-sealed-200");
+    assert_eq!(access_token(&doc, "b:https://b/"), "b-plain-300");
+    assert_eq!(access_token(&doc, "c:https://c/"), "c-plain");
+    assert_eq!(doc.values["new"].value.as_str(), "added-by-the-update");
+}
+
+#[test]
+fn a_move_that_cannot_seal_keeps_the_plaintext_file() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    sign_in(&file_process(home.path()), "s:https://s/", 1, SECRET);
+    let plaintext = home.path().join(PLAINTEXT_FILE);
+    let before = std::fs::read(&plaintext).unwrap();
+
+    keys.answer_adds(Some(KeyAdd::Denied));
+    let store = process(home.path(), &keys);
+    let err = store.load().unwrap_err();
+    assert!(matches!(err, SecretsError::Denied), "{err:?}");
+    assert_eq!(std::fs::read(&plaintext).unwrap(), before);
+    assert!(!home.path().join(ENCRYPTED_FILE).exists());
+
+    keys.answer_adds(None);
+    let doc = store.load().unwrap();
+    assert_eq!(access_token(&doc, "s:https://s/"), SECRET);
+    assert!(!plaintext.exists());
+}
+
+#[test]
+fn a_move_repeated_after_a_crash_before_the_delete_writes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let file = file_process(home.path());
+    sign_in(&file, "s:https://s/", 7, SECRET);
+    let leftover = std::fs::read(home.path().join(PLAINTEXT_FILE)).unwrap();
+    process(home.path(), &keys).load().unwrap();
+    let sealed = std::fs::read(home.path().join(ENCRYPTED_FILE)).unwrap();
+    std::fs::write(home.path().join(PLAINTEXT_FILE), &leftover).unwrap();
+
+    let err = file.load().unwrap_err();
+    assert!(
+        matches!(err, SecretsError::StoreChanged { .. }),
+        "a leftover plaintext file beside the encrypted store is not read: {err:?}"
+    );
+
+    let doc = process(home.path(), &keys).load().unwrap();
+    assert_eq!(access_token(&doc, "s:https://s/"), SECRET);
+    assert!(!home.path().join(PLAINTEXT_FILE).exists());
+    assert_eq!(
+        std::fs::read(home.path().join(ENCRYPTED_FILE)).unwrap(),
+        sealed
+    );
+}
+
+#[test]
+fn an_empty_plaintext_document_is_deleted_without_making_a_key() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    write_plaintext(home.path(), &Credentials::default());
+    assert!(process(home.path(), &keys).load().unwrap().is_empty());
+    assert!(!home.path().join(PLAINTEXT_FILE).exists());
+    assert!(!home.path().join(ENCRYPTED_FILE).exists());
+    assert_eq!(keys.adds(), 0);
+    assert_eq!(keys.reads(), 0);
+}
+
+#[test]
+fn an_unreadable_plaintext_document_is_an_error_and_both_files_are_left_as_they_are() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let keychain = process(home.path(), &keys);
+    put(&keychain, "a", "sealed").unwrap();
+    let sealed = std::fs::read(home.path().join(ENCRYPTED_FILE)).unwrap();
+    let plaintext = home.path().join(PLAINTEXT_FILE);
+    std::fs::write(&plaintext, b"{\"oauth\": {\"x\": {\"access_token\": \"tok").unwrap();
+
+    let err = keychain.load().unwrap_err();
+    assert!(
+        matches!(&err, SecretsError::Corrupt { path, .. } if path.ends_with(PLAINTEXT_FILE)),
+        "{err:?}"
+    );
+    assert!(!err.to_string().contains("tok\""), "{err}");
+    let err = put(&keychain, "b", "x").unwrap_err();
+    assert!(matches!(err, SecretsError::Corrupt { .. }), "{err:?}");
+    assert!(plaintext.exists());
+    assert_eq!(
+        std::fs::read(home.path().join(ENCRYPTED_FILE)).unwrap(),
+        sealed
+    );
+}
+
+#[test]
+fn a_plaintext_store_beside_a_file_whose_key_is_gone_moves_into_the_new_file() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    put(
+        &process(home.path(), &keys),
+        "old",
+        "sealed-with-the-lost-key",
+    )
+    .unwrap();
+    keys.remove(&account(home.path()));
+    let mut plaintext = Credentials::default();
+    plaintext
+        .oauth
+        .insert("s:https://s/".to_owned(), oauth_entry(1, SECRET));
+    write_plaintext(home.path(), &plaintext);
+
+    let store = process(home.path(), &keys);
+    let doc = store.load().unwrap();
+    assert!(store.set_aside().is_some());
+    assert!(!doc.values.contains_key("old"));
+    assert_eq!(access_token(&doc, "s:https://s/"), SECRET);
+    assert!(!home.path().join(PLAINTEXT_FILE).exists());
+    let doc = process(home.path(), &keys).load().unwrap();
+    assert_eq!(access_token(&doc, "s:https://s/"), SECRET);
 }

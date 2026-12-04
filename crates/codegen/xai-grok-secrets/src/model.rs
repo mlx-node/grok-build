@@ -29,6 +29,29 @@ impl Credentials {
         self.oauth.is_empty() && self.values.is_empty()
     }
 
+    /// Take in the entries of `other`, a store being retired. Where both hold one OAuth entry, the
+    /// newer `token_received_at` wins (an entry with none is older than one with any): a stale copy
+    /// would bring back a spent refresh token. Values keep their ids; where both hold one id, the
+    /// newer `created_at` wins. Ties keep the entry already here.
+    pub(crate) fn absorb(&mut self, other: Credentials) {
+        for (key, incoming) in other.oauth {
+            match self.oauth.get(&key) {
+                Some(current) if incoming.token_received_at() <= current.token_received_at() => {}
+                _ => {
+                    self.oauth.insert(key, incoming);
+                }
+            }
+        }
+        for (id, incoming) in other.values {
+            match self.values.get(&id) {
+                Some(current) if incoming.created_at <= current.created_at => {}
+                _ => {
+                    self.values.insert(id, incoming);
+                }
+            }
+        }
+    }
+
     /// The document as JSON in a buffer that is wiped on drop.
     pub(crate) fn to_json(&self) -> serde_json::Result<Zeroizing<Vec<u8>>> {
         to_json_exact(self)
@@ -85,6 +108,18 @@ impl OAuthEntry {
     /// The raw JSON text.
     pub fn json(&self) -> &str {
         &self.0
+    }
+
+    /// The OAuth client's `token_received_at` (unix seconds), if the entry has a numeric one.
+    fn token_received_at(&self) -> Option<u64> {
+        #[derive(Deserialize)]
+        struct Stamp {
+            #[serde(default)]
+            token_received_at: Option<u64>,
+        }
+        serde_json::from_str::<Stamp>(&self.0)
+            .ok()
+            .and_then(|stamp| stamp.token_received_at)
     }
 }
 

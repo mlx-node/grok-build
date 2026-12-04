@@ -113,6 +113,27 @@ fn a_file_store_refuses_to_write_beside_an_encrypted_store() {
 }
 
 #[test]
+fn a_file_store_refuses_to_read_beside_an_encrypted_store() {
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    insert(&store, "a", "secret-a").unwrap();
+    let encrypted = home.path().join(ENCRYPTED_FILE);
+    std::fs::write(&encrypted, b"{}").unwrap();
+
+    let err = store.load().unwrap_err();
+    assert!(matches!(err, SecretsError::StoreChanged { .. }), "{err:?}");
+    std::fs::remove_file(home.path().join(PLAINTEXT_FILE)).unwrap();
+    let err = store.load().unwrap_err();
+    assert!(
+        matches!(err, SecretsError::StoreChanged { .. }),
+        "a moved-away file does not read as an empty store: {err:?}"
+    );
+
+    std::fs::remove_file(&encrypted).unwrap();
+    assert!(store.load().unwrap().is_empty());
+}
+
+#[test]
 fn no_lock_means_no_write() {
     let home = tempfile::tempdir().unwrap();
     std::fs::create_dir(home.path().join(LOCK_FILE)).unwrap();

@@ -24,6 +24,19 @@ impl FileBackend {
             encrypted: home.join(ENCRYPTED_FILE),
         }
     }
+
+    /// Once `credentials.enc` exists this home uses the keychain store, which moved the entries of
+    /// `credentials.json` into it: reading or writing the plaintext file would act on a copy no
+    /// other process sees.
+    fn refuse_beside_encrypted(&self) -> Result<()> {
+        match std::fs::symlink_metadata(&self.encrypted) {
+            Ok(_) => Err(SecretsError::StoreChanged {
+                enc: self.encrypted.clone(),
+            }),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(SecretsError::io(&self.encrypted, e)),
+        }
+    }
 }
 
 impl Backend for FileBackend {
@@ -32,30 +45,18 @@ impl Backend for FileBackend {
     }
 
     fn read(&self) -> Result<Credentials> {
-        let bytes = match std::fs::read(&self.path) {
-            Ok(bytes) => Zeroizing::new(bytes),
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Credentials::default()),
-            Err(e) => return Err(SecretsError::io(&self.path, e)),
-        };
-        tighten_to_owner_only(&self.path);
-        Credentials::from_json(&bytes).map_err(|detail| SecretsError::Corrupt {
-            path: self.path.clone(),
-            detail,
-        })
+        let document = read_plaintext(&self.path);
+        // Checked after the read: a keychain process seals `credentials.enc` before it deletes
+        // this file, so a document read while no encrypted store exists is still the current one,
+        // and a file that is gone (or still there) beside it is the retired copy.
+        self.refuse_beside_encrypted()?;
+        Ok(document?.unwrap_or_default())
     }
 
     fn write(&self, credentials: &Credentials, _lock: &StoreLock) -> Result<()> {
         // Another process moved this home to the keychain store after this one pinned the file:
         // writing here would leave new secrets in plaintext beside the encrypted store.
-        match std::fs::symlink_metadata(&self.encrypted) {
-            Ok(_) => {
-                return Err(SecretsError::StoreChanged {
-                    enc: self.encrypted.clone(),
-                });
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(SecretsError::io(&self.encrypted, e)),
-        }
+        self.refuse_beside_encrypted()?;
         let bytes = credentials.to_json().map_err(|e| {
             SecretsError::io(&self.path, std::io::Error::new(ErrorKind::InvalidData, e))
         })?;
@@ -65,6 +66,22 @@ impl Backend for FileBackend {
         xai_grok_config::fs_atomic::write_user_file_atomically(&self.path, text, Some(0o600))
             .map_err(|e| SecretsError::io(&self.path, e))
     }
+}
+
+/// The plaintext document at `path`, `None` when there is none.
+pub(crate) fn read_plaintext(path: &Path) -> Result<Option<Credentials>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(SecretsError::io(path, e)),
+    };
+    tighten_to_owner_only(path);
+    Credentials::from_json(&bytes)
+        .map(Some)
+        .map_err(|detail| SecretsError::Corrupt {
+            path: path.to_path_buf(),
+            detail,
+        })
 }
 
 /// A hand-copied file can arrive with group or world bits; reading it must not keep them.

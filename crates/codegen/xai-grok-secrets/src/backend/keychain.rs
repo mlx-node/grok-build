@@ -7,13 +7,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use parking_lot::Mutex;
 
 use super::Backend;
-use crate::ENCRYPTED_FILE;
+use super::file::read_plaintext;
 use crate::enc::{self, Envelope};
 use crate::error::{Result, SecretsError};
 use crate::key::KeyFetcher;
 use crate::lock::StoreLock;
 use crate::model::Credentials;
 use crate::select::StoreKind;
+use crate::{ENCRYPTED_FILE, PLAINTEXT_FILE};
 
 #[cfg(test)]
 #[path = "keychain_tests.rs"]
@@ -22,7 +23,9 @@ mod tests;
 /// `$GROK_HOME/credentials.enc`, sealed with the data key held in the OS key store.
 ///
 /// ```text
-/// read   no file ─► empty
+/// read   credentials.json there ─► under the lock its entries are moved in (newer token wins),
+///                                  sealed, and only then the plaintext file is deleted
+///        no file ─► empty
 ///        account ≠ this home's ─► credentials_moved
 ///        (gen, mtime, len) as last seen ─► cached document
 ///        key Found ─► decrypt (tag fails ─► corrupt, left as it is)
@@ -37,6 +40,9 @@ mod tests;
 pub(crate) struct KeychainBackend {
     home: PathBuf,
     path: PathBuf,
+    /// The file store's document. A home that was on the file store keeps its sign-ins and
+    /// values when it moves to the keychain.
+    plaintext: PathBuf,
     key: Arc<KeyFetcher>,
     cache: Mutex<Option<Cached>>,
     set_aside: Mutex<Option<PathBuf>>,
@@ -69,6 +75,7 @@ impl KeychainBackend {
         Self {
             home: home.to_path_buf(),
             path: home.join(ENCRYPTED_FILE),
+            plaintext: home.join(PLAINTEXT_FILE),
             key,
             cache: Mutex::new(None),
             set_aside: Mutex::new(None),
@@ -156,6 +163,35 @@ impl KeychainBackend {
         Ok(orphan)
     }
 
+    /// Move the entries of `credentials.json` into `document` and seal it, then delete the
+    /// plaintext file. A crash between the seal and the delete only repeats the move, which then
+    /// changes nothing.
+    fn move_plaintext_in(
+        &self,
+        mut document: Credentials,
+        lock: &StoreLock,
+    ) -> Result<Credentials> {
+        let Some(plaintext) = read_plaintext(&self.plaintext)? else {
+            return Ok(document);
+        };
+        let before = document.clone();
+        document.absorb(plaintext);
+        if document != before {
+            self.write(&document, lock)?;
+        }
+        match std::fs::remove_file(&self.plaintext) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(SecretsError::io(&self.plaintext, e)),
+        }
+        tracing::info!(
+            from = %self.plaintext.display(),
+            to = %self.path.display(),
+            "credentials: moved the file store into the encrypted store"
+        );
+        Ok(document)
+    }
+
     fn corrupt(&self, detail: String) -> SecretsError {
         SecretsError::Corrupt {
             path: self.path.clone(),
@@ -170,6 +206,10 @@ impl Backend for KeychainBackend {
     }
 
     fn read(&self) -> Result<Credentials> {
+        if path_exists(&self.plaintext)? {
+            let lock = StoreLock::acquire(&self.home)?;
+            return self.read_for_update(&lock);
+        }
         match self.load()? {
             Loaded::Missing => Ok(Credentials::default()),
             Loaded::Document(document) => Ok(document),
@@ -183,14 +223,15 @@ impl Backend for KeychainBackend {
     }
 
     fn read_for_update(&self, lock: &StoreLock) -> Result<Credentials> {
-        match self.load()? {
-            Loaded::Missing => Ok(Credentials::default()),
-            Loaded::Document(document) => Ok(document),
+        let document = match self.load()? {
+            Loaded::Missing => Credentials::default(),
+            Loaded::Document(document) => document,
             Loaded::KeyGone => {
                 self.set_file_aside(lock)?;
-                Ok(Credentials::default())
+                Credentials::default()
             }
-        }
+        };
+        self.move_plaintext_in(document, lock)
     }
 
     fn write(&self, credentials: &Credentials, lock: &StoreLock) -> Result<()> {
@@ -229,6 +270,14 @@ impl Backend for KeychainBackend {
 
     fn set_aside(&self) -> Option<PathBuf> {
         self.set_aside.lock().clone()
+    }
+}
+
+fn path_exists(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(SecretsError::io(path, e)),
     }
 }
 
