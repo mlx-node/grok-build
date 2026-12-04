@@ -290,17 +290,23 @@ jobs:
 
       - name: Package tarball (unix)
         if: runner.os != 'Windows' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
+        env:
+          REF_NAME: ${{ github.ref_name }}
         run: |
           mkdir -p dist
-          tar -czf "dist/mlx-agent-${{ github.ref_name }}-${{ matrix.asset_platform }}-${{ matrix.asset_arch }}.tar.gz" \
+          # A dispatched branch name can hold '/'; tags never do.
+          tar -czf "dist/mlx-agent-${REF_NAME//\//-}-${{ matrix.asset_platform }}-${{ matrix.asset_arch }}.tar.gz" \
             -C "target/${{ matrix.target }}/release" mlx-agent
 
       - name: Package tarball (windows)
         if: runner.os == 'Windows' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
         shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
         run: |
           mkdir -p dist
-          tar -czf "dist/mlx-agent-${{ github.ref_name }}-${{ matrix.asset_platform }}-${{ matrix.asset_arch }}.tar.gz" \
+          # A dispatched branch name can hold '/'; tags never do.
+          tar -czf "dist/mlx-agent-${REF_NAME//\//-}-${{ matrix.asset_platform }}-${{ matrix.asset_arch }}.tar.gz" \
             -C "target/${{ matrix.target }}/release" mlx-agent.exe
 
       - uses: actions/upload-artifact@v4
