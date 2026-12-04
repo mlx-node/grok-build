@@ -1,7 +1,7 @@
 //! Data APIs for `grok models`. Rendering is the client's job.
 use crate::agent::config::Config as AgentConfig;
-use xai_acp_lib::acp;
 use anyhow::Result;
+use xai_acp_lib::acp;
 use xai_acp_lib::{AcpAgentTx, acp_send};
 /// Status for the `grok models` banner (the display order is not the sampling priority; see [`AuthStatus::resolve`]).
 #[derive(Debug, PartialEq, Eq)]
@@ -98,17 +98,7 @@ mod tests {
     use crate::agent::auth_method::{LEGACY_XAI_API_KEY_ENV_VAR, XAI_API_KEY_ENV_VAR};
     use crate::agent::config::Config;
     use serial_test::serial;
-    use xai_grok_login::{AuthMode, GrokAuth};
     use xai_grok_test_support::EnvGuard;
-    const EXPECTED_LOGIN_HOST: &str = "grok.com";
-    /// A session the compiled-in backend recognises as its own, which `AuthBackend::owns` requires.
-    fn session_credential() -> GrokAuth {
-        GrokAuth {
-            key: "session-token".into(),
-            auth_mode: AuthMode::WebLogin,
-            ..GrokAuth::test_default()
-        }
-    }
     /// Isolate process-global auth sources that `AuthStatus::resolve` consults.
     /// Uses `GROK_AUTH_PATH` (not `GROK_HOME`) so a OnceLock-cached real home with `auth.json` cannot leak into these tests.
     fn isolate_auth_sources() -> (tempfile::TempDir, [EnvGuard; 7]) {
@@ -154,17 +144,6 @@ mod tests {
         let (_dir, _g) = isolate_auth_sources();
         let _key = EnvGuard::set(LEGACY_XAI_API_KEY_ENV_VAR, "legacy-key");
         assert_eq!(AuthStatus::resolve(&Config::default()), AuthStatus::ApiKey);
-    }
-    #[test]
-    #[serial]
-    fn resolve_oauth_session() {
-        let (_dir, _g) = isolate_auth_sources();
-        let json = serde_json::to_string(&session_credential()).unwrap();
-        let _auth = EnvGuard::set("GROK_AUTH", &json);
-        assert_eq!(
-            AuthStatus::resolve(&Config::default()),
-            AuthStatus::LoggedIn(EXPECTED_LOGIN_HOST.to_owned())
-        );
     }
     #[test]
     #[serial]
@@ -256,19 +235,6 @@ mod tests {
     }
     #[test]
     #[serial]
-    fn resolve_priority_session_over_byok_and_deployment() {
-        let (_dir, _g) = isolate_auth_sources();
-        let json = serde_json::to_string(&session_credential()).unwrap();
-        let _auth = EnvGuard::set("GROK_AUTH", &json);
-        let dm = crate::models::default_model();
-        let cfg = config_from_toml(&byok_and_deployment_toml(dm));
-        assert_eq!(
-            AuthStatus::resolve(&cfg),
-            AuthStatus::LoggedIn(EXPECTED_LOGIN_HOST.to_owned())
-        );
-    }
-    #[test]
-    #[serial]
     fn resolve_priority_byok_over_deployment() {
         let (_dir, _g) = isolate_auth_sources();
         let dm = crate::models::default_model();
@@ -278,9 +244,11 @@ mod tests {
             AuthStatus::ModelCredentials(dm.to_owned())
         );
     }
+    /// The local build has no IdP login to fall back to, so `disable_api_key_auth` is ignored and
+    /// per-model credentials still count.
     #[test]
     #[serial]
-    fn resolve_disable_api_key_auth_suppresses_byok_banner() {
+    fn resolve_ignores_disable_api_key_auth() {
         let (_dir, _g) = isolate_auth_sources();
         let dm = crate::models::default_model();
         let cfg = config_from_toml(&format!(
@@ -293,27 +261,10 @@ mod tests {
             api_key = "sk-byok"
             "#
         ));
-        assert_eq!(AuthStatus::resolve(&cfg), AuthStatus::NotAuthenticated);
-    }
-    #[test]
-    #[serial]
-    fn resolve_disable_api_key_auth_falls_through_to_deployment() {
-        let (_dir, _g) = isolate_auth_sources();
-        let dm = crate::models::default_model();
-        let cfg = config_from_toml(&format!(
-            r#"
-            [grok_com_config]
-            disable_api_key_auth = true
-
-            [endpoints]
-            deployment_key = "deploy-key"
-
-            [model."{dm}"]
-            model = "{dm}"
-            api_key = "sk-byok"
-            "#
-        ));
-        assert_eq!(AuthStatus::resolve(&cfg), AuthStatus::DeploymentKey);
+        assert_eq!(
+            AuthStatus::resolve(&cfg),
+            AuthStatus::ModelCredentials(dm.to_owned())
+        );
     }
     #[test]
     #[serial]

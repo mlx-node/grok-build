@@ -396,8 +396,8 @@ pub(crate) fn oidc_auth_method(issuer: &str, label: Option<&str>) -> acp::AuthMe
 mod tests {
     use super::*;
     use crate::agent::config::{Config, resolve_model_list};
-    use xai_acp_lib::acp;
     use serial_test::serial;
+    use xai_acp_lib::acp;
 
     /// When API-key credentials are advertiseable, fall through from a dead `cached_token` to non-interactive `xai.api_key` (not browser OAuth).
     /// Covers the both-advertised case: `has_cached_token` was true at initialize but the session later went missing/expired/legacy. Advertise order still puts `xai.api_key` first while `default_auth_method_id` prefers session.
@@ -874,95 +874,8 @@ mod tests {
         assert_eq!(read_xai_api_key_env().unwrap(), "new-key");
     }
 
-    // -- grok login --legacy regression coverage ------------------------ `grok login --legacy` produces a GrokAuth with `auth_mode: WebLogin`, `oidc_issuer: None`, and no `expires_at` (30-day hardcoded TTL)
-    // When this token is in the `GROK_AUTH` env var (or the legacy scope fallback in auth.json), `AuthManager::new` returns it from `current()`
-    // That feeds `has_cached_token = true` into `build_auth_methods`, which puts `cached_token` first `startup_auth_metadata()` then returns `needs_login = false`: legacy users get frictionless auth, no login screen This test pins the env-var path (highest priority in AuthManager) end-to-end
-
-    /// END-TO-END REGRESSION TEST for a legacy auth token (WebLogin, no expires_at) in the `GROK_AUTH` env var with no other auth available.
-    /// `AuthManager` MUST load it and `build_auth_methods` must advertise `cached_token` first.
-    /// The pager therefore skips the login screen (frictionless legacy auth).
-    #[test]
-    #[serial]
-    fn grok_login_legacy_token_does_not_require_login() {
-        use xai_grok_login::{AuthManager, AuthMode, GrokAuth, GrokComConfig};
-
-        // Ensure clean slate for "no other auth available".
-        let _g1 = EnvGuard::unset("GROK_AUTH_PATH");
-        let _g2 = EnvGuard::unset(XAI_API_KEY_ENV_VAR);
-
-        // Construct a legacy-style token exactly as `grok login --legacy` produces it
-        // That means WebLogin mode, no OIDC fields, no refresh_token, no expires_at (is_expired falls back to the 30-day age check)
-        let legacy_token = GrokAuth {
-            key: "legacy-relay-token".into(),
-            auth_mode: AuthMode::WebLogin,
-            create_time: chrono::Utc::now(),
-            user_id: "legacy-user".into(),
-            email: Some("legacy@example.com".into()),
-            oidc_issuer: None,
-            oidc_client_id: None,
-            refresh_token: None,
-            expires_at: None,
-            ..GrokAuth::test_default()
-        };
-
-        // Provide it via the GROK_AUTH env var (highest priority code path in AuthManager::new)
-        // This is the "legacy auth token exists in the env" case with no other auth
-        let legacy_json = serde_json::to_string(&legacy_token).expect("serialize legacy token");
-        let _g = EnvGuard::set("GROK_AUTH", &legacy_json);
-
-        // AuthManager picks it up from the env var directly (no file needed).
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = GrokComConfig::default();
-        let mgr = AuthManager::new(dir.path(), cfg);
-        let current = mgr.current();
-        assert!(
-            current.is_some(),
-            "legacy token in GROK_AUTH env MUST be loaded directly -- if this fails, \
-             users with legacy auth in env would be sent to the login screen",
-        );
-        assert_eq!(
-            current.as_ref().unwrap().key,
-            "legacy-relay-token",
-            "loaded token must match the one injected via env",
-        );
-
-        // Derive has_cached_token exactly as initialize() does
-        let has_cached_token = mgr.current().is_some();
-        assert!(has_cached_token);
-
-        // With only this legacy token (no xai api key), the first method must be cached_token so the pager skips the login screen
-        let built = build_auth_methods(AuthMethodsBuildInputs {
-            has_external_api_key: false,
-            has_cached_token,
-            ..default_inputs()
-        });
-
-        assert_eq!(
-            first_kind(&built.methods),
-            Some(AuthMethodKind::CachedToken),
-            "legacy token in env: cached_token MUST be auth_methods.first() \
-             (pager startup_auth_metadata returns needs_login=false)",
-        );
-        assert!(
-            built
-                .methods
-                .first()
-                .is_some_and(|m| !AuthMethodKind::from_id(m.id()).needs_interactive_login()),
-            "auth_methods.first() MUST NOT need interactive login when legacy token \
-             is in env -- prevents login screen regression",
-        );
-        assert_eq!(
-            built
-                .default_auth_method_id
-                .as_ref()
-                .map(|id| id.0.as_ref()),
-            Some(CACHED_TOKEN_AUTH_METHOD_ID),
-        );
-    }
-
-    /// Negative case for the legacy flow: when auth.json does NOT contain a legacy-scope entry, AuthManager::current() is None.
-    /// has_cached_token is then false and build_auth_methods advertises only the login method.
-    /// This pins the predicate's "no" answer so the test above isn't trivially passing.
+    /// The local `AuthManager` reads neither `GROK_AUTH` nor auth.json, so it never holds a token:
+    /// `has_cached_token` is false and `build_auth_methods` advertises only the login method.
     #[test]
     #[serial]
     fn no_legacy_token_means_no_cached_token_advertised() {
