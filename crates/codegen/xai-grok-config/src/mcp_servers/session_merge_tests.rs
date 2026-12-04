@@ -23,6 +23,7 @@ fn client_list_replaces_only_a_different_definition_and_keeps_a_matching_source(
     );
     let plugin = PluginMcpServers {
         plugin_name: "native-plugin".to_owned(),
+        id: "user/native-plugin".to_owned(),
         root: workspace.path().join("native-plugin"),
         data_dir: workspace.path().join("native-plugin-data"),
         scope: McpServerScope::User,

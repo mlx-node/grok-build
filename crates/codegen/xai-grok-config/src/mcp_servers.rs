@@ -9,6 +9,7 @@
 mod config_toml;
 mod json_config;
 mod preferences;
+mod secret_ref;
 mod server_details;
 mod server_list;
 mod session_merge;
@@ -39,6 +40,10 @@ pub use json_config::{
 };
 pub use preferences::{
     McpPreferencesLoad, load_mcp_preferences, load_mcp_preferences_from, mcp_preferences_path,
+};
+pub use secret_ref::{
+    SecretBinding, SecretBindings, SecretOrigin, SecretRef, SecretRefKind, has_secret_refs,
+    http_secret_dest, secret_dest, stdio_secret_dest,
 };
 pub use server_details::{
     McpServerDetails, McpServerOAuth, McpServerScope, McpServerSkipReason, McpServerSource,
@@ -82,6 +87,8 @@ pub enum McpServerOrigin {
 
 pub struct PluginMcpServers {
     pub plugin_name: String,
+    /// The plugin's stable id (scope, root and name); secret values are bound to it.
+    pub id: String,
     pub root: PathBuf,
     pub data_dir: PathBuf,
     pub scope: McpServerScope,
@@ -184,9 +191,7 @@ impl McpServerOrigin {
                 path: crate::grok_home().join(crate::USER_CONFIG_FILENAME),
             },
             McpServerSource::Plugin {
-                plugin_name,
-                path,
-                scope: _,
+                plugin_name, path, ..
             } => McpServerOrigin::Plugin { plugin_name, path },
             McpServerSource::ClaudeUser { path } | McpServerSource::ClaudeProject { path } => {
                 McpServerOrigin::ClaudeJson { path }

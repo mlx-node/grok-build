@@ -78,6 +78,7 @@ impl<'a> DefinitionResolver<'a> {
                 return skipped(McpServerSkipReason::InvalidSetup { reason });
             }
         };
+        let secret_ref_keys = config.secret_ref_keys();
         config.expand_strings(self.substitute);
         let Some(transport) = config.resolve_transport(name) else {
             tracing::warn!(server = %name, "MCP server has an empty 'url'; skipping");
@@ -92,6 +93,7 @@ impl<'a> DefinitionResolver<'a> {
             timeouts: McpServerTimeouts::default(),
             disabled_tools: BTreeSet::new(),
             oauth: config.oauth_settings(),
+            secret_ref_keys,
         }))
     }
 }
@@ -229,6 +231,7 @@ impl UserMcpConfig {
                 source: McpServerSource::Client,
                 timeouts: McpServerTimeouts::default(),
                 disabled_tools: BTreeSet::new(),
+                secret_ref_keys: BTreeSet::new(),
             };
             match replaced {
                 Some(known) => *known = client,
@@ -341,6 +344,7 @@ pub(crate) fn non_toml_definitions(
         };
         let source = McpServerSource::Plugin {
             plugin_name: plugin.plugin_name.clone(),
+            id: plugin.id.clone(),
             path: plugin.root.clone(),
             scope: plugin.scope,
         };

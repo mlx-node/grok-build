@@ -195,6 +195,7 @@ pub(crate) fn plugin_mcp_servers(
 ) -> xai_grok_config::mcp_servers::PluginMcpServers {
     xai_grok_config::mcp_servers::PluginMcpServers {
         plugin_name: plugin.name.clone(),
+        id: plugin.id.to_string(),
         root: plugin.root.clone(),
         data_dir: plugin.data_dir(),
         scope: xai_grok_config::mcp_servers::McpServerScope::from(plugin.scope),

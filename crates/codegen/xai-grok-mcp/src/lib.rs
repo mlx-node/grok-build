@@ -7,6 +7,7 @@
 //! 2. **Owns MCP-specific integration code**:
 //!    - [`credentials`]: MCP OAuth sign-ins in the agent credential store and the rmcp `CredentialStore` adapter.
 //!    - `auth_status`: decides auth for HTTP servers from what is on disk.
+//!    - `secret_refs`: replaces `secret:` refs in env and header values with stored values at spawn.
 //!    - [`oauth`]: browser-based OAuth flow with cross-process and in-process dedup.
 //!    - [`oauth_config`]: re-exports the `xai-grok-config` types that hold BYO OAuth settings from `config.toml`.
 //!    - [`servers`]: MCP transport layer (rmcp's `StreamableHttpClientTransport` and `TokioChildProcess`).
@@ -48,6 +49,7 @@ pub mod oauth;
 pub mod oauth_config;
 pub mod oauth_http_client;
 pub mod owned_clients;
+mod secret_refs;
 pub mod servers;
 pub mod shared_mcp_state;
 mod token_task;

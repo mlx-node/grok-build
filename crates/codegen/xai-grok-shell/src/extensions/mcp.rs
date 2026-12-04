@@ -784,9 +784,18 @@ pub(crate) async fn init_agent_mcp_pool(
         (state.configs.clone(), generation, init_claim)
     };
 
+    // The pool holds no plugin servers. Compat only switches other tools' files on or off, and
+    // their servers never use stored values.
+    let secret_bindings = crate::session::managed_mcp::secret_bindings_for(
+        &configs,
+        cwd,
+        None,
+        &xai_grok_tools::types::compat::CompatConfig::default(),
+    );
     let noop = xai_grok_session_events::EventWriter::noop();
     let ctx = crate::session::mcp_servers::McpSpawnCtx::standalone(&noop)
-        .with_oauth_discovery(crate::session::mcp_servers::McpOauthDiscovery::Network);
+        .with_oauth_discovery(crate::session::mcp_servers::McpOauthDiscovery::Network)
+        .with_secret_bindings(&secret_bindings);
     let meta = Default::default();
     let oauth = Default::default();
     let results = start_mcp_servers(configs, Some(cwd), &meta, &oauth, &ctx).await;
@@ -1547,13 +1556,14 @@ struct McpAuthStatusRequest {
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub struct McpAuthStatusEntry {
     pub server_name: String,
-    /// `needs_auth`, or the credential store status that kept the server from starting
-    /// (`credentials_locked`, `credentials_moved`, `credentials_reset`,
-    /// `credentials_store_changed`, `credentials_error`).
+    /// `needs_auth`, or the credential status that kept the server from starting: `needs_secret`
+    /// (a `secret:` ref with no usable stored value), `credentials_locked`, `credentials_moved`,
+    /// `credentials_reset`, `credentials_store_changed`, `credentials_error`.
     pub status: &'static str,
 }
 
-/// One entry per server that needs the user: a sign-in, or a readable credential store.
+/// One entry per server that needs the user: a sign-in, a stored secret value, or a readable
+/// credential store.
 pub(crate) fn auth_status_entries(
     state: &crate::session::mcp_servers::McpState,
 ) -> Vec<McpAuthStatusEntry> {

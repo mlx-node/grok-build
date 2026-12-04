@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use serde::Serialize;
-use xai_grok_config::mcp_servers::{McpServerOrigin, SessionMcpTier};
+use xai_grok_config::mcp_servers::{
+    McpServerOrigin, SecretBindings, SessionMcpTier, has_secret_refs,
+};
 use xai_grok_tools::types::config_source::ConfigSource;
 
 use crate::session::mcp_servers;
@@ -299,11 +301,13 @@ fn check_command_exists(command: &str) -> Check {
 async fn check_server_start(
     acp_server: xai_acp_lib::acp::McpServer,
     cwd: &Path,
+    secret_bindings: &SecretBindings,
 ) -> Result<(mcp_servers::McpClient, Check), Check> {
     let start = std::time::Instant::now();
     let noop = xai_grok_session_events::EventWriter::noop();
     let ctx = mcp_servers::McpSpawnCtx::standalone(&noop)
-        .with_oauth_discovery(mcp_servers::McpOauthDiscovery::Network);
+        .with_oauth_discovery(mcp_servers::McpOauthDiscovery::Network)
+        .with_secret_bindings(secret_bindings);
     match mcp_servers::start_mcp_server(acp_server, Some(cwd), None, None, &ctx).await {
         Ok(client) => {
             let elapsed = start.elapsed();
@@ -460,6 +464,7 @@ async fn check_server(
     server: xai_acp_lib::acp::McpServer,
     source_label: &str,
     cwd: &Path,
+    secret_bindings: &SecretBindings,
 ) -> McpServerStatus {
     let name = mcp_servers::mcp_server_name(&server).to_string();
     let (transport, target) = describe_server(&server);
@@ -486,7 +491,7 @@ async fn check_server(
         }
     }
 
-    match check_server_start(server, cwd).await {
+    match check_server_start(server, cwd, secret_bindings).await {
         Err(check) => {
             checks.push(check);
         }
@@ -742,6 +747,21 @@ pub async fn run_doctor(cwd: &Path, name_filter: Option<&str>) -> DoctorReport {
 
     const PROBE_CONCURRENCY: usize = 8;
 
+    // Same rule as a session spawn: only the agent's own definitions use stored secret values.
+    let probed: Vec<xai_acp_lib::acp::McpServer> =
+        to_probe.iter().map(|d| d.server.clone()).collect();
+    let secret_bindings = if probed.iter().any(has_secret_refs) {
+        crate::session::managed_mcp::secret_bindings_for(
+            &probed,
+            cwd,
+            Some(&crate::util::config::load_cli_plugin_registry(cwd)),
+            &xai_grok_tools::types::compat::CompatConfig::default(),
+        )
+    } else {
+        SecretBindings::default()
+    };
+    let secret_bindings = &secret_bindings;
+
     // Classify each server's origin the way the session merge does, so the
     // doctor's verdicts match what actually loads.
     let blocked = policy_blocked_reasons(&to_probe, &project_names, ms);
@@ -769,7 +789,7 @@ pub async fn run_doctor(cwd: &Path, name_filter: Option<&str>) -> DoctorReport {
                         healthy: false,
                     };
                 }
-                check_server(d.server, &label, cwd).await
+                check_server(d.server, &label, cwd, secret_bindings).await
             }
         })
         .buffer_unordered(PROBE_CONCURRENCY)

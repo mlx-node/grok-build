@@ -1,11 +1,11 @@
 use xai_acp_lib::acp;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::path::PathBuf;
 
-use crate::mcp_servers::{McpServerOAuth, McpServerTransport};
+use crate::mcp_servers::{McpServerOAuth, McpServerTransport, SecretRef};
 
 /// The external `acp::McpServer` type has no field for OAuth client settings.
 #[derive(Debug, Clone, Default)]
@@ -281,6 +281,21 @@ impl McpServerConfig {
             Ok(()) => McpSetupResolution::Resolved(Box::new(resolved)),
             Err(e) => McpSetupResolution::Invalid(e),
         }
+    }
+
+    /// The env or header names whose value is a whole `secret:` ref. Call it before
+    /// [`Self::expand_strings`]: a ref that only appears after `${VAR}` expansion is a literal.
+    pub fn secret_ref_keys(&self) -> BTreeSet<String> {
+        let values = match &self.transport {
+            McpServerTransportConfig::Stdio { env, .. } => env,
+            McpServerTransportConfig::StreamableHttp { headers, .. } => headers,
+        };
+        values
+            .iter()
+            .flatten()
+            .filter(|(_, value)| SecretRef::parse(value).is_some())
+            .map(|(key, _)| key.clone())
+            .collect()
     }
 
     pub fn expand_strings(&mut self, sub: &dyn Fn(&str) -> String) {

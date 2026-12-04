@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::future::Future;
 use std::sync::{Arc, LazyLock};
 use xai_grok_config::BearerTokenPath;
+use xai_grok_config::mcp_servers::SecretBindings;
 use xai_grok_telemetry::region;
 use xai_grok_telemetry::region::Parent;
 
@@ -929,8 +930,9 @@ impl McpState {
         self.unreachable_retry.remove(name);
     }
 
-    /// Record a spawn failure caused by an unreadable credential store ([`McpError::Credentials`]).
-    /// Not retried on a timer: the store stays unreadable until the user acts (unlock, restart).
+    /// Record a spawn failure for a credential reason ([`McpError::Credentials`]): an unreadable
+    /// store or a missing secret value. Not retried on a timer: both last until the user acts
+    /// (unlock, restart, set the value).
     pub fn record_credential_failure(&mut self, name: &str, status: &'static str, detail: String) {
         self.auth_required.remove(name);
         self.init_failed.insert(name.to_string(), detail);
@@ -1287,9 +1289,11 @@ pub enum McpError {
     #[error("MCP server '{server}': unreachable during startup (connection failed; will retry)")]
     Unreachable { server: String },
 
-    /// Pre-spawn gate: the credential store could not be read and the server needs a sign-in (it
-    /// challenged the configured headers, or the store holds an unreadable entry for it). Not an
-    /// auth verdict: a browser sign-in cannot help while the store is unreadable.
+    /// Pre-spawn gate: the server needs something from the credential store that it cannot get.
+    /// Either the store could not be read while the server needs a sign-in (it challenged the
+    /// configured headers, or the store holds an unreadable entry for it) or a `secret:` ref of
+    /// the server, or a ref has no stored value this definition may use (`needs_secret`). Not an
+    /// auth verdict: a browser sign-in cannot help.
     #[error("MCP server '{server}': {detail}")]
     Credentials {
         server: String,
@@ -4805,6 +4809,8 @@ pub struct McpSpawnCtx<'a> {
     pub(crate) scope: Option<&'a ProcessScope>,
     pub(crate) discovery: McpOauthDiscovery,
     send_grok_agent_id_header: bool,
+    /// The definitions the agent loaded itself. Without them no `secret:` ref resolves.
+    secret_bindings: Option<&'a SecretBindings>,
 }
 
 impl<'a> McpSpawnCtx<'a> {
@@ -4821,6 +4827,7 @@ impl<'a> McpSpawnCtx<'a> {
             scope,
             discovery: McpOauthDiscovery::Disk,
             send_grok_agent_id_header: false,
+            secret_bindings: None,
         }
     }
 
@@ -4837,12 +4844,20 @@ impl<'a> McpSpawnCtx<'a> {
             scope: None,
             discovery: McpOauthDiscovery::Disk,
             send_grok_agent_id_header: false,
+            secret_bindings: None,
         }
     }
 
     #[must_use]
     pub fn with_oauth_discovery(mut self, discovery: McpOauthDiscovery) -> Self {
         self.discovery = discovery;
+        self
+    }
+
+    /// Lets the servers among `bindings` use their stored `secret:` values.
+    #[must_use]
+    pub fn with_secret_bindings(mut self, bindings: &'a SecretBindings) -> Self {
+        self.secret_bindings = Some(bindings);
         self
     }
 }
@@ -4855,6 +4870,9 @@ pub async fn start_mcp_server(
     ctx: &McpSpawnCtx<'_>,
 ) -> Result<McpClient, McpError> {
     // No whole-start timer here: `InstrumentationTimer` holds a Chrome-mode span guard that must not cross an await (it is `!Send` and tracing's span stack is per-thread), and this fn awaits on every transport. Durations are carried by the per-transport telemetry events instead.
+    // The only place a stored secret value enters a server definition; never log `mcp_server` below.
+    let mcp_server =
+        crate::secret_refs::resolve_secret_refs(mcp_server, ctx.secret_bindings).await?;
     match mcp_server {
         acp::McpServer::Stdio(acp::McpServerStdio {
             name,
