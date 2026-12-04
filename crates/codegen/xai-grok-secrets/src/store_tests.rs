@@ -284,6 +284,47 @@ fn the_first_open_deletes_the_legacy_oauth_file_unread_and_reports_it_once() {
     assert!(legacy.exists());
 }
 
+/// Deleting the name of a linked legacy file leaves its tokens in the file it shares: the warning
+/// names that copy, which is never deleted here.
+#[cfg(unix)]
+#[test]
+fn a_linked_legacy_oauth_file_names_the_copy_its_delete_leaves() {
+    use crate::test_logs::warnings_of;
+
+    const TOKEN: &str = "legacy-refresh-token-SENTINEL";
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("mcp_credentials.json");
+    std::fs::write(&target, format!("{{\"s:https://x/\": \"{TOKEN}\"}}")).unwrap();
+    std::os::unix::fs::symlink(&target, home.path().join(LEGACY_OAUTH_FILE)).unwrap();
+
+    let (store, warnings) = warnings_of(|| file_store(home.path()));
+    assert!(
+        std::fs::symlink_metadata(home.path().join(LEGACY_OAUTH_FILE)).is_err(),
+        "the link is gone"
+    );
+    assert!(std::fs::read_to_string(&target).unwrap().contains(TOKEN));
+    let target = dunce::canonicalize(&target).unwrap();
+    assert!(
+        warnings.contains(&format!("remaining={}", target.display())),
+        "the copy left behind is named: {warnings}"
+    );
+    assert!(!warnings.contains(TOKEN), "{warnings}");
+    assert_eq!(store.take_reset_notice(), Some(LEGACY_RESET_NOTICE));
+
+    let other_home = tempfile::tempdir().unwrap();
+    let other_name = other_home.path().join("old-copy.json");
+    std::fs::write(&other_name, TOKEN).unwrap();
+    std::fs::hard_link(&other_name, other_home.path().join(LEGACY_OAUTH_FILE)).unwrap();
+    let (_store, warnings) = warnings_of(|| file_store(other_home.path()));
+    assert!(!other_home.path().join(LEGACY_OAUTH_FILE).exists());
+    assert!(other_name.exists());
+    assert!(
+        warnings.contains("other_names=1"),
+        "the other name is reported: {warnings}"
+    );
+}
+
 #[test]
 fn an_open_with_no_legacy_file_has_no_notice() {
     let home = tempfile::tempdir().unwrap();

@@ -38,11 +38,14 @@ mod enc;
 mod error;
 mod key;
 mod legacy;
+mod linked;
 mod lock;
 mod model;
 pub mod os;
 mod select;
 mod store;
+#[cfg(test)]
+mod test_logs;
 mod values;
 
 pub use error::{Result, SecretsError};

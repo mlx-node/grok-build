@@ -16,6 +16,7 @@ use crate::os::fake::FakeKeyStore;
 use crate::os::{DataKey, KeyAdd, KeyRead, key_account};
 use crate::select::{Selection, SelectionReason, StoreKind, canonical_home};
 use crate::store::{CredentialStore, KEY_RESET_NOTICE};
+use crate::test_logs::warnings_of;
 use crate::{ENCRYPTED_FILE, PLAINTEXT_FILE};
 
 const SECRET: &str = "lin_api_SECRET_0123456789";
@@ -835,31 +836,6 @@ fn a_save_never_waits_for_another_keychain_process_refresh() {
     assert_eq!(access_token(&doc, REFRESHED), "rt2");
     assert_eq!(access_token(&doc, OTHER), "other-rt1");
     assert!(!home.path().join(PLAINTEXT_FILE).exists());
-}
-
-/// Log output at WARN and above while `f` runs on this thread.
-fn warnings_of<T>(f: impl FnOnce() -> T) -> (T, String) {
-    #[derive(Clone, Default)]
-    struct Logs(Arc<parking_lot::Mutex<Vec<u8>>>);
-    impl std::io::Write for Logs {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let logs = Logs::default();
-    let writer = logs.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::WARN)
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let output = tracing::subscriber::with_default(subscriber, f);
-    let text = String::from_utf8(logs.0.lock().clone()).unwrap();
-    (output, text)
 }
 
 #[cfg(unix)]

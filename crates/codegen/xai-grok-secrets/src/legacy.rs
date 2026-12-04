@@ -5,6 +5,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use crate::error::{Result, SecretsError};
+use crate::linked::{OtherCopy, other_copy};
 use crate::lock::StoreLock;
 
 /// File name of the old plaintext OAuth store inside the agent home.
@@ -23,9 +24,25 @@ pub(crate) fn remove_legacy_oauth_file(home: &Path) -> Result<bool> {
         Err(e) => return Err(SecretsError::io(&path, e)),
     }
     let _lock = StoreLock::acquire(home)?;
+    let copy = other_copy(&path)?;
     match std::fs::remove_file(&path) {
         Ok(()) => {
-            tracing::warn!(path = %path.display(), "{LEGACY_RESET_NOTICE}");
+            match copy {
+                None => tracing::warn!(path = %path.display(), "{LEGACY_RESET_NOTICE}"),
+                Some(OtherCopy::LinkTarget(target)) => tracing::warn!(
+                    path = %path.display(),
+                    remaining = %target.display(),
+                    "{LEGACY_RESET_NOTICE} The removed name was a link; the file it pointed at \
+                     still holds the old sign-ins in plaintext: delete it"
+                ),
+                #[cfg(unix)]
+                Some(OtherCopy::OtherNames(other_names)) => tracing::warn!(
+                    path = %path.display(),
+                    other_names,
+                    "{LEGACY_RESET_NOTICE} The file has other names (hard links) that still hold \
+                     the old sign-ins in plaintext: delete them"
+                ),
+            }
             Ok(true)
         }
         // Another process deleted it first and reports the reset itself.

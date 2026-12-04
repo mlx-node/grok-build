@@ -11,6 +11,7 @@ use super::{Backend, ForUpdate};
 use crate::enc::{self, Envelope};
 use crate::error::{Result, SecretsError};
 use crate::key::KeyFetcher;
+use crate::linked::{OtherCopy, other_copy};
 use crate::lock::{FileStoreSave, StoreLock, try_hold_file_store_save};
 use crate::model::Credentials;
 use crate::os::{DataKey, is_key_account};
@@ -90,15 +91,6 @@ impl Moved {
             } => document,
         }
     }
-}
-
-/// Where the plaintext of `credentials.json` stays after its name is deleted.
-enum PlaintextCopy {
-    /// `credentials.json` is a symbolic link to this file.
-    LinkTarget(PathBuf),
-    /// `credentials.json` is a hard link; this many other names hold the same file.
-    #[cfg(unix)]
-    OtherNames(u64),
 }
 
 enum Loaded {
@@ -233,7 +225,7 @@ impl KeychainBackend {
     /// save lock of every entry there (taken after the store lock, so only tried, never waited
     /// for here; a refresh takes it before the store lock).
     fn move_plaintext_in(&self, mut document: Credentials, lock: &StoreLock) -> Result<Moved> {
-        let copy = self.plaintext_copy()?;
+        let copy = other_copy(&self.plaintext)?;
         let Some(plaintext) = read_plaintext(&self.plaintext)? else {
             return Ok(Moved::Done(document));
         };
@@ -267,7 +259,7 @@ impl KeychainBackend {
                 to = %self.path.display(),
                 "credentials: moved the file store into the encrypted store"
             ),
-            Some(PlaintextCopy::LinkTarget(target)) => tracing::warn!(
+            Some(OtherCopy::LinkTarget(target)) => tracing::warn!(
                 from = %self.plaintext.display(),
                 remaining = %target.display(),
                 "credentials: moved the file store into the encrypted store and removed the \
@@ -275,7 +267,7 @@ impl KeychainBackend {
                  delete it"
             ),
             #[cfg(unix)]
-            Some(PlaintextCopy::OtherNames(other_names)) => tracing::warn!(
+            Some(OtherCopy::OtherNames(other_names)) => tracing::warn!(
                 from = %self.plaintext.display(),
                 other_names,
                 "credentials: moved the file store into the encrypted store; the plaintext file \
@@ -283,31 +275,6 @@ impl KeychainBackend {
             ),
         }
         Ok(Moved::Done(document))
-    }
-
-    /// A copy of `credentials.json` that deleting that name leaves behind. Asked before the move:
-    /// once the link is gone, nothing names the file it pointed at. The copy is never deleted
-    /// here; it may live outside the agent home or be shared.
-    fn plaintext_copy(&self) -> Result<Option<PlaintextCopy>> {
-        let metadata = match std::fs::symlink_metadata(&self.plaintext) {
-            Ok(metadata) => metadata,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(SecretsError::io(&self.plaintext, e)),
-        };
-        if metadata.file_type().is_symlink() {
-            let target = dunce::canonicalize(&self.plaintext)
-                .or_else(|_| std::fs::read_link(&self.plaintext))
-                .map_err(|e| SecretsError::io(&self.plaintext, e))?;
-            return Ok(Some(PlaintextCopy::LinkTarget(target)));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if metadata.nlink() > 1 {
-                return Ok(Some(PlaintextCopy::OtherNames(metadata.nlink() - 1)));
-            }
-        }
-        Ok(None)
     }
 
     fn corrupt(&self, detail: String) -> SecretsError {
