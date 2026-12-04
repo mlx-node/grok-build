@@ -709,43 +709,16 @@ fn set_mcp_server_enabled_field(
     }
 }
 
-/// Also removes the server from `disabled_mcp_servers`, so a newly defined server starts enabled.
-pub(crate) async fn save_mcp_server_config(
-    server_name: &str,
-    config: &McpServerConfig,
-) -> Result<()> {
-    save_mcp_server_config_at(&config_path(), server_name, config).await
-}
+#[path = "mcp_upsert.rs"]
+mod upsert;
+pub use upsert::{McpServerUpsert, McpUpsertError, McpValueEdit, upsert_mcp_server_at};
 
-pub async fn save_mcp_server_config_at(
-    path: &std::path::Path,
+/// [`upsert_mcp_server_at`] on the user config.
+pub(crate) async fn upsert_mcp_server(
     server_name: &str,
-    config: &McpServerConfig,
-) -> Result<()> {
-    let name = server_name.to_string();
-    let serialized = toml::Value::try_from(config)
-        .map_err(|e| anyhow::anyhow!("failed to serialize MCP server config: {e}"))?;
-    rmw_mcp_toml(path, McpMissing::EmptyTable, false, move |table| {
-        let servers = table
-            .entry("mcp_servers")
-            .or_insert_with(|| TomlValue::Table(TomlMap::new()))
-            .as_table_mut()
-            .ok_or_else(|| anyhow::anyhow!("mcp_servers is not a table"))?;
-        servers.insert(name.clone(), serialized);
-
-        if let Some(arr) = table
-            .get_mut("disabled_mcp_servers")
-            .and_then(|v| v.as_array_mut())
-        {
-            arr.retain(|v| v.as_str() != Some(name.as_str()));
-            if arr.is_empty() {
-                table.remove("disabled_mcp_servers");
-            }
-        }
-        Ok(true)
-    })
-    .await?;
-    Ok(())
+    upsert: McpServerUpsert,
+) -> Result<(), McpUpsertError> {
+    upsert_mcp_server_at(&config_path(), server_name, upsert).await
 }
 
 pub(crate) async fn delete_mcp_server_config(server_name: &str) -> Result<McpServerDeletion> {
@@ -766,7 +739,8 @@ pub enum McpServerDeletion {
 
 /// The server's OAuth sign-ins are removed under the credential store lock, around the config
 /// write: the config is published with the store read and locked, and the sign-ins are dropped
-/// only once it is written. When the store cannot be read the config is left as it was; when the
+/// only once it is written. Then the stored secret values its entry referred to are dropped,
+/// unless another entry of the file still refers to them. When the store cannot be read the config is left as it was; when the
 /// config cannot be written the sign-ins stay. Sign-ins are keyed by server name, so this also
 /// drops those of a same-named server in another config file.
 pub async fn delete_mcp_server_config_at(
@@ -779,8 +753,23 @@ pub async fn delete_mcp_server_config_at(
     let removal = name.clone();
     let kept = std::sync::Arc::new(std::sync::Mutex::new(None));
     let kept_by_commit = kept.clone();
+    let removed_ids = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+    let removed_ids_by_edit = removed_ids.clone();
+    let written = path.to_path_buf();
     let commit = move |publish: Publish<'_>| match remove_server_sign_ins_with(&removal, publish) {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            let ids = std::mem::take(
+                &mut *removed_ids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            if !ids.is_empty()
+                && let Some(store) = upsert::open_store_for_cleanup()
+            {
+                upsert::drop_unused_values(&store, &written, ids);
+            }
+            Ok(())
+        }
         Err(SignInRemovalError::NotRemoved(e)) => Err(anyhow::anyhow!(
             "MCP server '{removal}' was not removed because its sign-ins could not be removed: {e}"
         )),
@@ -795,15 +784,17 @@ pub async fn delete_mcp_server_config_at(
         }
     };
     let edit = move |table: &mut TomlMap<String, TomlValue>| {
-        let existed = table
+        let Some(removed) = table
             .get_mut("mcp_servers")
             .and_then(|v| v.as_table_mut())
             .and_then(|servers| servers.remove(&name))
-            .is_some();
-
-        if !existed {
+        else {
             return Ok(false);
-        }
+        };
+        *removed_ids_by_edit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            upsert::entry_ref_ids(Some(&removed));
 
         if table
             .get("mcp_servers")
@@ -1357,7 +1348,7 @@ ignore = ["~/.grok/skills/noisy/SKILL.md"]
     }
 
     #[tokio::test]
-    async fn save_mcp_server_config_at_refuses_an_unparseable_file() {
+    async fn upsert_mcp_server_at_refuses_an_unparseable_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "[models\ndefault = \"grok-4.6\"\n").unwrap();
@@ -1377,7 +1368,7 @@ ignore = ["~/.grok/skills/noisy/SKILL.md"]
             expose_image_base64: None,
         };
 
-        let err = save_mcp_server_config_at(&path, "qa-echo", &config)
+        let err = upsert_mcp_server_at(&path, "qa-echo", McpServerUpsert::plain(config))
             .await
             .unwrap_err();
 
@@ -1657,14 +1648,18 @@ enabled = false
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
-    async fn save_mcp_server_config_at_refuses_unparseable() {
+    async fn upsert_mcp_server_at_refuses_unparseable() {
         let home = tempfile::tempdir().unwrap();
         let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
         let slot = home.path().join("config.toml");
         std::fs::write(&slot, "not = [valid\n").unwrap();
-        let err = save_mcp_server_config_at(&config_path(), "svc", &test_stdio_server())
-            .await
-            .unwrap_err();
+        let err = upsert_mcp_server_at(
+            &config_path(),
+            "svc",
+            McpServerUpsert::plain(test_stdio_server()),
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.to_string().contains("unparseable"),
             "expected refuse, got {err}"
@@ -1679,7 +1674,7 @@ enabled = false
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
-    async fn save_mcp_server_config_at_follows_user_symlink() {
+    async fn upsert_mcp_server_at_follows_user_symlink() {
         let home = tempfile::tempdir().unwrap();
         let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
         let outside = home.path().join("dotfiles").join("config.toml");
@@ -1688,9 +1683,13 @@ enabled = false
         let slot = home.path().join("config.toml");
         std::os::unix::fs::symlink(&outside, &slot).unwrap();
 
-        save_mcp_server_config_at(&config_path(), "svc", &test_stdio_server())
-            .await
-            .unwrap();
+        upsert_mcp_server_at(
+            &config_path(),
+            "svc",
+            McpServerUpsert::plain(test_stdio_server()),
+        )
+        .await
+        .unwrap();
         assert!(
             std::fs::symlink_metadata(&slot)
                 .unwrap()

@@ -43,7 +43,7 @@ pub use preferences::{
 };
 pub use secret_ref::{
     SecretBinding, SecretBindings, SecretOrigin, SecretRef, SecretRefKind, has_secret_refs,
-    http_secret_dest, secret_dest, stdio_secret_dest,
+    http_secret_dest, secret_dest, stdio_secret_dest, value_stays_literal,
 };
 pub use server_details::{
     McpServerDetails, McpServerOAuth, McpServerScope, McpServerSkipReason, McpServerSource,

@@ -40,6 +40,7 @@ mod model;
 pub mod os;
 mod select;
 mod store;
+mod values;
 
 pub use error::{Result, SecretsError};
 pub use legacy::{LEGACY_OAUTH_FILE, LEGACY_RESET_NOTICE};
@@ -49,6 +50,8 @@ pub use select::{
     STORE_ENV, Selection, SelectionReason, StoreKind, UnavailableReason, allow_os_store,
 };
 pub use store::{CredentialStore, KEY_RESET_NOTICE, open_at, open_default};
+pub use values::{ValueBinding, new_ref};
+pub use zeroize::Zeroizing;
 
 /// The plaintext document of the file backend, inside the agent home.
 pub const PLAINTEXT_FILE: &str = "credentials.json";

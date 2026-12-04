@@ -79,6 +79,78 @@ fn anything_but_a_whole_ref_is_a_literal() {
     }
 }
 
+#[test]
+fn a_new_ref_round_trips_and_refuses_names_a_ref_cannot_hold() {
+    let made = SecretRef::new("github", SecretRefKind::Env, "GITHUB_TOKEN", 0x3f9a_1c07)
+        .expect("valid words");
+    assert_eq!(REF, made.to_string());
+    assert_eq!(Some(made), SecretRef::parse(REF));
+    let small = SecretRef::new("s", SecretRefKind::Header, "X-Api-Key", 7).expect("valid");
+    assert_eq!("secret:mcp.s.header.X-Api-Key.00000007", small.to_string());
+    for (server, name) in [
+        ("git.hub", "TOKEN"),
+        ("", "TOKEN"),
+        ("github", "X.Api"),
+        ("github", "TOK EN"),
+        ("github", "$TOKEN"),
+        ("github", ""),
+    ] {
+        assert_eq!(
+            None,
+            SecretRef::new(server, SecretRefKind::Env, name, 1),
+            "{server:?} {name:?}"
+        );
+    }
+}
+
+#[test]
+fn only_values_with_nothing_secret_in_them_stay_literal() {
+    for literal in ["", "${HOME}", "prefix-${TOKEN}", REF] {
+        assert!(value_stays_literal(literal), "{literal:?}");
+    }
+    for secret in [
+        "ghp_abc",
+        "Bearer xyz",
+        "$HOME",
+        " secret:mcp.github.env.T.00000000",
+    ] {
+        assert!(!value_stays_literal(secret), "{secret:?}");
+    }
+}
+
+#[test]
+fn a_config_destination_matches_the_one_computed_at_spawn() {
+    let http: crate::McpServerConfig =
+        toml::from_str(r#"url = "https://mcp.example.com/mcp""#).expect("http config");
+    assert_eq!(
+        Some("url:https://mcp.example.com:443".to_owned()),
+        http.secret_dest("api")
+    );
+    let stdio: crate::McpServerConfig = toml::from_str(
+        r#"command = "npx"
+args = ["-y", "srv"]
+env = { TOKEN = "x" }"#,
+    )
+    .expect("stdio config");
+    let spawned = stdio.to_acp_mcp_server("gh").expect("enabled");
+    assert_eq!(secret_dest(&spawned), stdio.secret_dest("gh"));
+    assert_eq!(
+        Some(stdio_secret_dest(
+            Path::new("npx"),
+            &["-y".to_owned(), "srv".to_owned()]
+        )),
+        stdio.secret_dest("gh")
+    );
+    let needs_setup: crate::McpServerConfig = toml::from_str(
+        r#"url = "https://{{region}}.example.com"
+[setup]
+fields = []
+"#,
+    )
+    .expect("setup config");
+    assert_eq!(None, needs_setup.secret_dest("s"));
+}
+
 /// A ref has no `$`, so both `${VAR}` passes leave it as it is and never resolve anything in it.
 #[test]
 fn env_expansion_leaves_a_ref_untouched() {

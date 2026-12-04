@@ -288,7 +288,12 @@ async fn run_add(args: AddArgs) -> Result<()> {
     }
 
     let path = scope_target(args.scope);
-    xai_grok_shell::util::config::save_mcp_server_config_at(&path, name, &config).await?;
+    xai_grok_shell::util::config::upsert_mcp_server_at(
+        &path,
+        name,
+        xai_grok_shell::util::config::McpServerUpsert::plain(config),
+    )
+    .await?;
     println!("Added {summary} to {} config", args.scope.label());
     println!("File modified: {}", scope_display(args.scope, &path));
     Ok(())

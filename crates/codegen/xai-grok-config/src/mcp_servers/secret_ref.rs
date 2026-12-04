@@ -89,6 +89,17 @@ impl SecretRef {
         })
     }
 
+    /// A ref for `server`'s `kind` value `name`, with `nonce` as its 8 hex digits. `None` when
+    /// `server` or `name` holds a character other than ASCII letters, digits, `-` and `_`.
+    pub fn new(server: &str, kind: SecretRefKind, name: &str, nonce: u32) -> Option<SecretRef> {
+        (is_ref_word(server) && is_ref_word(name)).then(|| SecretRef {
+            server: server.to_owned(),
+            kind,
+            name: name.to_owned(),
+            nonce: format!("{nonce:08x}"),
+        })
+    }
+
     pub fn server(&self) -> &str {
         &self.server
     }
@@ -132,6 +143,13 @@ fn is_nonce(segment: &str) -> bool {
         && segment
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether a configured env or header `value` holds no secret of its own and is written as it is
+/// even where values are stored as secrets by default: an empty value, one that names `${VAR}`
+/// (it is expanded from the environment when the server starts), or a whole `secret:` ref.
+pub fn value_stays_literal(value: &str) -> bool {
+    value.is_empty() || value.contains("${") || SecretRef::parse(value).is_some()
 }
 
 /// Where a server definition came from. Only the agent's own config files and installed plugins

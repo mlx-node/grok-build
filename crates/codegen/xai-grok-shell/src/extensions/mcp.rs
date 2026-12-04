@@ -2237,7 +2237,10 @@ async fn handle_upsert(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     let subject = upsert_policy_subject(&cwd, &req.server_name);
     let ms = xai_grok_workspace::permission::resolution::managed_settings();
     upsert_gate_then_persist(ms, &server_config, subject, || {
-        crate::util::config::save_mcp_server_config(&req.server_name, &req.config)
+        crate::util::config::upsert_mcp_server(
+            &req.server_name,
+            crate::util::config::McpServerUpsert::plain(req.config.clone()),
+        )
     })
     .await
     .map_err(|message| acp::Error::invalid_params().data(message))?

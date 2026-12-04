@@ -298,6 +298,21 @@ impl McpServerConfig {
             .collect()
     }
 
+    /// Where `name`'s stored values are sent, as the agent computes it when it starts the server:
+    /// `${VAR}` expanded from this process's environment. `None` for a definition that needs
+    /// setup (its command or URL is not known yet) or whose URL has no host.
+    pub fn secret_dest(&self, name: &str) -> Option<String> {
+        if self.setup.is_some() {
+            return None;
+        }
+        let mut expanded = self.clone();
+        expanded.expand_strings(&crate::expand_env_vars_in_string);
+        let server = expanded
+            .resolve_transport(name)?
+            .into_acp_mcp_server(name.to_owned());
+        crate::mcp_servers::secret_dest(&server)
+    }
+
     pub fn expand_strings(&mut self, sub: &dyn Fn(&str) -> String) {
         let Ok(()) = self.try_for_each_substitutable_field::<Infallible>(|value| {
             *value = sub(value);

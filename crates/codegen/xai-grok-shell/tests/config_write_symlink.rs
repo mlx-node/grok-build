@@ -53,9 +53,13 @@ fn user_config_writers_write_through_a_symlink() {
             .expect("settings save");
             assert!(is_symlink(&link), "settings save must keep the link");
 
-            xai_grok_shell::util::config::save_mcp_server_config_at(&link, "qa-echo", &config)
-                .await
-                .expect("mcp add");
+            xai_grok_shell::util::config::upsert_mcp_server_at(
+                &link,
+                "qa-echo",
+                xai_grok_shell::util::config::McpServerUpsert::plain(config),
+            )
+            .await
+            .expect("mcp add");
             assert!(is_symlink(&link), "mcp add must keep the link");
             let written = std::fs::read_to_string(&target).unwrap();
             assert!(
