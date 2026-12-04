@@ -10,6 +10,7 @@ async fn resilient_transport_skips_undecodable_line_and_keeps_stream_alive() {
         tokio::io::sink(),
         "fwbuild".to_string(),
         xai_grok_session_events::EventWriter::noop(),
+        Vec::new(),
     );
 
     let valid = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
@@ -31,6 +32,52 @@ async fn resilient_transport_skips_undecodable_line_and_keeps_stream_alive() {
     assert!(
         transport.receive().await.is_none(),
         "only a genuine end-of-stream yields None"
+    );
+}
+
+/// A stored value and a bearer token on an undecodable line are redacted before the sample is cut,
+/// so a value that straddles the cut leaves no prefix behind.
+#[tokio::test]
+async fn a_decode_error_sample_is_scrubbed_before_it_is_cut() {
+    const STORED: &str = "sk-stored-value-0d4e9b";
+    const BEARER: &str = "bearer-token-77a1c3";
+    let session = tempfile::tempdir().unwrap();
+    let (mut server_out, client_in) = tokio::io::duplex(64 * 1024);
+    let mut transport = ResilientRwTransport::new(
+        client_in,
+        tokio::io::sink(),
+        "s".to_string(),
+        xai_grok_session_events::EventWriter::open(session.path()),
+        vec![zeroize::Zeroizing::new(STORED.to_owned())],
+    );
+
+    let valid = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
+    let straddling = format!("{}{STORED}", "x".repeat(DECODE_ERROR_SAMPLE_LEN - 4));
+    server_out
+        .write_all(
+            format!("{straddling}\nusing {STORED}\nAuthorization: Bearer {BEARER}\n{valid}\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    drop(server_out);
+    assert!(transport.receive().await.is_some());
+
+    let events = std::fs::read_to_string(session.path().join("events.jsonl")).unwrap();
+    let samples: Vec<String> = events
+        .lines()
+        .map(|line| {
+            let event: serde_json::Value = serde_json::from_str(line).unwrap();
+            event["sample"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(
+        vec![
+            format!("{}[RED", "x".repeat(DECODE_ERROR_SAMPLE_LEN - 4)),
+            "using [REDACTED]".to_owned(),
+            "Authorization: Bearer [REDACTED]".to_owned(),
+        ],
+        samples
     );
 }
 
@@ -254,6 +301,7 @@ fn safe_stdio_child_drop_without_entered_runtime_reaps_child() {
             None,
             "test".to_string(),
             xai_grok_session_events::EventWriter::noop(),
+            Vec::new(),
         )
         .await
         .expect("spawn test child");
@@ -299,6 +347,7 @@ async fn scope_kill_all_reaps_enrolled_mcp_child_while_owner_wedged() {
         Some(&scope),
         "wedge-test".to_string(),
         xai_grok_session_events::EventWriter::noop(),
+        Vec::new(),
     )
     .await
     .expect("spawn enrolled MCP child");
@@ -5022,6 +5071,7 @@ async fn spawn_into_a_closed_scope_fails_fast() {
         Some(&scope),
         "closed-scope".to_string(),
         xai_grok_session_events::EventWriter::noop(),
+        Vec::new(),
     )
     .await;
 

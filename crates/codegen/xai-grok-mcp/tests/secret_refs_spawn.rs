@@ -159,10 +159,22 @@ fn store_value(secret_ref: &str, server: &str, origin: &str, dest: &str) {
 }
 
 async fn start(server: acp::McpServer, bindings: &SecretBindings) -> Result<McpClient, McpError> {
-    let event_writer = xai_grok_session_events::EventWriter::noop();
+    start_with_events(
+        server,
+        bindings,
+        &xai_grok_session_events::EventWriter::noop(),
+    )
+    .await
+}
+
+async fn start_with_events(
+    server: acp::McpServer,
+    bindings: &SecretBindings,
+    event_writer: &xai_grok_session_events::EventWriter,
+) -> Result<McpClient, McpError> {
     let ctx = McpSpawnCtx::for_session(
         "sess",
-        &event_writer,
+        event_writer,
         OauthInteractivity::NonInteractive,
         None,
     )
@@ -591,5 +603,59 @@ async fn the_stderr_log_is_private_and_never_holds_a_stored_value() {
          curl -H 'Authorization: Basic [REDACTED]\ndone\n",
         written
     );
+    assert_no_value_logged();
+}
+
+/// A child that prints a stored value on stdout in a line that is not JSON-RPC: the sample of the
+/// skipped line in the log and in the session events has it redacted.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_stored_value_printed_on_stdout_never_reaches_the_log_or_the_session_events() {
+    captured_logs();
+    let session = tempfile::tempdir().expect("session dir");
+    let args = vec![
+        "-c".to_owned(),
+        "echo \"using key $TOKEN\"; cat >/dev/null".to_owned(),
+    ];
+    store_value(
+        TOKEN_REF,
+        "writer",
+        "user",
+        &stdio_secret_dest(std::path::Path::new("sh"), &args),
+    );
+    let server = acp::McpServer::Stdio(
+        acp::McpServerStdio::new("writer", "sh")
+            .args(args)
+            .env(vec![acp::EnvVariable::new("TOKEN", TOKEN_REF)]),
+    );
+    let user = SecretBindings::new([agent_loaded(&server, SecretOrigin::UserToml, "TOKEN")]);
+    let events = xai_grok_session_events::EventWriter::open(session.path());
+
+    let client = start_with_events(server, &user, &events)
+        .await
+        .expect("resolves");
+    // The child never answers; the handshake only has to read its stdout.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client.ensure_initialized(),
+    )
+    .await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let written = loop {
+        let text = std::fs::read_to_string(session.path().join("events.jsonl")).unwrap_or_default();
+        if text.contains("mcp_transport_decode_error") {
+            break text;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no decode error event: {text:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    drop(client);
+
+    assert!(!written.contains(SENTINEL), "{written}");
+    assert!(written.contains("using key [REDACTED]"), "{written}");
     assert_no_value_logged();
 }

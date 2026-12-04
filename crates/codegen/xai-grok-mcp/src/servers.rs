@@ -2614,9 +2614,11 @@ where
     write: Arc<Mutex<Option<W>>>,
     server_name: String,
     event_writer: xai_grok_session_events::EventWriter,
+    /// Stored values the server was started with; a decode-error sample never shows them.
+    secret_values: Vec<zeroize::Zeroizing<String>>,
 }
 
-/// Max bytes of an offending line copied into the decode-error event.
+/// Max chars of an offending line copied into the decode-error event.
 const DECODE_ERROR_SAMPLE_LEN: usize = 200;
 
 /// A line that failed to deserialize but is a JSON *notification* (an object with a `method` and no `id`) is benign.
@@ -2639,19 +2641,27 @@ where
         write: W,
         server_name: String,
         event_writer: xai_grok_session_events::EventWriter,
+        secret_values: Vec<zeroize::Zeroizing<String>>,
     ) -> Self {
         Self {
             read: BufReader::new(read),
             write: Arc::new(Mutex::new(Some(write))),
             server_name,
             event_writer,
+            secret_values,
         }
     }
 
     /// Record a skipped, undecodable stdout line: a `warn!` log plus an `McpTransportDecodeError` event.
     /// The event carries the serde error and a truncated sample of the raw line (the diagnostic the untagged-enum serde error alone lacks).
+    /// The line is scrubbed like the stderr log before it is cut, so a cut never leaves part of a value.
     fn record_decode_error(&self, line: &[u8], err: &serde_json::Error) {
-        let sample: String = String::from_utf8_lossy(line)
+        let mut scrubber = crate::stderr_log::StderrScrubber::new(
+            self.secret_values.iter().map(|value| value.as_str()),
+        );
+        let mut scrubbed = zeroize::Zeroizing::new(scrubber.feed(line));
+        scrubbed.extend(scrubber.finish());
+        let sample: String = String::from_utf8_lossy(&scrubbed)
             .chars()
             .take(DECODE_ERROR_SAMPLE_LEN)
             .collect();
@@ -2805,14 +2815,15 @@ impl Drop for SpawnGuard {
 }
 
 impl SafeTokioChildProcess {
-    /// `server_name` and `event_writer` are passed to the transport.
-    /// A skipped unreadable output line then reports an `McpTransportDecodeError` event for that server.
+    /// `server_name`, `event_writer` and `secret_values` are passed to the transport.
+    /// A skipped unreadable output line then reports an `McpTransportDecodeError` event for that server, with `secret_values` redacted.
     /// `scope`, when set, registers the child's group so it is cleaned up when the session closes.
     async fn spawn(
         mut cmd: Command,
         scope: Option<&ProcessScope>,
         server_name: String,
         event_writer: xai_grok_session_events::EventWriter,
+        secret_values: Vec<zeroize::Zeroizing<String>>,
     ) -> std::io::Result<(Self, Option<ChildStderr>)> {
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -2873,7 +2884,13 @@ impl SafeTokioChildProcess {
             Self {
                 child: Some(child),
                 process_group,
-                transport: ResilientRwTransport::new(stdout, stdin, server_name, event_writer),
+                transport: ResilientRwTransport::new(
+                    stdout,
+                    stdin,
+                    server_name,
+                    event_writer,
+                    secret_values,
+                ),
             },
             stderr,
         ))
@@ -4920,11 +4937,15 @@ pub async fn start_mcp_server(
                     server_name = %name,
                     elapsed_ms = tracing::field::Empty,
                 ));
+            let stderr_scrubber = crate::stderr_log::StderrScrubber::new(
+                secret_values.iter().map(|value| value.as_str()),
+            );
             let spawn_result = SafeTokioChildProcess::spawn(
                 cmd,
                 ctx.scope,
                 name.clone(),
                 ctx.event_writer.clone(),
+                secret_values,
             )
             .await;
             spawn_child_span
@@ -4942,10 +4963,7 @@ pub async fn start_mcp_server(
             tracing::debug!("MCP server '{}' spawned: PID={:?}", name, transport.id());
 
             if let Some(stderr) = stderr_handle {
-                let scrubber = crate::stderr_log::StderrScrubber::new(
-                    secret_values.iter().map(|value| value.as_str()),
-                );
-                crate::stderr_log::drain_to_log(&name, stderr, scrubber);
+                crate::stderr_log::drain_to_log(&name, stderr, stderr_scrubber);
             }
 
             Ok(McpClient::new_stdio(
