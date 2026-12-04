@@ -3633,7 +3633,10 @@ fn e2e_credential_priority_model_key_beats_session_beats_env() {
         "no credentials available → api_key should be None"
     );
 }
+/// Serial: the default entry has no key of its own, so its sampling key comes from `XAI_API_KEY`,
+/// which other serial tests set.
 #[test]
+#[serial]
 fn e2e_duplicate_model_field_both_entries_survive() {
     let dm = crate::models::default_model();
     let (_, models) = resolve_models_from_toml(
