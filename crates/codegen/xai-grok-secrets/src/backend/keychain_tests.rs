@@ -278,3 +278,56 @@ fn a_key_added_by_another_process_between_read_and_add_is_used() {
     let doc = process(home.path(), &keys).load().unwrap();
     assert_eq!(doc.values["a"].value.as_str(), SECRET);
 }
+
+#[test]
+fn a_running_process_never_seals_a_new_file_with_a_key_the_keychain_lost() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let warm = process(home.path(), &keys);
+    put(&warm, "old", SECRET).unwrap();
+    assert!(warm.load().unwrap().values.contains_key("old"));
+    keys.remove(&account(home.path()));
+
+    let fresh = process(home.path(), &keys);
+    assert!(fresh.load().unwrap().is_empty());
+    assert!(fresh.set_aside().is_some());
+
+    put(&warm, "late", "written-after-the-reset").unwrap();
+    let key = keys
+        .key(&account(home.path()))
+        .expect("the write made a key the keychain holds");
+    assert_eq!(envelope(home.path()).account, account(home.path()));
+    let next = process(home.path(), &keys);
+    let doc = next.load().unwrap();
+    assert_eq!(
+        doc.values["late"].value.as_str(),
+        "written-after-the-reset",
+        "a later process reads what the running one wrote"
+    );
+    assert_eq!(next.set_aside(), None, "nothing more to set aside");
+    assert_eq!(
+        keys.key(&account(home.path())).unwrap().as_bytes(),
+        key.as_bytes()
+    );
+}
+
+#[test]
+fn a_running_process_reads_a_file_sealed_with_the_new_key_after_a_reset() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let warm = process(home.path(), &keys);
+    put(&warm, "old", SECRET).unwrap();
+    keys.remove(&account(home.path()));
+
+    let fresh = process(home.path(), &keys);
+    put(&fresh, "new", "from-the-fresh-process").unwrap();
+    assert!(fresh.set_aside().is_some());
+
+    let doc = warm.load().unwrap();
+    assert_eq!(doc.values["new"].value.as_str(), "from-the-fresh-process");
+    assert!(!doc.values.contains_key("old"));
+    put(&warm, "more", "x").unwrap();
+    let doc = process(home.path(), &keys).load().unwrap();
+    assert_eq!(doc.values.len(), 2);
+    assert_eq!(keys.adds(), 2);
+}

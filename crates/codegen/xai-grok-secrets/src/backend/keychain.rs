@@ -30,7 +30,8 @@ mod tests;
 ///                        the store reports the reset once
 ///        Locked / Denied / TimedOut ─► credentials_locked, never the file store
 /// write  file exists ─► its key, never a new one
-///        no file ─► the existing key item, or an add-only new one after an explicit NotFound
+///        no file ─► the key item as the OS holds it now (never a key held from before), or an
+///                   add-only new one after an explicit NotFound
 /// ```
 #[derive(Debug)]
 pub(crate) struct KeychainBackend {
@@ -111,8 +112,19 @@ impl KeychainBackend {
         let Some(key) = self.key.fetch()? else {
             return Ok(Loaded::KeyGone);
         };
-        let document = enc::open(&key, self.key.account(), &envelope)
-            .map_err(|detail| self.corrupt(detail))?;
+        let document = match enc::open(&key, self.key.account(), &envelope) {
+            Ok(document) => document,
+            // The key held from an earlier read is stale when another process set the file aside
+            // and sealed a new one under a new key item.
+            Err(detail) => match self.key.fetch_from_os()? {
+                Some(current) if current.as_bytes() != key.as_bytes() => {
+                    enc::open(&current, self.key.account(), &envelope)
+                        .map_err(|detail| self.corrupt(detail))?
+                }
+                Some(_) => return Err(self.corrupt(detail)),
+                None => return Ok(Loaded::KeyGone),
+            },
+        };
         *self.cache.lock() = Some(Cached {
             stamp,
             document: document.clone(),
@@ -183,15 +195,16 @@ impl Backend for KeychainBackend {
 
     fn write(&self, credentials: &Credentials, lock: &StoreLock) -> Result<()> {
         let current = self.envelope()?;
-        let key = match (&current, self.key.fetch()?) {
-            (_, Some(key)) => key,
-            // The file was sealed with a key that no longer exists; a new key would not open it.
-            (Some(_), None) => {
-                return Err(SecretsError::Reset {
-                    enc: self.path.clone(),
-                });
-            }
-            (None, None) => self.key.create(lock)?,
+        let key = match &current {
+            Some(_) => self.key.fetch()?.ok_or_else(|| SecretsError::Reset {
+                enc: self.path.clone(),
+            })?,
+            // A key held from before may be one another process found gone when it set the file
+            // aside; a file sealed with it would be set aside again by the next process.
+            None => match self.key.fetch_from_os()? {
+                Some(key) => key,
+                None => self.key.create(lock)?,
+            },
         };
         let generation = current.map_or(1, |(envelope, _)| envelope.generation.wrapping_add(1));
         let envelope = enc::seal(&key, self.key.account(), generation, credentials)

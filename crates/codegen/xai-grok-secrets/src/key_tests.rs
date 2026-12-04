@@ -150,3 +150,35 @@ fn a_failed_create_is_an_error_and_leaves_no_key() {
         assert!(matches!(key.read(), KeyRead::NotFound));
     }
 }
+
+#[test]
+fn a_reread_asks_the_os_and_drops_a_held_key_the_os_no_longer_has() {
+    let store = FakeKeyStore::new();
+    store.insert(ACCOUNT, DataKey::new([7; 32]));
+    let key = fetcher(&store, Duration::from_secs(5));
+    assert!(matches!(key.read(), KeyRead::Found(_)));
+    assert_eq!(store.reads(), 1);
+
+    store.answer_reads(Some(KeyRead::Locked));
+    assert!(
+        matches!(key.reread(), KeyRead::Locked),
+        "a failed OS read is not answered with the held key"
+    );
+    assert!(
+        matches!(key.read(), KeyRead::Found(k) if k.as_bytes() == &[7; 32]),
+        "a failed OS read keeps the held key"
+    );
+    store.answer_reads(None);
+
+    store.remove(ACCOUNT);
+    assert!(matches!(key.reread(), KeyRead::NotFound));
+    assert!(
+        matches!(key.read(), KeyRead::NotFound),
+        "the dropped key is not served again"
+    );
+    store.insert(ACCOUNT, DataKey::new([8; 32]));
+    assert!(matches!(key.reread(), KeyRead::Found(k) if k.as_bytes() == &[8; 32]));
+    let reads = store.reads();
+    assert!(matches!(key.read(), KeyRead::Found(k) if k.as_bytes() == &[8; 32]));
+    assert_eq!(store.reads(), reads, "the new key is held again");
+}

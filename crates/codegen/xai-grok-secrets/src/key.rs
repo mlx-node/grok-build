@@ -38,7 +38,7 @@ pub(crate) struct KeyFetcher {
 
 #[derive(Default)]
 struct State {
-    /// Kept for the life of the process once seen.
+    /// Kept once seen, until an OS read answers `NotFound`.
     key: Option<DataKey>,
     /// The user or the system refused this process; asking again would repeat the prompt on
     /// every read, so the refusal stands until the process restarts.
@@ -76,8 +76,19 @@ impl KeyFetcher {
     /// The key item's state. Concurrent callers share one OS read; once found, the key is
     /// answered from memory.
     pub(crate) fn read(self: &Arc<Self>) -> KeyRead {
+        self.read_from(false)
+    }
+
+    /// [`Self::read`], but asking the OS store even when a key is held: another process may have
+    /// set the file aside and the item may be gone or hold a new key. Answers what the OS read
+    /// found; a held key is never answered in place of a failed read.
+    pub(crate) fn reread(self: &Arc<Self>) -> KeyRead {
+        self.read_from(true)
+    }
+
+    fn read_from(self: &Arc<Self>, os: bool) -> KeyRead {
         let mut state = self.state.lock();
-        if let Some(key) = &state.key {
+        if !os && let Some(key) = &state.key {
             return KeyRead::Found(key.clone());
         }
         if state.denied {
@@ -111,9 +122,9 @@ impl KeyFetcher {
             }
         }
         match (&state.key, &state.last) {
-            (Some(key), _) => KeyRead::Found(key.clone()),
-            (None, Some(last)) => last.clone(),
-            (None, None) => KeyRead::Failed {
+            (Some(key), _) if !os => KeyRead::Found(key.clone()),
+            (_, Some(last)) => last.clone(),
+            (_, None) => KeyRead::Failed {
                 detail: "the key store read left no result".to_owned(),
             },
         }
@@ -121,16 +132,13 @@ impl KeyFetcher {
 
     fn finish(&self, read: KeyRead) {
         let mut state = self.state.lock();
-        match read {
-            KeyRead::Found(key) => {
-                state.key = Some(key);
-                state.last = None;
-            }
-            other => {
-                state.denied |= matches!(other, KeyRead::Denied);
-                state.last = Some(other);
-            }
+        match &read {
+            KeyRead::Found(key) => state.key = Some(key.clone()),
+            KeyRead::NotFound => state.key = None,
+            KeyRead::Denied => state.denied = true,
+            KeyRead::Locked | KeyRead::TimedOut | KeyRead::Failed { .. } => {}
         }
+        state.last = Some(read);
         state.running = false;
         state.rounds = state.rounds.wrapping_add(1);
         self.finished.notify_all();
@@ -140,6 +148,11 @@ impl KeyFetcher {
     /// store unusable now.
     pub(crate) fn fetch(self: &Arc<Self>) -> Result<Option<DataKey>> {
         self.found(self.read())
+    }
+
+    /// [`Self::fetch`] through [`Self::reread`].
+    pub(crate) fn fetch_from_os(self: &Arc<Self>) -> Result<Option<DataKey>> {
+        self.found(self.reread())
     }
 
     /// Create the key item and return the key the store holds afterwards. Only for a caller that
