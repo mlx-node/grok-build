@@ -12,7 +12,8 @@
 //!               │                                   no Authorization, the default User-Agent,
 //!               │                                   its redirects followed
 //!               │   a POST answered 301/302/303 ──► not sent again (those make it a GET
-//!               ▼                                   without its body); the call fails
+//!               │   or leaving after a hop on its       without its body, and an earlier hop
+//!               ▼   own origin                          may have); the call fails
 //!            response
 //! ```
 
@@ -53,6 +54,8 @@ pub enum RedirectMode {
 struct LeftOrigin {
     to: Url,
     status: StatusCode,
+    /// A redirect on the configured origin was followed first.
+    after_a_hop: bool,
 }
 
 impl std::fmt::Display for LeftOrigin {
@@ -104,7 +107,7 @@ impl OriginBoundClient {
     fn reroute<T>(
         &self,
         result: &Result<T, StreamableHttpError<reqwest::Error>>,
-        send_again: impl Fn(StatusCode) -> bool,
+        send_again: impl Fn(&LeftOrigin) -> bool,
     ) -> Option<(&reqwest::Client, Arc<str>)> {
         let Err(StreamableHttpError::Client(error)) = result else {
             return None;
@@ -112,7 +115,7 @@ impl OriginBoundClient {
         let left = left_origin(error)?;
         let unbound = self.unbound.as_ref()?;
         let host = left.to.host_str().unwrap_or_default();
-        if !send_again(left.status) {
+        if !send_again(left) {
             tracing::debug!(
                 host,
                 status = left.status.as_u16(),
@@ -139,7 +142,13 @@ fn same_origin_policy() -> Policy {
         if leaves {
             let to = attempt.url().clone();
             let status = attempt.status();
-            attempt.error(LeftOrigin { to, status })
+            // `previous` starts with the URL first requested.
+            let after_a_hop = attempt.previous().len() > 1;
+            attempt.error(LeftOrigin {
+                to,
+                status,
+                after_a_hop,
+            })
         } else {
             default.redirect(attempt)
         }
@@ -164,16 +173,19 @@ fn left_origin(error: &reqwest::Error) -> Option<&LeftOrigin> {
     None
 }
 
-/// Only 307 and 308 keep a POST's method and body; 301, 302 and 303 make it a body-less GET.
-fn keeps_method_and_body(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
-    )
+/// Only 307 and 308 keep a POST's method and body; 301, 302 and 303 make it a body-less GET. The
+/// statuses of earlier hops are not known, so a POST that left after one is not sent again.
+fn keeps_method_and_body(left: &LeftOrigin) -> bool {
+    !left.after_a_hop
+        && matches!(
+            left.status,
+            StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
+        )
 }
 
 // A call that goes again on the unbound client keeps its method and body, and drops its
-// `Authorization` token. A POST goes again only on 307/308; a GET or DELETE on any redirect.
+// `Authorization` token. A POST goes again only on a first hop of 307/308; a GET or DELETE on any
+// redirect.
 impl StreamableHttpClient for OriginBoundClient {
     type Error = reqwest::Error;
 

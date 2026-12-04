@@ -182,6 +182,55 @@ async fn a_post_redirected_off_origin_by_301_302_or_303_is_not_sent_again() {
     }
 }
 
+/// A 301/302/303 on the configured origin turns the POST into a GET without its body; a 307 that
+/// then leaves the origin keeps that GET, so the POST is not sent again there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_that_left_its_origin_after_a_hop_on_it_is_not_sent_again() {
+    for first in [
+        StatusCode::MOVED_PERMANENTLY,
+        StatusCode::FOUND,
+        StatusCode::SEE_OTHER,
+    ] {
+        let (b, b_seen) = spawn_server(None, StatusCode::OK).await;
+        let to_b = format!("{b}/mcp");
+        // `/first` redirects with `first` to `/hop` on its own origin; `/hop` leaves with a 307.
+        let app = axum::Router::new().fallback(move |uri: Uri| {
+            let to_b = to_b.clone();
+            async move {
+                if uri.path() == "/first" {
+                    (first, [(header::LOCATION, "/hop".to_owned())]).into_response()
+                } else {
+                    (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, to_b)]).into_response()
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let result = client(RedirectMode::Follow)
+            .post_message(
+                Arc::from(format!("http://{a}/first")),
+                ping(),
+                Some(Arc::from("session-1")),
+                Some(OAUTH_TOKEN.to_owned()),
+                HashMap::new(),
+            )
+            .await;
+
+        assert!(result.is_err(), "{first}");
+        assert!(
+            b_seen
+                .lock()
+                .iter()
+                .all(|(method, ..)| *method != Method::POST),
+            "{first}: the other origin got the POST"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stream_and_a_session_delete_follow_the_same_rule() {
     let (a, _, b_seen) = pair(StatusCode::TEMPORARY_REDIRECT).await;
