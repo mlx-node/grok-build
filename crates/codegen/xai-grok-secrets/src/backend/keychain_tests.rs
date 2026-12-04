@@ -838,6 +838,73 @@ fn a_save_never_waits_for_another_keychain_process_refresh() {
     assert!(!home.path().join(PLAINTEXT_FILE).exists());
 }
 
+fn remove_sign_in(store: &CredentialStore, key: &str) -> Result<(), SecretsError> {
+    store.update(|doc| {
+        doc.oauth.remove(key);
+        Ok::<_, SecretsError>(())
+    })
+}
+
+/// A removal in a keychain process holds the entry's refresh lock across its update, and that
+/// update moves `credentials.json` in. The move must not wait on the removal's own lock.
+#[test]
+fn a_removal_of_a_sign_in_still_in_the_plaintext_file_moves_it_without_waiting_on_itself() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    sign_in(&file_process(home.path()), REFRESHED, 100, "rt1");
+    let keychain = process(home.path(), &keys);
+
+    let (done, removed) = std::sync::mpsc::channel();
+    let remover = std::thread::spawn(move || {
+        let held = keychain
+            .lock_oauth_refresh_for_removal(REFRESHED, Duration::from_secs(10))
+            .unwrap();
+        let removed = remove_sign_in(&keychain, REFRESHED);
+        drop(held);
+        done.send(removed).unwrap();
+    });
+    let removed = removed.recv_timeout(Duration::from_secs(10));
+    remover.join().unwrap();
+    removed
+        .expect("the removal waited on its own refresh lock")
+        .unwrap();
+
+    assert!(!home.path().join(PLAINTEXT_FILE).exists());
+    let doc = process(home.path(), &keys).load().unwrap();
+    assert!(!doc.oauth.contains_key(REFRESHED));
+}
+
+/// A file-store process refreshes an entry while a keychain process removes it: the removal
+/// waits for the refresh's save into `credentials.json`, then moves that file in and removes
+/// the rotated entry with it.
+#[test]
+fn a_keychain_removal_waits_for_a_file_process_refresh_and_removes_what_it_saved() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let file = file_process(home.path());
+    sign_in(&file, REFRESHED, 100, "rt1");
+    let refresh = file.lock_oauth_refresh(REFRESHED).unwrap();
+
+    let remover = {
+        let keychain = process(home.path(), &keys);
+        std::thread::spawn(move || {
+            let held = keychain.lock_oauth_refresh_for_removal(REFRESHED, Duration::from_secs(10));
+            let removed = remove_sign_in(&keychain, REFRESHED);
+            drop(held);
+            removed
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!remover.is_finished(), "the removal waits for the refresh");
+    save_sign_in(&file, REFRESHED, 200, "rt2");
+    drop(refresh);
+    remover.join().unwrap().unwrap();
+
+    assert!(!home.path().join(PLAINTEXT_FILE).exists());
+    let doc = process(home.path(), &keys).load().unwrap();
+    assert!(!doc.oauth.contains_key(REFRESHED), "{:?}", doc.oauth.keys());
+}
+
 #[cfg(unix)]
 fn plaintext_elsewhere(dir: &Path) -> std::path::PathBuf {
     let path = dir.join("creds.json");

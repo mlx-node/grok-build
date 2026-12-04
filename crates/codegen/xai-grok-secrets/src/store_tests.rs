@@ -389,10 +389,16 @@ fn a_removal_waits_a_bounded_time_for_a_refresh_of_its_entry() {
     let store = file_store(home.path());
     let refresh = store.lock_oauth_refresh(KEY).unwrap();
 
+    let started = Instant::now();
     let err = store
         .lock_oauth_refresh_for_removal(KEY, Duration::from_millis(100))
         .unwrap_err();
     assert!(err.to_string().contains("timed out"), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the removal waited past its bound: {:?}",
+        started.elapsed()
+    );
 
     let waiter = {
         let store = store.clone();

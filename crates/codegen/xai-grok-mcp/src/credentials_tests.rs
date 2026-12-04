@@ -322,13 +322,50 @@ async fn a_removal_waits_for_a_refresh_in_flight_and_removes_what_it_saved() {
         "the removal must wait for the refresh in flight"
     );
 
+    // The refresh saves holding its refresh lock; the removal waits on that lock without holding
+    // `credentials.lock`, so neither sits out the other's timeout.
+    let saved = std::time::Instant::now();
     refresher
         .save(creds("at-2", Some("rt-2"), Some(20)))
         .await
         .unwrap();
     drop(guard);
     assert_eq!(removal.join().unwrap().unwrap(), 1);
+    assert!(
+        saved.elapsed() < REMOVAL_REFRESH_WAIT / 2,
+        "the save and the removal waited on each other: {:?}",
+        saved.elapsed()
+    );
     assert!(refresher.load().await.unwrap().is_none());
+}
+
+/// rmcp saves once per refresh guard. A save that comes after it, while the guard's lock is still
+/// held (a cancelled refresh's save on the blocking pool keeps it), is a sign-in: it is stored
+/// even though the refresh found its entry removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_first_save_under_a_refresh_guard_is_the_refresh() {
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    let refresher = adapter(&store, "gh");
+    let guard = refresher.acquire_refresh_guard().await.unwrap();
+
+    refresher
+        .save(creds("at-refresh", Some("rt-1"), Some(10)))
+        .await
+        .unwrap();
+    assert!(
+        refresher.load().await.unwrap().is_none(),
+        "a refresh never creates its entry"
+    );
+    refresher
+        .save(creds("at-sign-in", Some("rt-2"), Some(20)))
+        .await
+        .unwrap();
+    drop(guard);
+    assert_eq!(
+        access(&refresher.load().await.unwrap().unwrap()),
+        "at-sign-in"
+    );
 }
 
 /// A refresh that outlasts the removal's wait saves after the removal: the sign-in stays gone,
