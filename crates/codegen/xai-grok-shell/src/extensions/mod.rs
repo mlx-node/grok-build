@@ -4,6 +4,7 @@ pub mod btw;
 pub(crate) mod chat_conversation_history;
 pub mod compact;
 pub mod content;
+pub mod credentials;
 pub mod debug;
 pub mod fs;
 pub mod git;

@@ -169,3 +169,58 @@ fn mcp_list_json_describes_values_and_prints_only_literals_when_asked() {
         env
     );
 }
+
+#[test]
+fn mcp_doctor_reports_the_store_and_warns_about_a_secret_arg_without_printing_it() {
+    let home = tempfile::tempdir().expect("home");
+    let output = mcp_add(
+        home.path(),
+        &[
+            "leaky",
+            "--",
+            "mlx-agent-test-missing-command",
+            "--api-key",
+            SENTINEL,
+        ],
+        None,
+    );
+    let printed = all_output(&output);
+    assert!(output.status.success(), "{printed}");
+
+    let output = mcp(home.path(), "doctor", &["--json"], None);
+    let printed = all_output(&output);
+    assert!(
+        !printed.contains(SENTINEL),
+        "a secret arg was printed: {printed}"
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("doctor prints JSON");
+    assert_eq!("file", report["credentials"]["store"], "{report}");
+    assert_eq!(false, report["credentials"]["locked"], "{report}");
+    let leaky = report["servers"]
+        .as_array()
+        .and_then(|servers| servers.iter().find(|server| server["name"] == "leaky"))
+        .expect("leaky is checked");
+    assert_eq!(
+        "mlx-agent-test-missing-command --api-key <redacted>",
+        leaky["target"]
+    );
+    assert!(
+        leaky["warnings"][0]
+            .as_str()
+            .is_some_and(|warning| warning.starts_with("argument 2 (the value of --api-key)")),
+        "{leaky}"
+    );
+
+    let output = mcp(home.path(), "doctor", &[], None);
+    let printed = all_output(&output);
+    assert!(
+        !printed.contains(SENTINEL),
+        "a secret arg was printed: {printed}"
+    );
+    assert!(printed.contains("Credential store"), "{printed}");
+    assert!(
+        printed.contains("! argument 2 (the value of --api-key)"),
+        "{printed}"
+    );
+}
