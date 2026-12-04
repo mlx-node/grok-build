@@ -753,6 +753,13 @@ fn set_mcp_server_enabled_field(
 mod upsert;
 pub use upsert::{McpServerUpsert, McpUpsertError, McpValueEdit, upsert_mcp_server_at};
 
+#[path = "mcp_migrate.rs"]
+mod migrate;
+pub use migrate::{
+    McpMigrateSkip, McpSecretsMigration, McpValueName, migrate_mcp_secrets_at,
+    plaintext_values_warning,
+};
+
 /// [`upsert_mcp_server_at`] on the user config.
 pub(crate) async fn upsert_mcp_server(
     server_name: &str,

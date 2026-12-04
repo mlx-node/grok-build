@@ -332,7 +332,7 @@ fn remove_values<'a>(store: &CredentialStore, ids: impl IntoIterator<Item = &'a 
 }
 
 /// The store origin of a value written into `path`.
-fn config_file_origin(path: &Path) -> Option<String> {
+pub(super) fn config_file_origin(path: &Path) -> Option<String> {
     if super::is_user_config_path(path) {
         SecretOrigin::UserToml.store_key()
     } else {
