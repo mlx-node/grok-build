@@ -1073,6 +1073,12 @@ async fn run_remove(name: &str, requested_scope: Option<McpScope>) -> Result<()>
     {
         Ok(site) => site,
         Err(RemoveError::NotFound) => {
+            // The store keys carry no scope: only an unscoped remove of a name that no config
+            // defines may clear what an earlier remove's failed store write left behind.
+            if requested_scope.is_none() && remove_leftover_sign_ins(name, &cwd).await {
+                println!("Removed leftover sign-ins of '{name}'");
+                return Ok(());
+            }
             let searched = requested_scope.map_or("user or project", McpScope::label);
             eprintln!("No MCP server named '{name}' in {searched} config");
             std::process::exit(1);
@@ -1114,6 +1120,29 @@ async fn run_remove(name: &str, requested_scope: Option<McpScope>) -> Result<()>
     }
 
     kept.map_or(Ok(()), Err)
+}
+
+/// `true` when sign-ins of `name` were removed: no config `mcp remove` or a session in `cwd` reads
+/// names it (user and project `config.toml`, `.mcp.json` and other tools' files, plugins, the
+/// disabled list), so a sign-in under that name belongs to a server that is gone.
+async fn remove_leftover_sign_ins(name: &str, cwd: &Path) -> bool {
+    let known_name = name.to_string();
+    let cwd = cwd.to_path_buf();
+    let known = tokio::task::spawn_blocking(move || {
+        xai_grok_shell::util::config::cli_known_mcp_server_names(&cwd).contains(&known_name)
+    })
+    .await
+    .unwrap_or(true);
+    if known {
+        return false;
+    }
+    match xai_grok_shell::util::config::remove_leftover_sign_ins(name).await {
+        Ok(removed) => removed > 0,
+        Err(e) => {
+            eprintln!("The sign-ins of '{name}' could not be checked: {e}");
+            false
+        }
+    }
 }
 
 async fn run_doctor(json: bool, name: Option<String>) -> Result<()> {

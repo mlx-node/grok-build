@@ -2555,6 +2555,9 @@ async fn handle_delete(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
         .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
     let kept = match deletion {
         McpServerDeletion::NotFound => {
+            if leftover_sign_ins_removed(agent, &acp_id, &req.server_name).await {
+                return to_ext_response(Ok(McpToggleResponse { ok: true }));
+            }
             return Err(acp::Error::invalid_params().data(format!(
                 "server '{}' not found in config.toml (only locally-configured servers can be deleted)",
                 req.server_name
@@ -2594,6 +2597,52 @@ async fn handle_delete(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
                 );
             }
             Err(acp::Error::internal_error().data(kept.to_string()))
+        }
+    }
+}
+
+/// The retry of a delete whose store write failed finds no entry: remove the sign-ins the first
+/// attempt left, unless the session runs a server of that name or a config it reads still names
+/// one (a disabled or unfinished entry included). Those keep their sign-ins.
+async fn leftover_sign_ins_removed(
+    agent: &MvpAgent,
+    acp_id: &acp::SessionId,
+    server_name: &str,
+) -> bool {
+    let (Some(handle), Some(cwd)) = (
+        agent.get_session_handle(acp_id),
+        agent.get_session_cwd(acp_id),
+    ) else {
+        return false;
+    };
+    let session_runs_it = handle
+        .get_mcp_status()
+        .await
+        .configs
+        .iter()
+        .any(|server| crate::session::managed_mcp::mcp_server_name(server) == server_name);
+    if session_runs_it {
+        return false;
+    }
+    let name = server_name.to_string();
+    let configured = tokio::task::spawn_blocking(move || {
+        crate::util::config::all_toml_mcp_server_names(&cwd).contains(&name)
+            || crate::util::config::disabled_mcp_server_names(&cwd).contains(&name)
+    })
+    .await
+    .unwrap_or(true);
+    if configured {
+        return false;
+    }
+    match crate::util::config::remove_leftover_sign_ins(server_name).await {
+        Ok(removed) => removed > 0,
+        Err(e) => {
+            tracing::warn!(
+                server = %server_name,
+                error = %e,
+                "could not check the store for sign-ins of a deleted MCP server"
+            );
+            false
         }
     }
 }

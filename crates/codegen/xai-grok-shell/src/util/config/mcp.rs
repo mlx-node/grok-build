@@ -883,6 +883,18 @@ pub async fn delete_mcp_server_config_at(
     Ok(kept.map_or(McpServerDeletion::Removed, McpServerDeletion::SignInsKept))
 }
 
+/// After a delete found no entry: remove the sign-ins of `server_name` that an earlier delete left
+/// in the store (its config write landed, its store write failed). Only for a name that no config
+/// defines any more; the store keys carry no scope. Returns how many were removed.
+pub async fn remove_leftover_sign_ins(server_name: &str) -> Result<usize> {
+    let name = server_name.to_string();
+    let removed = tokio::task::spawn_blocking(move || {
+        xai_grok_mcp::credentials::remove_orphaned_sign_ins(&name)
+    })
+    .await??;
+    Ok(removed)
+}
+
 pub(crate) fn get_all_mcp_disabled_tools(
     _cwd: &std::path::Path,
 ) -> std::collections::HashMap<String, std::collections::HashSet<String>> {

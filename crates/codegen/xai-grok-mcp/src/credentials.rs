@@ -91,6 +91,13 @@ pub fn remove_server_sign_ins_with<E>(
     remove_server_sign_ins_with_in(&store, server_name, commit)
 }
 
+/// Remove every sign-in of `server_name` (any URL) that a delete left behind when its config
+/// write landed and its store write failed. The store keys carry no scope, so the caller must
+/// first check that no config still defines the server. Returns how many were removed.
+pub fn remove_orphaned_sign_ins(server_name: &str) -> Result<usize> {
+    remove_orphaned_sign_ins_in(&open_store()?, server_name)
+}
+
 /// The access token of the stored sign-in, if any. Off the async runtime.
 pub(crate) async fn stored_access_token(
     server_name: &str,
@@ -177,20 +184,29 @@ fn remove_server_sign_ins_with_in<E>(
         }
     }
 
-    let prefix = format!("{server_name}:");
     let mut committed = false;
     let result = store.update(|document| {
-        let before = document.oauth.len();
-        document.oauth.retain(|key, _| !key.starts_with(&prefix));
+        let removed = drop_sign_ins_of(document, server_name);
         commit().map_err(Step::Commit)?;
         committed = true;
-        Ok::<_, Step<E>>(before - document.oauth.len())
+        Ok::<_, Step<E>>(removed)
     });
     result.map_err(|step| match step {
         Step::Commit(e) => SignInRemovalError::Commit(e),
         Step::Store(e) if committed => SignInRemovalError::Kept(e.into()),
         Step::Store(e) => SignInRemovalError::NotRemoved(e.into()),
     })
+}
+
+fn remove_orphaned_sign_ins_in(store: &CredentialStore, server_name: &str) -> Result<usize> {
+    Ok(store.update(|document| Ok::<_, SecretsError>(drop_sign_ins_of(document, server_name)))?)
+}
+
+fn drop_sign_ins_of(document: &mut xai_grok_secrets::Credentials, server_name: &str) -> usize {
+    let prefix = format!("{server_name}:");
+    let before = document.oauth.len();
+    document.oauth.retain(|key, _| !key.starts_with(&prefix));
+    before - document.oauth.len()
 }
 
 fn decode(server_name: &str, entry: &OAuthEntry) -> Result<StoredCredentials> {
