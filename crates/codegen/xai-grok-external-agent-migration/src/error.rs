@@ -49,6 +49,12 @@ pub enum MigrationError {
         source: toml::ser::Error,
     },
 
+    #[error("could not store the secret values of the imported MCP servers: {0}")]
+    Secrets(#[from] xai_grok_secrets::SecretsError),
+
+    #[error("a new secret id for an imported MCP server is already taken; import again")]
+    SecretIdTaken,
+
     #[error("failed to serialize {path}: {source}")]
     JsonSerialize {
         path: PathBuf,

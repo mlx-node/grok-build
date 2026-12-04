@@ -11,10 +11,16 @@ use super::config_values::{
 };
 use super::error::MigrationError;
 use super::hooks_cla::apply_hooks_to_dir;
+use super::mcp::StagedValue;
 use super::mcp::merge_mcp_servers;
 use super::scope::find_project_root;
 use xai_grok_config::config_write::{CONFIG_LOCK_FILE, ConfigLeaf, ConfigWriteLock, read_config};
+use xai_grok_config::mcp_servers::{McpServerSource, SecretOrigin};
 use xai_grok_config::{USER_CONFIG_FILENAME, grok_home, user_config_file};
+use xai_grok_secrets::{CredentialStore, SecretsError, ValueBinding};
+
+/// Opens the credential store that imported MCP values go to; called only when there is one.
+pub(crate) type OpenStore<'a> = &'a dyn Fn() -> Result<CredentialStore, SecretsError>;
 
 pub fn write_import_marker(grok_home: &Path) -> Result<(), MigrationError> {
     let config_path = user_config_file(grok_home);
@@ -31,8 +37,9 @@ pub fn write_import_marker(grok_home: &Path) -> Result<(), MigrationError> {
                 section: "[claude_compat]",
             })?;
             compat_table.insert("imported".to_string(), TomlValue::Boolean(true));
-            Ok(1)
+            Ok((1, ()))
         },
+        |(), publish| publish(),
     )?;
     Ok(())
 }
@@ -49,6 +56,7 @@ pub fn apply_import(plan: &ImportPlan, cwd: &Path) -> Result<ImportResult, Migra
         &find_project_root(cwd),
         xai_dirs::home_dir().as_deref(),
         xai_dirs::resolve_grok_home().as_deref(),
+        &xai_grok_secrets::open_default,
     )
 }
 
@@ -59,6 +67,7 @@ fn apply_import_in(
     project_root: &Path,
     home: Option<&Path>,
     agent_home: Option<&Path>,
+    open_store: OpenStore<'_>,
 ) -> Result<ImportResult, MigrationError> {
     let mut result = ImportResult::default();
     let project_dir = if plan.project_items.is_empty() {
@@ -81,6 +90,7 @@ fn apply_import_in(
             &plan.global_items,
             ImportScope::Global,
             &mut result.modified_files,
+            open_store,
         )?;
     }
 
@@ -93,6 +103,7 @@ fn apply_import_in(
             &plan.project_items,
             ImportScope::Project,
             &mut result.modified_files,
+            open_store,
         )?;
     }
 
@@ -105,9 +116,10 @@ fn apply_items_to_grok_dir(
     items: &[ImportableItem],
     scope: ImportScope,
     modified_files: &mut Vec<String>,
+    open_store: OpenStore<'_>,
 ) -> Result<usize, MigrationError> {
     let config_path = grok_dir.join(USER_CONFIG_FILENAME);
-    let mut count = apply_items_to_config(agent_home, &config_path, items, scope)?;
+    let mut count = apply_items_to_config(agent_home, &config_path, items, scope, open_store)?;
     if count > 0 {
         modified_files.push(config_path.to_string_lossy().to_string());
     }
@@ -127,16 +139,17 @@ fn apply_items_to_grok_dir(
     Ok(count)
 }
 
-/// Lock the config of `agent_home`, read `config_path`, and write it back when `edit` changed
-/// something (a non-zero count). A global write follows a symlink at `config_path`; a project
-/// write replaces it. A config.toml that does not parse stays unchanged: rewriting it would drop
-/// the sections this import does not write.
-fn edit_config_root(
+/// Lock the config of `agent_home`, read `config_path`, and, when `edit` changed something (a
+/// non-zero count), hand `commit` what the edit staged and the publish of the new text. A global
+/// write follows a symlink at `config_path`; a project write replaces it. A config.toml that does
+/// not parse stays unchanged: rewriting it would drop the sections this import does not write.
+fn edit_config_root<T>(
     agent_home: &Path,
     config_path: &Path,
     scope: ImportScope,
     action: &'static str,
-    edit: impl FnOnce(&mut TomlMap<String, TomlValue>) -> Result<usize, MigrationError>,
+    edit: impl FnOnce(&mut TomlMap<String, TomlValue>) -> Result<(usize, T), MigrationError>,
+    commit: impl FnOnce(T, &dyn Fn() -> Result<(), MigrationError>) -> Result<(), MigrationError>,
 ) -> Result<usize, MigrationError> {
     let lock = ConfigWriteLock::acquire(agent_home)
         .map_err(|source| MigrationError::io("lock", &agent_home.join(CONFIG_LOCK_FILE), source))?;
@@ -155,17 +168,68 @@ fn edit_config_root(
     let table = root.as_table_mut().ok_or(MigrationError::NotATable {
         section: "config root",
     })?;
-    let count = edit(table)?;
+    let (count, staged) = edit(table)?;
     if count > 0 {
         let toml_str =
             toml::to_string_pretty(&root).map_err(|source| MigrationError::TomlSerialize {
                 path: config_path.to_path_buf(),
                 source,
             })?;
-        lock.publish_to(config_path, &dest, &toml_str)
-            .map_err(|source| MigrationError::io("write", config_path, source))?;
+        commit(staged, &|| {
+            lock.publish_to(config_path, &dest, &toml_str)
+                .map_err(|source| MigrationError::io("write", config_path, source))
+        })?;
     }
     Ok(count)
+}
+
+/// The store key of the config at `config_path`, as the agent computes it when it loads it.
+fn config_origin(config_path: &Path, scope: ImportScope) -> Option<String> {
+    match scope {
+        ImportScope::Global => SecretOrigin::UserToml,
+        ImportScope::Project => SecretOrigin::from_source(&McpServerSource::ProjectConfig {
+            path: config_path.to_path_buf(),
+        }),
+    }
+    .store_key()
+}
+
+/// Store `staged` (opening the store only when there is a value), then publish; a failed publish
+/// takes the values out again.
+fn store_then_publish(
+    open_store: OpenStore<'_>,
+    origin: Option<&str>,
+    staged: Vec<StagedValue>,
+    publish: &dyn Fn() -> Result<(), MigrationError>,
+) -> Result<(), MigrationError> {
+    let Some(origin) = origin.filter(|_| !staged.is_empty()) else {
+        return publish();
+    };
+    let store = open_store()?;
+    let ids: Vec<String> = staged.iter().map(|value| value.secret_ref.id()).collect();
+    store.update(|credentials| {
+        for staged in staged {
+            let binding = ValueBinding {
+                origin,
+                server: &staged.server,
+                dest: &staged.dest,
+            };
+            if !credentials.insert_value(&staged.secret_ref, staged.value, binding) {
+                return Err(MigrationError::SecretIdTaken);
+            }
+        }
+        Ok(())
+    })?;
+    if let Err(e) = publish() {
+        if let Err(cleanup) = store.update(|credentials| {
+            credentials.remove_values(ids.iter().map(String::as_str));
+            Ok::<_, SecretsError>(())
+        }) {
+            warn!(error = %cleanup, "imported MCP values stay stored after the failed config write");
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn apply_items_to_config(
@@ -173,6 +237,7 @@ fn apply_items_to_config(
     config_path: &Path,
     items: &[ImportableItem],
     scope: ImportScope,
+    open_store: OpenStore<'_>,
 ) -> Result<usize, MigrationError> {
     let mut permissions = Vec::new();
     let mut env_vars = Vec::new();
@@ -194,6 +259,7 @@ fn apply_items_to_config(
         }
     }
 
+    let origin = config_origin(config_path, scope);
     let count = edit_config_root(
         agent_home,
         config_path,
@@ -201,6 +267,7 @@ fn apply_items_to_config(
         "refusing to import",
         |table| {
             let mut count = 0usize;
+            let mut staged = Vec::new();
             if !permissions.is_empty() {
                 count += merge_permissions(table, &permissions)?;
             }
@@ -214,10 +281,13 @@ fn apply_items_to_config(
                 count += merge_env_vars(table, &env_vars);
             }
             if !mcp_servers.is_empty() {
-                count += merge_mcp_servers(table, &mcp_servers)?;
+                let (added, values) = merge_mcp_servers(table, &mcp_servers, origin.as_deref())?;
+                count += added;
+                staged = values;
             }
-            Ok(count)
+            Ok((count, staged))
         },
+        |staged, publish| store_then_publish(open_store, origin.as_deref(), staged, publish),
     )?;
     if count > 0 {
         info!(

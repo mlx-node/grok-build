@@ -9884,6 +9884,7 @@ dependencies = [
  "tracing",
  "xai-dirs",
  "xai-grok-config",
+ "xai-grok-secrets",
 ]
 
 [[package]]
