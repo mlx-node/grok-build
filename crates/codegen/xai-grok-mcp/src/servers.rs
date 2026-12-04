@@ -8,12 +8,12 @@ use xai_grok_config::BearerTokenPath;
 use xai_grok_telemetry::region;
 use xai_grok_telemetry::region::Parent;
 
-use xai_acp_lib::acp;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     process::{ChildStderr, Command},
     sync::{Mutex, Notify},
 };
+use xai_acp_lib::acp;
 
 use rmcp::{
     ClientHandler, ClientLifecycleMode, ClientServiceExt,
@@ -36,6 +36,7 @@ pub use crate::auth_status::McpOauthDiscovery;
 use crate::auth_status::{HttpAuthDecision, decide_http_auth_from_disk};
 use crate::bearer_token_file::BearerTokenFile;
 use crate::call_result::mcp_output_from_call_result;
+use crate::credentials::McpCredentialError;
 pub use crate::generation::{Generation, Replacement, Superseded};
 use crate::oauth::OAUTH_DISCOVERY_TIMEOUT;
 use crate::oauth_config::McpOAuthConfig;
@@ -1286,8 +1287,9 @@ pub enum McpError {
     #[error("MCP server '{server}': unreachable during startup (connection failed; will retry)")]
     Unreachable { server: String },
 
-    /// Pre-spawn gate: the credential store could not be read, so the server's sign-in is unknown.
-    /// Not an auth verdict: a browser sign-in cannot help while the store is unreadable.
+    /// Pre-spawn gate: the credential store could not be read and the server needs a sign-in (it
+    /// challenged the configured headers, or the store holds an unreadable entry for it). Not an
+    /// auth verdict: a browser sign-in cannot help while the store is unreadable.
     #[error("MCP server '{server}': {detail}")]
     Credentials {
         server: String,
@@ -2412,6 +2414,34 @@ async fn probe_anonymous_access(
             tracing::warn!(server = server_name, error = %e, "anonymous-access probe failed");
             AnonymousAccess::Unreachable
         }
+    }
+}
+
+/// The credential store could not be read, so whether this server has a sign-in is unknown. A
+/// server that answers the configured headers alone needs none and connects as configured; the
+/// store error stands when the server challenges for credentials or the store holds an entry for
+/// it that cannot be read.
+async fn decide_http_auth_without_store(
+    server_name: &str,
+    url: &str,
+    headers: &[(String, String)],
+    error: McpCredentialError,
+) -> HttpAuthDecision {
+    if error.has_stored_entry() {
+        return HttpAuthDecision::CredentialsUnavailable(error);
+    }
+    match probe_anonymous_access(server_name, url, headers).await {
+        AnonymousAccess::Accepted => {
+            tracing::warn!(
+                server = server_name,
+                status = error.status(),
+                error = %error,
+                "credential store unreadable; the server answers without a sign-in, connecting without OAuth"
+            );
+            HttpAuthDecision::NoOauthSupport
+        }
+        AnonymousAccess::AuthChallenged => HttpAuthDecision::CredentialsUnavailable(error),
+        AnonymousAccess::Unreachable => HttpAuthDecision::Unreachable,
     }
 }
 
@@ -4961,7 +4991,7 @@ pub async fn start_mcp_server(
                 // would only add latency.
                 HttpAuthDecision::NoOauthSupport
             } else {
-                match ctx.discovery {
+                let decision = match ctx.discovery {
                     McpOauthDiscovery::Disk => decide_http_auth_from_disk(&name, &url).await,
                     McpOauthDiscovery::Network => {
                         decide_http_auth_over_network(
@@ -4973,6 +5003,13 @@ pub async fn start_mcp_server(
                         )
                         .await
                     }
+                };
+                match decision {
+                    HttpAuthDecision::CredentialsUnavailable(error) => {
+                        decide_http_auth_without_store(&name, &url, &http_config.headers, error)
+                            .await
+                    }
+                    decided => decided,
                 }
             };
             match auth_decision {

@@ -5745,3 +5745,88 @@ async fn completed_tool_call_sends_no_cancellation() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(cancellations(&received).is_empty());
 }
+
+fn locked_store() -> crate::credentials::McpCredentialError {
+    xai_grok_secrets::SecretsError::Locked.into()
+}
+
+/// A locked or unreadable store does not stop a server that answers without a sign-in.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_store_connects_a_server_that_needs_no_sign_in() {
+    for status in [
+        axum::http::StatusCode::OK,
+        axum::http::StatusCode::BAD_REQUEST,
+    ] {
+        let (url, handles) = spawn_fake_streamable_http(status).await;
+        let decision = decide_http_auth_without_store("fake", &url, &[], locked_store()).await;
+        assert!(
+            matches!(decision, HttpAuthDecision::NoOauthSupport),
+            "{status}"
+        );
+        assert!(
+            handles.post_headers.lock().is_some(),
+            "decided by the probe"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_store_probes_with_the_configured_headers() {
+    let (url, handles) = spawn_fake_streamable_http(axum::http::StatusCode::OK).await;
+    let headers = [("X-Api-Key".to_string(), "key-123".to_string())];
+    let decision = decide_http_auth_without_store("fake", &url, &headers, locked_store()).await;
+    assert!(matches!(decision, HttpAuthDecision::NoOauthSupport));
+    let captured = handles.post_headers.lock().take().expect("probe POST");
+    assert_eq!(
+        header_values(
+            &captured,
+            axum::http::header::HeaderName::from_static("x-api-key")
+        ),
+        vec!["key-123".to_string()]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_store_keeps_its_error_for_a_server_that_challenges() {
+    for status in [
+        axum::http::StatusCode::UNAUTHORIZED,
+        axum::http::StatusCode::FORBIDDEN,
+    ] {
+        let (url, _handles) = spawn_fake_streamable_http(status).await;
+        match decide_http_auth_without_store("fake", &url, &[], locked_store()).await {
+            HttpAuthDecision::CredentialsUnavailable(e) => {
+                assert_eq!(e.status(), "credentials_locked", "{status}");
+            }
+            HttpAuthDecision::NeedsInteractiveLogin => {
+                panic!("{status}: a sign-in cannot help while the store is locked")
+            }
+            _ => panic!("{status}: not the store error"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_store_with_an_unreachable_server_is_unreachable() {
+    let (url, _handles) =
+        spawn_fake_streamable_http(axum::http::StatusCode::SERVICE_UNAVAILABLE).await;
+    let decision = decide_http_auth_without_store("fake", &url, &[], locked_store()).await;
+    assert!(matches!(decision, HttpAuthDecision::Unreachable));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_stored_entry_keeps_its_error_without_a_request() {
+    let (url, handles) = spawn_fake_streamable_http(axum::http::StatusCode::OK).await;
+    let error = crate::credentials::McpCredentialError::Entry {
+        server: "fake".to_string(),
+        detail: "unexpected shape at line 1 column 2".to_string(),
+    };
+    let decision = decide_http_auth_without_store("fake", &url, &[], error).await;
+    assert!(matches!(
+        decision,
+        HttpAuthDecision::CredentialsUnavailable(ref e) if e.status() == "credentials_error"
+    ));
+    assert!(
+        handles.post_headers.lock().is_none(),
+        "the store holds a sign-in for it: no probe"
+    );
+}

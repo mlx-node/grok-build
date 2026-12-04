@@ -34,6 +34,11 @@ impl McpCredentialError {
         }
     }
 
+    /// The store was read and holds an entry for the server, but the entry cannot be decoded.
+    pub fn has_stored_entry(&self) -> bool {
+        matches!(self, Self::Entry { .. })
+    }
+
     fn into_auth_error(self) -> AuthError {
         AuthError::CredentialStoreError(self.to_string())
     }
