@@ -6,6 +6,16 @@ name: Release mlx-agent
 # Swatinem/rust-cache stays warm under `refs/heads/mlx`, which tag builds
 # inherit. The mlx-node CLI downloads `macos`/`linux-musl` assets by that
 # name; the `windows` assets are published for future downloader support.
+#
+# Every macOS build (branch pushes too) is signed with the Developer ID
+# certificate and notarized; a missing signing secret fails the job, so no
+# unsigned macOS binary is ever produced here. Repository secrets:
+#   CSC_LINK             base64 of the Developer ID Application .p12
+#   CSC_KEY_PASSWORD     its export password
+#   APPLE_TEAM_ID        10-char Team ID, must be K3VT49H83Y
+#   APPLE_API_KEY_P8     App Store Connect API key (.p8, base64 or PEM)
+#   APPLE_API_KEY_ID     10-char Key ID shown beside the key
+#   APPLE_API_ISSUER_ID  UUID at the top of the Keys page
 on:
   push:
     branches:
@@ -29,28 +39,42 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # `features` is passed to cargo as is. `expected_store` is the exact
+        # line `mlx-agent credentials-store` must print for a fresh agent home.
         include:
           # macOS (Apple Silicon only — MLX does not support Intel macOS)
           - os: macos-15
             target: aarch64-apple-darwin
             asset_platform: macos
             asset_arch: aarch64
+            features: --features os-keychain
+            expected_store: storage=keychain reason=default
           # Linux (ARM64 musl only — the static musl build runs on gnu and musl
-          # hosts alike, so the gnu matrix slot is unnecessary)
+          # hosts alike, so the gnu matrix slot is unnecessary). No OS key
+          # store on Linux: MCP secrets stay in credentials.json.
+          # musl drops jemalloc: tikv-jemalloc-sys 0.7.1 fails to detect C11
+          # atomics under musl-gcc on aarch64 (and jemalloc is only a perf win —
+          # main.rs falls back to the system allocator when the feature is off).
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             asset_platform: linux-musl
             asset_arch: aarch64
             musl: true
+            features: --no-default-features --features stock
+            expected_store: storage=file reason=platform
           # Windows
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset_platform: windows
             asset_arch: x86_64
+            features: --features os-keychain
+            expected_store: storage=keychain reason=default
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
             asset_platform: windows
             asset_arch: aarch64
+            features: --features os-keychain
+            expected_store: storage=keychain reason=default
 
     env:
       # Build scripts (rg/fd/bfs/ugrep vendoring) download release tarballs.
@@ -58,6 +82,30 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+
+      # Before the build, so a missing secret costs seconds, not a release build.
+      - name: Require signing secrets (macOS)
+        if: runner.os == 'macOS'
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          EXPECTED_TEAM_ID: K3VT49H83Y
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in CSC_LINK CSC_KEY_PASSWORD APPLE_TEAM_ID APPLE_API_KEY_P8 APPLE_API_KEY_ID APPLE_API_ISSUER_ID; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::secret $name is not set; macOS builds are never shipped unsigned"
+              missing=1
+            fi
+          done
+          [ "$missing" = 0 ] || exit 1
+          [ "$APPLE_TEAM_ID" = "$EXPECTED_TEAM_ID" ] \
+            || { echo "::error::APPLE_TEAM_ID is not $EXPECTED_TEAM_ID"; exit 1; }
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -88,19 +136,157 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/mlx' }}
 
       - name: Build mlx-agent
-        # musl drops jemalloc: tikv-jemalloc-sys 0.7.1 fails to detect C11
-        # atomics under musl-gcc on aarch64 (and jemalloc is only a perf win —
-        # main.rs falls back to the system allocator when the feature is off).
         run: |
-          if [ "${{ matrix.musl }}" = "true" ]; then
-            cargo build --release --locked -p xai-grok-pager-bin \
-              --no-default-features --features "stock" \
-              --target ${{ matrix.target }}
-          else
-            cargo build --release --locked -p xai-grok-pager-bin \
-              --target ${{ matrix.target }}
-          fi
+          cargo build --release --locked -p xai-grok-pager-bin \
+            ${{ matrix.features }} \
+            --target ${{ matrix.target }}
         shell: bash
+
+      # A dedicated keychain, not the login keychain: `security unlock` on the
+      # login keychain would expose everything else stored there.
+      - name: Import signing certificate (macOS)
+        if: runner.os == 'macOS'
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          EXPECTED_TEAM_ID: K3VT49H83Y
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/mlx-agent-signing.keychain-db"
+          # Random, never printed. It only has to outlive this job.
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 24)"
+          echo "KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+
+          umask 077
+          printf '%s' "$CSC_LINK" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          # The default timeout locks the keychain mid-job on a slow build.
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" \
+            -P "$CSC_KEY_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          rm -f "$RUNNER_TEMP/cert.p12"
+          # Without this codesign waits on a keychain-access prompt that nobody
+          # can answer, and the job hangs until it times out.
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          # Prepend to the job user's search list; the cleanup step's delete
+          # takes it off again.
+          search=()
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"; line="${line#\"}"; line="${line%\"}"
+            [ -z "$line" ] || search+=("$line")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$KEYCHAIN" "${search[@]}"
+
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" \
+            | sed -n "s/.*\"\(Developer ID Application: .* ($EXPECTED_TEAM_ID)\)\"/\1/p" | head -1)"
+          [ -n "$IDENTITY" ] \
+            || { echo "::error::no Developer ID Application identity for team $EXPECTED_TEAM_ID in CSC_LINK"; exit 1; }
+          echo "SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+
+      # `--identifier` keeps the signing identity stable across releases: the
+      # keychain item that holds the MCP credentials key trusts the binary by
+      # its designated requirement (identifier + team), so a changed identifier
+      # would make every update prompt for keychain access. No entitlements:
+      # the binary has no JIT and loads only Apple-signed frameworks.
+      - name: Sign mlx-agent (macOS)
+        if: runner.os == 'macOS'
+        env:
+          BIN: target/${{ matrix.target }}/release/mlx-agent
+        run: |
+          set -euo pipefail
+          codesign --force --sign "$SIGN_IDENTITY" --keychain "$KEYCHAIN" \
+            --options runtime --timestamp --identifier mlx-agent "$BIN"
+
+      - name: Verify signature (macOS)
+        if: runner.os == 'macOS'
+        env:
+          BIN: target/${{ matrix.target }}/release/mlx-agent
+          EXPECTED_TEAM_ID: K3VT49H83Y
+        run: |
+          set -euo pipefail
+          codesign --verify --strict --verbose=2 "$BIN"
+          INFO="$(codesign -dv --verbose=4 "$BIN" 2>&1)"
+          echo "$INFO"
+          fail() { echo "::error::$1"; exit 1; }
+          grep -Fxq "TeamIdentifier=$EXPECTED_TEAM_ID" <<<"$INFO" \
+            || fail "TeamIdentifier is not $EXPECTED_TEAM_ID"
+          grep -Fxq "Identifier=mlx-agent" <<<"$INFO" || fail "identifier is not mlx-agent"
+          grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*runtime' <<<"$INFO" || fail "hardened runtime is off"
+          grep -q '^Timestamp=' <<<"$INFO" || fail "no secure timestamp"
+          grep -q "^Authority=Developer ID Application: .* ($EXPECTED_TEAM_ID)\$" <<<"$INFO" \
+            || fail "not signed by a Developer ID Application certificate of $EXPECTED_TEAM_ID"
+
+      # A fresh agent home under the workspace: the store refuses the keychain
+      # for a home inside a temp dir. With no MLX_AGENT_CREDENTIALS_STORE and no
+      # credentials.enc, `auto` reads the key item once (never creates it) and
+      # reports `keychain reason=default` only when the binary links the OS
+      # store, main() allowed it and the OS store answered. A build without
+      # `os-keychain` reports `file reason=not-built`.
+      - name: Check credential store selection
+        shell: bash
+        env:
+          EXPECTED_STORE: ${{ matrix.expected_store }}
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/mlx-agent"
+          [ "$RUNNER_OS" != Windows ] || BIN="$BIN.exe"
+          AGENT_HOME="$GITHUB_WORKSPACE/.ci-credentials-home"
+          rm -rf "$AGENT_HOME"
+          unset MLX_AGENT_CREDENTIALS_STORE
+          GOT="$(GROK_HOME="$AGENT_HOME" "$BIN" credentials-store | tr -d '\r')"
+          echo "credentials-store: $GOT"
+          [ "$GOT" = "$EXPECTED_STORE" ] \
+            || { echo "::error::expected '$EXPECTED_STORE', got '$GOT'"; exit 1; }
+          [ ! -e "$AGENT_HOME/credentials.enc" ] \
+            || { echo "::error::reporting the store created credentials.enc"; exit 1; }
+          if [ "$RUNNER_OS" = macOS ] && security find-generic-password -s mlx-agent >/dev/null 2>&1; then
+            echo "::error::reporting the store created a keychain item"
+            exit 1
+          fi
+          rm -rf "$AGENT_HOME"
+
+      # The notary takes an archive. A bare Mach-O cannot carry a stapled
+      # ticket; Gatekeeper looks the ticket up online on first run.
+      - name: Notarize mlx-agent (macOS)
+        if: runner.os == 'macOS'
+        env:
+          BIN: target/${{ matrix.target }}/release/mlx-agent
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          KEY="$RUNNER_TEMP/asc-api-key.p8"
+          ZIP="$RUNNER_TEMP/mlx-agent-notarize.zip"
+          RESULT="$RUNNER_TEMP/notary-submit.json"
+          umask 077
+          if [[ "$APPLE_API_KEY_P8" == -----BEGIN* ]]; then
+            printf '%s\n' "$APPLE_API_KEY_P8" > "$KEY"
+          else
+            printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$KEY"
+          fi
+          chmod 600 "$KEY"
+          # Here rather than inside notarytool, where a malformed key reports as
+          # an authentication error.
+          head -1 "$KEY" | grep -q 'BEGIN PRIVATE KEY' \
+            || { echo "::error::APPLE_API_KEY_P8 is not a PEM private key"; exit 1; }
+          notary() { xcrun notarytool "$@" --key "$KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID"; }
+
+          ditto -c -k --keepParent "$BIN" "$ZIP"
+          set +e
+          notary submit "$ZIP" --wait --timeout 45m --output-format json > "$RESULT"
+          rc=$?
+          set -e
+          cat "$RESULT"
+          ID="$(plutil -extract id raw -o - "$RESULT" 2>/dev/null || true)"
+          STATUS="$(plutil -extract status raw -o - "$RESULT" 2>/dev/null || true)"
+          if [ "$rc" != 0 ] || [ "$STATUS" != Accepted ]; then
+            echo "::error::notarization ended with status '${STATUS:-none}' (exit $rc)"
+            [ -z "$ID" ] || notary log "$ID" || true
+            exit 1
+          fi
 
       - name: Package tarball (unix)
         if: runner.os != 'Windows' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
@@ -123,6 +309,14 @@ jobs:
           name: asset-${{ matrix.asset_platform }}-${{ matrix.asset_arch }}
           path: dist/*.tar.gz
           if-no-files-found: error
+
+      # `always()` so a failed step still takes the private key off the runner.
+      - name: Remove signing material (macOS)
+        if: always() && runner.os == 'macOS'
+        run: |
+          security delete-keychain "$RUNNER_TEMP/mlx-agent-signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/asc-api-key.p8" \
+            "$RUNNER_TEMP/mlx-agent-notarize.zip" "$RUNNER_TEMP/notary-submit.json"
 
   release:
     name: Publish release
