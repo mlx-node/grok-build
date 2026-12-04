@@ -964,6 +964,10 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             }
             vec![]
         }
+        TaskResult::CredentialNoticesLoaded { agent_id, notices } => {
+            crate::app::credential_notices::show_credential_notices(app, agent_id, notices);
+            vec![]
+        }
         TaskResult::McpAuthTriggerDone {
             agent_id,
             server_name,

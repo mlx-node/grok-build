@@ -2103,6 +2103,35 @@ pub(crate) fn execute(
                     }
                 });
         }
+        Effect::FetchCredentialNotices { agent_id, session_id } => {
+            let tx = acp_tx.clone();
+            tasks
+                .spawn(async move {
+                    let params = serde_json::json!({ "session_id": session_id.0.to_string() });
+                    let notices = match serde_json::value::to_raw_value(&params) {
+                        Ok(raw) => {
+                            let req = acp::ExtRequest::new("x.ai/mcp/auth_status", raw.into());
+                            match acp_send(req, &tx).await {
+                                Ok(resp) => {
+                                    let wrapper: serde_json::Value =
+                                        serde_json::from_str(resp.0.get()).unwrap_or_default();
+                                    let result = wrapper.get("result").unwrap_or(&wrapper);
+                                    crate::app::credential_notices::notices_from_auth_status(
+                                        result,
+                                    )
+                                    .unwrap_or_default()
+                                }
+                                Err(e) => {
+                                    tracing::debug!(error = %e, "x.ai/mcp/auth_status failed; no credential notices");
+                                    Vec::new()
+                                }
+                            }
+                        }
+                        Err(_) => Vec::new(),
+                    };
+                    TaskResult::CredentialNoticesLoaded { agent_id, notices }
+                });
+        }
         Effect::McpAuthTrigger { agent_id, session_id, server_name } => {
             let tx = acp_tx.clone();
             tasks

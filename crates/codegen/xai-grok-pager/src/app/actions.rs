@@ -1610,6 +1610,11 @@ pub enum Effect {
         session_id: acp::SessionId,
         cache: bool,
     },
+    /// Fetch the credential store notices of a session (x.ai/mcp/auth_status).
+    FetchCredentialNotices {
+        agent_id: AgentId,
+        session_id: acp::SessionId,
+    },
     /// Trigger MCP OAuth for a server (x.ai/mcp/auth_trigger).
     McpAuthTrigger {
         agent_id: AgentId,
@@ -2350,6 +2355,11 @@ pub enum TaskResult {
     McpsListLoaded {
         agent_id: AgentId,
         result: Result<Vec<crate::views::mcps_modal::McpServerInfo>, String>,
+    },
+    /// Credential store notices of a session, to show once each.
+    CredentialNoticesLoaded {
+        agent_id: AgentId,
+        notices: Vec<crate::app::credential_notices::CredentialNotice>,
     },
     /// MCP auth trigger completed.
     McpAuthTriggerDone {

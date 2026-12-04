@@ -1,0 +1,57 @@
+use super::*;
+
+fn notices(result: serde_json::Value) -> Vec<CredentialNotice> {
+    notices_from_auth_status(&result).expect("an auth status result")
+}
+
+#[test]
+fn store_statuses_are_grouped_into_one_notice_each_with_what_to_run() {
+    let found = notices(serde_json::json!({
+        "servers": [
+            { "server_name": "zeta", "status": "credentials_moved" },
+            { "server_name": "alpha", "status": "credentials_moved" },
+            { "server_name": "files", "status": "credentials_store_changed" },
+            { "server_name": "oauth", "status": "needs_auth" },
+            { "server_name": "later", "status": "some_future_status" },
+        ],
+        "plaintext_values": 0,
+    }));
+
+    let keys: Vec<&str> = found.iter().map(|n| n.key.as_str()).collect();
+    assert_eq!(
+        vec!["credentials_moved", "credentials_store_changed"],
+        keys,
+        "needs_auth has its own surface; unknown statuses are not guessed at"
+    );
+    assert!(
+        found[0]
+            .text
+            .contains("MCP servers alpha, zeta did not start")
+    );
+    assert!(found[0].text.contains("mlx agent mcp secrets rekey"));
+    assert!(found[1].text.contains("mlx agent mcp secrets reset"));
+}
+
+#[test]
+fn the_reset_notice_and_written_values_become_notices() {
+    let found = notices(serde_json::json!({
+        "servers": [],
+        "notice": "MCP sign-ins were reset by the credential store change; sign in again.",
+        "plaintext_values": 2,
+    }));
+
+    assert_eq!(2, found.len(), "{found:?}");
+    assert_eq!(
+        "MCP sign-ins were reset by the credential store change; sign in again.",
+        found[0].text
+    );
+    assert_eq!("plaintext_values", found[1].key);
+    assert!(found[1].text.starts_with("2 MCP env or header values are"));
+    assert!(found[1].text.contains("mlx agent mcp secrets migrate"));
+}
+
+#[test]
+fn a_quiet_status_has_no_notice_and_a_wrong_shape_is_not_a_status() {
+    assert!(notices(serde_json::json!({ "servers": [], "plaintext_values": 0 })).is_empty());
+    assert!(notices_from_auth_status(&serde_json::json!("not an object")).is_none());
+}

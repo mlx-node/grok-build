@@ -15,6 +15,7 @@ pub mod agent_view;
 pub mod app_view;
 pub mod cli;
 pub(crate) mod command_catalog;
+pub mod credential_notices;
 pub(crate) mod deferred_subagent_finishes;
 pub use crate::link_opener;
 use xai_grok_telemetry::region;

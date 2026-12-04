@@ -56,15 +56,11 @@ pub fn open_store() -> Result<CredentialStore> {
     Ok(xai_grok_secrets::open_default()?)
 }
 
-/// The notice owed to the user after this process deleted the old OAuth file, once.
+/// The notice owed to the user after this process reset sign-ins (deleted the old OAuth file, or
+/// set aside a store whose key is gone), once. Only a store this process opened can owe one, so
+/// this never opens the store.
 pub fn take_reset_notice() -> Option<&'static str> {
-    match open_store() {
-        Ok(store) => store.take_reset_notice(),
-        Err(e) => {
-            tracing::debug!(error = %e, "credential store unavailable; no reset notice");
-            None
-        }
-    }
+    xai_grok_secrets::opened_default()?.take_reset_notice()
 }
 
 /// The stored sign-in of one server; `None` when it has none.
