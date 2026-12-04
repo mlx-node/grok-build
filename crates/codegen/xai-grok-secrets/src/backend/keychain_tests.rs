@@ -1,7 +1,8 @@
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant};
 
+use xai_grok_file_lock::{LockOptions, LockedFile, lock_file};
 use zeroize::Zeroizing;
 
 use super::KeychainBackend;
@@ -9,6 +10,7 @@ use crate::backend::FileBackend;
 use crate::enc::Envelope;
 use crate::error::SecretsError;
 use crate::key::KeyFetcher;
+use crate::lock::{REFRESH_LOCK_DIR, refresh_lock_name};
 use crate::model::{Credentials, OAuthEntry, StoredValue};
 use crate::os::fake::FakeKeyStore;
 use crate::os::{DataKey, KeyAdd, KeyRead, key_account};
@@ -673,4 +675,127 @@ fn a_plaintext_store_beside_a_file_whose_key_is_gone_moves_into_the_new_file() {
     assert!(!home.path().join(PLAINTEXT_FILE).exists());
     let doc = process(home.path(), &keys).load().unwrap();
     assert_eq!(access_token(&doc, "s:https://s/"), SECRET);
+}
+
+/// The refresh lock of `oauth_key` as another process holds it: its own open file, unknown to
+/// this one.
+fn hold_refresh_elsewhere(home: &Path, oauth_key: &str) -> LockedFile {
+    let dir = canonical_home(home).unwrap().join(REFRESH_LOCK_DIR);
+    std::fs::create_dir_all(&dir).unwrap();
+    lock_file(&dir.join(refresh_lock_name(oauth_key)), &LockOptions::new()).unwrap()
+}
+
+fn save_sign_in(store: &CredentialStore, key: &str, received_at: u64, token: &str) {
+    store
+        .update(|doc| {
+            doc.oauth
+                .insert(key.to_owned(), oauth_entry(received_at, token));
+            Ok::<_, SecretsError>(())
+        })
+        .expect("the refresher's save lands");
+}
+
+const REFRESHED: &str = "linear:https://mcp.linear.app/mcp";
+
+#[test]
+fn a_read_during_a_file_process_refresh_moves_nothing_and_the_rotated_token_moves_later() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    sign_in(&file_process(home.path()), REFRESHED, 100, "rt1");
+    let granted = Arc::new(Barrier::new(2));
+    let read_done = Arc::new(Barrier::new(2));
+    let refresher = {
+        let home = home.path().to_path_buf();
+        let (granted, read_done) = (Arc::clone(&granted), Arc::clone(&read_done));
+        std::thread::spawn(move || {
+            let file = file_process(&home);
+            let refresh = hold_refresh_elsewhere(&home, REFRESHED);
+            assert_eq!(access_token(&file.load().unwrap(), REFRESHED), "rt1");
+            // The token endpoint answered: rt1 is spent, rt2 is the only live refresh token.
+            granted.wait();
+            read_done.wait();
+            save_sign_in(&file, REFRESHED, 200, "rt2");
+            drop(refresh);
+        })
+    };
+
+    granted.wait();
+    let keychain = process(home.path(), &keys);
+    let seen = keychain.load().unwrap();
+    let moved_during_the_refresh =
+        home.path().join(ENCRYPTED_FILE).exists() || !home.path().join(PLAINTEXT_FILE).exists();
+    read_done.wait();
+    refresher.join().unwrap();
+    assert_eq!(
+        access_token(&seen, REFRESHED),
+        "rt1",
+        "a read still sees it"
+    );
+    assert!(!moved_during_the_refresh);
+
+    let doc = keychain.load().unwrap();
+    assert_eq!(access_token(&doc, REFRESHED), "rt2");
+    assert!(!home.path().join(PLAINTEXT_FILE).exists());
+    let doc = process(home.path(), &keys).load().unwrap();
+    assert_eq!(
+        access_token(&doc, REFRESHED),
+        "rt2",
+        "the rotated token is in credentials.enc"
+    );
+}
+
+#[test]
+fn an_update_during_a_file_process_refresh_waits_for_its_save_then_moves() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let file = file_process(home.path());
+    sign_in(&file, REFRESHED, 100, "rt1");
+    let refresh = hold_refresh_elsewhere(home.path(), REFRESHED);
+    assert_eq!(access_token(&file.load().unwrap(), REFRESHED), "rt1");
+
+    let writer = {
+        let keychain = process(home.path(), &keys);
+        std::thread::spawn(move || put(&keychain, "v", "from-the-keychain-process"))
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!writer.is_finished(), "the update waits for the refresh");
+    assert!(!home.path().join(ENCRYPTED_FILE).exists());
+    save_sign_in(&file, REFRESHED, 200, "rt2");
+    drop(refresh);
+    writer.join().unwrap().unwrap();
+
+    let doc = process(home.path(), &keys).load().unwrap();
+    assert_eq!(access_token(&doc, REFRESHED), "rt2");
+    assert_eq!(doc.values["v"].value.as_str(), "from-the-keychain-process");
+    assert!(!home.path().join(PLAINTEXT_FILE).exists());
+}
+
+#[test]
+fn the_move_run_inside_a_refresh_of_this_process_does_not_wait_on_it() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    sign_in(&file_process(home.path()), REFRESHED, 100, "rt1");
+    let keychain = process(home.path(), &keys);
+    let own = keychain.lock_oauth_refresh(REFRESHED).unwrap();
+
+    let started = Instant::now();
+    assert_eq!(access_token(&keychain.load().unwrap(), REFRESHED), "rt1");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!home.path().join(PLAINTEXT_FILE).exists());
+    save_sign_in(&keychain, REFRESHED, 200, "rt2");
+    drop(own);
+
+    let mut plaintext = Credentials::default();
+    plaintext
+        .oauth
+        .insert("b:https://b/".to_owned(), oauth_entry(1, "b"));
+    write_plaintext(home.path(), &plaintext);
+    let own = keychain.lock_oauth_refresh("b:https://b/").unwrap();
+    let started = Instant::now();
+    put(&keychain, "v", "x").unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    drop(own);
+    let doc = process(home.path(), &keys).load().unwrap();
+    assert_eq!(access_token(&doc, REFRESHED), "rt2");
+    assert_eq!(access_token(&doc, "b:https://b/"), "b");
 }

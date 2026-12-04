@@ -26,8 +26,8 @@ pub(crate) trait Backend: Send + Sync + std::fmt::Debug {
 
     /// [`Self::read`] for a read-modify-write. With the lock held a backend may repair a state
     /// that [`Self::read`] can only report.
-    fn read_for_update(&self, _lock: &StoreLock) -> Result<Credentials> {
-        self.read()
+    fn read_for_update(&self, _lock: &StoreLock) -> Result<ForUpdate> {
+        self.read().map(ForUpdate::Ready)
     }
 
     /// Replace the stored document. Only callable with the store lock held.
@@ -46,4 +46,14 @@ pub(crate) trait Backend: Send + Sync + std::fmt::Debug {
 
     /// The encrypted store files were deleted: forget what was read from them.
     fn forget_encrypted(&self) {}
+}
+
+/// What [`Backend::read_for_update`] found.
+#[derive(Debug)]
+pub(crate) enum ForUpdate {
+    Ready(Credentials),
+    /// Another process is refreshing an OAuth entry of `credentials.json`, which must not move
+    /// into the encrypted store before that refresh saved: the path of its refresh lock. The
+    /// caller drops the store lock, waits for that one, and reads again.
+    RefreshBusy(PathBuf),
 }

@@ -2,12 +2,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
+use std::time::Instant;
 
 use parking_lot::Mutex;
 use xai_grok_config::CredentialStoreSetting;
 
 use crate::ENCRYPTED_FILE;
-use crate::backend::{Backend, FileBackend, KeychainBackend, MemoryBackend};
+use crate::backend::{Backend, FileBackend, ForUpdate, KeychainBackend, MemoryBackend};
 use crate::error::{Result, SecretsError};
 use crate::legacy::{LEGACY_RESET_NOTICE, remove_legacy_oauth_file};
 use crate::lock::{RefreshLock, StoreLock};
@@ -126,12 +127,24 @@ impl CredentialStore {
 
     /// Read-modify-write under `credentials.lock`. `f` sees the latest document; it is written
     /// back only when `f` succeeds and changed it. A lock, read or write failure fails the call.
+    /// While another process refreshes an entry that `credentials.json` still holds, the update
+    /// waits for that refresh to save (up to 60 s in all, then a busy lock error).
     pub fn update<R, E>(&self, f: impl FnOnce(&mut Credentials) -> Result<R, E>) -> Result<R, E>
     where
         E: From<SecretsError>,
     {
-        let lock = StoreLock::acquire(&self.inner.home)?;
-        let mut document = self.inner.backend.read_for_update(&lock)?;
+        let started = Instant::now();
+        let (lock, mut document) = loop {
+            let lock = StoreLock::acquire(&self.inner.home)?;
+            match self.inner.backend.read_for_update(&lock)? {
+                ForUpdate::Ready(document) => break (lock, document),
+                // The refresher takes the store lock to save, so it is let go before the wait.
+                ForUpdate::RefreshBusy(refresh_lock) => {
+                    drop(lock);
+                    RefreshLock::wait_free(&refresh_lock, started)?;
+                }
+            }
+        };
         let before = document.clone();
         let output = f(&mut document)?;
         if document != before {

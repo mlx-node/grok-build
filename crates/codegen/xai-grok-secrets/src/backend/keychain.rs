@@ -6,12 +6,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 
-use super::Backend;
 use super::file::read_plaintext;
+use super::{Backend, ForUpdate};
 use crate::enc::{self, Envelope};
 use crate::error::{Result, SecretsError};
 use crate::key::KeyFetcher;
-use crate::lock::StoreLock;
+use crate::lock::{RefreshLock, StoreLock, TryRefreshLock};
 use crate::model::Credentials;
 use crate::os::{DataKey, is_key_account};
 use crate::select::StoreKind;
@@ -26,7 +26,9 @@ mod tests;
 ///
 /// ```text
 /// read   credentials.json there ─► under the lock its entries are moved in (newer token wins),
-///                                  sealed, and only then the plaintext file is deleted
+///                                  sealed, and only then the plaintext file is deleted; while
+///                                  another process refreshes one of them, nothing moves: a read
+///                                  sees both merged, an update waits for that refresh to save
 ///        no file ─► empty
 ///        account ≠ this home's ─► credentials_moved
 ///        (gen, mtime, len) as last seen ─► cached document
@@ -65,6 +67,29 @@ struct Stamp {
 struct Cached {
     stamp: Stamp,
     document: Credentials,
+}
+
+/// What [`KeychainBackend::move_plaintext_in`] did.
+enum Moved {
+    /// Nothing to move, or moved: sealed and `credentials.json` deleted.
+    Done(Credentials),
+    /// Not moved, because another process is refreshing an entry of `credentials.json`; both
+    /// files are as they were. `merged` is what the store holds once it moves.
+    Busy {
+        merged: Credentials,
+        refresh_lock: PathBuf,
+    },
+}
+
+impl Moved {
+    fn into_document(self) -> Credentials {
+        match self {
+            Self::Done(document)
+            | Self::Busy {
+                merged: document, ..
+            } => document,
+        }
+    }
 }
 
 enum Loaded {
@@ -175,17 +200,48 @@ impl KeychainBackend {
         Ok(orphan)
     }
 
+    /// [`Backend::read_for_update`]: the encrypted document (set aside first when its key is
+    /// gone), with `credentials.json` moved in.
+    fn read_locked(&self, lock: &StoreLock) -> Result<Moved> {
+        let document = match self.load()? {
+            Loaded::Missing => Credentials::default(),
+            Loaded::Document(document) => document,
+            Loaded::KeyGone => {
+                self.set_file_aside(lock)?;
+                Credentials::default()
+            }
+        };
+        self.move_plaintext_in(document, lock)
+    }
+
     /// Move the entries of `credentials.json` into `document` and seal it, then delete the
     /// plaintext file. A crash between the seal and the delete only repeats the move, which then
     /// changes nothing.
-    fn move_plaintext_in(
-        &self,
-        mut document: Credentials,
-        lock: &StoreLock,
-    ) -> Result<Credentials> {
+    ///
+    /// A process pinned to the file store may be refreshing one of those entries: it spent the
+    /// refresh token it read and saves the rotated one into `credentials.json`, which it can only
+    /// do while no encrypted store exists. So the move runs only while it holds the refresh lock
+    /// of every entry there (same order as a refresh: refresh lock, then store lock; tried, never
+    /// waited for under the store lock). One this process holds is its own refresh, which saves
+    /// into this store.
+    fn move_plaintext_in(&self, mut document: Credentials, lock: &StoreLock) -> Result<Moved> {
         let Some(plaintext) = read_plaintext(&self.plaintext)? else {
-            return Ok(document);
+            return Ok(Moved::Done(document));
         };
+        let mut refreshes = Vec::new();
+        for oauth_key in plaintext.oauth.keys() {
+            match RefreshLock::try_acquire(&self.home, oauth_key)? {
+                TryRefreshLock::Locked(refresh) => refreshes.push(refresh),
+                TryRefreshLock::HeldHere => {}
+                TryRefreshLock::Busy(refresh_lock) => {
+                    document.absorb(plaintext);
+                    return Ok(Moved::Busy {
+                        merged: document,
+                        refresh_lock,
+                    });
+                }
+            }
+        }
         let before = document.clone();
         document.absorb(plaintext);
         if document != before {
@@ -196,12 +252,13 @@ impl KeychainBackend {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(SecretsError::io(&self.plaintext, e)),
         }
+        drop(refreshes);
         tracing::info!(
             from = %self.plaintext.display(),
             to = %self.path.display(),
             "credentials: moved the file store into the encrypted store"
         );
-        Ok(document)
+        Ok(Moved::Done(document))
     }
 
     fn corrupt(&self, detail: String) -> SecretsError {
@@ -220,7 +277,7 @@ impl Backend for KeychainBackend {
     fn read(&self) -> Result<Credentials> {
         if path_exists(&self.plaintext)? {
             let lock = StoreLock::acquire(&self.home)?;
-            return self.read_for_update(&lock);
+            return Ok(self.read_locked(&lock)?.into_document());
         }
         match self.load()? {
             Loaded::Missing => Ok(Credentials::default()),
@@ -229,21 +286,16 @@ impl Backend for KeychainBackend {
             // store, so a read that kept failing would block the only way out.
             Loaded::KeyGone => {
                 let lock = StoreLock::acquire(&self.home)?;
-                self.read_for_update(&lock)
+                Ok(self.read_locked(&lock)?.into_document())
             }
         }
     }
 
-    fn read_for_update(&self, lock: &StoreLock) -> Result<Credentials> {
-        let document = match self.load()? {
-            Loaded::Missing => Credentials::default(),
-            Loaded::Document(document) => document,
-            Loaded::KeyGone => {
-                self.set_file_aside(lock)?;
-                Credentials::default()
-            }
-        };
-        self.move_plaintext_in(document, lock)
+    fn read_for_update(&self, lock: &StoreLock) -> Result<ForUpdate> {
+        Ok(match self.read_locked(lock)? {
+            Moved::Done(document) => ForUpdate::Ready(document),
+            Moved::Busy { refresh_lock, .. } => ForUpdate::RefreshBusy(refresh_lock),
+        })
     }
 
     fn write(&self, credentials: &Credentials, lock: &StoreLock) -> Result<()> {

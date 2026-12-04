@@ -21,7 +21,8 @@
 //! - OS key store calls run on their own thread; a caller waits at most 8 s.
 //! - An explicit `keychain` request that cannot be met is an error, never the file.
 //! - A keychain store that finds `credentials.json` moves its entries in under the lock (newer
-//!   OAuth token wins) and deletes the plaintext file only after the encrypted write succeeded.
+//!   OAuth token wins) and deletes the plaintext file only after the encrypted write succeeded,
+//!   and only while no other process holds the refresh lock of one of those entries.
 //! - A file-store process refuses to read or write once `credentials.enc` exists.
 //! - Errors and `Debug` output never carry a secret value.
 //! - The old `mcp_credentials.json` is deleted, unread, on the first open of a home; the store
