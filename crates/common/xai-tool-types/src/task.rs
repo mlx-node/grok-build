@@ -1091,36 +1091,83 @@ impl SubagentToolNaming<'_> {
     }
 }
 
-/// Rewrite `${{ tools.by_kind.NAME }}` placeholders in a tool-access fragment,
-/// substituting each with `resolve(NAME)` (the last dotted segment) or the bare
-/// `NAME` when `resolve` returns `None`. Non-placeholder text is left intact and
-/// an unclosed `${{` is emitted as-is.
+/// Rewrite `${{ tools.by_kind.NAME }}` placeholders (and simple `${% if tools.by_kind.NAME %}...${% endif %}`
+/// guards) in a tool-access fragment.
+///
+/// Inside an `if` guard, the body is included only when `resolve(NAME)` returns a non-empty string.
+/// For bare `${{ tools.by_kind.NAME }}` placeholders, `resolve(NAME)` substitutes the returned name or
+/// falls back to the bare `NAME` when `resolve` returns `None`. Non-placeholder text is left intact.
 fn substitute_tool_placeholders(
     template: &str,
     resolve: impl Fn(&str) -> Option<String>,
 ) -> String {
+    substitute_tool_placeholders_inner(template, &resolve)
+}
+
+fn substitute_tool_placeholders_inner(
+    template: &str,
+    resolve: &dyn Fn(&str) -> Option<String>,
+) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
-    while let Some(start) = rest.find("${{") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 3..];
-        match after.find("}}") {
-            Some(end) => {
-                let expr = after[..end].trim();
-                let kind = expr.rsplit('.').next().unwrap_or(expr).trim();
-                match resolve(kind) {
-                    Some(name) => out.push_str(&name),
-                    None => out.push_str(kind),
+    while !rest.is_empty() {
+        let next_block = rest.find("${%");
+        let next_var = rest.find("${{");
+        if let Some(b) = next_block
+            && next_var.is_none_or(|v| b < v)
+        {
+            out.push_str(&rest[..b]);
+            let after = &rest[b + 3..];
+            if let Some(end) = after.find("%}") {
+                let tag = after[..end].trim_matches(['-', ' ']);
+                if let Some(cond) = tag.strip_prefix("if ") {
+                    let cond = cond.trim();
+                    let kind = cond.rsplit('.').next().unwrap_or(cond).trim();
+                    let body_start = &after[end + 2..];
+                    if let Some(close_start) = body_start.find("${%")
+                        && let Some(close_end) = body_start[close_start + 3..].find("%}")
+                    {
+                        let close_tag = body_start[close_start + 3..close_start + 3 + close_end]
+                            .trim_matches(['-', ' ']);
+                        if close_tag == "endif" {
+                            let body = &body_start[..close_start];
+                            if resolve(kind).is_some_and(|s| !s.is_empty()) {
+                                out.push_str(&substitute_tool_placeholders_inner(body, resolve));
+                            }
+                            rest = &body_start[close_start + 3 + close_end + 2..];
+                            continue;
+                        }
+                    }
                 }
+                out.push_str(&rest[b..b + 3 + end + 2]);
                 rest = &after[end + 2..];
-            }
-            None => {
-                out.push_str("${{");
+            } else {
+                out.push_str("${%");
                 rest = after;
             }
+        } else if let Some(start) = next_var {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 3..];
+            match after.find("}}") {
+                Some(end) => {
+                    let expr = after[..end].trim();
+                    let kind = expr.rsplit('.').next().unwrap_or(expr).trim();
+                    match resolve(kind) {
+                        Some(name) => out.push_str(&name),
+                        None => out.push_str(kind),
+                    }
+                    rest = &after[end + 2..];
+                }
+                None => {
+                    out.push_str("${{");
+                    rest = after;
+                }
+            }
+        } else {
+            out.push_str(rest);
+            break;
         }
     }
-    out.push_str(rest);
     out
 }
 
@@ -1224,7 +1271,8 @@ pub const GENERAL_PURPOSE_SUBAGENT: BuiltinSubagent = BuiltinSubagent {
     description: "General purpose agent for multi-step tasks.",
     tools_template: "Has access to: \
          ${{ tools.by_kind.execute }}, ${{ tools.by_kind.read }}, ${{ tools.by_kind.edit }}, \
-         ${{ tools.by_kind.list }}, ${{ tools.by_kind.search }}, ${{ tools.by_kind.web_search }}, \
+         ${{ tools.by_kind.list }}, ${{ tools.by_kind.search }},\
+         ${% if tools.by_kind.web_search %} ${{ tools.by_kind.web_search }},${% endif %} \
          and ${{ tools.by_kind.plan }}.",
     prompt_template: GENERAL_PURPOSE_PROMPT,
 };
@@ -1244,8 +1292,9 @@ pub const PLAN_SUBAGENT: BuiltinSubagent = BuiltinSubagent {
     name: "plan",
     description: "Software architect for planning implementation strategies.",
     tools_template: "Read-only \u{2014} has access to: \
-         ${{ tools.by_kind.read }}, ${{ tools.by_kind.list }}, ${{ tools.by_kind.search }}, \
-         ${{ tools.by_kind.web_search }}, and ${{ tools.by_kind.plan }}. \
+         ${{ tools.by_kind.read }}, ${{ tools.by_kind.list }}, ${{ tools.by_kind.search }},\
+         ${% if tools.by_kind.web_search %} ${{ tools.by_kind.web_search }},${% endif %} \
+         and ${{ tools.by_kind.plan }}. \
          File editing and command execution are not available.",
     prompt_template: PLAN_PROMPT,
 };
@@ -2006,6 +2055,21 @@ mod tests {
         assert_eq!(
             EXPLORE_SUBAGENT.render_tools(&naming),
             "Read-only \u{2014} has access to: read_file, list_dir, grep."
+        );
+
+        // Absent web_search must omit its comma cleanly rather than producing `, , `.
+        let without_web_search = SubagentToolNaming {
+            web_search: "",
+            ..naming
+        };
+        assert_eq!(
+            GENERAL_PURPOSE_SUBAGENT.render_tools(&without_web_search),
+            "Has access to: run_terminal_cmd, read_file, search_replace, list_dir, grep, and todo_write."
+        );
+        assert_eq!(
+            PLAN_SUBAGENT.render_tools(&without_web_search),
+            "Read-only \u{2014} has access to: read_file, list_dir, grep, and todo_write. \
+             File editing and command execution are not available."
         );
     }
 

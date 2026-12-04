@@ -298,7 +298,12 @@ impl MvpAgent {
             parent_plugin_registry: parent_handle
                 .as_ref()
                 .and_then(|h| h.plugin_registry.clone()),
-            parent_human_rules: parent_handle.as_ref().and_then(|h| h.human_rules.clone()),
+            parent_human_rules: parent_handle.as_ref().and_then(|h| {
+                h.human_rules
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            }),
             models_manager: self.models_manager.clone(),
             agent_config: Some(self.cfg.borrow().clone()),
             hook_registry: parent_hook_registry,

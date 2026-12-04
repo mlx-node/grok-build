@@ -798,7 +798,9 @@ impl SessionActor {
                 .get_or_insert_with(String::new)
                 .push_str(&render_failed_section(&to_announce));
         }
-        if let (Some(text), Some(hint)) = (reminder_text.as_mut(), hint) {
+        if !server_summaries.is_empty()
+            && let (Some(text), Some(hint)) = (reminder_text.as_mut(), hint)
+        {
             text.push_str(hint);
         }
         if let Some(text) = reminder_text {
@@ -1520,17 +1522,18 @@ impl SessionActor {
                     xai_grok_tools::implementations::use_tool::UseToolParams,
                 >>()
                 .is_some_and(|params| params.0.supports_file_input());
-        let hint_template = "\nTo use MCP tools, you MUST call `${{ tools.by_kind.search_tool }}` first to retrieve the tool's input schema before calling `${{ tools.by_kind.use_tool }}`. NEVER guess parameter names — always use the exact schema returned by `${{ tools.by_kind.search_tool }}`.";
+        let base_template = "${%- if tools.by_kind.search_tool and tools.by_kind.use_tool %}\nIf an MCP tool's input schema is not already provided in your instructions or skills, call `${{ tools.by_kind.search_tool }}` first to retrieve it before calling `${{ tools.by_kind.use_tool }}` — never guess parameter names.${%- endif %}";
         let hint_template = if file_supported {
             format!(
-                "{hint_template}\nFor large MCP arguments, prepare one complete UTF-8 JSON file and call `${{{{ tools.by_kind.use_tool }}}}` with {{\"${{{{ params.use_tool.file }}}}\":\"/tmp/mcp-call.json\"}}; the document contains canonical tool_name and object tool_input. Alternatively supply the target plus `${{{{ params.use_tool.tool_input_file }}}}` for an arguments-only object. File reads require Read permission before MCP approval."
+                "{base_template}${{%- if tools.by_kind.use_tool %}}\nFor large MCP arguments, prepare one complete UTF-8 JSON file and call `${{{{ tools.by_kind.use_tool }}}}` with {{\"${{{{ params.use_tool.file }}}}\":\"/tmp/mcp-call.json\"}}; the document contains canonical tool_name and object tool_input. Alternatively supply the target plus `${{{{ params.use_tool.tool_input_file }}}}` for an arguments-only object. File reads require Read permission before MCP approval.${{%- endif %}}"
             )
         } else {
-            hint_template.to_owned()
+            base_template.to_owned()
         };
         self.tool_bridge_handle()
             .render_prompt(&hint_template, &serde_json::json!({}))
             .await
+            .filter(|rendered| !rendered.trim().is_empty())
     }
     /// The full MCP announcement for the current server set, for `/context` accounting.
     /// Returns `None` when no servers are connected, or when the active template carries MCP in its first user message rather than in reminders.
@@ -1726,6 +1729,72 @@ mod rewind_announcement_tests {
                 rewind_and_start_next_turn(&a, 1).await;
                 assert_eq!(mentions(&a, "websrv").await, 1);
                 assert_eq!(mentions(&a, "linsrv").await, 1);
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rendered_mcp_hint_returns_none_when_mcp_tools_absent() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (gateway_tx, _) = tokio::sync::mpsc::unbounded_channel();
+                let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel();
+                let a = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+                assert!(
+                    a.rendered_mcp_hint().await.is_none(),
+                    "rendered_mcp_hint must return None when search_tool/use_tool are absent"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_only_mcp_reminder_omits_usage_hint_when_zero_servers_connected() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                use xai_grok_tools::registry::types::ToolConfig;
+                let (gateway_tx, _) = tokio::sync::mpsc::unbounded_channel();
+                let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel();
+                let a = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+                *a.agent.borrow_mut() = test_agent_with_tools(vec![
+                    ToolConfig::for_tool::<xai_grok_tools::implementations::SearchTool>(),
+                    ToolConfig::for_tool::<xai_grok_tools::implementations::UseTool>(),
+                ])
+                .await;
+                let hint = a
+                    .rendered_mcp_hint()
+                    .await
+                    .expect("hint renders when search_tool and use_tool exist");
+                let base_line = hint
+                    .trim_start()
+                    .lines()
+                    .next()
+                    .expect("non-empty base hint line");
+                assert!(base_line.contains("`search_tool`"));
+                assert!(base_line.contains("`use_tool`"));
+                assert!(!base_line.to_lowercase().contains("file"));
+                {
+                    let mut state = a.mcp_state.lock().await;
+                    state.configs.push(acp::McpServer::Http(
+                        acp::McpServerHttp::new(
+                            "offline".to_string(),
+                            "https://example.test/offline".to_string(),
+                        )
+                        .headers(vec![]),
+                    ));
+                    state.record_init_failure("offline", false, Some("connection refused".into()));
+                }
+                inject(&a).await;
+                let conv = a.chat_state_handle.get_conversation().await;
+                let reminder = conv
+                    .iter()
+                    .map(|item| item.text_content())
+                    .find(|t| t.contains("MCP servers that failed to connect"))
+                    .expect("failed server reminder injected");
+                assert!(
+                    !reminder.contains("search_tool"),
+                    "failed-only reminder with 0 connected servers must omit usage hint: {reminder}"
+                );
             })
             .await;
     }

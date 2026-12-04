@@ -3133,7 +3133,7 @@ impl MvpAgent {
             );
             std::sync::Arc::new(TerminalRunner::new(notifier, session_info.id.clone()))
         };
-        let startup_hints = startup_hints_from_meta(session_meta, init.meta.as_ref());
+        let mut startup_hints = startup_hints_from_meta(session_meta, init.meta.as_ref());
         let hunk_plan = plan_hunk_tracking(
             init
                 .client_capabilities
@@ -3491,10 +3491,16 @@ impl MvpAgent {
             .initialize_request
             .get()
             .and_then(|init| init.meta.as_ref());
-        if let Some(override_prompt) = system_prompt_override_from_meta(
+        if chat_history.is_empty() {
+            if let Some(RequestedSystemPrompt::Rules(rules)) =
+                requested_system_prompt(session_meta, init_meta)
+            {
+                startup_hints.human_rules = Some(std::sync::Arc::from(rules));
+            }
+        } else if let Some(override_prompt) = system_prompt_override_from_meta(
             session_meta,
             init_meta,
-        ) && !chat_history.is_empty() && !startup_hints.preserve_inherited_system
+        ) && !startup_hints.preserve_inherited_system
         {
             let changed = replace_or_insert_system_head(
                 &mut chat_history,
@@ -3512,6 +3518,17 @@ impl MvpAgent {
                     "cold-load: systemPromptOverride already matches head, no-op"
                 );
             }
+        } else if !startup_hints.preserve_inherited_system
+            && let Some(RequestedSystemPrompt::Rules(rules)) =
+                requested_system_prompt(session_meta, None)
+        {
+            let persisted_rules = chat_history.first().and_then(|item| match item {
+                xai_grok_sampling_types::ConversationItem::System(sys) => {
+                    crate::agent::mvp_agent::system_prompt::extract_human_rules(&sys.content)
+                }
+                _ => None,
+            });
+            startup_hints.human_rules = Some(std::sync::Arc::from(persisted_rules.unwrap_or(rules)));
         }
         let (init, session_thread) = {
             let _timer = crate::instrumentation_timer!("session.spawn_actor_call");
@@ -3749,10 +3766,6 @@ impl MvpAgent {
             system_prompt: agent_system_prompt,
             toolset,
         } = init;
-        handle.human_rules = match requested_system_prompt(session_meta, init_meta) {
-            Some(RequestedSystemPrompt::Rules(rules)) => Some(std::sync::Arc::from(rules)),
-            Some(RequestedSystemPrompt::Override(_)) | None => None,
-        };
         #[cfg(test)]
         super::test_hooks::pause_at(super::test_hooks::AttachPause::AfterSpawn).await;
         self.set_session_live_state(&session_info.id, SessionLiveState::IdleResident);

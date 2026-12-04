@@ -6,15 +6,15 @@ use std::path::PathBuf;
 /// Top-level commands for the pager binary.
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
-    /// Run Grok without the interactive UI
+    /// Run MLX Agent without the interactive UI
     Agent(Box<AgentArgs>),
-    /// Show the configuration Grok discovers for this directory
+    /// Show the configuration MLX Agent discovers for this directory
     Inspect {
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
     },
-    /// Check terminal, clipboard, color, and input support without starting Grok
+    /// Check terminal, clipboard, color, and input support without starting MLX Agent
     Doctor(crate::doctor_cmd::DoctorArgs),
     /// Manage running leader processes
     Leader(LeaderMgmtArgs),
@@ -48,8 +48,8 @@ clipboard (containers, SSH) and your terminal does not handle OSC 52 itself
 sync with your window size.
 
 Examples:
-  grok wrap docker exec -it my-container bash
-  grok wrap kubectl exec -it my-pod -- bash
+  mlx-agent wrap docker exec -it my-container bash
+  mlx-agent wrap kubectl exec -it my-pod -- bash
 
 See README.md in the agent home for more information.
 ")]
@@ -91,12 +91,12 @@ See README.md in the agent home for more information.
     },
     /// Manage git worktrees
     Worktree(crate::worktree_cmd::WorktreeArgs),
-    /// Show what the grok home (~/.grok) uses on disk
+    /// Show what the agent home (~/.mlx-agent) uses on disk
     #[command(name = "du", visible_alias = "disk-usage")]
     DiskUsage(crate::disk_usage_cmd::DiskUsageArgs),
     /// Open the Agent Dashboard view at startup.
     /// The dashboard shows every session, top-level and subagents.
-    /// Disabled when `[dashboard].enabled = false` in `~/.grok/config.toml` or when the `GROK_AGENT_DASHBOARD=0` env var is set.
+    /// Disabled when `[dashboard].enabled = false` in `~/.mlx-agent/config.toml` or when the `GROK_AGENT_DASHBOARD=0` env var is set.
     Dashboard,
 }
 /// Arguments for the `wrap` subcommand: the command to run, then its args.
@@ -112,10 +112,10 @@ pub struct WrapArgs {
     )]
     pub command: Vec<String>,
 }
-/// Targets a running leader process by PID (used by `grok leader`).
+/// Targets a running leader process by PID (used by `mlx-agent leader`).
 #[derive(Debug, clap::Args, Clone, Default)]
 pub struct LeaderTargetArgs {
-    /// Leader process ID from `grok leader list`.
+    /// Leader process ID from `mlx-agent leader list`.
     #[arg(long)]
     pub pid: Option<u32>,
 }
@@ -198,13 +198,13 @@ impl AgentArgs {
                 Ok(canonical) if canonical.is_dir() => Some(canonical),
                 Ok(_) => {
                     eprintln!(
-                        "grok: --plugin-dir {}: not a directory; skipping",
+                        "mlx-agent: --plugin-dir {}: not a directory; skipping",
                         p.display()
                     );
                     None
                 }
                 Err(e) => {
-                    eprintln!("grok: --plugin-dir {}: {e}; skipping", p.display());
+                    eprintln!("mlx-agent: --plugin-dir {}: {e}; skipping", p.display());
                     None
                 }
             })
@@ -304,9 +304,9 @@ pub struct PagerArgs {
     /// Working directory.
     #[arg(long)]
     pub cwd: Option<PathBuf>,
-    /// Use a custom leader socket path instead of the default `~/.grok/leader.sock`.
+    /// Use a custom leader socket path instead of the default `~/.mlx-agent/leader.sock`.
     /// A local/branch build can thus run an isolated leader without colliding with the default one already running on the machine
-    /// Name it `~/.grok/leader-*.sock` to keep `grok leader list/kill` able to find it; any other location works but won't be auto-discovered
+    /// Name it `~/.mlx-agent/leader-*.sock` to keep `mlx-agent leader list/kill` able to find it; any other location works but won't be auto-discovered
     #[arg(
         long = "leader-socket",
         value_name = "PATH",
@@ -600,7 +600,7 @@ pub struct PagerArgs {
     /// Fullscreen-vs-inline still follows the alt-screen policy (--no-alt-screen, [terminal] alt_screen, terminal auto-detection).
     #[arg(long = "fullscreen", conflicts_with = "minimal")]
     pub fullscreen: bool,
-    /// Write sampling events to ~/.grok/logs/sampling.jsonl.
+    /// Write sampling events to ~/.mlx-agent/logs/sampling.jsonl.
     #[arg(long = "log-sampling", env = "GROK_LOG_SAMPLING", hide = true)]
     pub log_sampling: bool,
     /// Connect to a shared leader process.
@@ -609,7 +609,7 @@ pub struct PagerArgs {
     /// Run standalone even when leader mode is configured.
     #[arg(long, conflicts_with = "leader", hide = true)]
     pub no_leader: bool,
-    /// Initial prompt for the interactive session, e.g. `grok "fix the bug"` or `grok --worktree=feat "create this feature"`.
+    /// Initial prompt for the interactive session, e.g. `mlx-agent "fix the bug"` or `mlx-agent --worktree=feat "create this feature"`.
     #[arg(
         value_name = "PROMPT",
         conflicts_with_all = &["single",
@@ -1359,5 +1359,29 @@ mod tests {
         .expect("-r --worktree --restore-code parses");
         assert!(with_worktree.restore_code);
         assert!(with_worktree.worktree.is_some());
+    }
+    #[test]
+    fn help_output_uses_mlx_agent_branding() {
+        use clap::CommandFactory as _;
+        let mut cmd = PagerArgs::command();
+        let short_help = cmd.render_help().to_string();
+        let long_help = cmd.render_long_help().to_string();
+        for help in [&short_help, &long_help] {
+            for needle in [
+                "Run Grok",
+                "configuration Grok",
+                "starting Grok",
+                "grok home",
+                "~/.grok",
+                "`grok ",
+            ] {
+                assert!(
+                    !help.contains(needle),
+                    "help text must not contain legacy branding {needle:?}:\n{help}"
+                );
+            }
+        }
+        assert!(long_help.contains("~/.mlx-agent"));
+        assert!(long_help.contains("MLX Agent"));
     }
 }

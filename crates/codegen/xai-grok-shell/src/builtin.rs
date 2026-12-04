@@ -460,10 +460,32 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         extract_builtin_files(tmp.path());
         let readme = std::fs::read_to_string(tmp.path().join("README.md")).unwrap();
-        assert!(include_str!("../README.md").contains("~/.grok/config.toml"));
+        assert!(include_str!("../README.md").contains("~/.mlx-agent/config.toml"));
         let config = format!("{}/config.toml", xai_dirs::display_grok_home());
+        let docs = format!("{}/docs/user-guide/", xai_dirs::display_grok_home());
         assert!(readme.contains(&config), "{config} missing");
-        for needle in ["~/.grok", ".grok/", "`.grok`"] {
+        assert!(readme.contains(&docs), "{docs} missing");
+        assert!(readme.contains("mlx agent"), "`mlx agent` missing");
+        assert!(
+            readme.contains("mlx-agent agent stdio") && readme.contains("mlx agent agent stdio"),
+            "ACP stdio launch commands missing in README.md"
+        );
+        assert!(
+            readme.contains("[mcp_servers.<name>]"),
+            "MCP config section missing in README.md"
+        );
+        assert!(
+            readme.contains("MLX_AGENT_HOME") && readme.contains("GROK_HOME"),
+            "home env var guidance missing in README.md"
+        );
+        for needle in [
+            "~/.grok",
+            ".grok/",
+            "`.grok`",
+            "~/.mlx-agent/mcp.json",
+            "\nmlx agent stdio\n",
+            "$MLX_AGENT_HOME` / `$GROK_HOME",
+        ] {
             assert!(!readme.contains(needle), "{needle:?} left in README.md");
         }
     }

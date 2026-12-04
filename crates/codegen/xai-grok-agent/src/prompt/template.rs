@@ -278,8 +278,34 @@ mod tests {
         let p = default_placeholders();
         let prompt = render_base(&default_renderer(), &p);
         assert!(
-            prompt.contains(crate::prompt::context::DEFAULT_SYSTEM_PROMPT_LABEL),
-            "Must contain agent identity"
+            prompt.starts_with(
+                "You are MLX Agent, an interactive coding agent that helps users with software engineering tasks."
+            ),
+            "Unexpected interactive opening line: {prompt:.160}"
+        );
+        assert!(
+            !prompt.contains("released by xAI"),
+            "Base template must not contain legacy xAI branding"
+        );
+        assert!(
+            !prompt.contains("Grok Build"),
+            "Base template must not contain legacy Grok Build branding"
+        );
+
+        let subagent = render_subagent(&default_renderer(), &p);
+        assert!(
+            subagent.starts_with(
+                "You are an MLX Agent subagent — a focused worker delegated a specific task."
+            ),
+            "Unexpected subagent opening line: {subagent:.160}"
+        );
+        assert!(
+            !subagent.contains("background: true"),
+            "Subagent template must not reference nonexistent `background: true` execute param"
+        );
+        assert!(
+            !subagent.contains("startLine:endLine:filepath"),
+            "Subagent template must not use legacy Cursor codeblock syntax"
         );
     }
 
@@ -522,8 +548,12 @@ mod tests {
             !prompt.contains("<user_guide>"),
             "non-interactive prompt must suppress the <user_guide> block"
         );
-        // Sanity: rest of the template still renders.
-        assert!(prompt.contains(crate::prompt::context::DEFAULT_SYSTEM_PROMPT_LABEL));
+        assert!(
+            prompt.starts_with(
+                "You are MLX Agent, an autonomous coding agent that completes software engineering tasks. There is no human operator in this session."
+            ),
+            "Unexpected non-interactive opening line: {prompt:.180}"
+        );
     }
 
     #[test]

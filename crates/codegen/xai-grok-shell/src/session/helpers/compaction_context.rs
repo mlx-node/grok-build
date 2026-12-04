@@ -221,8 +221,8 @@ fn to_system_reminder_inner(
             .collect();
         let hint = if let Some(names) = mcp_tool_names {
             format!(
-                "\nTo use MCP tools, you MUST call `{}` first to retrieve the tool's input schema before calling `{}`. NEVER guess parameter names — always use the exact schema returned by `{}`.",
-                names.search, names.call, names.search
+                "\nIf an MCP tool's input schema is not already provided in your instructions or skills, call `{}` first to retrieve it before calling `{}` — never guess parameter names.",
+                names.search, names.call
             )
         } else {
             String::new()

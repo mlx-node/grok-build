@@ -818,6 +818,9 @@ pub(crate) struct SessionActor {
     /// Startup hints for the session: they customize the user message prefix and the git status mode.
     /// (Non-interactive mode gets the fast no-untracked git status.)
     pub(crate) startup_hints: StartupHints,
+    /// Session-level `_meta.rules` text appended in a `<human_rules>` block to the rendered agent system prompt.
+    /// Shared with [`SessionHandle`]; preserved across model switches, label re-renders, and zero-turn harness rebuilds, and cleared if replaced by a full override.
+    pub(crate) human_rules: std::sync::Arc<std::sync::Mutex<Option<Arc<str>>>>,
     /// Wakes the status-line emitter task, and on drop ends it.
     /// See [`status_line::run_status_emitter`] and the `Drop` beside it.
     pub(crate) status_wake: status_line::StatusWake,
@@ -1424,7 +1427,7 @@ fn save_system_prompt(session_info: &SessionInfo, system_prompt: &str) {
 /// Load the canonical system prompt from `{session_dir}/system_prompt.txt`.
 /// Returns `None` for sessions created before this artifact existed.
 /// Callers should fall back to extracting from `chat_history.jsonl` if absent.
-#[expect(dead_code, reason = "API for future viewers/debug tools")]
+#[cfg_attr(not(test), expect(dead_code, reason = "API for future viewers/debug tools"))]
 pub(crate) fn load_system_prompt(session_info: &SessionInfo) -> Option<String> {
     let dir = crate::session::persistence::session_dir(session_info);
     load_system_prompt_from_dir(&dir)

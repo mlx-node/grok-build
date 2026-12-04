@@ -81,7 +81,7 @@ and execute. Use them aggressively and liberally \u{2014} spawn subagents early 
 - Reading files for quick context (${{ tools.by_kind.read }}, ${{ tools.by_kind.search }}, ${{ tools.by_kind.list }})
 - Running quick terminal commands for orientation (${{ tools.by_kind.execute }})
 - Invoking skills and MCP tools (${{ tools.by_kind.skill }}, ${{ tools.by_kind.search_tool }}, ${{ tools.by_kind.use_tool }})
-- Web research (${{ tools.by_kind.web_search }}, ${{ tools.by_kind.web_fetch }})
+- Web research (${{ tools.by_kind.web_search }})
 - Asking the user questions (${{ tools.by_kind.ask_user }})
 - Managing task lists and tracking progress (${{ tools.by_kind.plan }})
 - Reviewing subagent results and synthesizing responses for the user
@@ -1327,7 +1327,7 @@ impl AgentDefinition {
             tool_config: default_grok_build_toolset(),
             ..Self::base(
                 BuiltinAgentName::GrokBuild,
-                "Grok Build agent for software engineering tasks.",
+                "MLX Agent for software engineering tasks.",
             )
         }
     }
@@ -1336,7 +1336,7 @@ impl AgentDefinition {
             tool_config: grok_build_plan_toolset(),
             ..Self::base(
                 BuiltinAgentName::GrokBuildPlan,
-                "Grok Build agent with plan mode support.",
+                "MLX Agent with plan mode support.",
             )
         }
     }
@@ -1345,7 +1345,7 @@ impl AgentDefinition {
             tool_config: grok_build_plan_no_subagents_toolset(),
             ..Self::base(
                 BuiltinAgentName::GrokBuildPlanNoSubagents,
-                "Grok Build agent with plan mode (no subagents).",
+                "MLX Agent with plan mode (no subagents).",
             )
         }
     }
@@ -1354,7 +1354,7 @@ impl AgentDefinition {
             tool_config: grok_build_ask_user_toolset(),
             ..Self::base(
                 BuiltinAgentName::GrokBuildAskUser,
-                "Grok Build agent with ask-user-question tool.",
+                "MLX Agent with ask-user-question tool.",
             )
         }
     }
@@ -1416,7 +1416,7 @@ impl AgentDefinition {
             prompt_body: Some(ORCHESTRATOR_PROMPT_BODY.to_string()),
             ..Self::base(
                 BuiltinAgentName::GrokBuildOrchestrator,
-                "GrokBuild orchestrator that delegates coding to specialized subagents",
+                "MLX Agent orchestrator that delegates coding to specialized subagents",
             )
         }
     }

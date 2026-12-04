@@ -314,7 +314,10 @@ async fn file_advertisement_requires_host_preparation_and_bounded_filesystem() {
                 definition.discover_skills = false;
                 definition.agents_md = false;
                 definition.tool_config = ToolServerConfig {
-                    tools: vec![config],
+                    tools: vec![
+                        ToolConfig::for_tool::<xai_grok_tools::implementations::SearchTool>(),
+                        config,
+                    ],
                     behavior_preset: None,
                 };
                 let agent = if matches!(case, "default" | "forged") {
@@ -415,7 +418,10 @@ async fn messages_backend_advertises_inline_only_use_tool() {
             definition.discover_skills = false;
             definition.agents_md = false;
             definition.tool_config = ToolServerConfig {
-                tools: vec![ToolConfig::for_tool::<UseTool>()],
+                tools: vec![
+                    ToolConfig::for_tool::<xai_grok_tools::implementations::SearchTool>(),
+                    ToolConfig::for_tool::<UseTool>(),
+                ],
                 behavior_preset: None,
             };
             *actor.agent.borrow_mut() = spec

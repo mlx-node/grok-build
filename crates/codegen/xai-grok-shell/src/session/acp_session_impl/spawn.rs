@@ -929,11 +929,30 @@ pub(crate) async fn spawn_session_actor(
     drop(tool_setup_span);
     crate::waterfall::mark(&wf_sid, crate::waterfall::stage::SB_AGENT_BUILT);
     let prefix_build = spawn_step!("prefix_build");
-    let system_prompt = match startup_hints.human_rules.as_deref() {
-        Some(rules) => {
-            crate::agent::mvp_agent::system_prompt::append_human_rules(agent.system_prompt(), rules)
+    let base_system_prompt = agent.system_prompt().to_string();
+    let effective_human_rules = startup_hints.human_rules.clone().or_else(|| {
+        if startup_hints.preserve_inherited_system {
+            return None;
         }
-        None => agent.system_prompt().to_string(),
+        match conversation.first() {
+            Some(ConversationItem::System(sys)) => {
+                crate::agent::mvp_agent::system_prompt::extract_verified_human_rules(
+                    &sys.content,
+                    &[
+                        base_system_prompt.as_str(),
+                        xai_grok_agent::prompt::template::COMPACT_SYSTEM_PROMPT,
+                    ],
+                )
+                .map(std::sync::Arc::<str>::from)
+            }
+            _ => None,
+        }
+    });
+    let system_prompt = match effective_human_rules.as_deref() {
+        Some(rules) => {
+            crate::agent::mvp_agent::system_prompt::append_human_rules(&base_system_prompt, rules)
+        }
+        None => base_system_prompt.clone(),
     };
     let mut prompt_context = agent.prompt_context().clone();
     prompt_context.normalize_for_persistence();
@@ -1270,6 +1289,7 @@ pub(crate) async fn spawn_session_actor(
     drop(git_scan);
     let actor_build = spawn_step!("actor_build");
     let context_window_selection = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let shared_human_rules = std::sync::Arc::new(std::sync::Mutex::new(effective_human_rules));
     let session = Arc::new_cyclic(|weak: &std::sync::Weak<SessionActor>| SessionActor {
         status_wake: Default::default(),
         session_info: session_info.clone(),
@@ -1319,6 +1339,7 @@ pub(crate) async fn spawn_session_actor(
         attach_non_interactive: std::rc::Rc::new(std::cell::Cell::new(
             startup_hints.non_interactive,
         )),
+        human_rules: std::sync::Arc::clone(&shared_human_rules),
         startup_hints,
         forked_tool_override,
         compaction: super::compaction_config::CompactionConfig {
@@ -1763,7 +1784,7 @@ pub(crate) async fn spawn_session_actor(
         allowed_subagent_types: allowed_subagent_types_for_handle,
         hook_registry: hook_registry_for_handle,
         plugin_registry,
-        human_rules: None,
+        human_rules: shared_human_rules,
         workflow_launch_tx,
         workspace_ops: workspace_ops_for_handle,
         terminal_backend: Some(terminal_backend.clone()),
@@ -1774,7 +1795,7 @@ pub(crate) async fn spawn_session_actor(
         SessionInitResult {
             handle,
             permission_events_rx,
-            system_prompt,
+            system_prompt: base_system_prompt,
             toolset,
         },
         session_done_rx,

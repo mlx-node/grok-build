@@ -126,8 +126,8 @@ pub struct SessionHandle {
     pub hook_registry: Option<std::sync::Arc<xai_grok_hooks::discovery::HookRegistry>>,
     /// Plugin registry for this session, including `_meta.pluginDirs` (snapshot from spawn time).
     pub plugin_registry: Option<std::sync::Arc<xai_grok_agent::plugins::PluginRegistry>>,
-    /// The client's `_meta.rules` text.
-    pub human_rules: Option<std::sync::Arc<str>>,
+    /// The client's `_meta.rules` text, shared with the session actor so live prompt replacement clears both in lockstep.
+    pub human_rules: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<str>>>>,
     /// The workflow tool's own request-service sender: client control must share its gates and Stop's no-wake rule.
     pub workflow_launch_tx: tokio::sync::mpsc::UnboundedSender<
         xai_grok_tools::implementations::grok_build::workflow::WorkflowLaunchEnvelope,

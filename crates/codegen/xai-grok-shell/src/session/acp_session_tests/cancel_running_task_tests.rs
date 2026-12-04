@@ -146,6 +146,7 @@ async fn persist_ack_waits_for_disk_flush_before_success() {
                 file_state_tracker: Arc::new(FileStateTracker::new()),
                 rewind_pending_prompt: std::sync::Mutex::new(None),
                 startup_hints: StartupHints::default(),
+                human_rules: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 forked_tool_override: None,
                 compaction: test_compaction_config(85),
                 long_reasoning_reminder:
@@ -509,6 +510,7 @@ async fn cancel_running_task_teardown_clears_running_and_pending_work() {
                 file_state_tracker: Arc::new(FileStateTracker::new()),
                 rewind_pending_prompt: std::sync::Mutex::new(None),
                 startup_hints: StartupHints::default(),
+                human_rules: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 forked_tool_override: None,
                 compaction: test_compaction_config(85),
                 long_reasoning_reminder: crate::session::long_reasoning_reminder::LongReasoningReminder {
@@ -2014,6 +2016,7 @@ async fn cancel_propagates_to_sampler_handle_so_no_further_emission() {
                 file_state_tracker: Arc::new(FileStateTracker::new()),
                 rewind_pending_prompt: std::sync::Mutex::new(None),
                 startup_hints: StartupHints::default(),
+                human_rules: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 forked_tool_override: None,
                 compaction: test_compaction_config(85),
                 long_reasoning_reminder: crate::session::long_reasoning_reminder::LongReasoningReminder {

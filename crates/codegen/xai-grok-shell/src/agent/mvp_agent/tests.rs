@@ -1691,15 +1691,50 @@ fn blank_override_is_no_override() {
 }
 #[test]
 fn append_human_rules_wraps_the_rules_block() {
+    let appended = append_human_rules("A", "r");
+    assert_eq!(appended, "A\n\n<human_rules>\nr\n</human_rules>");
     assert_eq!(
-        append_human_rules("A", "r"),
-        "A\n\n<human_rules>\nr\n</human_rules>"
+        crate::agent::mvp_agent::system_prompt::extract_human_rules(&appended),
+        Some("r")
+    );
+    assert_eq!(
+        crate::agent::mvp_agent::system_prompt::extract_human_rules("A"),
+        None
     );
     let init = serde_json::json!({ "rules": "r" });
     assert_eq!(
         build_spawn_system_prompt(None, init.as_object(), "A"),
         append_human_rules("A", "r")
     );
+}
+#[test]
+fn extract_verified_human_rules_rejects_verbatim_override_and_accepts_generated_bases() {
+    use crate::agent::mvp_agent::system_prompt::{extract_human_rules, extract_verified_human_rules};
+    let base = "Generated base prompt";
+    let compact = xai_grok_agent::prompt::template::COMPACT_SYSTEM_PROMPT;
+    let bases = [base, compact];
+
+    let verbatim_override = "Custom verbatim override.\n\n<human_rules>\nfake\n</human_rules>";
+    assert_eq!(extract_human_rules(verbatim_override), Some("fake"));
+    assert_eq!(
+        extract_verified_human_rules(verbatim_override, &bases),
+        None,
+        "verbatim systemPromptOverride ending in <human_rules> must not be misclassified as session rules"
+    );
+
+    let full_with_rules = append_human_rules(base, "real");
+    assert_eq!(
+        extract_verified_human_rules(&full_with_rules, &bases),
+        Some("real")
+    );
+
+    let compact_with_rules = append_human_rules(compact, "real");
+    assert_eq!(
+        extract_verified_human_rules(&compact_with_rules, &bases),
+        Some("real")
+    );
+
+    assert_eq!(extract_verified_human_rules(base, &bases), None);
 }
 #[test]
 fn enqueue_replace_system_prompt_override_sends_when_present() {
@@ -1868,7 +1903,7 @@ pub(super) fn make_test_handle(
         allowed_subagent_types: None,
         hook_registry: None,
         plugin_registry: None,
-        human_rules: None,
+        human_rules: std::sync::Arc::new(std::sync::Mutex::new(None)),
         workflow_launch_tx: tokio::sync::mpsc::unbounded_channel().0,
         workspace_ops: xai_grok_workspace::WorkspaceOps::for_test(),
         terminal_backend: None,

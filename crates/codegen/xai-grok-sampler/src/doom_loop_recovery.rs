@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use xai_grok_sampling_types::{ConversationItem, ConversationRequest, rs};
 
-pub(crate) const RECOVERY_REMINDER: &str = "<system_reminder>Your messages have been flagged as looping. Your response has been flagged as repeating the same text pattern. Avoid excessive repetition. If you are having trouble ask the user for guidance.</system_reminder>";
+pub(crate) const RECOVERY_REMINDER: &str = "<system-reminder>Your messages have been flagged as looping. Your response has been flagged as repeating the same text pattern. Avoid excessive repetition. If you are having trouble ask the user for guidance.</system-reminder>";
 
 /// Hard caps on the bytes of one failed turn replayed into a retry.
 /// A detector can report only at the terminal frame, so the failed turn may be a full generation.

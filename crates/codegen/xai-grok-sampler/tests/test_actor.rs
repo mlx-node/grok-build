@@ -1495,7 +1495,7 @@ async fn responses_confident_doom_loop_signal_resamples_once() {
         .as_str()
         .expect("the reminder is a text item");
     assert!(
-        reminder.starts_with("<system_reminder>") && reminder.ends_with("</system_reminder>"),
+        reminder.starts_with("<system-reminder>") && reminder.ends_with("</system-reminder>"),
         "the retry closes with a synthetic system-reminder envelope: {reminder}"
     );
 }

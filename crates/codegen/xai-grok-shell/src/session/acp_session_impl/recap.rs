@@ -656,15 +656,17 @@ impl SessionActor {
             ConversationItem::user(user_msg),
         ];
 
-        let model = match model_override {
-            Some(m) => m.to_owned(),
-            None => "grok-4.6".to_owned(),
-        };
+        // Leave `model` as `None` when no override is supplied so `SamplingClient`
+        // uses the model captured atomically alongside the endpoint in `prepare_chat_completion`.
+        let model = model_override
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned);
 
         let request = ConversationRequest {
             items,
             tools: vec![],
-            model: Some(model),
+            model,
             temperature: Some(0.1),
             max_output_tokens: Some(50),
             ..Default::default()

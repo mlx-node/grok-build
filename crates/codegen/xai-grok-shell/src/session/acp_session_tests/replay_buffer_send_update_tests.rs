@@ -135,6 +135,7 @@ pub(super) async fn make_replay_send_update_fixture() -> ReplaySendUpdateFixture
         file_state_tracker: Arc::new(FileStateTracker::new()),
         rewind_pending_prompt: std::sync::Mutex::new(None),
         startup_hints: StartupHints::default(),
+        human_rules: std::sync::Arc::new(std::sync::Mutex::new(None)),
         forked_tool_override: None,
         compaction: test_compaction_config(85),
         long_reasoning_reminder: crate::session::long_reasoning_reminder::LongReasoningReminder {

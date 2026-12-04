@@ -2,6 +2,22 @@ use super::*;
 use crate::remote::DEFAULT_CONTEXT_WINDOW;
 use xai_chat_state::conversation_util::replace_or_insert_system_head;
 impl SessionActor {
+    /// Compose the session's effective system prompt from the agent's rendered prompt,
+    /// appending `<human_rules>` when session rules were supplied.
+    pub(super) fn effective_system_prompt(&self, base_system_prompt: &str) -> String {
+        let rules = self
+            .human_rules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match rules.as_deref() {
+            Some(rules) => crate::agent::mvp_agent::system_prompt::append_human_rules(
+                base_system_prompt,
+                rules,
+            ),
+            None => base_system_prompt.to_owned(),
+        }
+    }
     pub(super) async fn handle_set_session_model(
         self: &std::sync::Arc<Self>,
         switch: crate::session::SessionModelSwitch,
@@ -128,21 +144,26 @@ impl SessionActor {
             } else {
                 self.relabel_agent_system_prompt(system_prompt_label).await;
             }
+            let effective = if use_concise {
+                self.effective_system_prompt(
+                    xai_grok_agent::prompt::template::COMPACT_SYSTEM_PROMPT,
+                )
+            } else {
+                self.effective_system_prompt(self.agent.borrow().system_prompt())
+            };
             let mut conversation = self.chat_state_handle.get_conversation().await;
+            let mut updated = false;
             for item in conversation.iter_mut() {
                 if let ConversationItem::System(sys) = item {
-                    if use_concise {
-                        sys.content = std::sync::Arc::<str>::from(
-                            xai_grok_agent::prompt::template::COMPACT_SYSTEM_PROMPT,
-                        );
-                    } else {
-                        sys.content =
-                            std::sync::Arc::<str>::from(self.agent.borrow().system_prompt());
-                    }
+                    sys.content = std::sync::Arc::<str>::from(effective.as_str());
+                    updated = true;
                     break;
                 }
             }
             self.chat_state_handle.replace_conversation(conversation);
+            if updated {
+                save_system_prompt(&self.session_info, &effective);
+            }
         } else if !apply_prompt_override {
             tracing::info!(
                 session_id = %self.session_info.id.0,
@@ -229,7 +250,10 @@ impl SessionActor {
         let mut persisted_context = agent.prompt_context().clone();
         persisted_context.normalize_for_persistence();
         save_prompt_context(&self.session_info, &persisted_context);
-        save_system_prompt(&self.session_info, agent.system_prompt());
+        save_system_prompt(
+            &self.session_info,
+            &self.effective_system_prompt(agent.system_prompt()),
+        );
         tracing::info!(
             session_id = %self.session_info.id.0,
             system_prompt_label = %agent.prompt_context().system_prompt_label,
@@ -313,7 +337,7 @@ impl SessionActor {
                     "rebuild_agent: build failed for agent_type={new_agent_name}: {e}"
                 ))
             })?;
-        let new_system_prompt = new_agent.system_prompt().to_string();
+        let new_system_prompt = self.effective_system_prompt(new_agent.system_prompt());
         let mut new_prompt_context = new_agent.prompt_context().clone();
         new_prompt_context.normalize_for_persistence();
         self.abort_and_clear_prefire().await;
@@ -477,6 +501,7 @@ impl SessionActor {
             );
             return;
         };
+        *self.human_rules.lock().unwrap_or_else(|e| e.into_inner()) = None;
         save_system_prompt(&self.session_info, &system_prompt);
         if changed {
             tracing::info!(
