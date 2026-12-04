@@ -338,7 +338,7 @@ OAuth tokens and the secret values of `env` and `headers` live in one credential
 
 `credentials.lock` beside them serializes every write across processes. The keychain store needs a build with the `os-keychain` cargo feature: the released macOS and Windows binaries have it, a plain `cargo build` does not, and such a build uses `credentials.json` on every platform. An agent home inside a temp directory (the system temp dir such as `$TMPDIR` or `%TEMP%`, `/tmp`, `/var/folders`) never uses the keychain.
 
-The old `mcp_credentials.json` is not read. The first time the store opens, it deletes that file and tells you once (in the terminal UI and in `x.ai/mcp/auth_status`): "MCP sign-ins were reset by the credential store change; sign in again."
+The old `mcp_credentials.json` is not read. The first time the store opens, it deletes that file and tells you once (in the terminal UI and in `x.ai/mcp/auth_status`): "MCP sign-ins were reset by the credential store change; sign in again." If that file was a symlink or had other hard links, only that name is removed; the log names the file (or the number of other names) that still holds the old tokens in plaintext: delete it yourself.
 
 ### Choosing the store
 
@@ -350,7 +350,7 @@ store = "auto"        # "auto" (default), "keychain", or "file"
 
 - `auto` uses the keychain on macOS and Windows and `credentials.json` on Linux. On the first run, when the keychain does not answer (for example a locked keychain over SSH), `auto` uses `credentials.json`; once the keychain answers later, the entries in `credentials.json` are moved into `credentials.enc` and the plain file is deleted. If `credentials.json` was a symlink or had other hard links, only that name is removed; the file it pointed to (or its other names) still holds the plaintext, and the log names it: delete it yourself.
 - `keychain` fails with an error when the keychain cannot be used (Linux, a build without `os-keychain`, a temp-dir home). It never falls back to a file.
-- `file` keeps everything in `credentials.json`. While a `credentials.enc` exists, a `file` store refuses to read or write and names `mlx-agent mcp secrets reset`; reset (or remove the setting) first.
+- `file` keeps everything in `credentials.json`. While a `credentials.enc` exists, a `file` store refuses to read or write and asks you to run `mlx-agent mcp secrets reset`; reset (or remove the setting) first.
 - The environment variable `MLX_AGENT_CREDENTIALS_STORE=keychain|file` overrides the setting (`memory` exists for tests). Project `.mlx-agent/config.toml` files and `GROK_CONFIG` cannot set the store.
 
 Once `credentials.enc` exists, a locked keychain or a refused access prompt is an error (`credentials_locked`), never a quiet switch to a plaintext file. Unlock the keychain and retry.
