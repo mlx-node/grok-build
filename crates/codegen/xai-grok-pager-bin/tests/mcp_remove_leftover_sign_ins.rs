@@ -172,3 +172,75 @@ fn the_leftover_flag_takes_no_scope() {
     assert!(!output.status.success(), "{}", printed(&output));
     assert_eq!(std::fs::read(&store).expect("store"), before);
 }
+
+/// The config entry is removed and the store write fails: the error names a command, and that
+/// exact command (after `mlx agent`) removes the sign-ins once the store can be written again.
+#[cfg(unix)]
+#[test]
+fn the_command_a_kept_sign_in_error_names_removes_the_sign_ins() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().expect("home");
+    let dir = agent_home(home.path());
+    std::fs::create_dir_all(&dir).expect("agent home");
+    // The config is a link to a writable folder, so its write lands while the agent home, where
+    // the store is written, stays read-only. The lock files the remove takes are made up front.
+    let dotfiles = home.path().join("dotfiles");
+    std::fs::create_dir_all(&dotfiles).expect("dotfiles");
+    let config = dotfiles.join("config.toml");
+    std::fs::write(
+        &config,
+        "[mcp_servers.keep]\nurl = \"https://keep.example/mcp\"\n\
+         [mcp_servers.svc]\nurl = \"https://svc.example/mcp\"\n",
+    )
+    .expect("config");
+    std::os::unix::fs::symlink(&config, dir.join("config.toml")).expect("config link");
+    let entry = serde_json::json!({
+        "client_id": "c",
+        "token_response": {"access_token": TOKEN, "token_type": "bearer"},
+    });
+    let store = dir.join("credentials.json");
+    std::fs::write(
+        &store,
+        serde_json::json!({ "oauth": { SVC_SIGN_IN: entry, KEEP_SIGN_IN: entry } }).to_string(),
+    )
+    .expect("store");
+    std::fs::write(dir.join(".config-init.lock"), "").expect("config lock");
+    std::fs::write(dir.join("credentials.lock"), "").expect("store lock");
+
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).expect("read-only");
+    let output = mlx_agent(home.path(), &["mcp", "remove", "svc"]);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("writable");
+
+    let said = printed(&output);
+    assert!(!output.status.success(), "{said}");
+    assert!(
+        said.contains("MCP server 'svc' was removed, but its sign-ins could not be removed"),
+        "{said}"
+    );
+    let body = std::fs::read_to_string(&config).expect("config");
+    assert!(!body.contains("[mcp_servers.svc]"), "{body}");
+    assert!(
+        stored_keys(&store).contains(&SVC_SIGN_IN.to_string()),
+        "{said}"
+    );
+
+    let named = said
+        .rsplit_once("Remove them later with `")
+        .and_then(|(_, rest)| rest.split_once('`'))
+        .map(|(command, _)| command)
+        .unwrap_or_else(|| panic!("no command named: {said}"));
+    let args: Vec<&str> = named
+        .strip_prefix("mlx agent ")
+        .unwrap_or_else(|| panic!("not an `mlx agent` command: {named}"))
+        .split_whitespace()
+        .collect();
+    let output = mlx_agent(home.path(), &args);
+    let said = printed(&output);
+    assert!(output.status.success(), "{named}: {said}");
+    assert!(
+        said.contains("Removed 1 leftover sign-in of 'svc':"),
+        "{said}"
+    );
+    assert_eq!(stored_keys(&store), vec![KEEP_SIGN_IN.to_string()]);
+}
