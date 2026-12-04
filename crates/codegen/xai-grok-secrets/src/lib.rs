@@ -1,0 +1,41 @@
+//! The agent's credential store for MCP secrets: OAuth state and secret env/header values.
+//!
+//! ```text
+//! open_default() ─► pinned per agent home ─► CredentialStore ─► load()            (no lock)
+//!                   (env, [credentials] store,                  update(f)         (credentials.lock held:
+//!                    build, allow_os_store, temp guard)                            read, f, write if changed)
+//!                                                │
+//!                       keychain: credentials.enc + one OS key item
+//!                       file:     credentials.json, 0600
+//!                       memory:   process memory (tests)
+//! ```
+//!
+//! Invariants:
+//! - Every write holds `$GROK_HOME/credentials.lock`. A lock that cannot be taken fails the write.
+//! - A document that exists but cannot be read is an error, never an empty store.
+//! - An explicit `keychain` request that cannot be met is an error, never the file.
+//! - A file-store process refuses to write once `credentials.enc` exists.
+//! - Errors and `Debug` output never carry a secret value.
+
+#![deny(clippy::indexing_slicing)]
+
+mod backend;
+mod error;
+mod lock;
+mod model;
+pub mod os;
+mod select;
+mod store;
+
+pub use error::{Result, SecretsError};
+pub use lock::LOCK_FILE;
+pub use model::{Credentials, OAuthEntry, StoredValue};
+pub use select::{
+    STORE_ENV, Selection, SelectionReason, StoreKind, UnavailableReason, allow_os_store,
+};
+pub use store::{CredentialStore, open_at, open_default};
+
+/// The plaintext document of the file backend, inside the agent home.
+pub const PLAINTEXT_FILE: &str = "credentials.json";
+/// The encrypted document of the keychain backend, inside the agent home.
+pub const ENCRYPTED_FILE: &str = "credentials.enc";

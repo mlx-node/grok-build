@@ -10458,6 +10458,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "xai-grok-secrets"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "dunce",
+ "parking_lot 0.13.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "xai-dirs",
+ "xai-grok-config",
+ "xai-grok-file-lock",
+ "zeroize",
+]
+
+[[package]]
 name = "xai-grok-session-events"
 version = "0.1.0"
 dependencies = [
@@ -11317,6 +11335,7 @@ version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 dependencies = [
+ "serde",
  "zeroize_derive",
 ]
 
