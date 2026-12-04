@@ -43,6 +43,11 @@ impl AcpSide for acp::ClientSide {
 /// Extends each request/response type pair with the side marker type and schema method name.
 pub trait AcpMethod {
     fn method_name(&self) -> &'static str;
+
+    /// The extension method (`x.ai/...`) an `ext_method` or `ext_notification` carries.
+    fn ext_method(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Connect together ACP request and response types for each rpc method.
@@ -74,6 +79,10 @@ impl<T: AcpRequest, S: StorageMarker> AcpMethod for AcpArgsGeneric<T, S> {
     fn method_name(&self) -> &'static str {
         self.request.borrow().method_name()
     }
+
+    fn ext_method(&self) -> Option<&str> {
+        self.request.borrow().ext_method()
+    }
 }
 
 #[allow(type_alias_bounds)]
@@ -102,10 +111,25 @@ macro_rules! acp_define_request_response {
             }
         }
     };
+    (ext $request:ty, $response:ty, $method:expr $(,)?) => {
+        impl AcpRequest for $request {
+            type Response = $response;
+        }
+
+        impl AcpMethod for $request {
+            fn method_name(&self) -> &'static str {
+                $method
+            }
+
+            fn ext_method(&self) -> Option<&str> {
+                Some(&self.method)
+            }
+        }
+    };
 }
 
-acp_define_request_response!(acp::ExtRequest, acp::ExtResponse, "ext_method");
-acp_define_request_response!(acp::ExtNotification, (), "ext_notification");
+acp_define_request_response!(ext acp::ExtRequest, acp::ExtResponse, "ext_method");
+acp_define_request_response!(ext acp::ExtNotification, (), "ext_notification");
 
 pub trait StorageMarker: fmt::Debug + Clone + Copy {
     type Type<T>: Borrow<T> + From<T>;

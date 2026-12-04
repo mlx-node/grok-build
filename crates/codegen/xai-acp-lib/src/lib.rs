@@ -33,5 +33,3 @@ pub use self::stdin_reader::ThreadReader;
 pub use self::stdin_reader::spawn_stdin_byte_reader;
 pub use self::stdin_reader::spawn_stdin_line_reader;
 
-#[doc(hidden)]
-pub use self::common::compact_json;
