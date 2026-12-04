@@ -331,3 +331,27 @@ fn a_running_process_reads_a_file_sealed_with_the_new_key_after_a_reset() {
     assert_eq!(doc.values.len(), 2);
     assert_eq!(keys.adds(), 2);
 }
+
+/// Windows adds a key item as "check it is absent, then write": a caller that stops waiting must
+/// not let a second writer in before that write lands, or the late write replaces the key that
+/// sealed the second writer's file.
+#[test]
+fn a_key_add_the_caller_stopped_waiting_for_keeps_the_store_lock_until_it_lands() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    keys.gap_next_add(Duration::from_millis(600));
+
+    let impatient = process_with_wait(home.path(), &keys, Duration::from_millis(100));
+    let err = put(&impatient, "a", SECRET).unwrap_err();
+    assert!(matches!(err, SecretsError::TimedOut { .. }), "{err:?}");
+
+    let second = process(home.path(), &keys);
+    put(&second, "b", "from-the-second-writer").unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+
+    let doc = process(home.path(), &keys)
+        .load()
+        .expect("the key item still opens the file");
+    assert_eq!(doc.values["b"].value.as_str(), "from-the-second-writer");
+    assert_eq!(keys.adds(), 1, "the second writer found the first key");
+}

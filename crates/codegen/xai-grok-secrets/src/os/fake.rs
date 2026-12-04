@@ -18,6 +18,9 @@ pub(crate) struct FakeKeyStore {
     read_state: Mutex<Option<KeyRead>>,
     add_state: Mutex<Option<KeyAdd>>,
     read_delay: Mutex<Duration>,
+    /// The next add checks, waits this long, then writes over whatever is there (Windows
+    /// `CredWriteW` after the absence check).
+    add_gap: Mutex<Option<Duration>>,
     reads: AtomicU32,
     adds: AtomicU32,
 }
@@ -55,6 +58,10 @@ impl FakeKeyStore {
         *self.read_delay.lock() = delay;
     }
 
+    pub(crate) fn gap_next_add(&self, gap: Duration) {
+        *self.add_gap.lock() = Some(gap);
+    }
+
     pub(crate) fn reads(&self) -> u32 {
         self.reads.load(Ordering::SeqCst)
     }
@@ -87,6 +94,15 @@ impl OsKeyStore for FakeKeyStore {
         self.adds.fetch_add(1, Ordering::SeqCst);
         if let Some(answer) = self.add_state.lock().clone() {
             return answer;
+        }
+        let gap = self.add_gap.lock().take();
+        if let Some(gap) = gap {
+            if self.items.lock().contains_key(account) {
+                return KeyAdd::Duplicate;
+            }
+            std::thread::sleep(gap);
+            self.items.lock().insert(account.to_owned(), key.clone());
+            return KeyAdd::Added;
         }
         let mut items = self.items.lock();
         if items.contains_key(account) {

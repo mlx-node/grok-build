@@ -158,11 +158,20 @@ impl KeyFetcher {
     /// Create the key item and return the key the store holds afterwards. Only for a caller that
     /// holds the store lock and has just seen `NotFound`: a failed read never leads here, so a
     /// key that exists is never replaced.
-    pub(crate) fn create(self: &Arc<Self>, _lock: &StoreLock) -> Result<DataKey> {
+    pub(crate) fn create(self: &Arc<Self>, lock: &StoreLock) -> Result<DataKey> {
         let key = random_key()?;
         let store = Arc::clone(&self.store);
         let account = self.account.clone();
-        match self.on_thread(move || store.add(&account, &key))? {
+        // The add runs to its end even when the wait gives up, and holds the store lock until it
+        // does: a Windows add checks, then overwrites, so a writer let in early would have its
+        // new key replaced after it sealed the file with it.
+        let held = lock.keep_held();
+        let add = move || {
+            let added = store.add(&account, &key);
+            drop(held);
+            added
+        };
+        match self.on_thread(add)? {
             // A duplicate means another process added the item first; its key is read below.
             KeyAdd::Added | KeyAdd::Duplicate => {}
             KeyAdd::Locked => return Err(SecretsError::Locked),

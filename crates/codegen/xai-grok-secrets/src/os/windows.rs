@@ -86,8 +86,9 @@ impl OsKeyStore for WindowsKeyStore {
     }
 
     /// `CredWriteW` has no create-only mode: it replaces an existing credential. The item is
-    /// checked first, and the caller holds the agent home's store lock, which every writer of this
-    /// account takes, so the check and the write cannot interleave with another writer.
+    /// checked first, and the agent home's store lock, which every writer of this account takes,
+    /// is held until this call returns (also when the caller stopped waiting), so the check and
+    /// the write cannot interleave with another writer.
     fn add(&self, account: &str, key: &DataKey) -> KeyAdd {
         match self.read(account) {
             KeyRead::NotFound => {}

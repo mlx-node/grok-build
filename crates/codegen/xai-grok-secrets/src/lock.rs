@@ -2,6 +2,7 @@
 //! A lock that cannot be taken fails the write; there is no unlocked path.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use xai_grok_file_lock::{LockOptions, LockedFile, lock_file};
@@ -16,10 +17,11 @@ pub const LOCK_FILE: &str = "credentials.lock";
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 const LOCK_POLL: Duration = Duration::from_millis(20);
 
-/// Proof that this thread holds the store lock. Released on drop.
+/// Proof that this thread holds the store lock. Released when it and every
+/// [`StoreLock::keep_held`] copy are dropped.
 #[derive(Debug)]
 pub struct StoreLock {
-    _file: LockedFile,
+    file: Arc<LockedFile>,
 }
 
 impl StoreLock {
@@ -29,8 +31,22 @@ impl StoreLock {
             &home.join(LOCK_FILE),
             &LockOptions::new().with_poll(LOCK_WAIT, LOCK_POLL),
         )?;
-        Ok(Self { _file: file })
+        Ok(Self {
+            file: Arc::new(file),
+        })
     }
+
+    /// Keep the lock held past this guard, for work that can outlive its caller.
+    pub(crate) fn keep_held(&self) -> HeldStoreLock {
+        HeldStoreLock {
+            _file: Arc::clone(&self.file),
+        }
+    }
+}
+
+/// The store lock, held for as long as this lives.
+pub(crate) struct HeldStoreLock {
+    _file: Arc<LockedFile>,
 }
 
 /// Directory of the per-server OAuth refresh locks inside the agent home.
