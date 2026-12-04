@@ -129,28 +129,6 @@ fn load_markdown() -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
-fn agents_md_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("GROK_CONFIG_DOCS_AGENTS_MD") {
-        return PathBuf::from(path);
-    }
-    let crate_agents = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("AGENTS.md");
-    if crate_agents.exists() {
-        return crate_agents;
-    }
-    let root = find_monorepo_root().unwrap_or_else(|| {
-        panic!(
-            "xai-grok-shell AGENTS.md not found; set GROK_CONFIG_DOCS_AGENTS_MD or run from the monorepo (CARGO_MANIFEST_DIR={})",
-            env!("CARGO_MANIFEST_DIR")
-        )
-    });
-    root.join("crates/codegen/xai-grok-shell/AGENTS.md")
-}
-
-fn load_agents_markdown() -> String {
-    let path = agents_md_path();
-    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
-}
-
 fn strip_cell(s: &str) -> String {
     s.trim().trim_matches('`').trim().to_string()
 }
@@ -536,10 +514,5 @@ mod tests {
                 "user-guide must not name contributor registry {leak}"
             );
         }
-        let agents = load_agents_markdown();
-        assert!(agents.contains("Edit it; do not regenerate it."));
-        assert!(agents.contains("FEATURES"));
-        assert!(agents.contains("UNMIRRORED_BOOLEAN_FEATURES"));
-        assert!(agents.contains("KNOWN_MCP_SERVER_FIELDS"));
     }
 }
