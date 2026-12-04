@@ -10076,6 +10076,7 @@ dependencies = [
  "xai-acp-lib",
  "xai-grok-config",
  "xai-grok-extra-ca",
+ "xai-grok-secrets",
  "xai-grok-session-events",
  "xai-grok-telemetry",
  "xai-grok-tools",

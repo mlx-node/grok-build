@@ -1543,15 +1543,45 @@ struct McpAuthStatusRequest {
     session_id: String,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub struct McpAuthStatusEntry {
     pub server_name: String,
+    /// `needs_auth`, or the credential store status that kept the server from starting
+    /// (`credentials_locked`, `credentials_moved`, `credentials_reset`,
+    /// `credentials_store_changed`, `credentials_error`).
     pub status: &'static str,
+}
+
+/// One entry per server that needs the user: a sign-in, or a readable credential store.
+pub(crate) fn auth_status_entries(
+    state: &crate::session::mcp_servers::McpState,
+) -> Vec<McpAuthStatusEntry> {
+    let mut entries: Vec<McpAuthStatusEntry> = state
+        .auth_required
+        .iter()
+        .map(|name| McpAuthStatusEntry {
+            server_name: name.clone(),
+            status: "needs_auth",
+        })
+        .chain(
+            state
+                .credential_failures()
+                .map(|(name, status)| McpAuthStatusEntry {
+                    server_name: name.clone(),
+                    status,
+                }),
+        )
+        .collect();
+    entries.sort_by(|a, b| a.server_name.cmp(&b.server_name));
+    entries
 }
 
 #[derive(serde::Serialize)]
 struct McpAuthStatusResponse {
     servers: Vec<McpAuthStatusEntry>,
+    /// Shown once per agent process, e.g. after old sign-ins were reset by a store change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notice: Option<&'static str>,
 }
 
 async fn handle_auth_status(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
@@ -1561,7 +1591,14 @@ async fn handle_auth_status(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResu
         .get_session_handle(&acp_id)
         .ok_or_else(|| acp::Error::invalid_params().data("session not found"))?;
     let entries = handle.mcp_auth_status().await;
-    to_ext_response(Ok(McpAuthStatusResponse { servers: entries }))
+    let notice = tokio::task::spawn_blocking(xai_grok_mcp::credentials::take_reset_notice)
+        .await
+        .ok()
+        .flatten();
+    to_ext_response(Ok(McpAuthStatusResponse {
+        servers: entries,
+        notice,
+    }))
 }
 
 #[derive(serde::Deserialize)]
@@ -2248,6 +2285,30 @@ async fn handle_delete(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_status_reports_missing_sign_ins_and_unreadable_credential_stores() {
+        let mut state = crate::session::mcp_servers::McpState::new(vec![]);
+        state.auth_required.insert("linear".to_string());
+        state.record_credential_failure(
+            "github",
+            "credentials_locked",
+            "the system keychain is locked".to_string(),
+        );
+        assert_eq!(
+            auth_status_entries(&state),
+            vec![
+                McpAuthStatusEntry {
+                    server_name: "github".to_string(),
+                    status: "credentials_locked",
+                },
+                McpAuthStatusEntry {
+                    server_name: "linear".to_string(),
+                    status: "needs_auth",
+                },
+            ]
+        );
+    }
 
     /// The emit-only reverse method (`x.ai/mcp/sdk_call`) shares the `x.ai/mcp/` prefix. `mvp_agent`'s dispatcher therefore routes an inbound copy of it to this module's `handle`.
     /// It must NOT collide with any forward route, so it has no `McpRoute`. `handle` then returns `method_not_found` instead of misrouting a stray inbound reverse call to `handle_call`.

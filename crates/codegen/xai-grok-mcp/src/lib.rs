@@ -5,7 +5,7 @@
 //!    `rmcp` directly.
 //!
 //! 2. **Owns MCP-specific integration code**:
-//!    - [`credentials`]: on-disk `$GROK_HOME/mcp_credentials.json` store and the rmcp `CredentialStore` adapter.
+//!    - [`credentials`]: MCP OAuth sign-ins in the agent credential store and the rmcp `CredentialStore` adapter.
 //!    - `auth_status`: decides auth for HTTP servers from what is on disk.
 //!    - [`oauth`]: browser-based OAuth flow with cross-process and in-process dedup.
 //!    - [`oauth_config`]: re-exports the `xai-grok-config` types that hold BYO OAuth settings from `config.toml`.

@@ -584,6 +584,11 @@ impl SessionActor {
             state.record_init_failure(server_name, true, None);
         } else if error.is_transient_connectivity() {
             state.settle_unreachable_attempt_failed(server_name, token, detail());
+        } else if let Some(status) = error.credential_status() {
+            if !state.settle_unreachable_attempt_unretryable(server_name, token) {
+                return;
+            }
+            state.record_credential_failure(server_name, status, detail());
         } else {
             if !state.settle_unreachable_attempt_unretryable(server_name, token) {
                 return;
@@ -1399,6 +1404,7 @@ impl SessionActor {
         tokio::task::yield_now().await;
         let mut spawn_auth_failures: Vec<String> = Vec::new();
         let mut spawn_unreachable_failures: Vec<(String, String)> = Vec::new();
+        let mut spawn_credential_failures: Vec<(String, &'static str, String)> = Vec::new();
         let mcp_clients: Vec<_> = mcp_results
             .into_iter()
             .filter_map(|result| match result {
@@ -1413,6 +1419,8 @@ impl SessionActor {
                         spawn_auth_failures.push(sname.clone());
                     } else if e.is_unreachable() && sname != "unknown" {
                         spawn_unreachable_failures.push((sname.clone(), e.to_string()));
+                    } else if let Some(status) = e.credential_status() {
+                        spawn_credential_failures.push((sname.clone(), status, e.to_string()));
                     }
                     let cfg = claim
                         .configs
@@ -1455,6 +1463,10 @@ impl SessionActor {
                         spawn_unreachable_failures.iter().find(|(n, _)| n == name)
                     {
                         mcp_state.record_unreachable_failure(name, detail.clone());
+                    } else if let Some((_, status, detail)) =
+                        spawn_credential_failures.iter().find(|(n, _, _)| n == name)
+                    {
+                        mcp_state.record_credential_failure(name, status, detail.clone());
                     }
                     mcp_state.mark_server_ready(name);
                 }

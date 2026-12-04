@@ -445,6 +445,10 @@ pub struct McpState {
     /// Servers whose background init failed (handshake error, `tools/list` error, or overall init timeout) even though a client object exists.
     /// Surfaced as `Unavailable` in status snapshots, so a server that never finished init does not show as `Ready`.
     pub init_failed: std::collections::HashMap<McpServerName, String>,
+    /// Servers whose last spawn failed because the credential store could not be read, with the
+    /// status code (`credentials_locked`, ...). Its keys are a subset of [`Self::init_failed`]'s;
+    /// cleared together with it.
+    credential_failures: std::collections::HashMap<McpServerName, &'static str>,
     /// Servers whose last spawn failed because the endpoint was unreachable (connectivity, not auth; see [`McpError::Unreachable`]).
     /// Its keys are a subset of [`Self::init_failed`]'s; cleared together with it.
     /// Drives `retry_unreachable_servers` so a transient network blip in a handshake does not permanently strip the session of the server's tools.
@@ -487,6 +491,7 @@ impl McpState {
             mcp_tool_icons: HashMap::new(),
             auth_required: std::collections::HashSet::new(),
             init_failed: HashMap::new(),
+            credential_failures: HashMap::new(),
             unreachable_retry: HashMap::new(),
             unreachable_attempt_counter: 0,
             disabled_tools: HashMap::new(),
@@ -656,6 +661,7 @@ impl McpState {
         self.cancel_any_init();
         self.auth_required.clear();
         self.init_failed.clear();
+        self.credential_failures.clear();
         self.unreachable_retry.clear();
         self.advance_generation(Replacement::ServerSetChange);
         true
@@ -685,6 +691,7 @@ impl McpState {
         self.owned_clients.remove(name);
         self.auth_required.remove(name);
         self.init_failed.remove(name);
+        self.credential_failures.remove(name);
         self.unreachable_retry.remove(name);
         self.init_progress.mark_handshake_complete(name);
         let prefix = format!("{}{}", name, MCP_TOOL_NAME_DELIMITER);
@@ -917,7 +924,23 @@ impl McpState {
     /// Used by the reactive managed re-auth path so a server that recovers is no longer reported as `Unavailable` with a stale non-auth `detail`.
     pub fn clear_init_failed(&mut self, name: &str) {
         self.init_failed.remove(name);
+        self.credential_failures.remove(name);
         self.unreachable_retry.remove(name);
+    }
+
+    /// Record a spawn failure caused by an unreadable credential store ([`McpError::Credentials`]).
+    /// Not retried on a timer: the store stays unreadable until the user acts (unlock, restart).
+    pub fn record_credential_failure(&mut self, name: &str, status: &'static str, detail: String) {
+        self.auth_required.remove(name);
+        self.init_failed.insert(name.to_string(), detail);
+        self.credential_failures.insert(name.to_string(), status);
+    }
+
+    /// Servers that could not start because the credential store could not be read, with status.
+    pub fn credential_failures(&self) -> impl Iterator<Item = (&McpServerName, &'static str)> {
+        self.credential_failures
+            .iter()
+            .map(|(name, status)| (name, *status))
     }
 
     /// Minimum wait between spawn attempts for an unreachable server.
@@ -1263,6 +1286,16 @@ pub enum McpError {
     #[error("MCP server '{server}': unreachable during startup (connection failed; will retry)")]
     Unreachable { server: String },
 
+    /// Pre-spawn gate: the credential store could not be read, so the server's sign-in is unknown.
+    /// Not an auth verdict: a browser sign-in cannot help while the store is unreadable.
+    #[error("MCP server '{server}': {detail}")]
+    Credentials {
+        server: String,
+        /// Stable status code, e.g. `credentials_locked`.
+        status: &'static str,
+        detail: String,
+    },
+
     #[error("MCP service error: {0}")]
     ServiceError(#[from] ServiceError),
 }
@@ -1288,7 +1321,9 @@ impl McpError {
             Self::AuthRequired { .. } => McpErrorCategory::AuthRequired,
             // Connectivity failure surfaced at spawn time.
             Self::Unreachable { .. } => McpErrorCategory::SpawnFailed,
-            Self::ClientError(_) | Self::ServiceError(_) => McpErrorCategory::ClientError,
+            Self::ClientError(_) | Self::ServiceError(_) | Self::Credentials { .. } => {
+                McpErrorCategory::ClientError
+            }
         }
     }
 
@@ -1298,7 +1333,8 @@ impl McpError {
             | Self::Timeout { server, .. }
             | Self::HandshakeFailed { server, .. }
             | Self::AuthRequired { server }
-            | Self::Unreachable { server } => Some(server),
+            | Self::Unreachable { server }
+            | Self::Credentials { server, .. } => Some(server),
             Self::ClientError(_) | Self::ServiceError(_) => None,
         }
     }
@@ -1311,7 +1347,18 @@ impl McpError {
             Self::HandshakeFailed { source, .. } => is_auth_rejection_message(&source.to_string()),
             Self::ServiceError(e) => is_auth_rejection_message(&e.to_string()),
             Self::ClientError(s) => is_auth_rejection_message(s),
-            Self::Timeout { .. } | Self::SpawnFailed { .. } | Self::Unreachable { .. } => false,
+            Self::Timeout { .. }
+            | Self::SpawnFailed { .. }
+            | Self::Unreachable { .. }
+            | Self::Credentials { .. } => false,
+        }
+    }
+
+    /// The stable status of a credential store failure (see [`Self::Credentials`]).
+    pub fn credential_status(&self) -> Option<&'static str> {
+        match self {
+            Self::Credentials { status, .. } => Some(status),
+            _ => None,
         }
     }
 
@@ -1328,7 +1375,9 @@ impl McpError {
             Self::HandshakeFailed { source, .. } => is_transport_error_message(&source.to_string()),
             Self::ClientError(s) => is_transport_error_message(s),
             Self::ServiceError(e) => is_transport_error_message(&e.to_string()),
-            Self::SpawnFailed { .. } | Self::AuthRequired { .. } => false,
+            Self::SpawnFailed { .. } | Self::AuthRequired { .. } | Self::Credentials { .. } => {
+                false
+            }
         }
     }
 
@@ -1342,7 +1391,10 @@ impl McpError {
             }
             Self::ClientError(s) => is_connect_failure_message(s),
             Self::ServiceError(e) => is_connect_failure_message(&e.to_string()),
-            Self::Timeout { .. } | Self::SpawnFailed { .. } | Self::AuthRequired { .. } => false,
+            Self::Timeout { .. }
+            | Self::SpawnFailed { .. }
+            | Self::AuthRequired { .. }
+            | Self::Credentials { .. } => false,
         }
     }
 }
@@ -2187,10 +2239,12 @@ async fn stored_token_disk_gate(
     server_url: &str,
     mode: OauthInteractivity,
 ) -> Option<OauthProbeOutcome> {
-    let HttpAuthDecision::ManagerReady { manager, observed } =
-        decide_http_auth_from_disk(server_name, server_url).await
-    else {
-        return None;
+    let (manager, observed) = match decide_http_auth_from_disk(server_name, server_url).await {
+        HttpAuthDecision::ManagerReady { manager, observed } => (manager, observed),
+        unreadable @ HttpAuthDecision::CredentialsUnavailable(_) => {
+            return Some(OauthProbeOutcome::Resolved(unreadable));
+        }
+        _ => return None,
     };
     match mode {
         OauthInteractivity::Interactive => Some(OauthProbeOutcome::Resolved(
@@ -3357,6 +3411,16 @@ impl McpClient {
                         server = self.server_name.as_str(),
                         error = %e,
                         "Token refresh failed transiently (network); skipping browser escalation"
+                    );
+                    return false;
+                }
+                Err(ref e @ rmcp::transport::auth::AuthError::CredentialStoreError(_))
+                    if !force =>
+                {
+                    tracing::warn!(
+                        server = self.server_name.as_str(),
+                        error = %e,
+                        "Credential store unavailable; a browser sign-in could not be saved either"
                     );
                     return false;
                 }
@@ -4935,6 +4999,11 @@ pub async fn start_mcp_server(
                 }),
                 HttpAuthDecision::Unreachable => Err(McpError::Unreachable {
                     server: name.clone(),
+                }),
+                HttpAuthDecision::CredentialsUnavailable(e) => Err(McpError::Credentials {
+                    server: name.clone(),
+                    status: e.status(),
+                    detail: e.to_string(),
                 }),
             }
         }

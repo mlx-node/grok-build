@@ -732,8 +732,10 @@ pub(crate) async fn delete_mcp_server_config(server_name: &str) -> Result<bool> 
     delete_mcp_server_config_at(&config_path(), server_name).await
 }
 
-/// OAuth credential cleanup is keyed by server name against the global credential store.
-/// It therefore also drops credentials a same-named server in another config file uses.
+/// The server's OAuth sign-ins are removed under the credential store lock, inside the config
+/// write: when they cannot be removed, the config is left as it was and the delete fails.
+/// Sign-ins are keyed by server name, so this also drops those of a same-named server in another
+/// config file.
 pub async fn delete_mcp_server_config_at(
     path: &std::path::Path,
     server_name: &str,
@@ -777,18 +779,15 @@ pub async fn delete_mcp_server_config_at(
                 table.remove("disabled_mcp_tools");
             }
         }
+
+        xai_grok_mcp::credentials::remove_server_sign_ins(&name).map_err(|e| {
+            anyhow::anyhow!(
+                "MCP server '{name}' was not removed because its sign-ins could not be removed: {e}"
+            )
+        })?;
         Ok(true)
     })
     .await?;
-
-    if wrote
-        && let Ok(mut cred_store) = xai_grok_mcp::credentials::McpCredentialStore::load_default()
-    {
-        let removed = cred_store.remove_by_server_name(server_name);
-        if removed > 0 {
-            let _ = cred_store.save_default();
-        }
-    }
 
     Ok(wrote)
 }
@@ -1703,6 +1702,75 @@ enabled = false
             "expected refuse, got {err}"
         );
         assert_eq!(std::fs::read_to_string(&slot).unwrap(), "not = [valid\n");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn delete_mcp_server_config_at_removes_only_that_servers_sign_ins() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+        std::fs::write(
+            home.path().join("config.toml"),
+            "[mcp_servers.keep]\ncommand = \"true\"\n[mcp_servers.svc]\ncommand = \"true\"\n",
+        )
+        .unwrap();
+        let store = home.path().join("credentials.json");
+        std::fs::write(
+            &store,
+            r#"{"oauth": {
+                "svc:https://a.example.com/mcp": {"client_id": "c"},
+                "svc:https://b.example.com/mcp": {"client_id": "c"},
+                "svcx:https://a.example.com/mcp": {"client_id": "c"},
+                "keep:https://k.example.com/mcp": {"client_id": "c"}
+            }}"#,
+        )
+        .unwrap();
+
+        assert!(
+            delete_mcp_server_config_at(&config_path(), "svc")
+                .await
+                .unwrap()
+        );
+        let document: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+        let mut keys: Vec<&str> = document["oauth"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "keep:https://k.example.com/mcp",
+                "svcx:https://a.example.com/mcp"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn delete_mcp_server_config_at_keeps_the_config_when_sign_ins_cannot_be_removed() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+        let config = "[mcp_servers.svc]\ncommand = \"true\"\n";
+        std::fs::write(home.path().join("config.toml"), config).unwrap();
+        let store = home.path().join("credentials.json");
+        std::fs::write(&store, br#"{"oauth": {"svc:https://a.example.com/mcp": {"#).unwrap();
+
+        let err = delete_mcp_server_config_at(&config_path(), "svc")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("was not removed"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("config.toml")).unwrap(),
+            config
+        );
+        assert_eq!(
+            std::fs::read(&store).unwrap(),
+            br#"{"oauth": {"svc:https://a.example.com/mcp": {"#
+        );
     }
 
     #[tokio::test]

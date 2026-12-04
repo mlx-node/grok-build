@@ -5028,6 +5028,65 @@ fn unreachable_error_is_retryable_not_auth() {
     );
 }
 
+/// An unreadable credential store is neither an auth verdict (a browser sign-in cannot help) nor a
+/// connectivity blip; it keeps its status for the auth status reply.
+#[test]
+fn credential_store_error_is_not_auth_and_keeps_its_status() {
+    let err = McpError::Credentials {
+        server: "srv".to_string(),
+        status: "credentials_locked",
+        detail: "the system keychain is locked; unlock it and try again".to_string(),
+    };
+    assert!(!err.is_auth_rejection());
+    assert!(!err.is_unreachable());
+    assert!(!err.is_transient_connectivity());
+    assert!(!err.is_connect_failure());
+    assert_eq!(err.server_name(), Some("srv"));
+    assert_eq!(err.credential_status(), Some("credentials_locked"));
+    assert_eq!(
+        McpError::AuthRequired {
+            server: "srv".to_string()
+        }
+        .credential_status(),
+        None
+    );
+}
+
+#[test]
+fn credential_failures_are_recorded_with_status_and_cleared_with_init_failed() {
+    let mut state = McpState::new(vec![
+        make_http_server("locked", "https://a.example/mcp"),
+        make_http_server("other", "https://b.example/mcp"),
+    ]);
+    state.record_init_failure("locked", true, None);
+    state.record_credential_failure(
+        "locked",
+        "credentials_locked",
+        "keychain locked".to_string(),
+    );
+    assert!(
+        !state.auth_required.contains("locked"),
+        "a store failure is not a missing sign-in"
+    );
+    assert_eq!(
+        state.init_failed.get("locked").map(String::as_str),
+        Some("keychain locked")
+    );
+    let failures: Vec<_> = state
+        .credential_failures()
+        .map(|(name, status)| (name.clone(), status))
+        .collect();
+    assert_eq!(failures, vec![("locked".to_string(), "credentials_locked")]);
+
+    state.clear_init_failed("locked");
+    assert_eq!(state.credential_failures().count(), 0);
+    assert!(!state.init_failed.contains_key("locked"));
+
+    state.record_credential_failure("other", "credentials_moved", "moved".to_string());
+    assert!(state.update_configs(vec![make_http_server("other", "https://c.example/mcp")]));
+    assert_eq!(state.credential_failures().count(), 0);
+}
+
 /// Candidates are returned only when the cooldown expired AND the server is still configured.
 /// A taken candidate is in-flight (holding an attempt token) and is not handed to another trigger until its attempt settles.
 #[test]
