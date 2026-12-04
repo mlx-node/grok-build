@@ -160,7 +160,7 @@ impl McpServerConfig {
 /// The env and header values of each server in one `config.toml` file, as the file has them. The
 /// config loader expands `${VAR}` in every string when it reads a file, so a description of what
 /// was written reads the file again, unexpanded. An unreadable file has none.
-fn written_toml_values(path: &Path) -> HashMap<String, HashMap<String, String>> {
+pub(crate) fn written_toml_values(path: &Path) -> HashMap<String, HashMap<String, String>> {
     let Some(root) = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| toml::from_str::<toml::Value>(&text).ok())

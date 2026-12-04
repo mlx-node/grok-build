@@ -342,6 +342,56 @@ env = {{ TOKEN = "{REF}", HOME_DIR = "${{HOME}}", PLAIN = "x", VIA_VAR = "${{REF
     );
 }
 
+/// The loader expands `${VAR}` in a config.toml when it reads the file, so the value the merge
+/// sees for `TOKEN = "${VAR}"` is already whatever the variable holds.
+#[test]
+fn a_config_toml_variable_that_holds_a_ref_stays_literal() {
+    const VAR: &str = "MLX_AGENT_TEST_SECRET_REF_IN_CONFIG_TOML_VAR";
+    const VIA_VAR: &str = "secret:mcp.gh.env.TOKEN.3f9a1c07";
+    const DIRECT: &str = "secret:mcp.gh.env.DIRECT.0badc0de";
+    // SAFETY: no other test reads or writes this variable.
+    unsafe { std::env::set_var(VAR, VIA_VAR) };
+    let workspace = tempfile::tempdir().expect("workspace");
+    let config = workspace.path().join(".mlx-agent").join("config.toml");
+    std::fs::create_dir_all(config.parent().expect("parent")).expect("agent folder");
+    std::fs::write(
+        &config,
+        format!(
+            "[mcp_servers.gh]\ncommand = \"gh\"\nenv = {{ TOKEN = \"${{{VAR}}}\", DIRECT = \"{DIRECT}\" }}\n"
+        ),
+    )
+    .expect("project config");
+    let user = UserMcpConfig {
+        effective_config: toml::Value::Table(toml::map::Map::new()),
+        preferences: McpPreferencesFile::default(),
+    };
+
+    let list = user.session_servers_at(
+        &sources(workspace.path(), vec![config]),
+        &[],
+        Vec::new(),
+        Some(workspace.path()),
+    );
+
+    let [entry] = list.as_slice() else {
+        panic!("one server: {list:?}");
+    };
+    let acp::McpServer::Stdio(stdio) = &entry.server else {
+        panic!("stdio server");
+    };
+    assert!(
+        stdio
+            .env
+            .iter()
+            .any(|variable| variable.name == "TOKEN" && variable.value == VIA_VAR),
+        "the variable expanded to a ref"
+    );
+    assert_eq!(
+        BTreeSet::from(["DIRECT".to_owned()]),
+        entry.secrets.ref_keys
+    );
+}
+
 #[test]
 fn a_client_copy_takes_the_agent_origin_only_when_it_is_the_same_definition() {
     let workspace = tempfile::tempdir().expect("workspace");
