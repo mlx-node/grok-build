@@ -127,11 +127,12 @@ struct StorePlan {
 
 /// Write `name` into the config file at `path` (user or project): the env or header values as
 /// `upsert.values` says, and the server enabled. Also removes it from `disabled_mcp_servers`.
+/// Returns the definition as written: refs and plain values, never a stored value.
 pub async fn upsert_mcp_server_at(
     path: &Path,
     name: &str,
     upsert: McpServerUpsert,
-) -> Result<(), McpUpsertError> {
+) -> Result<McpServerConfig, McpUpsertError> {
     let McpServerUpsert { mut config, values } = upsert;
     let kind = match config.transport {
         McpServerTransportConfig::Stdio { .. } => SecretRefKind::Env,
@@ -141,9 +142,11 @@ pub async fn upsert_mcp_server_at(
     let origin = config_file_origin(path);
     let dest = config.secret_dest(name);
     let plan = Arc::new(Mutex::new(StorePlan::default()));
+    let written_config = Arc::new(Mutex::new(None));
 
     let edit = {
         let plan = Arc::clone(&plan);
+        let written_config = Arc::clone(&written_config);
         let name = name.to_owned();
         move |table: &mut TomlMap<String, TomlValue>| -> anyhow::Result<bool> {
             let servers = table
@@ -196,6 +199,9 @@ pub async fn upsert_mcp_server_at(
                 }
             }
             *plan.lock().unwrap_or_else(PoisonError::into_inner) = next;
+            *written_config
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(config);
             Ok(true)
         }
     };
@@ -211,11 +217,15 @@ pub async fn upsert_mcp_server_at(
 
     super::rmw_mcp_toml_committing(path, McpMissing::EmptyTable, false, edit, commit)
         .await
-        .map(|_| ())
         .map_err(|e| {
             e.downcast::<McpUpsertError>()
                 .unwrap_or_else(McpUpsertError::Config)
-        })
+        })?;
+    written_config
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+        .ok_or_else(|| McpUpsertError::Config(anyhow::anyhow!("the config edit did not run")))
 }
 
 fn commit_with_store(

@@ -2182,20 +2182,146 @@ async fn handle_toggle_tool(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResu
 
 // ── mcp/upsert handler ──────────────────────────────────────────────
 
+/// `x.ai/mcp/upsert` params: `server_name`, an optional `session_id`, and the server definition
+/// beside them, whose `env` (stdio) or `headers` (HTTP) map holds a write-only edit per name:
+/// `"keep"`, `{"set": value}` (stored as a secret), `{"set_plain": value}` (written as it is) or
+/// `"delete"`. Names not listed are dropped.
 #[derive(serde::Deserialize)]
 struct McpUpsertRequest {
-    session_id: String,
+    #[serde(default)]
+    session_id: Option<String>,
     server_name: String,
     #[serde(flatten)]
-    config: crate::util::config::McpServerConfig,
+    definition: serde_json::Map<String, serde_json::Value>,
+}
+
+/// An `invalid_params` error with a stable code and a message that names fields, never values.
+fn upsert_param_error(code: &str, message: impl Into<String>) -> acp::Error {
+    acp::Error::invalid_params().data(serde_json::json!({
+        "code": code,
+        "message": message.into(),
+    }))
+}
+
+/// Parse an upsert's params without echoing any part of them: they carry secret values.
+fn parse_upsert_request(
+    raw: &str,
+) -> Result<(Option<String>, String, crate::util::config::McpServerUpsert), acp::Error> {
+    let request: McpUpsertRequest = serde_json::from_str(raw).map_err(|_| {
+        upsert_param_error(
+            "invalid_params",
+            "x.ai/mcp/upsert takes an object with a string server_name, an optional string \
+             session_id, and the server definition",
+        )
+    })?;
+    let mut definition = request.definition;
+    let env = definition.remove("env");
+    let headers = definition.remove("headers");
+    let config: crate::util::config::McpServerConfig =
+        serde_json::from_value(serde_json::Value::Object(definition)).map_err(|_| {
+            upsert_param_error(
+                "invalid_params",
+                "the server definition is not a valid stdio (command) or HTTP (url) MCP server",
+            )
+        })?;
+    let (field, edits, other) = match config.transport {
+        crate::util::config::McpServerTransportConfig::Stdio { .. } => {
+            ("env", env, ("headers", headers))
+        }
+        crate::util::config::McpServerTransportConfig::StreamableHttp { .. } => {
+            ("headers", headers, ("env", env))
+        }
+    };
+    if other.1.is_some_and(|value| !value.is_null()) {
+        return Err(upsert_param_error(
+            "invalid_secret_field",
+            format!("{} does not apply to this transport; use {field}", other.0),
+        ));
+    }
+    let values = parse_value_edits(field, edits)?;
+    Ok((
+        request.session_id,
+        request.server_name,
+        crate::util::config::McpServerUpsert { config, values },
+    ))
+}
+
+/// `{ name: "keep" | "delete" | {"set": string} | {"set_plain": string} }`.
+fn parse_value_edits(
+    field: &str,
+    edits: Option<serde_json::Value>,
+) -> Result<BTreeMap<String, crate::util::config::McpValueEdit>, acp::Error> {
+    use crate::util::config::McpValueEdit;
+    use serde_json::Value;
+
+    let entries = match edits {
+        None | Some(Value::Null) => return Ok(Default::default()),
+        Some(Value::Object(entries)) => entries,
+        Some(_) => {
+            return Err(upsert_param_error(
+                "invalid_secret_field",
+                format!("{field} must be an object of names to edits"),
+            ));
+        }
+    };
+    let mut values = BTreeMap::new();
+    for (name, edit) in entries {
+        let parsed = match edit {
+            Value::String(word) if word == "keep" => Some(McpValueEdit::Keep),
+            Value::String(word) if word == "delete" => Some(McpValueEdit::Delete),
+            Value::Object(mut object) if object.len() == 1 => {
+                match (object.remove("set"), object.remove("set_plain")) {
+                    (Some(Value::String(value)), None) => {
+                        Some(McpValueEdit::Set(xai_grok_secrets::Zeroizing::new(value)))
+                    }
+                    (None, Some(Value::String(value))) => Some(McpValueEdit::SetPlain(value)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some(parsed) = parsed else {
+            return Err(upsert_param_error(
+                "invalid_secret_field",
+                format!(
+                    "{field}.{name} must be \"keep\", \"delete\", {{\"set\": string}} or \
+                     {{\"set_plain\": string}}"
+                ),
+            ));
+        };
+        values.insert(name, parsed);
+    }
+    Ok(values)
+}
+
+fn upsert_error(error: crate::util::config::McpUpsertError) -> acp::Error {
+    use crate::util::config::McpUpsertError;
+    let code = error.code();
+    let message = error.to_string();
+    match error {
+        McpUpsertError::SecretRebindRequired { .. }
+        | McpUpsertError::KeepMissing { .. }
+        | McpUpsertError::InvalidSecretName { .. }
+        | McpUpsertError::NoDestination => upsert_param_error(code, message),
+        McpUpsertError::Store(_) | McpUpsertError::Config(_) => acp::Error::internal_error()
+            .data(serde_json::json!({ "code": code, "message": message })),
+    }
 }
 
 /// Policy subject for an `mcp/upsert`: grok-native user config.toml unless a project source
-/// claims the name — then foreign (fail closed), via the ONE shared origin classifier.
+/// claims the name — then foreign (fail closed), via the ONE shared origin classifier. Without a
+/// session there is no project to judge against, so the subject is foreign.
 fn upsert_policy_subject(
-    cwd: &std::path::Path,
+    cwd: Option<&std::path::Path>,
     server_name: &str,
 ) -> xai_grok_workspace::permission::resolution::McpSubject {
+    let Some(cwd) = cwd else {
+        return crate::session::managed_mcp::mcp_subject_for_tier(
+            server_name,
+            xai_grok_config::mcp_servers::SessionMcpTier::Foreign,
+            &HashSet::new(),
+        );
+    };
     crate::session::managed_mcp::mcp_subject_for_tier(
         server_name,
         xai_grok_config::mcp_servers::SessionMcpTier::Native,
@@ -2203,28 +2329,61 @@ fn upsert_policy_subject(
     )
 }
 
+/// Write a server definition into the user config. With a session, the server also starts (or
+/// restarts) in it; without one, only the user config changes.
 async fn handle_upsert(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
-    let req = parse_params::<McpUpsertRequest>(args)?;
-    let acp_id = acp::SessionId::new(req.session_id.clone());
+    let (session_id, server_name, upsert) = parse_upsert_request(args.params.get())?;
 
     // Resolve the session BEFORE the policy check and persist: a dead session id must fail
     // without a config write, and the subject classifies against the session's cwd.
-    let handle = agent
-        .get_session_handle(&acp_id)
-        .ok_or_else(|| acp::Error::invalid_params().data("session not found"))?;
-    let cwd = agent
-        .get_session_cwd(&acp_id)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let session = match session_id {
+        Some(session_id) => {
+            let acp_id = acp::SessionId::new(session_id);
+            let handle = agent
+                .get_session_handle(&acp_id)
+                .ok_or_else(|| acp::Error::invalid_params().data("session not found"))?;
+            let cwd = agent
+                .get_session_cwd(&acp_id)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            Some((handle, cwd))
+        }
+        None => None,
+    };
 
-    // Build the ACP server config before persisting so a refused upsert
-    // leaves no state behind.
-    let server_config = req
+    let server_config = gate_and_write_upsert(
+        xai_grok_workspace::permission::resolution::managed_settings(),
+        session.as_ref().map(|(_, cwd)| cwd.as_path()),
+        &server_name,
+        upsert,
+    )
+    .await?;
+
+    if let Some((handle, _)) = session {
+        handle
+            .toggle_mcp_server(server_name, true, Some(server_config))
+            .await
+            .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
+    }
+    to_ext_response(Ok(McpToggleResponse { ok: true }))
+}
+
+/// Gate `upsert` on policy, then write it into the user config. Returns the server to start: the
+/// definition as the agent loads it from config (refs in place, `${VAR}` expanded), so a spawn
+/// finds it among the agent's own definitions and resolves its refs.
+async fn gate_and_write_upsert(
+    ms: &xai_grok_workspace::permission::resolution::ManagedSettings,
+    session_cwd: Option<&std::path::Path>,
+    server_name: &str,
+    upsert: crate::util::config::McpServerUpsert,
+) -> Result<acp::McpServer, acp::Error> {
+    // Build the ACP server before persisting so a refused upsert leaves no state behind.
+    let policy_server = upsert
         .config
-        .to_acp_mcp_server(&req.server_name)
+        .to_acp_mcp_server(server_name)
         .ok_or_else(|| {
             // `to_acp_mcp_server` is `None` for a disabled config or one whose
             // setup is unresolved; name the actual cause.
-            let detail = if req.config.enabled {
+            let detail = if upsert.config.enabled {
                 "server config requires setup"
             } else {
                 "server config is disabled"
@@ -2234,25 +2393,18 @@ async fn handle_upsert(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
 
     // Policy check BEFORE persist and live spawn: /mcps Add/Edit is a spawn path, so a denied
     // server must fail closed exactly like the setup/toggle siblings.
-    let subject = upsert_policy_subject(&cwd, &req.server_name);
-    let ms = xai_grok_workspace::permission::resolution::managed_settings();
-    upsert_gate_then_persist(ms, &server_config, subject, || {
-        crate::util::config::upsert_mcp_server(
-            &req.server_name,
-            crate::util::config::McpServerUpsert::plain(req.config.clone()),
-        )
+    let subject = upsert_policy_subject(session_cwd, server_name);
+    let mut written = upsert_gate_then_persist(ms, &policy_server, subject, || {
+        crate::util::config::upsert_mcp_server(server_name, upsert)
     })
     .await
     .map_err(|message| acp::Error::invalid_params().data(message))?
-    .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
+    .map_err(upsert_error)?;
 
-    // Reuse the toggle path: enable=true with the built config.
-    handle
-        .toggle_mcp_server(req.server_name, true, Some(server_config))
-        .await
-        .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
-
-    to_ext_response(Ok(McpToggleResponse { ok: true }))
+    written.expand_strings(&xai_grok_config::expand_env_vars_in_string);
+    written.to_acp_mcp_server(server_name).ok_or_else(|| {
+        acp::Error::internal_error().data("the written server config is not startable")
+    })
 }
 
 // ── mcp/delete handler ──────────────────────────────────────────────
@@ -2772,10 +2924,12 @@ mod tests {
         )
         .unwrap();
 
-        let claimed = upsert_policy_subject(cwd.path(), "claimed");
+        let claimed = upsert_policy_subject(Some(cwd.path()), "claimed");
         assert_eq!(claimed.origin, PolicySubjectOrigin::Foreign);
         assert!(claimed.project_scoped);
-        let fresh = upsert_policy_subject(cwd.path(), "fresh");
+        let fresh = upsert_policy_subject(Some(cwd.path()), "fresh");
+        let sessionless = upsert_policy_subject(None, "fresh");
+        assert_eq!(sessionless.origin, PolicySubjectOrigin::Foreign);
         assert_eq!(fresh.origin, PolicySubjectOrigin::GrokNative);
         assert!(!fresh.project_scoped);
 
@@ -3695,5 +3849,141 @@ mod tests {
         );
         assert!(json.get("session").and_then(|s| s.get("status")).is_none());
         assert!(json.get("session").and_then(|s| s.get("tools")).is_none());
+    }
+
+    const UPSERT_SENTINEL: &str = "sk-upsert-sentinel-31a9";
+
+    fn error_data(err: &acp::Error) -> serde_json::Value {
+        err.data.clone().expect("error data")
+    }
+
+    #[test]
+    fn upsert_params_parse_into_value_edits() {
+        use crate::util::config::McpValueEdit;
+        let raw = serde_json::json!({
+            "server_name": "gh",
+            "command": "npx",
+            "args": ["-y", "srv"],
+            "env": {
+                "A": "keep",
+                "B": "delete",
+                "C": {"set": UPSERT_SENTINEL},
+                "D": {"set_plain": "fast"},
+            },
+        })
+        .to_string();
+        let (session_id, name, upsert) = parse_upsert_request(&raw).expect("valid params");
+        assert_eq!((session_id, name.as_str()), (None, "gh"));
+        assert!(matches!(upsert.values.get("A"), Some(McpValueEdit::Keep)));
+        assert!(matches!(upsert.values.get("B"), Some(McpValueEdit::Delete)));
+        assert!(
+            matches!(upsert.values.get("C"), Some(McpValueEdit::Set(v)) if v.as_str() == UPSERT_SENTINEL)
+        );
+        assert!(matches!(upsert.values.get("D"), Some(McpValueEdit::SetPlain(v)) if v == "fast"));
+        assert!(matches!(
+            upsert.config.transport,
+            crate::util::config::McpServerTransportConfig::Stdio { env: None, .. }
+        ));
+
+        let raw = serde_json::json!({
+            "session_id": "s-1",
+            "server_name": "api",
+            "url": "https://mcp.example.com/mcp",
+            "headers": {"Authorization": {"set": UPSERT_SENTINEL}},
+        })
+        .to_string();
+        let (session_id, _, upsert) = parse_upsert_request(&raw).expect("valid http params");
+        assert_eq!(session_id.as_deref(), Some("s-1"));
+        assert!(matches!(
+            upsert.values.get("Authorization"),
+            Some(McpValueEdit::Set(_))
+        ));
+    }
+
+    /// A refused upsert names the field, never a value: the params carry secrets.
+    #[test]
+    fn refused_upsert_params_never_echo_a_value() {
+        let bad = [
+            // A bare string is a literal from an old client: refused, not stored as written.
+            serde_json::json!({"server_name": "gh", "command": "npx", "env": {"T": UPSERT_SENTINEL}}),
+            serde_json::json!({"server_name": "gh", "command": "npx", "env": {"T": {"set": UPSERT_SENTINEL, "set_plain": "x"}}}),
+            serde_json::json!({"server_name": "gh", "command": "npx", "env": {"T": {"set": [UPSERT_SENTINEL]}}}),
+            serde_json::json!({"server_name": "gh", "command": "npx", "env": [UPSERT_SENTINEL]}),
+            serde_json::json!({"server_name": "gh", "command": "npx", "headers": {"T": {"set": UPSERT_SENTINEL}}}),
+            serde_json::json!({"server_name": "gh", "command": 7, "env": {"T": {"set": UPSERT_SENTINEL}}}),
+            serde_json::json!({"server_name": UPSERT_SENTINEL.len(), "env": {"T": {"set": UPSERT_SENTINEL}}}),
+        ];
+        for params in bad {
+            let err = parse_upsert_request(&params.to_string())
+                .err()
+                .unwrap_or_else(|| panic!("must be refused: {params}"));
+            let shown = format!("{err:?} {}", error_data(&err));
+            assert!(!shown.contains(UPSERT_SENTINEL), "echoed: {shown}");
+        }
+        let err = parse_upsert_request(
+            &serde_json::json!({"server_name": "gh", "command": "npx", "env": {"T": UPSERT_SENTINEL}})
+                .to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(error_data(&err)["code"], "invalid_secret_field");
+        assert!(
+            error_data(&err)["message"]
+                .as_str()
+                .unwrap()
+                .contains("env.T")
+        );
+    }
+
+    /// Without a session the upsert writes the user config only: the value goes to the store,
+    /// the config and the returned server hold the ref.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sessionless_upsert_stores_the_value_and_returns_the_ref_server() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+        let ms = xai_grok_workspace::permission::resolution::ManagedSettings::default();
+        let params = |dest: &str, edit: serde_json::Value| {
+            serde_json::json!({"server_name": "gh", "command": "npx", "args": [dest], "env": {"T": edit}})
+                .to_string()
+        };
+
+        let (_, name, upsert) =
+            parse_upsert_request(&params("srv", serde_json::json!({"set": UPSERT_SENTINEL})))
+                .unwrap();
+        let server = gate_and_write_upsert(&ms, None, &name, upsert)
+            .await
+            .unwrap();
+        let acp::McpServer::Stdio(stdio) = server else {
+            panic!("expected a stdio server");
+        };
+        let value = stdio
+            .env
+            .iter()
+            .find(|var| var.name == "T")
+            .map(|var| var.value.clone())
+            .expect("T is set");
+        assert!(value.starts_with("secret:mcp.gh.env.T."), "{value}");
+        let config = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+        assert!(
+            config.contains(&value) && !config.contains(UPSERT_SENTINEL),
+            "{config}"
+        );
+        let store = xai_grok_secrets::open_default().unwrap().load().unwrap();
+        let stored = format!("{:?}", store.values.keys().collect::<Vec<_>>());
+        assert!(
+            stored.contains(value.trim_start_matches("secret:")),
+            "{stored}"
+        );
+
+        // Keeping the value for a new destination needs it to be set again.
+        let (_, name, upsert) =
+            parse_upsert_request(&params("other", serde_json::json!("keep"))).unwrap();
+        let err = gate_and_write_upsert(&ms, None, &name, upsert)
+            .await
+            .unwrap_err();
+        assert_eq!(error_data(&err)["code"], "secret_rebind_required");
+        assert!(!format!("{err:?}").contains(UPSERT_SENTINEL));
+        let after = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+        assert_eq!(config, after, "a refused upsert writes nothing");
     }
 }

@@ -717,7 +717,7 @@ pub use upsert::{McpServerUpsert, McpUpsertError, McpValueEdit, upsert_mcp_serve
 pub(crate) async fn upsert_mcp_server(
     server_name: &str,
     upsert: McpServerUpsert,
-) -> Result<(), McpUpsertError> {
+) -> Result<McpServerConfig, McpUpsertError> {
     upsert_mcp_server_at(&config_path(), server_name, upsert).await
 }
 
