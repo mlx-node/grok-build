@@ -223,6 +223,20 @@ fn apply_user_agent_policy_preserves_figma_attribution() {
     );
 }
 
+/// The `User-Agent` a redirect to another origin gets never comes from config or the store.
+#[test]
+fn policy_user_agent_is_the_default_for_the_server() {
+    let versioned = format!("grok-cli/{}", xai_grok_version::VERSION);
+    assert_eq!(
+        policy_user_agent("linear", "https://mcp.linear.app/mcp"),
+        versioned.as_str()
+    );
+    assert_eq!(
+        policy_user_agent("other", "https://mcp.figma.com/mcp"),
+        "grok-cli"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn safe_stdio_child_drop_without_entered_runtime_reaps_child() {

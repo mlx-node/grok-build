@@ -4143,9 +4143,12 @@ impl McpClient {
             config.headers_except_authorization(),
         );
         apply_user_agent_policy(&mut headers, name, &config.url);
-        let http_client = OriginBoundClient::build(headers, RedirectMode::Follow, |builder| {
-            with_extra_root_certificates(builder.connect_timeout(HTTP_CONNECT_TIMEOUT))
-        })
+        let http_client = OriginBoundClient::build(
+            headers,
+            policy_user_agent(name, &config.url),
+            RedirectMode::Follow,
+            |builder| with_extra_root_certificates(builder.connect_timeout(HTTP_CONNECT_TIMEOUT)),
+        )
         .map_err(|e| McpError::ClientError(format!("Failed to build HTTP client: {e}")))?;
         let auth_client =
             crate::oauth_http_client::OAuthHttpClient::new(http_client, auth_manager.clone());
@@ -4316,11 +4319,16 @@ impl McpClient {
         } else {
             RedirectMode::Follow
         };
-        let client = OriginBoundClient::build(headers, mode, |builder| {
-            let builder =
-                with_extra_root_certificates(builder.connect_timeout(HTTP_CONNECT_TIMEOUT));
-            if local { builder.no_proxy() } else { builder }
-        })
+        let client = OriginBoundClient::build(
+            headers,
+            policy_user_agent(server_name, &config.url),
+            mode,
+            |builder| {
+                let builder =
+                    with_extra_root_certificates(builder.connect_timeout(HTTP_CONNECT_TIMEOUT));
+                if local { builder.no_proxy() } else { builder }
+            },
+        )
         .map_err(|e| McpError::ClientError(format!("Failed to build HTTP client: {e}")))?;
         Ok(
             crate::mcp_http_client::McpHttpClient::new(client, server_name, warn_budget)
@@ -4742,6 +4750,15 @@ fn ensure_default_user_agent(headers: &mut reqwest::header::HeaderMap) {
 fn apply_user_agent_policy(headers: &mut reqwest::header::HeaderMap, server_name: &str, url: &str) {
     ensure_figma_user_agent(headers, server_name, url);
     ensure_default_user_agent(headers);
+}
+
+/// The `User-Agent` the policy gives a server with none configured.
+fn policy_user_agent(server_name: &str, url: &str) -> reqwest::header::HeaderValue {
+    let mut headers = reqwest::header::HeaderMap::new();
+    apply_user_agent_policy(&mut headers, server_name, url);
+    headers
+        .remove(reqwest::header::USER_AGENT)
+        .unwrap_or_else(|| DEFAULT_USER_AGENT.clone())
 }
 
 /// Convert configured header pairs to a `HeaderMap` for every MCP streamable-HTTP request path.

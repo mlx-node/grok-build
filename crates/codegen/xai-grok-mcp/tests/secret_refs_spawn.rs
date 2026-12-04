@@ -25,6 +25,7 @@ use zeroize::Zeroizing;
 const SENTINEL: &str = "sk-spawn-sentinel-5c1e0b77";
 const KEY_REF: &str = "secret:mcp.linear.header.X-Api-Key.a1b2c3d4";
 const TOKEN_REF: &str = "secret:mcp.writer.env.TOKEN.0badc0de";
+const USER_AGENT_REF: &str = "secret:mcp.linear.header.User-Agent.c0ffee01";
 
 /// Every log line of this test binary, at every level, including `log` records.
 fn captured_logs() -> &'static Mutex<Vec<u8>> {
@@ -481,17 +482,25 @@ async fn a_redirect_to_another_port_gets_neither_a_stored_nor_a_configured_heade
     captured_logs();
     let (target, target_seen) = spawn_open_server().await;
     let (url, redirect_seen) = spawn_redirecting_server(target).await;
-    store_value(
-        KEY_REF,
-        "linear",
-        "user",
-        &http_secret_dest(&url).expect("dest"),
-    );
+    let dest = http_secret_dest(&url).expect("dest");
+    store_value(KEY_REF, "linear", "user", &dest);
+    store_value(USER_AGENT_REF, "linear", "user", &dest);
     let server = http(
         &url,
-        &[("X-Api-Key", KEY_REF), ("X-Team-Token", TEAM_TOKEN)],
+        &[
+            ("X-Api-Key", KEY_REF),
+            ("X-Team-Token", TEAM_TOKEN),
+            ("User-Agent", USER_AGENT_REF),
+        ],
     );
-    let user = SecretBindings::new([agent_loaded(&server, SecretOrigin::UserToml, "X-Api-Key")]);
+    let user = SecretBindings::new([SessionMcpServer {
+        server: server.clone(),
+        tier: SessionMcpTier::Native,
+        secrets: SecretBinding {
+            origin: SecretOrigin::UserToml,
+            ref_keys: BTreeSet::from(["X-Api-Key".to_owned(), "User-Agent".to_owned()]),
+        },
+    }]);
 
     let client = start(server, &user).await.expect("resolves");
     client
@@ -505,10 +514,16 @@ async fn a_redirect_to_another_port_gets_neither_a_stored_nor_a_configured_heade
     for (_, headers) in &redirected {
         assert_eq!(headers.get("x-api-key").unwrap(), SENTINEL);
         assert_eq!(headers.get("x-team-token").unwrap(), TEAM_TOKEN);
+        assert_eq!(headers.get(header::USER_AGENT).unwrap(), SENTINEL);
     }
     let reached = target_seen.lock().expect("seen").clone();
     assert!(!reached.is_empty(), "the redirect target got no request");
     for (path, headers) in &reached {
+        let user_agent = headers
+            .get(header::USER_AGENT)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        assert!(user_agent.starts_with("grok-cli/"), "{path}: {user_agent}");
         for (name, value) in headers {
             let value = value.to_str().unwrap_or_default();
             assert!(

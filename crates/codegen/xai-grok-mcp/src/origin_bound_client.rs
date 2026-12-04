@@ -8,8 +8,12 @@
 //! request ──► bound client (configured headers, Authorization)
 //!               │ redirect, same scheme+host+port ──► followed with the headers
 //!               │ redirect to another origin ──► not sent; the call goes again to that URL on
-//!               ▼                                   the unbound client: no configured header,
-//!            response                               no Authorization, its redirects followed
+//!               │                                   the unbound client: no configured header,
+//!               │                                   no Authorization, the default User-Agent,
+//!               │                                   its redirects followed
+//!               │   a POST answered 301/302/303 ──► not sent again (those make it a GET
+//!               ▼                                   without its body); the call fails
+//!            response
 //! ```
 
 use std::collections::HashMap;
@@ -17,6 +21,7 @@ use std::sync::Arc;
 
 use futures::stream::BoxStream;
 use http::{HeaderName, HeaderValue};
+use reqwest::StatusCode;
 use reqwest::redirect::{Attempt, Policy};
 use rmcp::model::ClientJsonRpcMessage;
 use rmcp::transport::streamable_http_client::{
@@ -47,6 +52,7 @@ pub enum RedirectMode {
 #[derive(Debug)]
 struct LeftOrigin {
     to: Url,
+    status: StatusCode,
 }
 
 impl std::fmt::Display for LeftOrigin {
@@ -59,9 +65,11 @@ impl std::error::Error for LeftOrigin {}
 
 impl OriginBoundClient {
     /// `configure` sets everything but headers and redirects (TLS roots, timeouts, proxy); it is
-    /// applied to both clients. `headers` go only to the bound one, except `User-Agent`.
+    /// applied to both clients. `headers` go only to the bound one; the unbound one sends
+    /// `unbound_user_agent` and nothing else, as a configured `User-Agent` may be a stored value.
     pub fn build(
         headers: reqwest::header::HeaderMap,
+        unbound_user_agent: HeaderValue,
         mode: RedirectMode,
         configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
     ) -> reqwest::Result<Self> {
@@ -69,9 +77,7 @@ impl OriginBoundClient {
             RedirectMode::Never => None,
             RedirectMode::Follow => {
                 let mut unbound_headers = reqwest::header::HeaderMap::new();
-                if let Some(user_agent) = headers.get(reqwest::header::USER_AGENT) {
-                    unbound_headers.insert(reqwest::header::USER_AGENT, user_agent.clone());
-                }
+                unbound_headers.insert(reqwest::header::USER_AGENT, unbound_user_agent);
                 // reqwest 0.13; the policy chokepoint is typed for 0.12 and cannot wrap this builder.
                 #[allow(clippy::disallowed_methods)]
                 let client = configure(reqwest::Client::builder())
@@ -94,21 +100,31 @@ impl OriginBoundClient {
     }
 
     /// The unbound client and the URL to call on it, when `result` failed because a redirect left
-    /// the configured origin.
+    /// the configured origin with a status `send_again` accepts.
     fn reroute<T>(
         &self,
         result: &Result<T, StreamableHttpError<reqwest::Error>>,
+        send_again: impl Fn(StatusCode) -> bool,
     ) -> Option<(&reqwest::Client, Arc<str>)> {
         let Err(StreamableHttpError::Client(error)) = result else {
             return None;
         };
-        let to = left_origin(error)?;
+        let left = left_origin(error)?;
         let unbound = self.unbound.as_ref()?;
+        let host = left.to.host_str().unwrap_or_default();
+        if !send_again(left.status) {
+            tracing::debug!(
+                host,
+                status = left.status.as_u16(),
+                "MCP HTTP redirect to another origin would drop the request body; not sent again"
+            );
+            return None;
+        }
         tracing::debug!(
-            host = to.host_str().unwrap_or_default(),
+            host,
             "MCP HTTP redirect to another origin; following it without the configured headers"
         );
-        Some((unbound, Arc::from(to.as_str())))
+        Some((unbound, Arc::from(left.to.as_str())))
     }
 }
 
@@ -122,7 +138,8 @@ fn same_origin_policy() -> Policy {
             .is_some_and(|previous| !same_origin(previous, attempt.url()));
         if leaves {
             let to = attempt.url().clone();
-            attempt.error(LeftOrigin { to })
+            let status = attempt.status();
+            attempt.error(LeftOrigin { to, status })
         } else {
             default.redirect(attempt)
         }
@@ -136,19 +153,27 @@ fn same_origin(a: &Url, b: &Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
-fn left_origin(error: &reqwest::Error) -> Option<Url> {
+fn left_origin(error: &reqwest::Error) -> Option<&LeftOrigin> {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(error) = source {
         if let Some(left) = error.downcast_ref::<LeftOrigin>() {
-            return Some(left.to.clone());
+            return Some(left);
         }
         source = error.source();
     }
     None
 }
 
-// A call that goes again on the unbound client keeps its method and body whatever the redirect
-// status, and drops its `Authorization` token.
+/// Only 307 and 308 keep a POST's method and body; 301, 302 and 303 make it a body-less GET.
+fn keeps_method_and_body(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
+    )
+}
+
+// A call that goes again on the unbound client keeps its method and body, and drops its
+// `Authorization` token. A POST goes again only on 307/308; a GET or DELETE on any redirect.
 impl StreamableHttpClient for OriginBoundClient {
     type Error = reqwest::Error;
 
@@ -168,7 +193,7 @@ impl StreamableHttpClient for OriginBoundClient {
             .bound
             .post_message(uri, message, session_id, auth_token, custom_headers)
             .await;
-        match (self.reroute(&result), replay) {
+        match (self.reroute(&result, keeps_method_and_body), replay) {
             (Some((unbound, to)), Some((message, session_id, custom_headers))) => {
                 unbound
                     .post_message(to, message, session_id, None, custom_headers)
@@ -194,7 +219,7 @@ impl StreamableHttpClient for OriginBoundClient {
                 custom_headers.clone(),
             )
             .await;
-        match self.reroute(&result) {
+        match self.reroute(&result, |_| true) {
             Some((unbound, to)) => {
                 unbound
                     .delete_session(to, session_id, None, custom_headers)
@@ -222,7 +247,7 @@ impl StreamableHttpClient for OriginBoundClient {
                 custom_headers.clone(),
             )
             .await;
-        match self.reroute(&result) {
+        match self.reroute(&result, |_| true) {
             Some((unbound, to)) => {
                 unbound
                     .get_stream(to, session_id, last_event_id, None, custom_headers)

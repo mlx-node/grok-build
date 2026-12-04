@@ -11,6 +11,9 @@ use super::*;
 const API_KEY: &str = "sk-redirect-sentinel-0f3c9a71";
 const CONFIGURED_AUTH: &str = "Bearer configured-redirect-sentinel";
 const OAUTH_TOKEN: &str = "oauth-redirect-sentinel";
+/// A `User-Agent` from config or the credential store: it stays on the configured origin.
+const CONFIGURED_USER_AGENT: &str = "ua-configured-sentinel";
+const DEFAULT_USER_AGENT: &str = "grok-cli/default";
 
 /// What one fake server saw: `(method, path, headers)` per request.
 type Seen = Arc<Mutex<Vec<(Method, String, HeaderMap)>>>;
@@ -70,8 +73,14 @@ fn client(mode: RedirectMode) -> OriginBoundClient {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert("x-api-key", API_KEY.parse().unwrap());
     headers.insert(header::AUTHORIZATION, CONFIGURED_AUTH.parse().unwrap());
-    headers.insert(header::USER_AGENT, "grok-cli/test".parse().unwrap());
-    OriginBoundClient::build(headers, mode, |builder| builder).expect("client builds")
+    headers.insert(header::USER_AGENT, CONFIGURED_USER_AGENT.parse().unwrap());
+    OriginBoundClient::build(
+        headers,
+        HeaderValue::from_static(DEFAULT_USER_AGENT),
+        mode,
+        |builder| builder,
+    )
+    .expect("client builds")
 }
 
 fn ping() -> ClientJsonRpcMessage {
@@ -103,7 +112,8 @@ fn assert_carries_no_credential(seen: &Seen) {
             headers
                 .get(header::USER_AGENT)
                 .and_then(|v| v.to_str().ok()),
-            Some("grok-cli/test")
+            Some(DEFAULT_USER_AGENT),
+            "{method} {path}"
         );
     }
 }
@@ -113,7 +123,6 @@ async fn a_redirect_to_another_port_reaches_it_without_the_configured_headers() 
     for status in [
         StatusCode::TEMPORARY_REDIRECT,
         StatusCode::PERMANENT_REDIRECT,
-        StatusCode::FOUND,
     ] {
         let (a, a_seen, b_seen) = pair(status).await;
         let client = client(RedirectMode::Follow);
@@ -140,6 +149,36 @@ async fn a_redirect_to_another_port_reaches_it_without_the_configured_headers() 
             headers.get(header::AUTHORIZATION).unwrap(),
             &format!("Bearer {OAUTH_TOKEN}")
         );
+    }
+}
+
+/// A 301, 302 or 303 turns a POST into a GET without its body; the call is not sent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_redirected_off_origin_by_301_302_or_303_is_not_sent_again() {
+    for status in [
+        StatusCode::MOVED_PERMANENTLY,
+        StatusCode::FOUND,
+        StatusCode::SEE_OTHER,
+    ] {
+        let (a, a_seen, b_seen) = pair(status).await;
+        let client = client(RedirectMode::Follow);
+
+        let result = client
+            .post_message(
+                Arc::from(format!("{a}/hop")),
+                ping(),
+                Some(Arc::from("session-1")),
+                Some(OAUTH_TOKEN.to_owned()),
+                HashMap::new(),
+            )
+            .await;
+
+        assert!(result.is_err(), "{status}");
+        assert!(
+            b_seen.lock().is_empty(),
+            "{status}: the other origin got a request"
+        );
+        assert_eq!(a_seen.lock().len(), 1, "{status}");
     }
 }
 
