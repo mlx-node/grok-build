@@ -15,6 +15,7 @@
 //!    - [`mcp_http_client`]: backoff wrapper around the HTTP client handed to rmcp's streamable-HTTP transport.
 //!      It works around rmcp's zero-backoff SSE reconnect loop.
 //!    - [`oauth_http_client`]: the OAuth client under it; token refreshes finish even when their request is cancelled.
+//!    - [`origin_bound_client`]: the reqwest client under both; configured headers never follow a redirect to another origin.
 
 #![deny(clippy::indexing_slicing)]
 
@@ -48,6 +49,7 @@ pub mod mcp_http_client;
 pub mod oauth;
 pub mod oauth_config;
 pub mod oauth_http_client;
+pub mod origin_bound_client;
 pub mod owned_clients;
 mod secret_refs;
 pub use secret_refs::{RefSlot, stored_secret_refs};

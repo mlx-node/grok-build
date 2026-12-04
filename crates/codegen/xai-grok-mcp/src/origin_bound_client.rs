@@ -1,0 +1,238 @@
+//! The reqwest client under an MCP streamable-HTTP transport, which keeps the configured headers
+//! (API keys among them) on the configured origin.
+//!
+//! reqwest drops only `Authorization`, `Cookie` and `Proxy-Authorization` when a redirect leaves
+//! the scheme, host or port; every other header, `X-Api-Key` included, would go to the new origin.
+//!
+//! ```text
+//! request ──► bound client (configured headers, Authorization)
+//!               │ redirect, same scheme+host+port ──► followed with the headers
+//!               │ redirect to another origin ──► not sent; the call goes again to that URL on
+//!               ▼                                   the unbound client: no configured header,
+//!            response                               no Authorization, its redirects followed
+//! ```
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use futures::stream::BoxStream;
+use http::{HeaderName, HeaderValue};
+use reqwest::redirect::{Attempt, Policy};
+use rmcp::model::ClientJsonRpcMessage;
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClient, StreamableHttpError, StreamableHttpPostResponse,
+};
+use sse_stream::{Error as SseError, Sse};
+use url::Url;
+
+/// One client per server definition; clones share both connection pools.
+#[derive(Clone)]
+pub struct OriginBoundClient {
+    bound: reqwest::Client,
+    /// `None` when the bound client follows no redirect at all.
+    unbound: Option<reqwest::Client>,
+}
+
+/// How an [`OriginBoundClient`] treats redirects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedirectMode {
+    /// Same-origin redirects keep the headers; a redirect to another origin is followed without them.
+    Follow,
+    /// No redirect is followed; the 3xx response is the answer.
+    Never,
+}
+
+/// The redirect left the configured origin. Carried out of reqwest as the source of its redirect
+/// error, so the call can go again on the unbound client.
+#[derive(Debug)]
+struct LeftOrigin {
+    to: Url,
+}
+
+impl std::fmt::Display for LeftOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the redirect leaves the configured origin")
+    }
+}
+
+impl std::error::Error for LeftOrigin {}
+
+impl OriginBoundClient {
+    /// `configure` sets everything but headers and redirects (TLS roots, timeouts, proxy); it is
+    /// applied to both clients. `headers` go only to the bound one, except `User-Agent`.
+    pub fn build(
+        headers: reqwest::header::HeaderMap,
+        mode: RedirectMode,
+        configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    ) -> reqwest::Result<Self> {
+        let unbound = match mode {
+            RedirectMode::Never => None,
+            RedirectMode::Follow => {
+                let mut unbound_headers = reqwest::header::HeaderMap::new();
+                if let Some(user_agent) = headers.get(reqwest::header::USER_AGENT) {
+                    unbound_headers.insert(reqwest::header::USER_AGENT, user_agent.clone());
+                }
+                // reqwest 0.13; the policy chokepoint is typed for 0.12 and cannot wrap this builder.
+                #[allow(clippy::disallowed_methods)]
+                let client = configure(reqwest::Client::builder())
+                    .default_headers(unbound_headers)
+                    .build()?;
+                Some(client)
+            }
+        };
+        let policy = match mode {
+            RedirectMode::Never => Policy::none(),
+            RedirectMode::Follow => same_origin_policy(),
+        };
+        // reqwest 0.13; the policy chokepoint is typed for 0.12 and cannot wrap this builder.
+        #[allow(clippy::disallowed_methods)]
+        let bound = configure(reqwest::Client::builder())
+            .default_headers(headers)
+            .redirect(policy)
+            .build()?;
+        Ok(Self { bound, unbound })
+    }
+
+    /// The unbound client and the URL to call on it, when `result` failed because a redirect left
+    /// the configured origin.
+    fn reroute<T>(
+        &self,
+        result: &Result<T, StreamableHttpError<reqwest::Error>>,
+    ) -> Option<(&reqwest::Client, Arc<str>)> {
+        let Err(StreamableHttpError::Client(error)) = result else {
+            return None;
+        };
+        let to = left_origin(error)?;
+        let unbound = self.unbound.as_ref()?;
+        tracing::debug!(
+            host = to.host_str().unwrap_or_default(),
+            "MCP HTTP redirect to another origin; following it without the configured headers"
+        );
+        Some((unbound, Arc::from(to.as_str())))
+    }
+}
+
+/// reqwest's default limit, but a redirect that changes scheme, host or port is not followed.
+fn same_origin_policy() -> Policy {
+    let default = Policy::default();
+    Policy::custom(move |attempt: Attempt<'_>| {
+        let leaves = attempt
+            .previous()
+            .last()
+            .is_some_and(|previous| !same_origin(previous, attempt.url()));
+        if leaves {
+            let to = attempt.url().clone();
+            attempt.error(LeftOrigin { to })
+        } else {
+            default.redirect(attempt)
+        }
+    })
+}
+
+/// The same check reqwest uses before it drops `Authorization`.
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn left_origin(error: &reqwest::Error) -> Option<Url> {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = source {
+        if let Some(left) = error.downcast_ref::<LeftOrigin>() {
+            return Some(left.to.clone());
+        }
+        source = error.source();
+    }
+    None
+}
+
+// A call that goes again on the unbound client keeps its method and body whatever the redirect
+// status, and drops its `Authorization` token.
+impl StreamableHttpClient for OriginBoundClient {
+    type Error = reqwest::Error;
+
+    async fn post_message(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_token: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        let replay = self
+            .unbound
+            .is_some()
+            .then(|| (message.clone(), session_id.clone(), custom_headers.clone()));
+        let result = self
+            .bound
+            .post_message(uri, message, session_id, auth_token, custom_headers)
+            .await;
+        match (self.reroute(&result), replay) {
+            (Some((unbound, to)), Some((message, session_id, custom_headers))) => {
+                unbound
+                    .post_message(to, message, session_id, None, custom_headers)
+                    .await
+            }
+            _ => result,
+        }
+    }
+
+    async fn delete_session(
+        &self,
+        uri: Arc<str>,
+        session_id: Arc<str>,
+        auth_token: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<(), StreamableHttpError<Self::Error>> {
+        let result = self
+            .bound
+            .delete_session(
+                uri,
+                Arc::clone(&session_id),
+                auth_token,
+                custom_headers.clone(),
+            )
+            .await;
+        match self.reroute(&result) {
+            Some((unbound, to)) => {
+                unbound
+                    .delete_session(to, session_id, None, custom_headers)
+                    .await
+            }
+            None => result,
+        }
+    }
+
+    async fn get_stream(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_token: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
+        let result = self
+            .bound
+            .get_stream(
+                uri,
+                session_id.clone(),
+                last_event_id.clone(),
+                auth_token,
+                custom_headers.clone(),
+            )
+            .await;
+        match self.reroute(&result) {
+            Some((unbound, to)) => {
+                unbound
+                    .get_stream(to, session_id, last_event_id, None, custom_headers)
+                    .await
+            }
+            None => result,
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "origin_bound_client_tests.rs"]
+mod tests;

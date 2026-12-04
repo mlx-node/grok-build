@@ -1,0 +1,230 @@
+use std::sync::Arc;
+
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::response::IntoResponse;
+use futures::StreamExt;
+use parking_lot::Mutex;
+use serde_json::json;
+
+use super::*;
+
+const API_KEY: &str = "sk-redirect-sentinel-0f3c9a71";
+const CONFIGURED_AUTH: &str = "Bearer configured-redirect-sentinel";
+const OAUTH_TOKEN: &str = "oauth-redirect-sentinel";
+
+/// What one fake server saw: `(method, path, headers)` per request.
+type Seen = Arc<Mutex<Vec<(Method, String, HeaderMap)>>>;
+
+/// A server whose `/mcp` answers like an MCP endpoint, `/same` redirects to its own `/mcp`, and
+/// `/hop` redirects with `status` to `hop_to`.
+async fn spawn_server(hop_to: Option<String>, status: StatusCode) -> (String, Seen) {
+    let seen: Seen = Arc::default();
+    let record = Arc::clone(&seen);
+    let app = axum::Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+        let record = Arc::clone(&record);
+        let hop_to = hop_to.clone();
+        async move {
+            record
+                .lock()
+                .push((method.clone(), uri.path().to_owned(), headers));
+            match (uri.path(), &method) {
+                ("/hop", _) => {
+                    let to = hop_to.expect("a hop target");
+                    (status, [(header::LOCATION, to)]).into_response()
+                }
+                ("/same", _) => {
+                    (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, "/mcp")]).into_response()
+                }
+                ("/mcp", &Method::POST) => axum::Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {},
+                }))
+                .into_response(),
+                ("/mcp", &Method::GET) => (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    "data: {}\n\n",
+                )
+                    .into_response(),
+                ("/mcp", &Method::DELETE) => StatusCode::OK.into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), seen)
+}
+
+/// `a` redirects `/hop` to `b`'s `/mcp`, on another port.
+async fn pair(status: StatusCode) -> (String, Seen, Seen) {
+    let (b, b_seen) = spawn_server(None, status).await;
+    let (a, a_seen) = spawn_server(Some(format!("{b}/mcp")), status).await;
+    (a, a_seen, b_seen)
+}
+
+fn client(mode: RedirectMode) -> OriginBoundClient {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-api-key", API_KEY.parse().unwrap());
+    headers.insert(header::AUTHORIZATION, CONFIGURED_AUTH.parse().unwrap());
+    headers.insert(header::USER_AGENT, "grok-cli/test".parse().unwrap());
+    OriginBoundClient::build(headers, mode, |builder| builder).expect("client builds")
+}
+
+fn ping() -> ClientJsonRpcMessage {
+    serde_json::from_value(json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})).expect("ping")
+}
+
+async fn post(client: &OriginBoundClient, url: String) -> StreamableHttpPostResponse {
+    client
+        .post_message(
+            Arc::from(url),
+            ping(),
+            Some(Arc::from("session-1")),
+            Some(OAUTH_TOKEN.to_owned()),
+            HashMap::new(),
+        )
+        .await
+        .expect("the call succeeds")
+}
+
+fn assert_carries_no_credential(seen: &Seen) {
+    let seen = seen.lock();
+    assert!(!seen.is_empty(), "the other origin got no request");
+    for (method, path, headers) in seen.iter() {
+        assert!(
+            headers.get("x-api-key").is_none() && headers.get(header::AUTHORIZATION).is_none(),
+            "{method} {path} carried a credential: {headers:?}"
+        );
+        assert_eq!(
+            headers
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok()),
+            Some("grok-cli/test")
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_to_another_port_reaches_it_without_the_configured_headers() {
+    for status in [
+        StatusCode::TEMPORARY_REDIRECT,
+        StatusCode::PERMANENT_REDIRECT,
+        StatusCode::FOUND,
+    ] {
+        let (a, a_seen, b_seen) = pair(status).await;
+        let client = client(RedirectMode::Follow);
+
+        let response = post(&client, format!("{a}/hop")).await;
+        assert!(
+            matches!(response, StreamableHttpPostResponse::Json(..)),
+            "{status}"
+        );
+        assert_carries_no_credential(&b_seen);
+        let b_requests = b_seen.lock().clone();
+        assert_eq!(b_requests.len(), 1, "{status}");
+        assert_eq!(b_requests[0].0, Method::POST, "the call keeps its method");
+        assert_eq!(
+            b_requests[0].2.get("mcp-session-id"),
+            Some(&HeaderValue::from_static("session-1"))
+        );
+
+        let a_requests = a_seen.lock().clone();
+        assert_eq!(a_requests.len(), 1);
+        let headers = &a_requests[0].2;
+        assert_eq!(headers.get("x-api-key").unwrap(), API_KEY);
+        assert_eq!(
+            headers.get(header::AUTHORIZATION).unwrap(),
+            &format!("Bearer {OAUTH_TOKEN}")
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_and_a_session_delete_follow_the_same_rule() {
+    let (a, _, b_seen) = pair(StatusCode::TEMPORARY_REDIRECT).await;
+    let client = client(RedirectMode::Follow);
+
+    let mut stream = client
+        .get_stream(
+            Arc::from(format!("{a}/hop")),
+            Some(Arc::from("session-1")),
+            None,
+            Some(OAUTH_TOKEN.to_owned()),
+            HashMap::new(),
+        )
+        .await
+        .expect("the stream opens");
+    assert!(stream.next().await.is_some());
+    client
+        .delete_session(
+            Arc::from(format!("{a}/hop")),
+            Arc::from("session-1"),
+            Some(OAUTH_TOKEN.to_owned()),
+            HashMap::new(),
+        )
+        .await
+        .expect("the delete succeeds");
+
+    assert_carries_no_credential(&b_seen);
+    let methods: Vec<Method> = b_seen.lock().iter().map(|(m, ..)| m.clone()).collect();
+    assert_eq!(methods, vec![Method::GET, Method::DELETE]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_same_origin_redirect_keeps_the_configured_headers() {
+    let (a, a_seen, b_seen) = pair(StatusCode::TEMPORARY_REDIRECT).await;
+    let client = client(RedirectMode::Follow);
+
+    post(&client, format!("{a}/same")).await;
+
+    let a_requests = a_seen.lock().clone();
+    let paths: Vec<&str> = a_requests.iter().map(|(_, p, _)| p.as_str()).collect();
+    assert_eq!(paths, vec!["/same", "/mcp"]);
+    for (_, _, headers) in &a_requests {
+        assert_eq!(headers.get("x-api-key").unwrap(), API_KEY);
+    }
+    assert!(b_seen.lock().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_follows_no_redirect_never_reaches_the_other_origin() {
+    let (a, _, b_seen) = pair(StatusCode::TEMPORARY_REDIRECT).await;
+    let client = client(RedirectMode::Never);
+
+    let result = client
+        .post_message(
+            Arc::from(format!("{a}/hop")),
+            ping(),
+            None,
+            None,
+            HashMap::new(),
+        )
+        .await;
+
+    assert!(result.is_err(), "a 307 is not an MCP answer");
+    assert!(b_seen.lock().is_empty());
+}
+
+#[test]
+fn an_origin_is_scheme_host_and_port() {
+    let url = |s: &str| Url::parse(s).unwrap();
+    assert!(same_origin(
+        &url("https://mcp.example.com/a"),
+        &url("https://mcp.example.com:443/b?x=1")
+    ));
+    for other in [
+        "http://mcp.example.com/a",
+        "https://mcp.example.com:8443/a",
+        "https://evil.example.com/a",
+        "https://example.com/a",
+    ] {
+        assert!(
+            !same_origin(&url("https://mcp.example.com/a"), &url(other)),
+            "{other}"
+        );
+    }
+}

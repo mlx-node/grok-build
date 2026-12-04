@@ -336,3 +336,124 @@ async fn stored_secret_refs_answer_by_the_spawn_rule() {
             .is_empty()
     );
 }
+
+/// Every request one fake server saw: `(path, headers)`.
+type Seen = Arc<Mutex<Vec<(String, HeaderMap)>>>;
+
+/// An MCP endpoint that needs no key, recording what it was sent.
+async fn spawn_open_server() -> (String, Seen) {
+    let seen: Seen = Arc::default();
+    let record = Arc::clone(&seen);
+    let app = axum::Router::new().fallback(
+        move |method: axum::http::Method,
+              uri: axum::http::Uri,
+              headers: HeaderMap,
+              body: axum::body::Bytes| {
+            let record = Arc::clone(&record);
+            async move {
+                record
+                    .lock()
+                    .expect("seen")
+                    .push((uri.path().to_owned(), headers));
+                if method != axum::http::Method::POST {
+                    return StatusCode::METHOD_NOT_ALLOWED.into_response();
+                }
+                let msg: Value = serde_json::from_slice(&body).unwrap_or_default();
+                match msg["method"].as_str() {
+                    Some("initialize") => axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {
+                            "protocolVersion": msg["params"]["protocolVersion"],
+                            "capabilities": {},
+                            "serverInfo": {"name": "open", "version": "0.0.0"},
+                        },
+                    }))
+                    .into_response(),
+                    Some(_) if msg.get("id").is_some() => axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "error": {"code": -32601, "message": "Method not found"},
+                    }))
+                    .into_response(),
+                    _ => StatusCode::ACCEPTED.into_response(),
+                }
+            }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}/mcp"), seen)
+}
+
+/// A server that answers every request with a 307 to `to`, recording what it was sent.
+async fn spawn_redirecting_server(to: String) -> (String, Seen) {
+    let seen: Seen = Arc::default();
+    let record = Arc::clone(&seen);
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri, headers: HeaderMap| {
+        let record = Arc::clone(&record);
+        let to = to.clone();
+        async move {
+            record
+                .lock()
+                .expect("seen")
+                .push((uri.path().to_owned(), headers));
+            (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, to)]).into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}/mcp"), seen)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_redirect_to_another_port_gets_neither_a_stored_nor_a_configured_header() {
+    const TEAM_TOKEN: &str = "team-literal-sentinel-93d1";
+    captured_logs();
+    let (target, target_seen) = spawn_open_server().await;
+    let (url, redirect_seen) = spawn_redirecting_server(target).await;
+    store_value(
+        KEY_REF,
+        "linear",
+        "user",
+        &http_secret_dest(&url).expect("dest"),
+    );
+    let server = http(
+        &url,
+        &[("X-Api-Key", KEY_REF), ("X-Team-Token", TEAM_TOKEN)],
+    );
+    let user = SecretBindings::new([agent_loaded(&server, SecretOrigin::UserToml, "X-Api-Key")]);
+
+    let client = start(server, &user).await.expect("resolves");
+    client
+        .ensure_initialized()
+        .await
+        .expect("the handshake completes at the redirect target");
+    drop(client);
+
+    let redirected = redirect_seen.lock().expect("seen").clone();
+    assert!(!redirected.is_empty());
+    for (_, headers) in &redirected {
+        assert_eq!(headers.get("x-api-key").unwrap(), SENTINEL);
+        assert_eq!(headers.get("x-team-token").unwrap(), TEAM_TOKEN);
+    }
+    let reached = target_seen.lock().expect("seen").clone();
+    assert!(!reached.is_empty(), "the redirect target got no request");
+    for (path, headers) in &reached {
+        for (name, value) in headers {
+            let value = value.to_str().unwrap_or_default();
+            assert!(
+                !value.contains(SENTINEL) && !value.contains(TEAM_TOKEN),
+                "{path}: {name} went to another origin"
+            );
+        }
+    }
+    assert_no_value_logged();
+}

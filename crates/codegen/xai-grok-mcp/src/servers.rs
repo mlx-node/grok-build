@@ -41,6 +41,7 @@ use crate::credentials::McpCredentialError;
 pub use crate::generation::{Generation, Replacement, Superseded};
 use crate::oauth::OAUTH_DISCOVERY_TIMEOUT;
 use crate::oauth_config::McpOAuthConfig;
+use crate::origin_bound_client::{OriginBoundClient, RedirectMode};
 pub use crate::shared_mcp_state::SharedMcpState;
 
 use xai_grok_tools::types::{
@@ -4074,7 +4075,7 @@ impl McpClient {
         auth_manager: &Arc<tokio::sync::Mutex<rmcp::transport::auth::AuthorizationManager>>,
     ) -> Result<
         crate::mcp_http_client::McpHttpClient<
-            crate::oauth_http_client::OAuthHttpClient<reqwest::Client>,
+            crate::oauth_http_client::OAuthHttpClient<OriginBoundClient>,
         >,
         McpError,
     > {
@@ -4092,14 +4093,9 @@ impl McpClient {
             config.headers_except_authorization(),
         );
         apply_user_agent_policy(&mut headers, name, &config.url);
-        // reqwest 0.13; the policy chokepoint is typed for 0.12 and cannot wrap this builder.
-        #[allow(clippy::disallowed_methods)]
-        let http_client = with_extra_root_certificates(
-            reqwest::Client::builder()
-                .default_headers(headers)
-                .connect_timeout(HTTP_CONNECT_TIMEOUT),
-        )
-        .build()
+        let http_client = OriginBoundClient::build(headers, RedirectMode::Follow, |builder| {
+            with_extra_root_certificates(builder.connect_timeout(HTTP_CONNECT_TIMEOUT))
+        })
         .map_err(|e| McpError::ClientError(format!("Failed to build HTTP client: {e}")))?;
         let auth_client =
             crate::oauth_http_client::OAuthHttpClient::new(http_client, auth_manager.clone());
@@ -4244,7 +4240,7 @@ impl McpClient {
         config: &HttpConfig,
         server_name: &str,
         warn_budget: crate::mcp_http_client::WarnBudget,
-    ) -> Result<crate::mcp_http_client::McpHttpClient<reqwest::Client>, McpError> {
+    ) -> Result<crate::mcp_http_client::McpHttpClient<OriginBoundClient>, McpError> {
         let mut headers = if config.bearer_token_file.is_some() {
             parse_config_headers(
                 server_name,
@@ -4262,25 +4258,20 @@ impl McpClient {
             )
         };
         apply_user_agent_policy(&mut headers, server_name, &config.url);
-        // reqwest 0.13; the policy chokepoint is typed for 0.12 and cannot wrap this builder.
-        #[allow(clippy::disallowed_methods)]
-        let mut builder = with_extra_root_certificates(
-            reqwest::Client::builder()
-                .default_headers(headers)
-                .connect_timeout(HTTP_CONNECT_TIMEOUT),
-        );
-        if config.local_agent_endpoint {
-            // A local app endpoint must never see its agent-id header travel
-            // through a proxy or follow a redirect off the machine.
-            builder = builder
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none());
-        }
-        // rmcp requires reqwest 0.13; the approved xai helper is typed for 0.12.
-        #[allow(clippy::disallowed_methods)]
-        let client = builder
-            .build()
-            .map_err(|e| McpError::ClientError(format!("Failed to build HTTP client: {e}")))?;
+        // A local app endpoint must never see its agent-id header travel through a proxy or
+        // follow a redirect off the machine.
+        let local = config.local_agent_endpoint;
+        let mode = if local {
+            RedirectMode::Never
+        } else {
+            RedirectMode::Follow
+        };
+        let client = OriginBoundClient::build(headers, mode, |builder| {
+            let builder =
+                with_extra_root_certificates(builder.connect_timeout(HTTP_CONNECT_TIMEOUT));
+            if local { builder.no_proxy() } else { builder }
+        })
+        .map_err(|e| McpError::ClientError(format!("Failed to build HTTP client: {e}")))?;
         Ok(
             crate::mcp_http_client::McpHttpClient::new(client, server_name, warn_budget)
                 .with_bearer_token_file(config.bearer_token_file.clone()),
