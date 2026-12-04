@@ -333,6 +333,99 @@ fn a_running_process_reads_a_file_sealed_with_the_new_key_after_a_reset() {
     assert_eq!(keys.adds(), 2);
 }
 
+#[test]
+fn a_running_process_never_acknowledges_a_write_sealed_with_a_key_the_keychain_lost() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let warm = process(home.path(), &keys);
+    put(&warm, "old", SECRET).unwrap();
+    assert!(warm.load().unwrap().values.contains_key("old"));
+    keys.remove(&account(home.path()));
+
+    put(&warm, "rotated", "new-refresh-token").unwrap();
+    assert_eq!(keys.adds(), 2, "the held key was added back");
+
+    let cold = process(home.path(), &keys);
+    let doc = cold.load().unwrap();
+    assert_eq!(
+        cold.set_aside(),
+        None,
+        "the acknowledged file must not be orphaned"
+    );
+    assert_eq!(doc.values["rotated"].value.as_str(), "new-refresh-token");
+    assert_eq!(
+        doc.values["old"].value.as_str(),
+        SECRET,
+        "restoring the held key keeps the old entries"
+    );
+}
+
+#[test]
+fn a_write_whose_restored_key_item_holds_another_key_is_reset_and_leaves_the_file() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let warm = process(home.path(), &keys);
+    put(&warm, "old", SECRET).unwrap();
+    let sealed = std::fs::read(home.path().join(ENCRYPTED_FILE)).unwrap();
+    keys.insert(&account(home.path()), DataKey::new([9; 32]));
+    keys.script_reads([KeyRead::NotFound]);
+
+    let err = put(&warm, "rotated", "x").unwrap_err();
+    assert!(matches!(err, SecretsError::Reset { .. }), "{err:?}");
+    assert_eq!(err.status(), "credentials_reset");
+    assert_eq!(
+        std::fs::read(home.path().join(ENCRYPTED_FILE)).unwrap(),
+        sealed
+    );
+    assert_eq!(
+        keys.key(&account(home.path())).unwrap().as_bytes(),
+        &[9; 32],
+        "the other key item stays"
+    );
+}
+
+#[test]
+fn a_warm_write_keeps_the_held_key_while_the_keychain_is_locked_or_silent() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let warm = process_with_wait(home.path(), &keys, Duration::from_millis(100));
+    put(&warm, "old", SECRET).unwrap();
+
+    keys.answer_reads(Some(KeyRead::Locked));
+    put(&warm, "while-locked", "rotated-1").unwrap();
+    keys.answer_reads(Some(KeyRead::Failed {
+        detail: "service down".to_owned(),
+    }));
+    put(&warm, "while-failing", "rotated-2").unwrap();
+    keys.answer_reads(None);
+    keys.delay_reads(Duration::from_millis(400));
+    put(&warm, "while-silent", "rotated-3").unwrap();
+    keys.delay_reads(Duration::ZERO);
+    std::thread::sleep(Duration::from_millis(500));
+
+    let doc = process(home.path(), &keys).load().unwrap();
+    assert_eq!(doc.values.len(), 4);
+    assert_eq!(doc.values["while-silent"].value.as_str(), "rotated-3");
+    assert_eq!(keys.adds(), 1, "no key item was made or restored");
+}
+
+#[test]
+fn a_warm_write_refused_by_the_keychain_fails_and_leaves_the_file() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let warm = process(home.path(), &keys);
+    put(&warm, "old", SECRET).unwrap();
+    let sealed = std::fs::read(home.path().join(ENCRYPTED_FILE)).unwrap();
+
+    keys.answer_reads(Some(KeyRead::Denied));
+    let err = put(&warm, "late", "x").unwrap_err();
+    assert!(matches!(err, SecretsError::Denied), "{err:?}");
+    assert_eq!(
+        std::fs::read(home.path().join(ENCRYPTED_FILE)).unwrap(),
+        sealed
+    );
+}
+
 /// Windows adds a key item as "check it is absent, then write": a caller that stops waiting must
 /// not let a second writer in before that write lands, or the late write replaces the key that
 /// sealed the second writer's file.

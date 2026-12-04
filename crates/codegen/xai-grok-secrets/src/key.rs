@@ -160,11 +160,25 @@ impl KeyFetcher {
         self.found(self.reread())
     }
 
+    /// The key this process holds from an earlier read, without asking the OS store.
+    pub(crate) fn held(&self) -> Option<DataKey> {
+        self.state.lock().key.clone()
+    }
+
     /// Create the key item and return the key the store holds afterwards. Only for a caller that
     /// holds the store lock and has just seen `NotFound`: a failed read never leads here, so a
     /// key that exists is never replaced.
     pub(crate) fn create(self: &Arc<Self>, lock: &StoreLock) -> Result<DataKey> {
-        let key = random_key()?;
+        self.add(lock, random_key()?)
+    }
+
+    /// Add `key` back after an explicit `NotFound`, with the same rules as [`Self::create`], and
+    /// return the key the store holds afterwards: another process's item wins over `key`.
+    pub(crate) fn restore(self: &Arc<Self>, lock: &StoreLock, key: DataKey) -> Result<DataKey> {
+        self.add(lock, key)
+    }
+
+    fn add(self: &Arc<Self>, lock: &StoreLock, key: DataKey) -> Result<DataKey> {
         let store = Arc::clone(&self.store);
         let account = self.account.clone();
         // The add runs to its end even when the wait gives up, and holds the store lock until it

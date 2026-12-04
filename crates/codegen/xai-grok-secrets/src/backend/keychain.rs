@@ -34,8 +34,10 @@ mod tests;
 ///        key NotFound ─► under the lock the file is set aside and the store starts empty;
 ///                        the store reports the reset once
 ///        Locked / Denied / TimedOut ─► credentials_locked, never the file store
-/// write  file exists ─► its key, never a new one
-///        no file ─► the key item as the OS holds it now (never a key held from before), or an
+/// write  file exists ─► its key as the OS holds it now; item gone ─► the held key added back
+///                       (another key there ─► credentials_reset, file left); Locked / TimedOut /
+///                       failed ─► the held key; Denied ─► error; never a new key
+///       no file ─► the key item as the OS holds it now (never a key held from before), or an
 ///                   add-only new one after an explicit NotFound
 /// ```
 #[derive(Debug)]
@@ -247,9 +249,7 @@ impl Backend for KeychainBackend {
     fn write(&self, credentials: &Credentials, lock: &StoreLock) -> Result<()> {
         let current = self.envelope()?;
         let key = match &current {
-            Some(_) => self.key.fetch()?.ok_or_else(|| SecretsError::Reset {
-                enc: self.path.clone(),
-            })?,
+            Some(_) => self.key_of_the_file(lock)?,
             // A key held from before may be one another process found gone when it set the file
             // aside; a file sealed with it would be set aside again by the next process.
             None => match self.key.fetch_from_os()? {
@@ -308,6 +308,40 @@ impl Backend for KeychainBackend {
 }
 
 impl KeychainBackend {
+    /// The key to seal the next write of the existing file with, asked of the OS store under the
+    /// lock. A held key alone is not enough: if the item was deleted, a file sealed with it is set
+    /// aside by the next process, and the write would be lost after it was acknowledged.
+    fn key_of_the_file(&self, lock: &StoreLock) -> Result<DataKey> {
+        // Taken first: a `NotFound` answer drops the held key.
+        let held = self.key.held();
+        let reset = || SecretsError::Reset {
+            enc: self.path.clone(),
+        };
+        match self.key.fetch_from_os() {
+            Ok(Some(key)) => Ok(key),
+            // The item is gone, and this process holds the only copy of the key that opens the
+            // file: add it back so the file and this write stay readable.
+            Ok(None) => {
+                let held = held.ok_or_else(reset)?;
+                let restored = self.key.restore(lock, held.clone())?;
+                if restored.as_bytes() != held.as_bytes() {
+                    return Err(reset());
+                }
+                tracing::warn!(
+                    "credentials: the keychain item of the encrypted store was deleted; added it back"
+                );
+                Ok(restored)
+            }
+            // A background refresh while the keychain is locked must not lose a rotated token.
+            Err(
+                e @ (SecretsError::Locked
+                | SecretsError::TimedOut { .. }
+                | SecretsError::KeyStore { .. }),
+            ) => held.ok_or(e),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Seal `credentials` as write number `generation` and replace the file. Only callable with
     /// the store lock held.
     fn seal(&self, key: &DataKey, generation: u64, credentials: &Credentials) -> Result<()> {
