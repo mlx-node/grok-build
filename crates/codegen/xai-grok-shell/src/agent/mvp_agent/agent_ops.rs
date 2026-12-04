@@ -328,6 +328,7 @@ impl MvpAgent {
         let remote_settings = self.cfg.borrow().remote_settings.clone();
         let gateway = self.gateway.clone();
         let agent_mcp_state = self.agent_mcp_state.clone();
+        let rows_cwd = cwd.clone();
         tokio::task::spawn_local(async move {
             let local_mcp_servers = match tokio::task::spawn_blocking(move || {
                     let local = crate::util::config::load_mcp_servers(&cwd, &compat);
@@ -353,7 +354,12 @@ impl MvpAgent {
             if !local_mcp_servers.is_empty() {
                 agent_mcp_state.lock().await.update_configs(local_mcp_servers.clone());
             }
-            crate::extensions::mcp::notify_servers_updated(&gateway, &local_mcp_servers)
+            let value_rows = crate::extensions::mcp::mcp_value_entries(rows_cwd, compat).await;
+            crate::extensions::mcp::notify_servers_updated(
+                    &gateway,
+                    &local_mcp_servers,
+                    &value_rows,
+                )
                 .await;
         });
     }

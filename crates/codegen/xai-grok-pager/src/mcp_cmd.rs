@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use clap::{Subcommand, ValueEnum};
-use xai_grok_config::mcp_servers::value_stays_literal;
+use xai_grok_config::mcp_servers::{ConfiguredValueKind, value_stays_literal};
 use xai_grok_secrets::Zeroizing;
 use xai_grok_shell::util::config::{
     McpServerConfig, McpServerTransportConfig, McpServerUpsert, McpValueEdit,
@@ -77,9 +77,13 @@ impl McpScope {
 pub enum McpCommand {
     /// List configured MCP servers
     List {
-        /// Emit machine-readable JSON output
+        /// Emit machine-readable JSON output. Env and header values are described, not printed.
         #[arg(long)]
         json: bool,
+        /// With --json, also print the env and header values config.toml holds as text. Stored
+        /// secrets and values taken from environment variables are never printed.
+        #[arg(long, requires = "json")]
+        show_values: bool,
     },
     /// Add or update an MCP server
     Add(Box<AddArgs>),
@@ -174,7 +178,7 @@ pub struct AddArgs {
 
 pub async fn run(mcp_args: McpArgs) -> Result<()> {
     match mcp_args.command {
-        McpCommand::List { json } => run_list(json),
+        McpCommand::List { json, show_values } => run_list(json, show_values).await,
         McpCommand::Add(args) => run_add(*args).await,
         McpCommand::Remove { name, scope } => run_remove(&name, scope).await,
         McpCommand::Enable { name } => run_set_enabled(&name, true).await,
@@ -183,7 +187,7 @@ pub async fn run(mcp_args: McpArgs) -> Result<()> {
     }
 }
 
-fn run_list(json: bool) -> Result<()> {
+async fn run_list(json: bool, show_values: bool) -> Result<()> {
     // Include project-scoped servers (nearest definition wins), matching what a session started in this directory would load from config.toml files
     let cwd = current_dir_or_exit();
     let servers = xai_grok_shell::util::config::load_mcp_server_configs_with_project(&cwd);
@@ -193,10 +197,22 @@ fn run_list(json: bool) -> Result<()> {
     let blocked = xai_grok_shell::mcp_doctor::policy_blocked_servers(&cwd);
 
     if json {
+        let described = {
+            let cwd = cwd.clone();
+            tokio::task::spawn_blocking(move || {
+                xai_grok_shell::util::config::configured_toml_mcp_server_values(&cwd)
+            })
+            .await?
+        };
+        let rows = xai_grok_shell::extensions::mcp::value_rows(&described).await;
         let payload: serde_json::Value = servers
             .iter()
             .map(|(name, (config, scope))| {
-                let mut entry = serde_json::to_value(config).unwrap_or_default();
+                let mut entry = list_json_config(
+                    config,
+                    rows.get(name).map(Vec::as_slice).unwrap_or_default(),
+                    show_values,
+                );
                 if let Some(obj) = entry.as_object_mut() {
                     obj.insert("name".into(), serde_json::Value::String(name.clone()));
                     obj.insert("scope".into(), serde_json::Value::String(scope.to_string()));
@@ -248,6 +264,45 @@ fn run_list(json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `config` for `mcp list --json`: its env (stdio) or headers (HTTP) are `rows`, which say what
+/// each value is. With `show_values`, a literal row also carries the text config.toml holds; a
+/// stored secret or a value from an environment variable is never printed.
+fn list_json_config(
+    config: &McpServerConfig,
+    rows: &[xai_grok_shell::extensions::mcp::McpValueEntry],
+    show_values: bool,
+) -> serde_json::Value {
+    let mut entry = serde_json::to_value(config).unwrap_or_default();
+    let Some(obj) = entry.as_object_mut() else {
+        return entry;
+    };
+    obj.remove("env");
+    obj.remove("headers");
+    let (field, values) = match &config.transport {
+        McpServerTransportConfig::Stdio { env, .. } => ("env", env),
+        McpServerTransportConfig::StreamableHttp { headers, .. } => ("headers", headers),
+    };
+    if rows.is_empty() {
+        return entry;
+    }
+    let described = rows
+        .iter()
+        .map(|row| {
+            let mut described = serde_json::to_value(row).unwrap_or_default();
+            if show_values
+                && row.kind == ConfiguredValueKind::Literal.as_str()
+                && let Some(value) = values.as_ref().and_then(|values| values.get(&row.name))
+                && let Some(described) = described.as_object_mut()
+            {
+                described.insert("value".into(), serde_json::Value::String(value.clone()));
+            }
+            described
+        })
+        .collect();
+    obj.insert(field.into(), serde_json::Value::Array(described));
+    entry
 }
 
 /// One env or header value as `mcp add` got it.

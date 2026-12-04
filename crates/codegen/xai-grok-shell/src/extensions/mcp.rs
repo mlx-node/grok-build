@@ -11,9 +11,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use xai_acp_lib::acp::{self as acp, Client};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as TokioMutex;
+use xai_acp_lib::acp::{self as acp, Client};
 // rmcp is quarantined in xai-grok-mcp; see that crate's docs.
 use xai_grok_mcp::rmcp;
 // `wire::MCP_CALL` is the one cross-SDK contract literal; the agent-only siblings live in `mcp_methods` below
@@ -93,8 +93,9 @@ pub struct McpServerEntry {
 }
 
 /// MCP server config for the `mcp/list` catalog response.
-/// Distinct from `acp::McpServer` (session/new input) because: HTTP: exposes `scope`, `scope_id`, and `scope_name` for connector selection, NOT headers (auth tokens stay private)
-/// Stdio: same structure but optimized for JSON wire format
+/// Distinct from `acp::McpServer` (session/new input): no env or header value is ever sent, only
+/// what each one is ([`McpValueEntry`]); HTTP also has `scope`, `scope_id`, and `scope_name` for
+/// connector selection.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum McpServerConfig {
@@ -107,6 +108,8 @@ pub enum McpServerConfig {
         scope_id: Option<String>,
         #[serde(rename = "scopeName", skip_serializing_if = "Option::is_none")]
         scope_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        headers: Vec<McpValueEntry>,
     },
     #[serde(rename = "stdio")]
     Stdio {
@@ -114,16 +117,128 @@ pub enum McpServerConfig {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         args: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        env: Vec<McpEnvVar>,
+        env: Vec<McpValueEntry>,
     },
     #[serde(rename = "managedGateway")]
     ManagedGateway,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct McpEnvVar {
+/// One env variable or header of a server, described from its config as written, without its
+/// value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpValueEntry {
     pub name: String,
-    pub value: String,
+    /// `literal`, `env-ref` (expanded from the agent's environment) or `secret-ref` (in the
+    /// credential store).
+    pub kind: &'static str,
+    /// A `secret-ref` whose value is stored and bound to this definition, so it resolves at start.
+    pub stored: bool,
+    /// The config file holds the value as written text.
+    pub plaintext: bool,
+    /// The variable an `env-ref` names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env_var: Option<String>,
+}
+
+/// [`McpValueEntry`] rows of each local server, by name.
+pub type McpValueEntries = HashMap<String, Vec<McpValueEntry>>;
+
+/// The value rows of the local servers `load_mcp_servers` reads for `cwd`; see
+/// [`value_rows`].
+pub(crate) async fn mcp_value_entries(
+    cwd: std::path::PathBuf,
+    compat: xai_grok_tools::types::compat::CompatConfig,
+) -> McpValueEntries {
+    match tokio::task::spawn_blocking(move || {
+        crate::util::config::configured_mcp_server_values(&cwd, &compat)
+    })
+    .await
+    {
+        Ok(described) => value_rows(&described).await,
+        Err(e) => {
+            tracing::warn!(error = %e, "MCP value description task failed");
+            McpValueEntries::new()
+        }
+    }
+}
+
+/// The rows of `described`. A `secret-ref` is `stored` only when the credential store holds its
+/// value for this definition's origin and destination; the store is read only when some ref could
+/// resolve, and an unreadable store lists every ref as not stored.
+pub async fn value_rows(
+    described: &HashMap<String, xai_grok_config::mcp_servers::McpServerValues>,
+) -> McpValueEntries {
+    let (slots, at) = ref_slots(described);
+    let stored = match xai_grok_mcp::stored_secret_refs(slots).await {
+        Ok(answers) => at
+            .into_iter()
+            .zip(answers)
+            .filter(|(_, yes)| *yes)
+            .map(|(at, _)| at)
+            .collect(),
+        Err(e) => {
+            tracing::warn!(
+                status = e.status(),
+                "credential store unreadable; listing MCP secret refs as not stored"
+            );
+            HashSet::new()
+        }
+    };
+    value_entries(described, &stored)
+}
+
+/// The refs that can resolve (an origin that may use stored values, a known destination), with
+/// the `(server, value index)` each one is at.
+fn ref_slots(
+    described: &HashMap<String, xai_grok_config::mcp_servers::McpServerValues>,
+) -> (Vec<xai_grok_mcp::RefSlot>, Vec<(String, usize)>) {
+    let mut slots = Vec::new();
+    let mut at = Vec::new();
+    for (server, values) in described {
+        let (Some(origin), Some(dest)) = (values.origin.store_key(), values.dest.as_ref()) else {
+            continue;
+        };
+        for (index, value) in values.values.iter().enumerate() {
+            let Some(secret_ref) = &value.secret_ref else {
+                continue;
+            };
+            slots.push(xai_grok_mcp::RefSlot {
+                server: server.clone(),
+                key: value.name.clone(),
+                kind: values.ref_kind,
+                secret_ref: secret_ref.clone(),
+                origin: origin.clone(),
+                dest: dest.clone(),
+            });
+            at.push((server.clone(), index));
+        }
+    }
+    (slots, at)
+}
+
+fn value_entries(
+    described: &HashMap<String, xai_grok_config::mcp_servers::McpServerValues>,
+    stored: &HashSet<(String, usize)>,
+) -> McpValueEntries {
+    described
+        .iter()
+        .map(|(server, values)| {
+            let rows = values
+                .values
+                .iter()
+                .enumerate()
+                .map(|(index, value)| McpValueEntry {
+                    name: value.name.clone(),
+                    kind: value.kind.as_str(),
+                    stored: stored.contains(&(server.clone(), index)),
+                    plaintext: value.plaintext,
+                    env_var: value.env_var.clone(),
+                })
+                .collect();
+            (server.clone(), rows)
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -296,8 +411,9 @@ pub struct McpReadResourceContent {
 pub async fn notify_servers_updated(
     gateway: &xai_acp_lib::AcpAgentGatewaySender,
     local_servers: &[acp::McpServer],
+    values: &McpValueEntries,
 ) {
-    let catalog = build_mcp_catalog(local_servers);
+    let catalog = build_mcp_catalog(local_servers, values);
     let payload = McpServersUpdated {
         mcp_servers: catalog,
     };
@@ -375,12 +491,16 @@ fn mcp_server_url(server: &acp::McpServer) -> Option<&str> {
 
 /// Build the MCP server catalog: gateway rows and local servers, deduplicated by name.
 /// Pure function, no I/O. Used by `mcp/list`, `InitializeResponse._meta`, and `mcp/servers_updated`.
-pub fn build_mcp_catalog(local_servers: &[acp::McpServer]) -> Vec<McpServerEntry> {
-    build_mcp_catalog_with_gateway_tools(local_servers, None, &Default::default())
+pub fn build_mcp_catalog(
+    local_servers: &[acp::McpServer],
+    values: &McpValueEntries,
+) -> Vec<McpServerEntry> {
+    build_mcp_catalog_with_gateway_tools(local_servers, values, None, &Default::default())
 }
 
 pub(crate) fn build_mcp_catalog_with_gateway_tools(
     local_servers: &[acp::McpServer],
+    values: &McpValueEntries,
     gateway_catalog: Option<&crate::session::managed_mcp::GatewayToolCatalog>,
     disabled_tools: &HashMap<String, HashSet<String>>,
 ) -> Vec<McpServerEntry> {
@@ -475,6 +595,7 @@ pub(crate) fn build_mcp_catalog_with_gateway_tools(
         let name = crate::session::mcp_servers::mcp_server_name(server).to_string();
         if seen.insert(name.clone()) {
             let source = McpServerSource::Local;
+            let rows = values.get(&name).cloned().unwrap_or_default();
             let config = match server {
                 acp::McpServer::Http(acp::McpServerHttp { url, .. })
                 | acp::McpServer::Sse(acp::McpServerSse { url, .. }) => McpServerConfig::Http {
@@ -482,20 +603,15 @@ pub(crate) fn build_mcp_catalog_with_gateway_tools(
                     scope: None,
                     scope_id: None,
                     scope_name: None,
+                    headers: rows,
                 },
-                acp::McpServer::Stdio(acp::McpServerStdio {
-                    command, args, env, ..
-                }) => McpServerConfig::Stdio {
-                    command: command.clone(),
-                    args: args.clone(),
-                    env: env
-                        .iter()
-                        .map(|e| McpEnvVar {
-                            name: e.name.clone(),
-                            value: e.value.clone(),
-                        })
-                        .collect(),
-                },
+                acp::McpServer::Stdio(acp::McpServerStdio { command, args, .. }) => {
+                    McpServerConfig::Stdio {
+                        command: command.clone(),
+                        args: args.clone(),
+                        env: rows,
+                    }
+                }
                 // TODO(acp-0.10): `McpServer` is #[non_exhaustive].
                 _ => continue,
             };
@@ -1017,9 +1133,11 @@ async fn handle_list(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     let compat = agent.cfg.borrow().compat_resolved;
     let plugin_registry_snapshot = agent.plugin_registry_snapshot();
     let local_servers = crate::util::config::load_mcp_servers(&cwd, &compat);
+    let value_rows = mcp_value_entries(cwd.clone(), compat).await;
     let disabled_tools = crate::util::config::get_all_mcp_disabled_tools(&cwd);
     let mut servers = build_mcp_catalog_with_gateway_tools(
         &local_servers,
+        &value_rows,
         gateway_catalog.as_ref(),
         &disabled_tools,
     );
@@ -1070,6 +1188,7 @@ async fn handle_list(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
                 scope: None,
                 scope_id: None,
                 scope_name: None,
+                headers: Vec::new(),
             },
             session: Some(McpServerSessionState {
                 enabled,
@@ -3074,6 +3193,7 @@ mod tests {
                         scope: Some("team".to_string()),
                         scope_id: Some("team-uuid-123".to_string()),
                         scope_name: Some("Grok CLI".to_string()),
+                        headers: Vec::new(),
                     },
                     source_label: None,
                     setup: None,
@@ -3236,6 +3356,7 @@ mod tests {
                 scope: None,
                 scope_id: None,
                 scope_name: None,
+                headers: Vec::new(),
             },
             session: Some(McpServerSessionState {
                 enabled: true,
@@ -3314,8 +3435,12 @@ mod tests {
             connectors_needing_reauth: vec!["Slack".into()],
             reauth_connectors: vec![reauth_connector("slack", "Slack")],
         };
-        let servers =
-            build_mcp_catalog_with_gateway_tools(&[], Some(&catalog), &Default::default());
+        let servers = build_mcp_catalog_with_gateway_tools(
+            &[],
+            &McpValueEntries::new(),
+            Some(&catalog),
+            &Default::default(),
+        );
 
         assert_eq!(servers.len(), 2);
         let [linear, slack] = servers.as_slice() else {
@@ -3365,8 +3490,12 @@ mod tests {
             connectors_needing_reauth: vec!["Google Drive".into()],
             reauth_connectors: vec![reauth_connector("google_drive", "Google Drive")],
         };
-        let servers =
-            build_mcp_catalog_with_gateway_tools(&[], Some(&catalog), &Default::default());
+        let servers = build_mcp_catalog_with_gateway_tools(
+            &[],
+            &McpValueEntries::new(),
+            Some(&catalog),
+            &Default::default(),
+        );
         assert_eq!(servers.len(), 1);
         let Some(server) = servers.first() else {
             panic!("expected one server: {servers:?}");
@@ -3405,8 +3534,12 @@ mod tests {
             connectors_needing_reauth: vec!["GOOGLE drive".into(), "SLACK".into(), "GitHub".into()],
             reauth_connectors: vec![],
         };
-        let servers =
-            build_mcp_catalog_with_gateway_tools(&[], Some(&catalog), &Default::default());
+        let servers = build_mcp_catalog_with_gateway_tools(
+            &[],
+            &McpValueEntries::new(),
+            Some(&catalog),
+            &Default::default(),
+        );
         let by_name: HashMap<&str, bool> = servers
             .iter()
             .map(|s| (s.name.as_str(), s.session.as_ref().unwrap().auth_required))
@@ -3448,8 +3581,12 @@ mod tests {
             connectors_needing_reauth: vec!["Google Drive".into()],
             reauth_connectors: vec![reauth_connector("google_drive_work", "Google Drive")],
         };
-        let servers =
-            build_mcp_catalog_with_gateway_tools(&[], Some(&catalog), &Default::default());
+        let servers = build_mcp_catalog_with_gateway_tools(
+            &[],
+            &McpValueEntries::new(),
+            Some(&catalog),
+            &Default::default(),
+        );
         let flagged: HashMap<&str, bool> = servers
             .iter()
             .map(|s| (s.name.as_str(), s.session.as_ref().unwrap().auth_required))
@@ -3478,8 +3615,12 @@ mod tests {
             connectors_needing_reauth: vec!["GitHub".into()],
             reauth_connectors: vec![reauth_connector("github", "GitHub")],
         };
-        let servers =
-            build_mcp_catalog_with_gateway_tools(&[], Some(&catalog), &Default::default());
+        let servers = build_mcp_catalog_with_gateway_tools(
+            &[],
+            &McpValueEntries::new(),
+            Some(&catalog),
+            &Default::default(),
+        );
         assert_eq!(servers.len(), 2);
         let github = servers
             .iter()
@@ -3510,8 +3651,12 @@ mod tests {
                 reauth_connector("github", "GITHUB"),
             ],
         };
-        let servers =
-            build_mcp_catalog_with_gateway_tools(&[], Some(&catalog), &Default::default());
+        let servers = build_mcp_catalog_with_gateway_tools(
+            &[],
+            &McpValueEntries::new(),
+            Some(&catalog),
+            &Default::default(),
+        );
         assert_eq!(servers.len(), 1);
         let Some(server) = servers.first() else {
             panic!("expected one server: {servers:?}");
@@ -3529,8 +3674,12 @@ mod tests {
             connectors_needing_reauth: vec![],
             reauth_connectors: vec![reauth_connector("", "blank")],
         };
-        let servers =
-            build_mcp_catalog_with_gateway_tools(&[], Some(&catalog), &Default::default());
+        let servers = build_mcp_catalog_with_gateway_tools(
+            &[],
+            &McpValueEntries::new(),
+            Some(&catalog),
+            &Default::default(),
+        );
         assert!(servers.is_empty());
     }
 
@@ -3550,8 +3699,12 @@ mod tests {
             connectors_needing_reauth: vec![],
             reauth_connectors: vec![reauth_connector("github", "")],
         };
-        let servers =
-            build_mcp_catalog_with_gateway_tools(&[], Some(&catalog), &Default::default());
+        let servers = build_mcp_catalog_with_gateway_tools(
+            &[],
+            &McpValueEntries::new(),
+            Some(&catalog),
+            &Default::default(),
+        );
         let labels: Vec<(&str, Option<&str>)> = servers
             .iter()
             .map(|s| (s.name.as_str(), s.display_name.as_deref()))
@@ -3586,8 +3739,12 @@ mod tests {
                 .env(vec![]),
         );
 
-        let servers =
-            build_mcp_catalog_with_gateway_tools(&[local], Some(&catalog), &Default::default());
+        let servers = build_mcp_catalog_with_gateway_tools(
+            &[local],
+            &McpValueEntries::new(),
+            Some(&catalog),
+            &Default::default(),
+        );
 
         assert_eq!(servers.len(), 2);
         let [managed, local] = servers.as_slice() else {
@@ -3624,7 +3781,12 @@ mod tests {
             acp::McpServerHttp::new("grok_com_slack", "https://mcp.example.test/sse")
                 .headers(vec![]),
         );
-        let servers = build_mcp_catalog_with_gateway_tools(&[local], None, &Default::default());
+        let servers = build_mcp_catalog_with_gateway_tools(
+            &[local],
+            &McpValueEntries::new(),
+            None,
+            &Default::default(),
+        );
         assert_eq!(servers.len(), 1);
         let Some(server) = servers.first() else {
             panic!("expected one server: {servers:?}");
@@ -3673,7 +3835,12 @@ mod tests {
                 HashSet::from(["linear__create_issue".to_string()]),
             ),
         ]);
-        let servers = build_mcp_catalog_with_gateway_tools(&[], Some(&catalog), &disabled);
+        let servers = build_mcp_catalog_with_gateway_tools(
+            &[],
+            &McpValueEntries::new(),
+            Some(&catalog),
+            &disabled,
+        );
         let Some(server) = servers.first() else {
             panic!("expected one server: {servers:?}");
         };
@@ -3736,6 +3903,7 @@ mod tests {
                 scope: None,
                 scope_id: None,
                 scope_name: None,
+                headers: Vec::new(),
             },
             session: Some(McpServerSessionState {
                 enabled: true,
@@ -3826,6 +3994,7 @@ mod tests {
                 scope: Some("user".to_string()),
                 scope_id: Some("user-uuid-456".to_string()),
                 scope_name: None,
+                headers: Vec::new(),
             },
             session: Some(McpServerSessionState {
                 enabled: false,
@@ -3985,5 +4154,90 @@ mod tests {
         assert!(!format!("{err:?}").contains(UPSERT_SENTINEL));
         let after = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
         assert_eq!(config, after, "a refused upsert writes nothing");
+    }
+
+    const LIST_SENTINEL: &str = "sk-list-sentinel-6d02e9";
+
+    /// `x.ai/mcp/list` sends what each value is, never the value: a literal, the variable an
+    /// `${VAR}` names (not its expansion), and whether a ref's value is stored for this definition.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn listed_servers_describe_values_without_sending_any() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+        let project = tempfile::tempdir().unwrap();
+        let stored_ref = "secret:mcp.gh.env.TOKEN.3f9a1c07";
+        let missing_ref = "secret:mcp.other.env.TOKEN.0badc0de";
+        let agent_dir = project.path().join(xai_dirs::AGENT_DIR_NAME);
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(
+            agent_dir.join("config.toml"),
+            format!(
+                "[mcp_servers.gh]\ncommand = \"gh-mcp\"\nenv = {{ TOKEN = \"{stored_ref}\", LITERAL = \"{LIST_SENTINEL}\", HOME_DIR = \"${{HOME}}\" }}\n\n[mcp_servers.other]\ncommand = \"other-mcp\"\nenv = {{ TOKEN = \"{missing_ref}\" }}\n"
+            ),
+        )
+        .unwrap();
+        let root = dunce::canonicalize(project.path()).unwrap();
+        let id = xai_grok_config::mcp_servers::SecretRef::parse(stored_ref)
+            .unwrap()
+            .id();
+        xai_grok_secrets::open_default()
+            .unwrap()
+            .update(|document| {
+                document.values.insert(
+                    id,
+                    xai_grok_secrets::StoredValue {
+                        value: xai_grok_secrets::Zeroizing::new(LIST_SENTINEL.to_owned()),
+                        origin: format!("project:{}", root.display()),
+                        server: "gh".to_owned(),
+                        dest: xai_grok_config::mcp_servers::stdio_secret_dest(
+                            std::path::Path::new("gh-mcp"),
+                            &[],
+                        ),
+                        created_at: 1,
+                    },
+                );
+                Ok::<_, xai_grok_secrets::SecretsError>(())
+            })
+            .unwrap();
+        let compat = xai_grok_tools::types::compat::CompatConfig::default();
+
+        let rows = mcp_value_entries(project.path().to_path_buf(), compat).await;
+        let row =
+            |name: &str, kind: &'static str, stored: bool, plaintext: bool, var: Option<&str>| {
+                McpValueEntry {
+                    name: name.to_owned(),
+                    kind,
+                    stored,
+                    plaintext,
+                    env_var: var.map(str::to_owned),
+                }
+            };
+        assert_eq!(
+            Some(&vec![
+                row("HOME_DIR", "env-ref", false, false, Some("HOME")),
+                row("LITERAL", "literal", false, true, None),
+                row("TOKEN", "secret-ref", true, false, None),
+            ]),
+            rows.get("gh")
+        );
+        assert_eq!(
+            Some(&vec![row("TOKEN", "secret-ref", false, false, None)]),
+            rows.get("other")
+        );
+
+        let local = crate::util::config::load_mcp_servers(project.path(), &compat);
+        let wire = serde_json::to_string(&build_mcp_catalog(&local, &rows)).unwrap();
+        assert!(wire.contains("\"envVar\":\"HOME\""), "{wire}");
+        assert!(
+            !wire.contains(LIST_SENTINEL),
+            "a value reached the list: {wire}"
+        );
+        assert!(!wire.contains(stored_ref), "a ref reached the list: {wire}");
+        let home_dir = std::env::var("HOME").unwrap();
+        assert!(
+            !wire.contains(&format!("\"{home_dir}\"")),
+            "an expanded value reached the list: {wire}"
+        );
     }
 }

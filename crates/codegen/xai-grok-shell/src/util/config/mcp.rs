@@ -1,9 +1,9 @@
-use xai_acp_lib::acp;
 use anyhow::Result;
 use indexmap::IndexMap;
 use std::path::PathBuf;
 use toml::Value as TomlValue;
 use toml::map::Map as TomlMap;
+use xai_acp_lib::acp;
 use xai_grok_agent::prompt::skills::SkillsConfig;
 use xai_grok_tools::types::compat::{CompatConfig, CompatConfigToml};
 
@@ -104,6 +104,46 @@ pub fn load_mcp_servers(cwd: &std::path::Path, compat: &CompatConfig) -> Vec<acp
         cwd,
         compat,
         "load_mcp_servers",
+    ))
+}
+
+/// The env and header values of the definitions [`load_mcp_servers`] reads (and of disabled
+/// `config.toml` ones), by name, described from the config as written and never holding a value.
+pub fn configured_mcp_server_values(
+    cwd: &std::path::Path,
+    compat: &CompatConfig,
+) -> std::collections::HashMap<String, xai_grok_config::mcp_servers::McpServerValues> {
+    xai_grok_config::mcp_servers::configured_mcp_server_values(
+        &mcp_server_sources(cwd, compat, "configured_mcp_server_values"),
+        &[],
+    )
+}
+
+/// As [`configured_mcp_server_values`], for the `config.toml` definitions only (user and the
+/// project files of `cwd`).
+pub fn configured_toml_mcp_server_values(
+    cwd: &std::path::Path,
+) -> std::collections::HashMap<String, xai_grok_config::mcp_servers::McpServerValues> {
+    let mut compat = CompatConfig::default();
+    compat.claude.mcps = false;
+    compat.cursor.mcps = false;
+    xai_grok_config::mcp_servers::configured_mcp_server_values(
+        &McpServerSources {
+            cwd: cwd.to_path_buf(),
+            project_configs: crate::config::find_project_configs(cwd),
+            mcp_json_files: Vec::new(),
+            compat,
+            claude_import: ClaudeImport::Imported,
+        },
+        &[],
+    )
+}
+
+/// How many env and header values the user `config.toml` and the project `config.toml` files of
+/// `cwd` hold as written text.
+pub fn own_config_plaintext_values(cwd: &std::path::Path) -> usize {
+    xai_grok_config::mcp_servers::own_config_plaintext_values(&crate::config::find_project_configs(
+        cwd,
     ))
 }
 

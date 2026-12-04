@@ -5,6 +5,7 @@ use xai_acp_lib::acp;
 
 use crate::compat::CompatVendor;
 use crate::mcp_bearer_token_file::bearer_token_file_meta;
+use crate::mcp_servers::ConfiguredValue;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServerDetails {
@@ -18,6 +19,9 @@ pub struct McpServerDetails {
     /// The env or header names whose configured value, before `${VAR}` expansion, is a whole
     /// `secret:` ref (see [`crate::mcp_servers::SecretRef`]).
     pub secret_ref_keys: BTreeSet<String>,
+    /// The env or header values as configured, before `${VAR}` expansion, described without
+    /// their values.
+    pub configured_values: Vec<ConfiguredValue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

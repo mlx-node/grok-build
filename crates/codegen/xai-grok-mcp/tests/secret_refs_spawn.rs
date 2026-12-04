@@ -288,3 +288,51 @@ async fn a_stdio_env_ref_reaches_the_child_and_a_copy_with_one_more_arg_does_not
     );
     assert_no_value_logged();
 }
+
+/// A status surface asks whether a ref would resolve by the spawn's own rule, without the value.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn stored_secret_refs_answer_by_the_spawn_rule() {
+    use xai_grok_config::mcp_servers::SecretRefKind;
+    use xai_grok_mcp::{RefSlot, stored_secret_refs};
+
+    let dest = http_secret_dest("https://linear.example.test/mcp").expect("dest");
+    store_value(KEY_REF, "linear", "user", &dest);
+    let slot =
+        |key: &str, secret_ref: &str, kind: SecretRefKind, origin: &str, dest: &str| RefSlot {
+            server: "linear".to_owned(),
+            key: key.to_owned(),
+            kind,
+            secret_ref: SecretRef::parse(secret_ref).expect("ref"),
+            origin: origin.to_owned(),
+            dest: dest.to_owned(),
+        };
+    let header = SecretRefKind::Header;
+    let other_dest = http_secret_dest("https://elsewhere.example.test/mcp").expect("dest");
+
+    let answers = stored_secret_refs(vec![
+        slot("X-Api-Key", KEY_REF, header, "user", &dest),
+        slot("x-api-key", KEY_REF, header, "user", &dest),
+        slot("X-Api-Key", KEY_REF, header, "project:/clone", &dest),
+        slot("X-Api-Key", KEY_REF, header, "user", &other_dest),
+        slot("X-Other", KEY_REF, header, "user", &dest),
+        slot("X-Api-Key", KEY_REF, SecretRefKind::Env, "user", &dest),
+        slot(
+            "X-Api-Key",
+            "secret:mcp.linear.header.X-Api-Key.00000000",
+            header,
+            "user",
+            &dest,
+        ),
+    ])
+    .await
+    .expect("store read");
+
+    assert_eq!(vec![true, true, false, false, false, false, false], answers);
+    assert!(
+        stored_secret_refs(Vec::new())
+            .await
+            .expect("no read")
+            .is_empty()
+    );
+}

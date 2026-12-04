@@ -49,6 +49,7 @@ tool_timeouts = { search = 30 }
             disabled_tools: BTreeSet::from(["delete".to_owned()]),
             oauth: None,
             secret_ref_keys: BTreeSet::new(),
+            configured_values: vec![ConfiguredValue::describe("MODE", "read")],
         }],
         list.servers
     );
@@ -331,6 +332,7 @@ fn client_keeps_oauth_and_timeouts_when_the_toml_server_is_skipped() {
                         callback_port: None,
                     }),
                     secret_ref_keys: BTreeSet::new(),
+                    configured_values: Vec::new(),
                 }],
                 vec![skipped("linear", user_source(), reason)],
             ),
@@ -380,6 +382,7 @@ tool_timeout_sec = 600
                 callback_port: None,
             }),
             secret_ref_keys: BTreeSet::new(),
+            configured_values: Vec::new(),
         }],
         list.servers
     );
@@ -517,6 +520,7 @@ fn a_skipped_plugin_file_name_does_not_stay_skipped_when_inline_defines_it() {
                     disabled_tools: BTreeSet::new(),
                     oauth: None,
                     secret_ref_keys: BTreeSet::new(),
+                    configured_values: Vec::new(),
                 }],
                 Vec::<SkippedMcpServer>::new(),
             ),

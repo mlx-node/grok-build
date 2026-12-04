@@ -150,19 +150,18 @@ fn apply(
     let mut resolved: BTreeMap<&str, &StoredValue> = BTreeMap::new();
     let mut unmatched: Vec<&str> = Vec::new();
     for (key, secret_ref) in &plan.refs {
-        let value = stored.values.get(&secret_ref.id()).filter(|value| {
-            secret_ref.server() == name
-                && secret_ref.kind() == kind
-                && ref_names_key(kind, secret_ref.name(), key)
-                && value.server == name
-                && value.origin == plan.origin
-                && value.dest == plan.dest
-        });
-        match value {
-            Some(value) => {
+        let binding = RefBinding {
+            kind,
+            key,
+            server: &name,
+            origin: &plan.origin,
+            dest: &plan.dest,
+        };
+        match stored.values.get(&secret_ref.id()) {
+            Some(value) if ref_resolves(secret_ref, binding, value) => {
                 resolved.insert(key, value);
             }
-            None => unmatched.push(key),
+            _ => unmatched.push(key),
         }
     }
     if !unmatched.is_empty() {
@@ -206,6 +205,72 @@ fn apply(
         _ => {}
     }
     Ok(server)
+}
+
+/// Where a ref is configured and what its stored value must be bound to.
+#[derive(Clone, Copy, Debug)]
+struct RefBinding<'a> {
+    kind: SecretRefKind,
+    /// The env variable or header name the ref is configured under.
+    key: &'a str,
+    server: &'a str,
+    origin: &'a str,
+    dest: &'a str,
+}
+
+/// Whether `secret_ref`, configured at `binding`, resolves to `stored` (the value stored under its
+/// id): the ref names this server, kind and key, and the value is bound to the same server, origin
+/// and destination.
+fn ref_resolves(secret_ref: &SecretRef, binding: RefBinding<'_>, stored: &StoredValue) -> bool {
+    secret_ref.server() == binding.server
+        && secret_ref.kind() == binding.kind
+        && ref_names_key(binding.kind, secret_ref.name(), binding.key)
+        && stored.server == binding.server
+        && stored.origin == binding.origin
+        && stored.dest == binding.dest
+}
+
+/// One configured ref of a server definition and what its stored value must be bound to.
+#[derive(Clone, Debug)]
+pub struct RefSlot {
+    pub server: String,
+    /// The env variable or header name the ref is configured under.
+    pub key: String,
+    /// `env` for a stdio server, `header` for an HTTP one.
+    pub kind: SecretRefKind,
+    pub secret_ref: SecretRef,
+    /// `user`, `project:<root>` or `plugin:<id>`.
+    pub origin: String,
+    pub dest: String,
+}
+
+/// For each slot, in order, whether its ref resolves from what is stored now, by the same rule a
+/// spawn uses. Reads the store once, off the async runtime; no slots, no read.
+pub async fn stored_secret_refs(slots: Vec<RefSlot>) -> Result<Vec<bool>, McpCredentialError> {
+    if slots.is_empty() {
+        return Ok(Vec::new());
+    }
+    tokio::task::spawn_blocking(move || {
+        let document = open_store()?.load()?;
+        Ok(slots
+            .iter()
+            .map(|slot| {
+                let binding = RefBinding {
+                    kind: slot.kind,
+                    key: &slot.key,
+                    server: &slot.server,
+                    origin: &slot.origin,
+                    dest: &slot.dest,
+                };
+                document
+                    .values
+                    .get(&slot.secret_ref.id())
+                    .is_some_and(|value| ref_resolves(&slot.secret_ref, binding, value))
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| McpCredentialError::Task(e.to_string()))?
 }
 
 /// A ref names the env variable (exactly) or header (any case) it was written for.

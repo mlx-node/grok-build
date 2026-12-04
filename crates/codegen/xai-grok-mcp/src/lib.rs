@@ -50,6 +50,7 @@ pub mod oauth_config;
 pub mod oauth_http_client;
 pub mod owned_clients;
 mod secret_refs;
+pub use secret_refs::{RefSlot, stored_secret_refs};
 pub mod servers;
 pub mod shared_mcp_state;
 mod token_task;

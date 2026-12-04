@@ -7,6 +7,7 @@
 //! The caller applies folder trust and the managed MCP policy.
 
 mod config_toml;
+mod configured_values;
 mod json_config;
 mod preferences;
 mod secret_ref;
@@ -31,6 +32,10 @@ pub use config_toml::{
     get_all_mcp_disabled_tools, get_mcp_server_config, get_mcp_server_config_with_project,
     load_mcp_server_configs_with_project, load_mcp_server_problems_with_project, mcp_server_scope,
     parse_mcp_servers_from_toml,
+};
+pub use configured_values::{
+    ConfiguredValue, ConfiguredValueKind, McpServerValues, configured_mcp_server_values,
+    own_config_plaintext_values,
 };
 pub use json_config::{
     load_claude_json_mcp_servers_as_configs, load_claude_json_mcp_servers_as_configs_unfiltered,
