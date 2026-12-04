@@ -82,7 +82,7 @@ pub enum McpUpsertError {
     KeepMissing { key: String },
     #[error(
         "{key} cannot be stored as a secret: the server name and the value name may hold only \
-         letters, digits, '-' and '_'"
+         letters, digits, '-' and '_'; write it as a plain value instead"
     )]
     InvalidSecretName { key: String },
     #[error(
