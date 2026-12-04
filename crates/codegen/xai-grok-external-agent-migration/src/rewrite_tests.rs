@@ -451,6 +451,40 @@ fn imported_mcp_values_are_stored_and_config_gets_refs() {
     assert_eq!(auth_value.dest, "url:https://mcp.example.com:8443");
 }
 
+/// A `${VAR:-text}` value keeps working only while it is expanded, so the import keeps it as text
+/// (the plaintext count reports it) and stores nothing.
+#[test]
+fn an_imported_value_with_a_fallback_is_kept_as_text() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.toml");
+    let fallback = format!("Bearer ${{T:-{SENTINEL}}}");
+    let items = vec![mcp_item(
+        "api",
+        &format!(
+            "url = \"https://mcp.example.com/mcp\"\n[headers]\nAuthorization = \"{fallback}\"\n"
+        ),
+    )];
+    let count =
+        apply_items_to_config(home.path(), &path, &items, ImportScope::Global, &no_store).unwrap();
+    assert_eq!(count, 1);
+
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        entry_value(&content, "api", "headers", "Authorization"),
+        fallback
+    );
+    let config: xai_grok_config::McpServerConfig = toml::from_str(&format!(
+        "url = \"https://mcp.example.com/mcp\"\n[headers]\nAuthorization = \"{fallback}\"\n"
+    ))
+    .unwrap();
+    assert!(
+        config
+            .configured_values()
+            .iter()
+            .any(|value| value.name == "Authorization" && value.plaintext)
+    );
+}
+
 #[test]
 fn a_project_import_binds_values_to_the_project_root() {
     let root = tempfile::tempdir().unwrap();

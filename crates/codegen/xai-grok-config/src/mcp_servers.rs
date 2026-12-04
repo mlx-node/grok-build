@@ -18,8 +18,8 @@ mod session_merge;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use xai_acp_lib::acp;
 use indexmap::IndexMap;
+use xai_acp_lib::acp;
 
 use crate::compat::{CompatConfig, CompatVendor};
 use crate::{
@@ -35,7 +35,7 @@ pub use config_toml::{
 };
 pub use configured_values::{
     ConfiguredValue, ConfiguredValueKind, McpServerValues, configured_mcp_server_values,
-    own_config_plaintext_values,
+    has_literal_fallback, own_config_plaintext_values,
 };
 pub use json_config::{
     load_claude_json_mcp_servers_as_configs, load_claude_json_mcp_servers_as_configs_unfiltered,

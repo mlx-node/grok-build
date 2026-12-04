@@ -3,7 +3,9 @@ use super::error::MigrationError;
 use toml::Value as TomlValue;
 use toml::map::Map as TomlMap;
 use tracing::warn;
-use xai_grok_config::mcp_servers::{SecretRef, SecretRefKind, value_stays_literal};
+use xai_grok_config::mcp_servers::{
+    SecretRef, SecretRefKind, has_literal_fallback, value_stays_literal,
+};
 use xai_grok_config::{McpServerConfig, McpServerTransportConfig};
 use xai_grok_secrets::{Zeroizing, new_ref};
 
@@ -68,13 +70,19 @@ fn stage_secret_values(
             continue;
         }
         let secret_ref = new_ref(name, kind, key);
-        let (Some(secret_ref), Some(_), Some(dest)) = (secret_ref, origin, dest.as_ref()) else {
+        // A stored value is not expanded, so a `${VAR:-text}` value stays as it is written.
+        let (false, Some(secret_ref), Some(_), Some(dest)) = (
+            has_literal_fallback(value),
+            secret_ref,
+            origin,
+            dest.as_ref(),
+        ) else {
             // Claude's own file holds this value as text too; the import keeps it so.
             warn!(
                 server = name,
                 key = key.as_str(),
-                "imported MCP value kept as text: the server or value name cannot form a \
-                 secret ref, or the server has no destination"
+                "imported MCP value kept as text: it has a ${{VAR:-text}} fallback, the server or \
+                 value name cannot form a secret ref, or the server has no destination"
             );
             continue;
         };

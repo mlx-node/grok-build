@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use clap::{Subcommand, ValueEnum};
-use xai_grok_config::mcp_servers::{ConfiguredValueKind, value_stays_literal};
+use xai_grok_config::mcp_servers::{
+    ConfiguredValueKind, has_literal_fallback, value_stays_literal,
+};
 use xai_grok_secrets::Zeroizing;
 use xai_grok_shell::util::config::{
     McpServerConfig, McpServerTransportConfig, McpServerUpsert, McpValueEdit,
@@ -848,8 +850,9 @@ impl ValueSyntax {
 }
 
 /// Parse secret (`-e` / `-H`) and plain (`--env-plain` / `--header-plain`) values. A secret value
-/// that holds nothing secret (empty, `${VAR}`, a `secret:` ref) is written as it is. Errors name
-/// keys or flags, never a value.
+/// that holds nothing secret (empty, `${VAR}`, a `secret:` ref) is written as it is; one with a
+/// `${VAR:-text}` fallback is refused (a stored value is not expanded, and the text is a value of
+/// its own). Errors name keys or flags, never a value.
 fn parse_values(
     secret: &[String],
     plain: &[String],
@@ -867,6 +870,10 @@ fn parse_values(
         match syntax.split(item) {
             Some(("", _)) => bail!(
                 "A {secret_flag} value has no name before its separator. Use {secret_flag} {shape}."
+            ),
+            Some((key, value)) if has_literal_fallback(value) => bail!(
+                "{key} has a ${{VAR:-text}} fallback, which the config file would hold as text. \
+                 Pass it with {plain_flag} to write it so, or drop the fallback."
             ),
             Some((key, value)) if value_stays_literal(value) => {
                 add(key, CliValue::Plain(value.to_owned()))?;
@@ -1829,6 +1836,61 @@ mod tests {
         };
         add(&["-e", &pair, "--", absolute]).expect("an absolute command");
         add(&["-e", &pair, "--", "npx"]).expect("a command on PATH");
+    }
+
+    /// A `${VAR:-text}` fallback is text the config file holds: it is written only when asked for
+    /// as plain, and the refusal names the key, never the value.
+    #[test]
+    fn a_value_with_a_fallback_is_written_only_as_plain() {
+        let header = format!("Authorization: Bearer ${{TOKEN:-{SENTINEL}}}");
+        let env = format!("TOKEN=${{TOKEN:-{SENTINEL}}}");
+        for (argv, plain_flag) in [
+            (
+                vec!["--transport", "http", "api", "https://h/mcp", "-H", &header],
+                "--header-plain",
+            ),
+            (vec!["api", "-e", &env, "--", "npx"], "--env-plain"),
+        ] {
+            let mut full = vec!["grok", "mcp", "add"];
+            full.extend(argv);
+            let err = resolve_add(&parse_add(&full)).expect_err("a fallback value");
+            let text = format!("{err:#}");
+            assert!(!text.contains(SENTINEL), "echoed: {text}");
+            for part in ["has a ${VAR:-text} fallback", plain_flag] {
+                assert!(text.contains(part), "{text}");
+            }
+        }
+
+        let add = parse_add(&[
+            "grok",
+            "mcp",
+            "add",
+            "--transport",
+            "http",
+            "api",
+            "https://h/mcp",
+            "--header-plain",
+            &header,
+            "-H",
+            "X-Team: ${TEAM:-}",
+        ]);
+        let resolved = resolve_add(&add).expect("a plain fallback");
+        let plain: Vec<(&str, &str)> = resolved
+            .values
+            .iter()
+            .map(|(key, value)| match value {
+                CliValue::Plain(value) => (key.as_str(), value.as_str()),
+                other => panic!("{key}: {other:?}"),
+            })
+            .collect();
+        let fallback = format!("Bearer ${{TOKEN:-{SENTINEL}}}");
+        assert_eq!(
+            vec![
+                ("Authorization", fallback.as_str()),
+                ("X-Team", "${TEAM:-}")
+            ],
+            plain
+        );
     }
 
     #[derive(Default)]

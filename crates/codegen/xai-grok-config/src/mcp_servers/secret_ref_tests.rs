@@ -105,7 +105,14 @@ fn a_new_ref_round_trips_and_refuses_names_a_ref_cannot_hold() {
 
 #[test]
 fn only_values_with_nothing_secret_in_them_stay_literal() {
-    for literal in ["", "${HOME}", "prefix-${TOKEN}", REF] {
+    for literal in [
+        "",
+        "${HOME}",
+        "prefix-${TOKEN}",
+        "Bearer ${TOKEN}",
+        "${TOKEN:-}",
+        REF,
+    ] {
         assert!(value_stays_literal(literal), "{literal:?}");
     }
     for secret in [
@@ -113,6 +120,9 @@ fn only_values_with_nothing_secret_in_them_stay_literal() {
         "Bearer xyz",
         "$HOME",
         " secret:mcp.github.env.T.00000000",
+        // The fallback text is used when the variable is unset: it is a value of its own.
+        "${TOKEN:-x}",
+        "Bearer ${TOKEN:-sk-live-123}",
     ] {
         assert!(!value_stays_literal(secret), "{secret:?}");
     }

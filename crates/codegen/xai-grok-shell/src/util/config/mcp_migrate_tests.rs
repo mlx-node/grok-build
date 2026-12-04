@@ -287,6 +287,28 @@ env = { KEY = "cwd-dependent" }
     assert!(!home.store_file().exists());
 }
 
+/// Moving a `${VAR:-text}` value into the store would end its expansion, so it stays in the file.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_value_with_a_fallback_stays_in_the_file_and_is_reported() {
+    let home = Home::new();
+    let config = r#"[mcp_servers.api]
+url = "https://mcp.example.com/mcp"
+headers = { Authorization = "Bearer ${API_TOKEN:-sk-fallback-SENTINEL}", X-Mode = "${MODE:-}" }
+"#;
+    home.write(config);
+
+    let migration = migrate_mcp_secrets_at(&home.config()).await.unwrap();
+
+    assert!(migration.moved.is_empty(), "{:?}", migration.moved);
+    assert_eq!(
+        vec![(moved("api", "Authorization"), McpMigrateSkip::EnvFallback)],
+        migration.skipped
+    );
+    assert_eq!(config, home.text());
+    assert!(!home.store_file().exists());
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn a_project_file_binds_its_values_to_the_project() {

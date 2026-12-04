@@ -13,7 +13,9 @@
 
 use std::path::Path;
 
-use xai_grok_config::mcp_servers::{ConfiguredValue, SecretRef, SecretRefKind};
+use xai_grok_config::mcp_servers::{
+    ConfiguredValue, SecretRef, SecretRefKind, has_literal_fallback,
+};
 use xai_grok_mcp::credentials::{McpCredentialError, open_store};
 use xai_grok_secrets::{CredentialStore, SecretsError, ValueBinding, Zeroizing, new_ref};
 
@@ -45,6 +47,9 @@ pub enum McpMigrateSkip {
     UnreadableDefinition,
     /// Headers of a stdio server, or env of an HTTP server: the server never sends it.
     UnusedField,
+    /// The value has a `${VAR:-text}` fallback; a stored value is not expanded, so moving it
+    /// would change what the server gets.
+    EnvFallback,
 }
 
 impl McpMigrateSkip {
@@ -60,6 +65,9 @@ impl McpMigrateSkip {
             }
             McpMigrateSkip::UnreadableDefinition => "the server definition cannot be read",
             McpMigrateSkip::UnusedField => "this server's transport does not send it",
+            McpMigrateSkip::EnvFallback => {
+                "the value has a ${VAR:-text} fallback; move the fallback text out first"
+            }
         }
     }
 }
@@ -251,6 +259,10 @@ fn plan(path: &Path, original: &str) -> Result<Plan, McpUpsertError> {
                     server: server.clone(),
                     name: name.clone(),
                 };
+                if has_literal_fallback(&value) {
+                    report.skipped.push((id, McpMigrateSkip::EnvFallback));
+                    continue;
+                }
                 let target = match target(&server, config, field) {
                     Ok(target) => target,
                     Err(skip) => {

@@ -19,7 +19,10 @@ fn each_value_is_a_ref_a_variable_or_a_literal() {
         (REF, (SecretRef, None, false)),
         ("${GITHUB_TOKEN}", (EnvRef, var("GITHUB_TOKEN"), false)),
         ("Bearer $TOKEN", (EnvRef, var("TOKEN"), false)),
-        ("${TOKEN:-fallback}", (EnvRef, var("TOKEN"), false)),
+        ("${TOKEN:-fallback}", (EnvRef, var("TOKEN"), true)),
+        ("Bearer ${TOKEN:-sk-live}", (EnvRef, var("TOKEN"), true)),
+        ("${TOKEN:-}", (EnvRef, var("TOKEN"), false)),
+        ("${HOME}/${TOKEN:-sk-live}", (EnvRef, var("HOME"), true)),
         ("${HOME}/a and ${OTHER}", (EnvRef, var("HOME"), false)),
         ("$$TOKEN", (Literal, None, true)),
         ("${}", (Literal, None, true)),
@@ -32,6 +35,32 @@ fn each_value_is_a_ref_a_variable_or_a_literal() {
     ];
     for (value, expected) in cases {
         assert_eq!(expected, kind_and_var(value), "{value:?}");
+    }
+}
+
+#[test]
+fn a_fallback_is_literal_text_only_when_it_is_not_empty() {
+    for value in [
+        "${TOKEN:-x}",
+        "Bearer ${TOKEN:-sk-live}",
+        "${HOME}/${TOKEN:-sk-live}",
+        "$HOME ${TOKEN:-sk-live}",
+        // Expansion reads any name before `:-`, and an unset one takes the fallback.
+        "${A.B:-sk-live}",
+    ] {
+        assert!(has_literal_fallback(value), "{value:?}");
+    }
+    for value in [
+        "",
+        "${TOKEN}",
+        "${TOKEN:-}",
+        "Bearer $TOKEN",
+        "${:-sk-live}",
+        "$${TOKEN:-sk-live}",
+        "${UNCLOSED:-sk-live",
+        "sk-live",
+    ] {
+        assert!(!has_literal_fallback(value), "{value:?}");
     }
 }
 
@@ -236,16 +265,17 @@ env = {{ A = "{SENTINEL}" }}
 [mcp_servers.linear]
 url = "https://linear.example.test/mcp"
 enabled = false
-headers = {{ X-Api-Key = "{SENTINEL}", X-Team = "grok" }}
+headers = {{ X-Api-Key = "{SENTINEL}", X-Team = "grok", Authorization = "Bearer ${{T:-{SENTINEL}}}" }}
 "#
         ),
     )
     .expect("write user config");
     let missing = dir.path().join("missing.toml");
 
-    // Project A; user A (shadowed by the project) and linear's two headers (disabled).
+    // Project A; user A (shadowed by the project) and linear's two headers (disabled), and
+    // linear's fallback text.
     assert_eq!(
-        4,
+        5,
         plaintext_values_in([project.as_path(), user.as_path(), missing.as_path()])
     );
 }

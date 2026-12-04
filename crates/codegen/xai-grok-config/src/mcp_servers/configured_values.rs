@@ -49,7 +49,8 @@ pub struct ConfiguredValue {
     pub env_var: Option<String>,
     /// The ref a secret-ref value is.
     pub secret_ref: Option<SecretRef>,
-    /// The file holds a non-empty literal: if it is a secret, it is on disk in plain text.
+    /// The file holds a non-empty literal, or an env-ref with `${VAR:-text}` fallback text: if it
+    /// is a secret, it is on disk in plain text.
     pub plaintext: bool,
 }
 
@@ -68,7 +69,11 @@ impl ConfiguredValue {
             kind,
             env_var,
             secret_ref,
-            plaintext: kind == ConfiguredValueKind::Literal && !value.is_empty(),
+            plaintext: match kind {
+                ConfiguredValueKind::Literal => !value.is_empty(),
+                ConfiguredValueKind::EnvRef => has_literal_fallback(value),
+                ConfiguredValueKind::SecretRef => false,
+            },
         }
     }
 }
@@ -76,33 +81,72 @@ impl ConfiguredValue {
 /// The first variable `value` names the way `${VAR}` expansion reads it (`shellexpand`): `${NAME}`,
 /// `${NAME:-default}`, or `$NAME` with NAME made of letters, digits and `_`; `$$` is an escaped `$`.
 fn first_env_variable(value: &str) -> Option<&str> {
-    let mut rest = value;
-    while let Some(dollar) = rest.find('$') {
-        let after = rest.get(dollar + 1..).unwrap_or_default();
-        if let Some(braced) = after.strip_prefix('{') {
-            let Some(close) = braced.find('}') else {
-                rest = braced;
-                continue;
-            };
-            let inner = braced.get(..close).unwrap_or_default();
-            let name = match inner.find(":-") {
-                Some(split) if split > 0 => inner.get(..split).unwrap_or_default(),
-                _ => inner,
-            };
-            if !name.is_empty() && name.chars().all(is_variable_char) {
-                return Some(name);
-            }
-            rest = braced.get(close + 1..).unwrap_or_default();
-        } else if after.starts_with(is_variable_char) {
-            let end = after
-                .find(|c: char| !is_variable_char(c))
-                .unwrap_or(after.len());
-            return after.get(..end);
-        } else {
-            rest = after.strip_prefix('$').unwrap_or(after);
+    EnvReferences { rest: value }.find_map(|reference| match reference {
+        EnvReference::Braced { name, .. } => {
+            (!name.is_empty() && name.chars().all(is_variable_char)).then_some(name)
         }
+        EnvReference::Bare(name) => Some(name),
+    })
+}
+
+/// Whether some `${NAME:-text}` in `value` has a non-empty `text`: expansion writes that text when
+/// NAME is unset or empty, so the file holds a value of its own. `${NAME}` and `${NAME:-}` do not.
+pub fn has_literal_fallback(value: &str) -> bool {
+    EnvReferences { rest: value }.any(|reference| {
+        matches!(reference, EnvReference::Braced { default: Some(text), .. } if !text.is_empty())
+    })
+}
+
+/// One `$` reference, as `${VAR}` expansion (`shellexpand`) reads it.
+enum EnvReference<'a> {
+    /// `${inner}`, closed at the first `}`: `name` is `inner` before its first `:-` when that
+    /// leaves a name, else all of `inner`; `default` is the text after that `:-`.
+    Braced {
+        name: &'a str,
+        default: Option<&'a str>,
+    },
+    /// `$NAME`.
+    Bare(&'a str),
+}
+
+/// The references in a value, in order. An unclosed `${` and an escaped `$$` are none.
+struct EnvReferences<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Iterator for EnvReferences<'a> {
+    type Item = EnvReference<'a>;
+
+    fn next(&mut self) -> Option<EnvReference<'a>> {
+        while let Some(dollar) = self.rest.find('$') {
+            let after = self.rest.get(dollar + 1..).unwrap_or_default();
+            if let Some(braced) = after.strip_prefix('{') {
+                let Some(close) = braced.find('}') else {
+                    self.rest = braced;
+                    continue;
+                };
+                let inner = braced.get(..close).unwrap_or_default();
+                self.rest = braced.get(close + 1..).unwrap_or_default();
+                let (name, default) = match inner.find(":-") {
+                    Some(split) if split > 0 => (
+                        inner.get(..split).unwrap_or_default(),
+                        inner.get(split + 2..),
+                    ),
+                    _ => (inner, None),
+                };
+                return Some(EnvReference::Braced { name, default });
+            }
+            if after.starts_with(is_variable_char) {
+                let end = after
+                    .find(|c: char| !is_variable_char(c))
+                    .unwrap_or(after.len());
+                self.rest = after.get(end..).unwrap_or_default();
+                return Some(EnvReference::Bare(after.get(..end).unwrap_or_default()));
+            }
+            self.rest = after.strip_prefix('$').unwrap_or(after);
+        }
+        None
     }
-    None
 }
 
 fn is_variable_char(c: char) -> bool {
