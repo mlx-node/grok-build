@@ -4872,7 +4872,7 @@ fn send_prompt_now_during_reconnect_requeues_locally() {
 /// A failed send-now RPC requeues its payload (front) instead of silently dropping the message, and retires the optimistic queue echo.
 #[test]
 fn failed_send_now_requeues_payload_and_retires_echo() {
-    use agent_client_protocol as acp;
+    use xai_acp_lib::acp;
 
     let mut app = test_app_with_agent();
     let id = AgentId(0);

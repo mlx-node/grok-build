@@ -1,5 +1,5 @@
 use crate::file_system::{AsyncFileSystem, FsError};
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use std::path::{Path, PathBuf};
 use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
 

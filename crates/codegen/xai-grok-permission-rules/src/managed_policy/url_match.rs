@@ -150,11 +150,11 @@ pub(super) fn argv_matches(argv: &[String], command: &std::path::Path, args: &[S
 }
 
 /// The transport-agnostic config name of an MCP server.
-pub(super) fn mcp_server_name(server: &agent_client_protocol::McpServer) -> &str {
+pub(super) fn mcp_server_name(server: &xai_acp_lib::acp::McpServer) -> &str {
     match server {
-        agent_client_protocol::McpServer::Http(http) => &http.name,
-        agent_client_protocol::McpServer::Sse(sse) => &sse.name,
-        agent_client_protocol::McpServer::Stdio(stdio) => &stdio.name,
+        xai_acp_lib::acp::McpServer::Http(http) => &http.name,
+        xai_acp_lib::acp::McpServer::Sse(sse) => &sse.name,
+        xai_acp_lib::acp::McpServer::Stdio(stdio) => &stdio.name,
         // `McpServer` is #[non_exhaustive] as of ACP 0.10; an unknown
         // transport has no name to match, so it never matches a policy entry.
         _ => "",

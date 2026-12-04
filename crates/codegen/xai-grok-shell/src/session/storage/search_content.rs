@@ -311,7 +311,7 @@ pub(super) fn test_summary(
 ) -> crate::session::persistence::Summary {
     use crate::session::info::Info;
     use crate::session::persistence::Summary;
-    use agent_client_protocol as acp;
+    use xai_acp_lib::acp;
 
     Summary {
         info: Info {

@@ -33,7 +33,7 @@ mod tests {
     use crate::settings::PagerLocalSnapshot;
 
 
-    fn ctx_with_session(models: &ModelState, sid: Option<&agent_client_protocol::SessionId>) {
+    fn ctx_with_session(models: &ModelState, sid: Option<&xai_acp_lib::acp::SessionId>) {
         let mut ctx = CommandExecCtx {
             models,
             session_id: sid,
@@ -56,7 +56,7 @@ mod tests {
     #[test]
     fn with_session_dispatches_show_queue() {
         let models = ModelState::default();
-        let sid = agent_client_protocol::SessionId::from("s1".to_string());
+        let sid = xai_acp_lib::acp::SessionId::from("s1".to_string());
         ctx_with_session(&models, Some(&sid));
     }
 }

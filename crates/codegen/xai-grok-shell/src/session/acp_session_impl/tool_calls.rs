@@ -1951,7 +1951,7 @@ impl SessionActor {
         xai_grok_tools::implementations::grok_build::exit_plan_mode::ExitPlanModeExtResponse,
         acp::Error,
     > {
-        use agent_client_protocol::Client as _;
+        use xai_acp_lib::acp::Client as _;
         use xai_grok_tools::implementations::grok_build::exit_plan_mode::{
             ExitPlanModeExtRequest, ExitPlanModeExtResponse,
         };
@@ -2752,9 +2752,9 @@ impl SessionActor {
                 count,
                 "base64 images extracted from tool result",
             );
-            let acp_images: Vec<agent_client_protocol::ImageContent> = extracted_images
+            let acp_images: Vec<xai_acp_lib::acp::ImageContent> = extracted_images
                 .into_iter()
-                .map(|img| agent_client_protocol::ImageContent::new(img.data, img.mime_type))
+                .map(|img| xai_acp_lib::acp::ImageContent::new(img.data, img.mime_type))
                 .collect();
             let is_cursor_for_tool_result = self.is_cursor_harness();
             let mut norm_result = crate::session::image_normalize::normalize_images(

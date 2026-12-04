@@ -1,6 +1,6 @@
 //! Session status, sharing, usage, and info dispatchers.
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 
 use super::ctx::get_active_agent;
 use super::queue::push_and_page_flip;

@@ -2,11 +2,14 @@
 
 mod channel;
 mod common;
+pub mod compat;
 mod gateway;
 mod line_reader;
 mod message;
 mod normalize;
 mod stdin_reader;
+
+pub use self::compat as acp;
 
 pub use self::{
     channel::{AcpAgentChannel, AcpChannel, AcpClientChannel, acp_channels, acp_send},

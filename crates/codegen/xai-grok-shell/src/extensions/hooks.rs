@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use serde::Deserialize;
 use xai_grok_hooks::event::{HookEventEnvelope, HookEventName};
 use xai_grok_hooks::matcher::HookMatcher;

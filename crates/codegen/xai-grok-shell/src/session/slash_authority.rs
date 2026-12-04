@@ -1,7 +1,7 @@
 //! Untrusted model input may resolve an explicitly eligible canonical built-in or proceed to the child session's focused skill resolver.
 //! Human-only command catalogs stay outside this boundary.
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 
 use super::slash_commands::{BuiltinAction, BuiltinCommand, ModelAuthoredEligibility};
 

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 
 use crate::compat::CompatVendor;
 use crate::mcp_bearer_token_file::bearer_token_file_meta;

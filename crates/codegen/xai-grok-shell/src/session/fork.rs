@@ -5,7 +5,7 @@ const FORK_LOG: &str = "xai_fork";
 use crate::session::info::Info;
 use crate::session::storage::{CopySessionOptions, JsonlStorageAdapter};
 use crate::util::grok_home::grok_home;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use std::io;
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]

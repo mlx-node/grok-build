@@ -4443,7 +4443,7 @@ mod overlay_post_flush_tests {
 mod permission_hint_tests {
     use super::super::test_fixtures::{make_agent, make_followup_permission_state};
     use crate::views::permission_view::PermissionFocus;
-    use agent_client_protocol as acp;
+    use xai_acp_lib::acp;
     use ratatui::layout::Rect;
     use std::sync::Arc;
     const ALL_FOCUSES: [PermissionFocus; 3] = [

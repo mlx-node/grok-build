@@ -3,7 +3,7 @@
 //! Interject and `/btw` both accept a text override plus image blocks. The
 //! rule lives here so a side question does not inherit interjection-only behavior.
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 
 /// Text block (when present and non-empty) is the client's rewritten text and wins over the raw string param.
 /// Image blocks are returned separately. Absent or empty content is the legacy text-only path.

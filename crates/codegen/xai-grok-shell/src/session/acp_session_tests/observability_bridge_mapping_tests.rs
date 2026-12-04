@@ -47,25 +47,25 @@ fn is_remote_image_url_classifies_schemes() {
 }
 #[test]
 fn pick_image_url_prefers_base64_over_file_uri() {
-    let img = agent_client_protocol::ImageContent::new("AAAA", "image/png")
+    let img = xai_acp_lib::acp::ImageContent::new("AAAA", "image/png")
         .uri(Some("file:///Users/me/Downloads/screenshot.png".into()));
     assert_eq!(pick_user_image_url(&img), "data:image/png;base64,AAAA");
 }
 #[test]
 fn pick_image_url_prefers_base64_when_https_uri_also_present() {
-    let img = agent_client_protocol::ImageContent::new("BBBB", "image/jpeg")
+    let img = xai_acp_lib::acp::ImageContent::new("BBBB", "image/jpeg")
         .uri(Some("https://example.com/x.jpg".into()));
     assert_eq!(pick_user_image_url(&img), "data:image/jpeg;base64,BBBB");
 }
 #[test]
 fn pick_image_url_falls_back_to_https_uri_when_data_empty() {
-    let img = agent_client_protocol::ImageContent::new(String::new(), "image/png")
+    let img = xai_acp_lib::acp::ImageContent::new(String::new(), "image/png")
         .uri(Some("https://example.com/x.png".into()));
     assert_eq!(pick_user_image_url(&img), "https://example.com/x.png");
 }
 #[test]
 fn pick_image_url_ignores_file_uri_when_data_empty() {
-    let img = agent_client_protocol::ImageContent::new(String::new(), "image/png")
+    let img = xai_acp_lib::acp::ImageContent::new(String::new(), "image/png")
         .uri(Some("file:///Users/me/missing.png".into()));
     assert_eq!(pick_user_image_url(&img), "data:image/png;base64,");
 }

@@ -14,7 +14,7 @@ use crate::client_identity::{PAGER_CLIENT_TYPE, PAGER_CLIENT_VERSION};
 use crate::render::draw::{EscapeWriter, WriterDrain, WriterEvent};
 use crate::theme::system_appearance::{self, SystemAppearanceWatcher};
 use crate::theme::{Theme, ThemeKind, cache as theme_cache};
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use anyhow::Context as _;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::time::Duration;
@@ -1122,7 +1122,7 @@ pub(crate) async fn run(
     app.cli_model_override = args
         .model
         .as_deref()
-        .map(agent_client_protocol::ModelId::new);
+        .map(xai_acp_lib::acp::ModelId::new);
     app.cli_effort_token = args.reasoning_effort.clone();
     app.show_resolved_model = remote_settings
         .as_ref()

@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 
 use super::StorageAdapter;
 use super::jsonl::JsonlStorageAdapter;

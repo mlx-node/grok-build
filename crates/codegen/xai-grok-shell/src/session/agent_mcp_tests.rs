@@ -1,4 +1,4 @@
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use xai_grok_agent::config::{AgentDefinition, AgentScope, McpServerRef};
 use xai_grok_tools::types::compat::CompatConfig;
 

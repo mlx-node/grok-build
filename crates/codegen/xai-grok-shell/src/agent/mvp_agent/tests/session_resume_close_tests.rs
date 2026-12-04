@@ -8,7 +8,7 @@ use crate::agent::mvp_agent::session_setup::{
     load_request_for_resume,
 };
 use crate::session::SessionLiveState;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 fn meta_of(value: serde_json::Value) -> acp::Meta {

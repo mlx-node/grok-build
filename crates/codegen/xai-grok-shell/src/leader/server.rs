@@ -23,7 +23,7 @@ use crate::cpu_profile::{
 };
 use crate::leader::cursor_worker::{self, CursorWorkerControl};
 use crate::leader::roster_merge::ExternalRoster;
-use agent_client_protocol::AGENT_METHOD_NAMES;
+use xai_acp_lib::acp::AGENT_METHOD_NAMES;
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;

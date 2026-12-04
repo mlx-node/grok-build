@@ -7200,7 +7200,7 @@ async fn polled_settings_apply_never_fabricates_settings() {
 mod direct_hub_cloud_removed {
     use super::super::{DIRECT_HUB_CLOUD_REMOVED_MSG, reject_direct_hub_cloud_meta};
     use crate::agent::config::HubConfig;
-    fn assert_direct_hub_error(err: agent_client_protocol::Error) {
+    fn assert_direct_hub_error(err: xai_acp_lib::acp::Error) {
         assert_eq!(
             err.data.as_ref(),
             Some(&serde_json::Value::String(
@@ -7210,7 +7210,7 @@ mod direct_hub_cloud_removed {
         );
         assert_eq!(
             err.code,
-            agent_client_protocol::ErrorCode::InvalidParams,
+            xai_acp_lib::acp::ErrorCode::InvalidParams,
             "must be invalid_params, got: {err:?}"
         );
     }

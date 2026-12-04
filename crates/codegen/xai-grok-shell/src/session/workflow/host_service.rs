@@ -945,7 +945,7 @@ mod tests {
         let store = WorkflowRunStore::new(None, persist_tx.clone());
         let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
         let notify = WorkflowNotifySender::new(
-            agent_client_protocol::SessionId::new("test-session"),
+            xai_acp_lib::acp::SessionId::new("test-session"),
             xai_acp_lib::AcpAgentGatewaySender::new(gateway_tx),
             persist_tx,
             store.clone(),

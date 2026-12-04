@@ -6,7 +6,7 @@
 use super::side_call::{AuxCall, log_prompt_cache_usage};
 use super::*;
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 
 use crate::session::SideQuestionError;
 use xai_grok_sampling_types::SamplingError;

@@ -9,7 +9,7 @@ use crate::session::persistence::Summary;
 use crate::session::signals::SessionSignals;
 use crate::session::wire_tags::{REWIND_MARKER, USER_MESSAGE_CHUNK};
 use crate::tools::todo::TodoState;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use xai_grok_sampling_types::ReasoningEffort;
 use xai_grok_workspace::session::file_state::RewindPoint;
 
@@ -295,7 +295,7 @@ pub(crate) mod chat_rebuild {
     use std::io;
     use std::path::Path;
 
-    use agent_client_protocol as acp;
+    use xai_acp_lib::acp;
 
     use super::{CHAT_HISTORY_FILE, SessionUpdate, UPDATES_FILE, UpdatesIterator};
     use crate::sampling::{

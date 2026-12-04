@@ -1,5 +1,5 @@
 use crate::agent::subagent::SubagentSpawnContext;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;

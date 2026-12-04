@@ -21,8 +21,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use agent_client_protocol as acp;
-use agent_client_protocol::Client as _;
+use xai_acp_lib::acp;
+use xai_acp_lib::acp::Client as _;
 use serde::Deserialize;
 
 use super::{ExtResult, parse_params, to_raw_response};
@@ -881,7 +881,7 @@ mod sanitize_rename_title_tests {
             SessionNotification, SessionUpdate, TITLE_IS_MANUAL_META_KEY, title_is_manual_meta,
         };
         let n = SessionNotification {
-            session_id: agent_client_protocol::SessionId::new("s"),
+            session_id: xai_acp_lib::acp::SessionId::new("s"),
             update: SessionUpdate::SessionSummaryGenerated {
                 session_summary: "raw & title".into(),
             },

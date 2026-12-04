@@ -32,37 +32,37 @@ const USER_TIERS: [(PolicyLayerTier, &str); 2] = [
 // ── shared builders ──────────────────────────────────────────────
 
 /// HTTP server named `name` at `url`.
-fn hs(name: &str, url: &str) -> agent_client_protocol::McpServer {
-    agent_client_protocol::McpServer::Http(
-        agent_client_protocol::McpServerHttp::new(name, url).headers(vec![]),
+fn hs(name: &str, url: &str) -> xai_acp_lib::acp::McpServer {
+    xai_acp_lib::acp::McpServer::Http(
+        xai_acp_lib::acp::McpServerHttp::new(name, url).headers(vec![]),
     )
 }
 
 /// SSE server named `name` at `url`.
-fn se(name: &str, url: &str) -> agent_client_protocol::McpServer {
-    agent_client_protocol::McpServer::Sse(
-        agent_client_protocol::McpServerSse::new(name, url).headers(vec![]),
+fn se(name: &str, url: &str) -> xai_acp_lib::acp::McpServer {
+    xai_acp_lib::acp::McpServer::Sse(
+        xai_acp_lib::acp::McpServerSse::new(name, url).headers(vec![]),
     )
 }
 
 /// Stdio server named `name` running `command` (no args).
-fn ss(name: &str, command: &str) -> agent_client_protocol::McpServer {
-    agent_client_protocol::McpServer::Stdio(agent_client_protocol::McpServerStdio::new(
+fn ss(name: &str, command: &str) -> xai_acp_lib::acp::McpServer {
+    xai_acp_lib::acp::McpServer::Stdio(xai_acp_lib::acp::McpServerStdio::new(
         name,
         std::path::PathBuf::from(command),
     ))
 }
 
 /// Stdio server with args.
-fn sa(name: &str, command: &str, args: &[&str]) -> agent_client_protocol::McpServer {
-    agent_client_protocol::McpServer::Stdio(
-        agent_client_protocol::McpServerStdio::new(name, std::path::PathBuf::from(command))
+fn sa(name: &str, command: &str, args: &[&str]) -> xai_acp_lib::acp::McpServer {
+    xai_acp_lib::acp::McpServer::Stdio(
+        xai_acp_lib::acp::McpServerStdio::new(name, std::path::PathBuf::from(command))
             .args(args.iter().map(|s| s.to_string()).collect()),
     )
 }
 
 /// Anonymous HTTP server for URL-only rows (the name never matters there).
-fn h(url: &str) -> agent_client_protocol::McpServer {
+fn h(url: &str) -> xai_acp_lib::acp::McpServer {
     hs("t", url)
 }
 
@@ -97,7 +97,7 @@ fn deny_urls(patterns: &[&str]) -> McpServerPolicy {
 fn check_allowed(
     group: &str,
     al: &McpServerPolicy,
-    rows: &[(agent_client_protocol::McpServer, bool, &str)],
+    rows: &[(xai_acp_lib::acp::McpServer, bool, &str)],
 ) {
     for (server, want, label) in rows {
         assert_eq!(
@@ -112,7 +112,7 @@ fn check_allowed(
 fn check_denied(
     group: &str,
     al: &McpServerPolicy,
-    rows: &[(agent_client_protocol::McpServer, bool, &str)],
+    rows: &[(xai_acp_lib::acp::McpServer, bool, &str)],
 ) {
     for (server, want, label) in rows {
         assert_eq!(
@@ -977,7 +977,7 @@ fn mcp_name_matching_semantics() {
 /// of the block reason (`None` = allowed).
 fn check_verdict(
     ms: &ManagedSettings,
-    server: &agent_client_protocol::McpServer,
+    server: &xai_acp_lib::acp::McpServer,
     subject: McpSubject,
     want: Option<&str>,
     label: &str,

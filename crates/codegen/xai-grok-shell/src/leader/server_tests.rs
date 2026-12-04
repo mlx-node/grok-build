@@ -1528,10 +1528,10 @@ fn extract_model_id_from_set_model_returns_none_for_missing_model() {
 
 fn set_config_option_envelope(
     config_id: &'static str,
-    value: agent_client_protocol::SessionConfigOptionValue,
+    value: xai_acp_lib::acp::SessionConfigOptionValue,
 ) -> serde_json::Value {
-    let request = agent_client_protocol::SetSessionConfigOptionRequest::new(
-        agent_client_protocol::SessionId::from("sess-123"),
+    let request = xai_acp_lib::acp::SetSessionConfigOptionRequest::new(
+        xai_acp_lib::acp::SessionId::from("sess-123"),
         config_id,
         value,
     );
@@ -1562,7 +1562,7 @@ fn extract_model_id_from_set_config_option_ignores_non_model_config() {
 fn extract_model_id_from_set_config_option_ignores_boolean_value() {
     let envelope = set_config_option_envelope(
         "model",
-        agent_client_protocol::SessionConfigOptionValue::boolean(true),
+        xai_acp_lib::acp::SessionConfigOptionValue::boolean(true),
     );
     assert_eq!(extract_model_id_from_set_config_option(&envelope), None);
 }
@@ -4874,4 +4874,756 @@ async fn leader_client_id_dropped_when_target_disconnected() {
     assert!(matches!(msg, ServerMessage::Acp { .. }));
 
     cancel.cancel();
+}
+
+#[tokio::test]
+async fn leader_scalar_params_returns_correlated_32602_and_clears_agent_busy() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
+    use xai_acp_lib::acp;
+
+    struct MinimalAgent;
+
+    #[async_trait::async_trait(?Send)]
+    impl acp::Agent for MinimalAgent {
+        async fn initialize(
+            &self,
+            _args: acp::InitializeRequest,
+        ) -> acp::Result<acp::InitializeResponse> {
+            Ok(acp::InitializeResponse::new(acp::ProtocolVersion::V1))
+        }
+
+        async fn authenticate(
+            &self,
+            _args: acp::AuthenticateRequest,
+        ) -> acp::Result<acp::AuthenticateResponse> {
+            Ok(acp::AuthenticateResponse::new())
+        }
+
+        async fn new_session(
+            &self,
+            _args: acp::NewSessionRequest,
+        ) -> acp::Result<acp::NewSessionResponse> {
+            Ok(acp::NewSessionResponse::new("sess-1"))
+        }
+
+        async fn prompt(&self, _args: acp::PromptRequest) -> acp::Result<acp::PromptResponse> {
+            Ok(acp::PromptResponse::new(acp::StopReason::EndTurn))
+        }
+
+        async fn cancel(&self, _args: acp::CancelNotification) -> acp::Result<()> {
+            Ok(())
+        }
+    }
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let temp = TempDir::new().unwrap();
+            let sock_path = temp.path().join("scalar_params_roundtrip.sock");
+            let mut handle = spawn_leader_server(sock_path.clone()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // Wire leader's `acp_rx` / `response_tx` directly to a real `AgentSideConnection`.
+            let (agent_in_read, mut agent_in_write) = tokio::io::duplex(64 * 1024);
+            let (agent_out_write, agent_out_read) = tokio::io::duplex(64 * 1024);
+            let (_agent_conn, agent_io) = acp::AgentSideConnection::new(
+                MinimalAgent,
+                agent_out_write.compat_write(),
+                agent_in_read.compat(),
+                |fut| {
+                    tokio::task::spawn_local(fut);
+                },
+            );
+            let agent_io_task = tokio::task::spawn_local(async move {
+                let _ = agent_io.await;
+            });
+
+            let req_pump = tokio::task::spawn_local(async move {
+                while let Some(line) = handle.acp_rx.recv().await {
+                    if agent_in_write.write_all(line.as_bytes()).await.is_err()
+                        || agent_in_write.write_all(b"\n").await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+
+            let response_tx = handle.response_tx.clone();
+            let resp_pump = tokio::task::spawn_local(async move {
+                let mut reader = BufReader::new(agent_out_read);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let msg = line.trim_end_matches(['\r', '\n']).to_string();
+                            if !msg.is_empty() && response_tx.send(msg).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
+            let (mut reader, mut writer) = connect_and_register(&sock_path, "test-client").await;
+
+            // 1. Send `session/set_model` with scalar `"params": "bad"` — must return correlated
+            //    `-32602` with original id 77 AND clear `agent_busy` (pending_requests == 0).
+            write_message(
+                &mut writer,
+                &ClientMessage::Acp {
+                    payload:
+                        r#"{"jsonrpc":"2.0","id":77,"method":"session/set_model","params":"bad"}"#
+                            .into(),
+                },
+            )
+            .await
+            .unwrap();
+
+            let msg = tokio::time::timeout(Duration::from_secs(5), read_message(&mut reader))
+                .await
+                .expect("timed out waiting for correlated -32602 error response")
+                .unwrap();
+            let ServerMessage::Acp { payload } = msg else {
+                panic!("expected ServerMessage::Acp, got {msg:?}");
+            };
+            let resp: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(j(&resp, "/id"), &serde_json::json!(77));
+            assert_eq!(j(&resp, "/error/code"), &serde_json::json!(-32602));
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while handle.agent_busy.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect(
+                "agent_busy must return to false (pending_requests == 0) after scalar-params error",
+            );
+
+            // 2. Send unknown method with scalar params — must return correlated `-32601`
+            //    and keep `agent_busy == false`.
+            write_message(
+                &mut writer,
+                &ClientMessage::Acp {
+                    payload:
+                        r#"{"jsonrpc":"2.0","id":"req-99","method":"unknown/method","params":123}"#
+                            .into(),
+                },
+            )
+            .await
+            .unwrap();
+
+            let msg2 = tokio::time::timeout(Duration::from_secs(5), read_message(&mut reader))
+                .await
+                .expect("timed out waiting for correlated -32601 error response")
+                .unwrap();
+            let ServerMessage::Acp { payload: payload2 } = msg2 else {
+                panic!("expected ServerMessage::Acp, got {msg2:?}");
+            };
+            let resp2: serde_json::Value = serde_json::from_str(&payload2).unwrap();
+            assert_eq!(j(&resp2, "/id"), &serde_json::json!("req-99"));
+            assert_eq!(j(&resp2, "/error/code"), &serde_json::json!(-32601));
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while handle.agent_busy.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("agent_busy must return to false after unknown-method scalar-params error");
+
+            handle.cancel.cancel();
+            req_pump.abort();
+            resp_pump.abort();
+            agent_io_task.abort();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn leader_legacy_requests_without_jsonrpc_return_correlated_responses_and_clear_agent_busy() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
+    use xai_acp_lib::acp;
+
+    struct LegacyCompatAgent;
+
+    #[async_trait::async_trait(?Send)]
+    impl acp::Agent for LegacyCompatAgent {
+        async fn initialize(
+            &self,
+            _args: acp::InitializeRequest,
+        ) -> acp::Result<acp::InitializeResponse> {
+            Ok(acp::InitializeResponse::new(acp::ProtocolVersion::V1))
+        }
+
+        async fn authenticate(
+            &self,
+            _args: acp::AuthenticateRequest,
+        ) -> acp::Result<acp::AuthenticateResponse> {
+            Ok(acp::AuthenticateResponse::new())
+        }
+
+        async fn new_session(
+            &self,
+            _args: acp::NewSessionRequest,
+        ) -> acp::Result<acp::NewSessionResponse> {
+            Ok(acp::NewSessionResponse::new("sess-1"))
+        }
+
+        async fn set_session_model(
+            &self,
+            _args: acp::SetSessionModelRequest,
+        ) -> acp::Result<acp::SetSessionModelResponse> {
+            Ok(acp::SetSessionModelResponse::new())
+        }
+
+        async fn prompt(&self, _args: acp::PromptRequest) -> acp::Result<acp::PromptResponse> {
+            Ok(acp::PromptResponse::new(acp::StopReason::EndTurn))
+        }
+
+        async fn cancel(&self, _args: acp::CancelNotification) -> acp::Result<()> {
+            Ok(())
+        }
+    }
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let temp = TempDir::new().unwrap();
+            let sock_path = temp.path().join("legacy_no_jsonrpc_roundtrip.sock");
+            let mut handle = spawn_leader_server(sock_path.clone()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // Wire leader's `acp_rx` / `response_tx` directly to a real `AgentSideConnection`.
+            let (agent_in_read, mut agent_in_write) = tokio::io::duplex(64 * 1024);
+            let (agent_out_write, agent_out_read) = tokio::io::duplex(64 * 1024);
+            let (_agent_conn, agent_io) = acp::AgentSideConnection::new(
+                LegacyCompatAgent,
+                agent_out_write.compat_write(),
+                agent_in_read.compat(),
+                |fut| {
+                    tokio::task::spawn_local(fut);
+                },
+            );
+            let agent_io_task = tokio::task::spawn_local(async move {
+                let _ = agent_io.await;
+            });
+
+            let req_pump = tokio::task::spawn_local(async move {
+                while let Some(line) = handle.acp_rx.recv().await {
+                    if agent_in_write.write_all(line.as_bytes()).await.is_err()
+                        || agent_in_write.write_all(b"\n").await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+
+            let response_tx = handle.response_tx.clone();
+            let resp_pump = tokio::task::spawn_local(async move {
+                let mut reader = BufReader::new(agent_out_read);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let msg = line.trim_end_matches(['\r', '\n']).to_string();
+                            if !msg.is_empty() && response_tx.send(msg).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
+            let (mut reader, mut writer) = connect_and_register(&sock_path, "test-client").await;
+
+            // 1. Valid legacy request WITHOUT `"jsonrpc"` — must return correlated success
+            //    response with original id 71 AND clear `agent_busy` (pending_requests == 0).
+            write_message(
+                &mut writer,
+                &ClientMessage::Acp {
+                    payload: r#"{"id":71,"method":"session/set_model","params":{"sessionId":"sess-1","modelId":"grok-4"}}"#
+                        .into(),
+                },
+            )
+            .await
+            .unwrap();
+
+            let msg = tokio::time::timeout(Duration::from_secs(5), read_message(&mut reader))
+                .await
+                .expect("timed out waiting for correlated response to legacy request without jsonrpc")
+                .unwrap();
+            let ServerMessage::Acp { payload } = msg else {
+                panic!("expected ServerMessage::Acp, got {msg:?}");
+            };
+            let resp: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(j(&resp, "/id"), &serde_json::json!(71));
+            assert!(
+                resp.get("result").is_some(),
+                "expected correlated success result for legacy request without jsonrpc, got: {resp}"
+            );
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while handle.agent_busy.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect(
+                "agent_busy must return to false (pending_requests == 0) after valid legacy request",
+            );
+
+            // 2. Scalar-params legacy request WITHOUT `"jsonrpc"` — must return correlated
+            //    `-32602` with original string id AND clear `agent_busy` (pending_requests == 0).
+            write_message(
+                &mut writer,
+                &ClientMessage::Acp {
+                    payload:
+                        r#"{"id":"legacy-scalar-72","method":"session/set_model","params":"bad"}"#
+                            .into(),
+                },
+            )
+            .await
+            .unwrap();
+
+            let msg2 = tokio::time::timeout(Duration::from_secs(5), read_message(&mut reader))
+                .await
+                .expect(
+                    "timed out waiting for correlated -32602 response to legacy scalar-params request",
+                )
+                .unwrap();
+            let ServerMessage::Acp { payload: payload2 } = msg2 else {
+                panic!("expected ServerMessage::Acp, got {msg2:?}");
+            };
+            let resp2: serde_json::Value = serde_json::from_str(&payload2).unwrap();
+            assert_eq!(j(&resp2, "/id"), &serde_json::json!("legacy-scalar-72"));
+            assert_eq!(j(&resp2, "/error/code"), &serde_json::json!(-32602));
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while handle.agent_busy.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect(
+                "agent_busy must return to false (pending_requests == 0) after legacy scalar-params request",
+            );
+
+            handle.cancel.cancel();
+            req_pump.abort();
+            resp_pump.abort();
+            agent_io_task.abort();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn leader_unsupported_jsonrpc_version_returns_correlated_32600_and_preserves_flow() {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
+    use xai_acp_lib::acp::{self, Client as _};
+
+    struct VersionCheckAgent {
+        set_model_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl acp::Agent for VersionCheckAgent {
+        async fn initialize(
+            &self,
+            _args: acp::InitializeRequest,
+        ) -> acp::Result<acp::InitializeResponse> {
+            Ok(acp::InitializeResponse::new(acp::ProtocolVersion::V1))
+        }
+
+        async fn authenticate(
+            &self,
+            _args: acp::AuthenticateRequest,
+        ) -> acp::Result<acp::AuthenticateResponse> {
+            Ok(acp::AuthenticateResponse::new())
+        }
+
+        async fn new_session(
+            &self,
+            _args: acp::NewSessionRequest,
+        ) -> acp::Result<acp::NewSessionResponse> {
+            Ok(acp::NewSessionResponse::new("sess-1"))
+        }
+
+        async fn set_session_model(
+            &self,
+            _args: acp::SetSessionModelRequest,
+        ) -> acp::Result<acp::SetSessionModelResponse> {
+            self.set_model_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(acp::SetSessionModelResponse::new())
+        }
+
+        async fn prompt(&self, _args: acp::PromptRequest) -> acp::Result<acp::PromptResponse> {
+            Ok(acp::PromptResponse::new(acp::StopReason::EndTurn))
+        }
+
+        async fn cancel(&self, _args: acp::CancelNotification) -> acp::Result<()> {
+            Ok(())
+        }
+    }
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let temp = TempDir::new().unwrap();
+            let sock_path = temp.path().join("unsupported_jsonrpc_roundtrip.sock");
+            let mut handle = spawn_leader_server(sock_path.clone()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // Wire leader's `acp_rx` / `response_tx` directly to a real `AgentSideConnection`.
+            let (agent_in_read, mut agent_in_write) = tokio::io::duplex(64 * 1024);
+            let (agent_out_write, agent_out_read) = tokio::io::duplex(64 * 1024);
+            let set_model_calls = Arc::new(AtomicUsize::new(0));
+            let (agent_conn, agent_io) = acp::AgentSideConnection::new(
+                VersionCheckAgent {
+                    set_model_calls: Arc::clone(&set_model_calls),
+                },
+                agent_out_write.compat_write(),
+                agent_in_read.compat(),
+                |fut| {
+                    tokio::task::spawn_local(fut);
+                },
+            );
+            let agent_io_task = tokio::task::spawn_local(async move {
+                let _ = agent_io.await;
+            });
+
+            let req_pump = tokio::task::spawn_local(async move {
+                while let Some(line) = handle.acp_rx.recv().await {
+                    if agent_in_write.write_all(line.as_bytes()).await.is_err()
+                        || agent_in_write.write_all(b"\n").await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+
+            let response_tx = handle.response_tx.clone();
+            let resp_pump = tokio::task::spawn_local(async move {
+                let mut reader = BufReader::new(agent_out_read);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let msg = line.trim_end_matches(['\r', '\n']).to_string();
+                            if !msg.is_empty() && response_tx.send(msg).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
+            let (mut reader, mut writer) = connect_and_register(&sock_path, "test-client").await;
+
+            // 1. Send `session/set_model` with `"jsonrpc": "1.0"` — must return correlated
+            //    `-32600` with original numeric id 81, not dispatch to the agent, and clear
+            //    `agent_busy` (zero leaked `pending_requests`).
+            write_message(
+                &mut writer,
+                &ClientMessage::Acp {
+                    payload: r#"{"jsonrpc":"1.0","id":81,"method":"session/set_model","params":{"sessionId":"sess-1","modelId":"should-not-apply"}}"#
+                        .into(),
+                },
+            )
+            .await
+            .unwrap();
+
+            let msg1 = tokio::time::timeout(Duration::from_secs(5), read_message(&mut reader))
+                .await
+                .expect("timed out waiting for correlated -32600 response to set_model")
+                .unwrap();
+            let ServerMessage::Acp { payload: payload1 } = msg1 else {
+                panic!("expected ServerMessage::Acp, got {msg1:?}");
+            };
+            let resp1: serde_json::Value = serde_json::from_str(&payload1).unwrap();
+            assert_eq!(j(&resp1, "/id"), &serde_json::json!(81));
+            assert_eq!(j(&resp1, "/error/code"), &serde_json::json!(-32600));
+            assert_eq!(
+                j(&resp1, "/error/data"),
+                &serde_json::json!("unsupported jsonrpc version")
+            );
+            assert_eq!(
+                set_model_calls.load(Ordering::SeqCst),
+                0,
+                "unsupported jsonrpc 1.0 set_model must not reach Agent::set_session_model"
+            );
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while handle.agent_busy.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect(
+                "agent_busy must return to false (pending_requests == 0) after jsonrpc 1.0 set_model",
+            );
+
+            // 2. Send `session/load` with `"jsonrpc": "1.0"` — must return correlated `-32600`
+            //    with original string id, clear `agent_busy`, and release `load_live_buffer` so
+            //    subsequent live updates for `sess-1` are delivered immediately rather than stalled.
+            write_message(
+                &mut writer,
+                &ClientMessage::Acp {
+                    payload: r#"{"jsonrpc":"1.0","id":"load-v1-82","method":"session/load","params":{"sessionId":"sess-1","cwd":"/tmp","mcpServers":[]}}"#
+                        .into(),
+                },
+            )
+            .await
+            .unwrap();
+
+            let msg2 = tokio::time::timeout(Duration::from_secs(5), read_message(&mut reader))
+                .await
+                .expect("timed out waiting for correlated -32600 response to session/load")
+                .unwrap();
+            let ServerMessage::Acp { payload: payload2 } = msg2 else {
+                panic!("expected ServerMessage::Acp, got {msg2:?}");
+            };
+            let resp2: serde_json::Value = serde_json::from_str(&payload2).unwrap();
+            assert_eq!(j(&resp2, "/id"), &serde_json::json!("load-v1-82"));
+            assert_eq!(j(&resp2, "/error/code"), &serde_json::json!(-32600));
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while handle.agent_busy.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect(
+                "agent_busy must return to false (pending_requests == 0) after jsonrpc 1.0 session/load",
+            );
+
+            // 3a. Emit a live `session/update` notification from the agent for `sess-1` —
+            //     must flow immediately to the client (proving `load_live_buffer` was cleared).
+            agent_conn
+                .session_notification(acp::SessionNotification::new(
+                    "sess-1",
+                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                        acp::ContentBlock::Text(acp::TextContent::new("live-after-v1-load")),
+                    )),
+                ))
+                .await
+                .expect("emit live session notification");
+
+            let live_msg = tokio::time::timeout(Duration::from_secs(5), read_message(&mut reader))
+                .await
+                .expect("live session/update must not be stalled after rejected jsonrpc 1.0 load")
+                .unwrap();
+            let ServerMessage::Acp {
+                payload: live_payload,
+            } = live_msg
+            else {
+                panic!("expected ServerMessage::Acp, got {live_msg:?}");
+            };
+            let live_val: serde_json::Value = serde_json::from_str(&live_payload).unwrap();
+            assert_eq!(j(&live_val, "/method"), &serde_json::json!("session/update"));
+            assert_eq!(
+                j(&live_val, "/params/update/content/text"),
+                &serde_json::json!("live-after-v1-load")
+            );
+
+            // 3b. Send `session/load` with `"jsonrpc": "1.0"` AND `"error": null` — must return
+            //     correlated `-32600`, clear `agent_busy`, and keep live updates flowing.
+            write_message(
+                &mut writer,
+                &ClientMessage::Acp {
+                    payload: r#"{"jsonrpc":"1.0","id":"load-v1-null-err-84","method":"session/load","params":{"sessionId":"sess-1","cwd":"/tmp","mcpServers":[]},"error":null}"#
+                        .into(),
+                },
+            )
+            .await
+            .unwrap();
+
+            let msg_v1_null_err =
+                tokio::time::timeout(Duration::from_secs(5), read_message(&mut reader))
+                    .await
+                    .expect("timed out waiting for correlated -32600 response to jsonrpc 1.0 session/load with error:null")
+                    .unwrap();
+            let ServerMessage::Acp {
+                payload: payload_v1_null_err,
+            } = msg_v1_null_err
+            else {
+                panic!("expected ServerMessage::Acp, got {msg_v1_null_err:?}");
+            };
+            let resp_v1_null_err: serde_json::Value =
+                serde_json::from_str(&payload_v1_null_err).unwrap();
+            assert_eq!(
+                j(&resp_v1_null_err, "/id"),
+                &serde_json::json!("load-v1-null-err-84")
+            );
+            assert_eq!(
+                j(&resp_v1_null_err, "/error/code"),
+                &serde_json::json!(-32600)
+            );
+            assert_eq!(
+                j(&resp_v1_null_err, "/error/data"),
+                &serde_json::json!("unsupported jsonrpc version")
+            );
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while handle.agent_busy.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect(
+                "agent_busy must return to false after jsonrpc 1.0 session/load with error:null",
+            );
+
+            agent_conn
+                .session_notification(acp::SessionNotification::new(
+                    "sess-1",
+                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                        acp::ContentBlock::Text(acp::TextContent::new(
+                            "live-after-v1-null-err-load",
+                        )),
+                    )),
+                ))
+                .await
+                .expect("emit live notification after v1 null-err load");
+
+            let live_msg2 = tokio::time::timeout(Duration::from_secs(5), read_message(&mut reader))
+                .await
+                .expect("live session/update must flow after jsonrpc 1.0 error:null load")
+                .unwrap();
+            let ServerMessage::Acp {
+                payload: live_payload2,
+            } = live_msg2
+            else {
+                panic!("expected ServerMessage::Acp, got {live_msg2:?}");
+            };
+            let live_val2: serde_json::Value = serde_json::from_str(&live_payload2).unwrap();
+            assert_eq!(
+                j(&live_val2, "/params/update/content/text"),
+                &serde_json::json!("live-after-v1-null-err-load")
+            );
+
+            // 3c. Send `"jsonrpc": "2.0"` `session/load` with conflicting non-null `"result": {}` —
+            //     must return correlated `-32600`, clear `agent_busy`, and keep live updates flowing.
+            write_message(
+                &mut writer,
+                &ClientMessage::Acp {
+                    payload: r#"{"jsonrpc":"2.0","id":"load-conflict-85","method":"session/load","params":{"sessionId":"sess-1","cwd":"/tmp","mcpServers":[]},"result":{}}"#
+                        .into(),
+                },
+            )
+            .await
+            .unwrap();
+
+            let msg_conflict =
+                tokio::time::timeout(Duration::from_secs(5), read_message(&mut reader))
+                    .await
+                    .expect("timed out waiting for correlated -32600 response to conflicting session/load")
+                    .unwrap();
+            let ServerMessage::Acp {
+                payload: payload_conflict,
+            } = msg_conflict
+            else {
+                panic!("expected ServerMessage::Acp, got {msg_conflict:?}");
+            };
+            let resp_conflict: serde_json::Value =
+                serde_json::from_str(&payload_conflict).unwrap();
+            assert_eq!(
+                j(&resp_conflict, "/id"),
+                &serde_json::json!("load-conflict-85")
+            );
+            assert_eq!(
+                j(&resp_conflict, "/error/code"),
+                &serde_json::json!(-32600)
+            );
+            assert_eq!(
+                j(&resp_conflict, "/error/data"),
+                &serde_json::json!("request must not include result or error")
+            );
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while handle.agent_busy.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect(
+                "agent_busy must return to false after conflicting-result session/load",
+            );
+
+            agent_conn
+                .session_notification(acp::SessionNotification::new(
+                    "sess-1",
+                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                        acp::ContentBlock::Text(acp::TextContent::new("live-after-conflict-load")),
+                    )),
+                ))
+                .await
+                .expect("emit live notification after conflicting-result load");
+
+            let live_msg3 = tokio::time::timeout(Duration::from_secs(5), read_message(&mut reader))
+                .await
+                .expect("live session/update must flow after conflicting-result load")
+                .unwrap();
+            let ServerMessage::Acp {
+                payload: live_payload3,
+            } = live_msg3
+            else {
+                panic!("expected ServerMessage::Acp, got {live_msg3:?}");
+            };
+            let live_val3: serde_json::Value = serde_json::from_str(&live_payload3).unwrap();
+            assert_eq!(
+                j(&live_val3, "/params/update/content/text"),
+                &serde_json::json!("live-after-conflict-load")
+            );
+
+            // 3d. Subsequent valid `"jsonrpc": "2.0"` request succeeds and returns to idle.
+            write_message(
+                &mut writer,
+                &ClientMessage::Acp {
+                    payload: r#"{"jsonrpc":"2.0","id":83,"method":"session/set_model","params":{"sessionId":"sess-1","modelId":"grok-4"}}"#
+                        .into(),
+                },
+            )
+            .await
+            .unwrap();
+
+            let msg3 = tokio::time::timeout(Duration::from_secs(5), read_message(&mut reader))
+                .await
+                .expect("timed out waiting for subsequent valid set_model response")
+                .unwrap();
+            let ServerMessage::Acp { payload: payload3 } = msg3 else {
+                panic!("expected ServerMessage::Acp, got {msg3:?}");
+            };
+            let resp3: serde_json::Value = serde_json::from_str(&payload3).unwrap();
+            assert_eq!(j(&resp3, "/id"), &serde_json::json!(83));
+            assert!(
+                resp3.get("result").is_some(),
+                "expected correlated success result for valid 2.0 request, got: {resp3}"
+            );
+            assert_eq!(set_model_calls.load(Ordering::SeqCst), 1);
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while handle.agent_busy.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("agent_busy must return to false after subsequent valid request");
+
+            handle.cancel.cancel();
+            req_pump.abort();
+            resp_pump.abort();
+            agent_io_task.abort();
+        })
+        .await;
 }

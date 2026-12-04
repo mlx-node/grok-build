@@ -1890,7 +1890,7 @@ pub(super) fn load_request_for_resume(args: acp::ResumeSessionRequest) -> acp::L
 #[cfg(test)]
 mod session_kind_claim_tests {
     use super::parse_client_session_kind;
-    use agent_client_protocol as acp;
+    use xai_acp_lib::acp;
     fn meta(kind: serde_json::Value) -> acp::Meta {
         let mut m = acp::Meta::new();
         m.insert("sessionKind".into(), kind);

@@ -9,7 +9,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::ops::ControlFlow;
 use std::path::Path;
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 
 use crate::sampling::{
     ConversationItem, conversation_truncate_for_prompt, fork_filter_chat,

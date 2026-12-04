@@ -8,7 +8,7 @@ use crate::agent::mvp_agent::{
 use crate::sampling::EffortTarget;
 pub(crate) use crate::session::SwitchContextWindow;
 use crate::session::{SessionCommand, SessionModelSwitch};
-use agent_client_protocol::{self as acp};
+use xai_acp_lib::acp::{self as acp};
 use std::num::NonZeroU64;
 use tokio::sync::oneshot;
 use xai_grok_sampling_types::ReasoningEffort;

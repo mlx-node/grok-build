@@ -5,7 +5,7 @@ pub use gateway::*;
 
 use std::collections::HashMap;
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use xai_grok_config::mcp_servers::{McpServerOrigin, SessionMcpTier};
 use xai_grok_workspace::permission::resolution::{
     McpBlockReason, McpSubject, McpVerdict, PolicySubjectOrigin,

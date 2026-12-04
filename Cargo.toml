@@ -84,7 +84,7 @@ members = [
 edition = "2024"
 
 [workspace.dependencies]
-agent-client-protocol = { version = "0.10.4", features = ["unstable"] }
+agent-client-protocol = "5.6.1"
 alacritty_terminal = "0.26.0"
 ansi-to-tui = "9.0.0"
 ansi-width = "0.1"

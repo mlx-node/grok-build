@@ -7,7 +7,7 @@ use xai_grok_active_sessions::{ActiveSession, Holder, list_in, register_in, try_
 
 fn session(id: &str, pid: u32) -> ActiveSession {
     ActiveSession {
-        session_id: agent_client_protocol::SessionId::new(id),
+        session_id: xai_acp_lib::acp::SessionId::new(id),
         pid,
         cwd: "/tmp/test".into(),
         opened_at: Utc::now(),
@@ -20,7 +20,7 @@ fn full_lifecycle() {
     let dir = TempDir::new().unwrap();
     let r = dir.path();
     let pid = std::process::id();
-    let sid = |s: &str| agent_client_protocol::SessionId::new(s);
+    let sid = |s: &str| xai_acp_lib::acp::SessionId::new(s);
 
     register_in(r, session("s1", pid)).unwrap();
     assert_eq!(1, list_in(r).unwrap().len());

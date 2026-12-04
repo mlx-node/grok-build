@@ -1004,11 +1004,11 @@ impl SessionActor {
                         count,
                         "base64 images extracted from user query",
                     );
-                    let acp_imgs: Vec<agent_client_protocol::ImageContent> = extraction
+                    let acp_imgs: Vec<xai_acp_lib::acp::ImageContent> = extraction
                         .images
                         .into_iter()
                         .map(|img| {
-                            agent_client_protocol::ImageContent::new(img.data, img.mime_type)
+                            xai_acp_lib::acp::ImageContent::new(img.data, img.mime_type)
                         })
                         .collect();
                     let nr =

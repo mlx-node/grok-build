@@ -41,7 +41,7 @@ fn send_routed_notification(
         }
     }
     if let Ok(raw) = serde_json::value::to_raw_value(&params) {
-        gateway.forward_fire_and_forget(agent_client_protocol::ExtNotification::new(
+        gateway.forward_fire_and_forget(xai_acp_lib::acp::ExtNotification::new(
             method,
             raw.into(),
         ));
@@ -825,7 +825,7 @@ mod tests {
     use std::rc::Rc;
     use std::time::Duration;
 
-    use agent_client_protocol as acp;
+    use xai_acp_lib::acp;
     use xai_acp_lib::acp_gateway;
 
     type RecordedNotifications = Rc<RefCell<Vec<(String, serde_json::Value)>>>;

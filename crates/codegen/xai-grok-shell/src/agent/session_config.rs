@@ -1,4 +1,4 @@
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use serde::Serialize;
 use xai_grok_sampling_types::{ReasoningEffort, ReasoningEffortOption, effort_label};
 

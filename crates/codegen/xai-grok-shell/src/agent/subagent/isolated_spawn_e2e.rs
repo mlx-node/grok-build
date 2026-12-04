@@ -3,7 +3,7 @@ use super::spawn::present_child_completion;
 use super::{ShellChildRuntime, ShellCompletionData, SubagentSpawnContext, run_shell_child};
 use crate::session::SessionCommand;
 use crate::util::config::RemoteSettings;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

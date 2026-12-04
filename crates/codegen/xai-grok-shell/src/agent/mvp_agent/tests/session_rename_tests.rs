@@ -1,6 +1,6 @@
 //! `x.ai/session/rename` ext-handler coverage: resident `ManualTitleRenamed` enqueue, non-resident skip, and control-char stripping at the boundary.
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use xai_grok_test_support::EnvGuard;
 
 use super::{build_minimal_agent_for_tests, make_test_handle};

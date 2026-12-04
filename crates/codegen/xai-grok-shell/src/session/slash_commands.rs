@@ -1,5 +1,5 @@
 //! ACP slash command advertising and resolution.
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use xai_grok_tools::implementations::skills::skill::format_skill_name;

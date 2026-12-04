@@ -64,7 +64,7 @@ async fn run_turn(
     server: &MockInferenceServer,
     enabled: bool,
 ) -> (
-    Result<TurnOutcome, agent_client_protocol::Error>,
+    Result<TurnOutcome, xai_acp_lib::acp::Error>,
     CapturedRetries,
     Duration,
     usize,
@@ -77,7 +77,7 @@ async fn run_turn_attached(
     enabled: bool,
     non_interactive: bool,
 ) -> (
-    Result<TurnOutcome, agent_client_protocol::Error>,
+    Result<TurnOutcome, xai_acp_lib::acp::Error>,
     CapturedRetries,
     Duration,
     usize,
@@ -175,7 +175,7 @@ fn transient_5xx_exhausts_to_the_original_terminal() {
             if let Err(err) = outcome {
                 assert_eq!(
                     err.code,
-                    agent_client_protocol::Error::internal_error().code,
+                    xai_acp_lib::acp::Error::internal_error().code,
                     "exhaustion surfaces the original internal-error terminal"
                 );
             }

@@ -20,7 +20,7 @@ pub(crate) fn is_session_update_ext_method(method: &str) -> bool {
     matches!(method, "x.ai/session_notification" | "x.ai/session/update")
 }
 use crate::client_identity::{HEADLESS_CLIENT_TYPE, PAGER_CLIENT_TYPE, PAGER_CLIENT_VERSION};
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use anyhow::Result;
 pub use model_state::ModelState;
 use std::io::Write;

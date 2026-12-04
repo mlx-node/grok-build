@@ -4,7 +4,7 @@
 //! Partial costs are scrubbed, since an absent cost does not mean free.
 //! Totals reset when a session is resumed in a new agent process.
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use serde::{Deserialize, Serialize};
 
 use super::{ExtResult, parse_params, to_raw_response};

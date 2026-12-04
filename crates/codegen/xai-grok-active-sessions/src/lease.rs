@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use chrono::{DateTime, Utc};
 
 use crate::{ActiveSession, Holder, LOCK_ACQUIRE_TIMEOUT, is_pid_alive, with_locked_state};

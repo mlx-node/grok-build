@@ -1,6 +1,6 @@
 use std::{borrow::Borrow, fmt, ops::Deref};
 
-use agent_client_protocol as acp;
+use crate::acp;
 use derive_more::From;
 use serde::{Deserialize, Serialize, ser::SerializeStruct};
 use tokio::sync::oneshot;

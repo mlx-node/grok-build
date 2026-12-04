@@ -6,7 +6,7 @@ mod shell_token;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use serde::{Deserialize, Serialize};
 
 use super::{ExtResult, parse_params, to_raw_response};

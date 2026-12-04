@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 
 use crate::mcp_servers::server_list::UserMcpConfig;
 use crate::mcp_servers::{McpServerOrigin, McpServerSources, PluginMcpServers, mcp_server_name};

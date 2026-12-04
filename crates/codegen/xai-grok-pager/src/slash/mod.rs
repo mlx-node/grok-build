@@ -1663,7 +1663,7 @@ pub fn scan_inline_slash_tokens(text: &str, cursor: usize) -> Vec<InlineSlashTok
 mod tests {
     use std::sync::Arc;
 
-    use agent_client_protocol as acp;
+    use xai_acp_lib::acp;
 
     use crate::acp::model_state::ModelState;
 
@@ -1842,7 +1842,7 @@ mod tests {
         .cloned()
         .unwrap();
         ctrl.registry_mut()
-            .set_acp_commands(&[agent_client_protocol::AvailableCommand::new(
+            .set_acp_commands(&[xai_acp_lib::acp::AvailableCommand::new(
                 "acme:help".to_string(),
                 "Acme help".to_string(),
             )
@@ -2639,7 +2639,7 @@ mod tests {
             std::path::PathBuf::from("."),
         );
         ctrl.registry_mut()
-            .set_acp_commands(&[agent_client_protocol::AvailableCommand::new(
+            .set_acp_commands(&[xai_acp_lib::acp::AvailableCommand::new(
                 "pager-headless".to_string(),
                 String::new(),
             )]);
@@ -2683,7 +2683,7 @@ mod tests {
         .cloned()
         .unwrap();
         ctrl.registry_mut()
-            .set_acp_commands(&[agent_client_protocol::AvailableCommand::new(
+            .set_acp_commands(&[xai_acp_lib::acp::AvailableCommand::new(
                 "acme:login".to_string(),
                 "Acme SSO helper".to_string(),
             )
@@ -2775,7 +2775,7 @@ mod tests {
         .cloned()
         .unwrap();
         ctrl.registry_mut()
-            .set_acp_commands(&[agent_client_protocol::AvailableCommand::new(
+            .set_acp_commands(&[xai_acp_lib::acp::AvailableCommand::new(
                 "acme:clear".to_string(),
                 "Acme clear".to_string(),
             )
@@ -2881,13 +2881,13 @@ mod tests {
     }
 
     /// Build a skill-shaped ACP command in `scope`.
-    fn skill_cmd(name: &str, scope: &str) -> agent_client_protocol::AvailableCommand {
+    fn skill_cmd(name: &str, scope: &str) -> xai_acp_lib::acp::AvailableCommand {
         let meta =
             serde_json::json!({ "scope": scope, "path": format!("/skills/{name}/SKILL.md") })
                 .as_object()
                 .cloned()
                 .expect("skill meta is an object");
-        agent_client_protocol::AvailableCommand::new(name.to_string(), String::new()).meta(meta)
+        xai_acp_lib::acp::AvailableCommand::new(name.to_string(), String::new()).meta(meta)
     }
 
     /// Bundled skills sort above the other scopes, both alphabetized, and the whole skill block sits below the commands.
@@ -3008,10 +3008,10 @@ mod tests {
         .cloned()
         .expect("skill meta is an object");
         let skill_cmd =
-            agent_client_protocol::AvailableCommand::new("skill-cmd".to_string(), String::new())
+            xai_acp_lib::acp::AvailableCommand::new("skill-cmd".to_string(), String::new())
                 .meta(skill_meta);
         ctrl.registry_mut().set_acp_commands(&[
-            agent_client_protocol::AvailableCommand::new("acp-command".to_string(), String::new()),
+            xai_acp_lib::acp::AvailableCommand::new("acp-command".to_string(), String::new()),
             skill_cmd,
         ]);
         assert!(

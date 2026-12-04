@@ -1883,22 +1883,22 @@ pub(super) fn make_replayed_task_backgrounded_notif(
 pub(super) fn setup_pending_execute_tool(app: &mut AppView, tc_id: &str) {
     let agent = app.agents.get_mut(&AgentId(0)).unwrap();
     let meta = crate::acp::meta::NotificationMeta::default();
-    let tc = agent_client_protocol::SessionUpdate::ToolCall(
-        agent_client_protocol::ToolCall::new(
+    let tc = xai_acp_lib::acp::SessionUpdate::ToolCall(
+        xai_acp_lib::acp::ToolCall::new(
                 acp_fixtures::tool_call_id(tc_id),
                 "Execute `sleep 9999`".to_string(),
             )
-            .kind(agent_client_protocol::ToolKind::Execute)
-            .status(agent_client_protocol::ToolCallStatus::Pending)
+            .kind(xai_acp_lib::acp::ToolKind::Execute)
+            .status(xai_acp_lib::acp::ToolCallStatus::Pending)
             .content(vec![])
             .locations(vec![]),
     );
     agent.session.tracker.handle_update(tc, &meta, &mut agent.scrollback);
-    let update = agent_client_protocol::SessionUpdate::ToolCallUpdate(
+    let update = xai_acp_lib::acp::SessionUpdate::ToolCallUpdate(
         acp_fixtures::tool_call_update(
             tc_id,
-            agent_client_protocol::ToolCallUpdateFields::new()
-                .status(Some(agent_client_protocol::ToolCallStatus::InProgress)),
+            xai_acp_lib::acp::ToolCallUpdateFields::new()
+                .status(Some(xai_acp_lib::acp::ToolCallStatus::InProgress)),
         ),
     );
     agent.session.tracker.handle_update(update, &meta, &mut agent.scrollback);
@@ -1924,11 +1924,11 @@ pub(super) fn send_late_bg_detection(app: &mut AppView, tc_id: &str) {
         output_delta: None,
         was_bare_echo: false,
     };
-    let update = agent_client_protocol::SessionUpdate::ToolCallUpdate(
+    let update = xai_acp_lib::acp::SessionUpdate::ToolCallUpdate(
         acp_fixtures::tool_call_update(
             tc_id,
-            agent_client_protocol::ToolCallUpdateFields::new()
-                .status(Some(agent_client_protocol::ToolCallStatus::InProgress))
+            xai_acp_lib::acp::ToolCallUpdateFields::new()
+                .status(Some(xai_acp_lib::acp::ToolCallStatus::InProgress))
                 .raw_output(serde_json::to_value(ToolOutput::Bash(bash)).ok())
                 .raw_input(
                     Some(

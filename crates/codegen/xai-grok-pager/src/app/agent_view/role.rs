@@ -3,7 +3,7 @@
 //! derives its answer from it here instead of keeping a second flag that could drift.
 
 use crate::app::agent_view::AgentView;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AgentRole {

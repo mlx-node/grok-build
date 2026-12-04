@@ -1,7 +1,7 @@
 //! Btw and recap dispatchers.
 
 use super::ctx::NO_SESSION_NOTICE;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 
 use crate::app::actions::Effect;
 use crate::app::agent::AgentId;

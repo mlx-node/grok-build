@@ -17,15 +17,15 @@
 //! runs upstream of it.
 
 /// Foundation (Xcode) escapes `/` as `\/` by default, and the pinned
-/// `agent-client-protocol` 0.6 envelope parses `method` as a borrowed `&str`
-/// ([`RawIncomingMessage`](agent_client_protocol::RawIncomingMessage)), so any
-/// escape inside `method` fails the whole envelope parse and the line is
-/// silently dropped. Re-serializing through `serde_json` — which never emits
+/// `agent-client-protocol` 0.6 envelope parsed `method` as a borrowed `&str`,
+/// so any escape inside `method` failed the whole envelope parse and the line
+/// was silently dropped. Re-serializing through `serde_json` — which never emits
 /// `\/` — makes the method borrowable again.
 ///
 /// Rewrites touch only lines the crate would otherwise drop: the two-byte `\/`
 /// scan is a cheap prefilter (serde_json / `JSON.stringify` never emit it),
-/// and a line that then parses as the real pinned envelope — e.g. a
+/// and a line that then parses as the real pinned envelope
+/// ([`RawJsonRpcMessage`](agent_client_protocol::RawJsonRpcMessage)) — e.g. a
 /// clean-method prompt whose params contain `s/\//_/g` — passes through
 /// byte-identical, so healthy clients are untouched by construction. Tradeoff:
 /// a hypothetical `\u002F`-escaped method is not normalized (no known encoder
@@ -40,7 +40,7 @@ pub(crate) fn normalize_json_line(line: Vec<u8>) -> Vec<u8> {
     }
     // Same type + bytes the acp crate will parse (trailing terminator is JSON
     // whitespace): if it accepts the line, forward it byte-identical.
-    if serde_json::from_slice::<agent_client_protocol::RawIncomingMessage>(&line).is_ok() {
+    if serde_json::from_slice::<agent_client_protocol::RawJsonRpcMessage>(&line).is_ok() {
         return line;
     }
     let body_len = line
@@ -74,19 +74,25 @@ pub(crate) fn normalize_json_line(line: Vec<u8>) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use agent_client_protocol::RawIncomingMessage;
+    use agent_client_protocol::RawJsonRpcMessage;
 
     use super::*;
 
     #[test]
-    fn escaped_slash_method_accepted_by_upstream_cow_envelope() {
-        // acp 0.10.4+ parses `method` as Cow<str>, so Foundation-style
-        // `session\/prompt` is accepted without our re-serialization rewrite.
+    fn escaped_slash_method_accepted_by_upstream_envelope() {
+        // acp 0.10.4+ / 5.6.1 parses `method` as an owned string (`Arc<str>`),
+        // so Foundation-style `session\/prompt` is accepted without our
+        // re-serialization rewrite.
         let raw =
             br#"{"jsonrpc":"2.0","id":"5DE7EA60-0B0C-4A43-9650-2B72CDF6A44B","method":"session\/prompt","params":{}}"#;
         let mut line = raw.to_vec();
         line.push(b'\n');
-        assert!(serde_json::from_slice::<RawIncomingMessage>(raw).is_ok());
+        let parsed = serde_json::from_slice::<RawJsonRpcMessage>(raw)
+            .expect("RawJsonRpcMessage should accept escaped slash");
+        assert!(matches!(
+            parsed,
+            RawJsonRpcMessage::Request(ref req) if &*req.method == "session/prompt"
+        ));
 
         let normalized = normalize_json_line(line.clone());
         // Early-return path: envelope-acceptable lines pass through byte-identical.
@@ -134,7 +140,7 @@ mod tests {
         let raw =
             br#"{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"text":"s/\\//_/g"}}"#;
         assert!(raw.windows(2).any(|w| w == br"\/"));
-        assert!(serde_json::from_slice::<RawIncomingMessage>(raw).is_ok());
+        assert!(serde_json::from_slice::<RawJsonRpcMessage>(raw).is_ok());
         let expected = raw.to_vec();
         let line = expected.clone();
         let ptr = line.as_ptr();
@@ -144,5 +150,27 @@ mod tests {
         assert_eq!(normalized, expected);
         // Same allocation: envelope-acceptable lines are never re-serialized.
         assert_eq!(normalized.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn escaped_slash_notification_and_response_accepted_by_raw_json_rpc_message() {
+        let notif = br#"{"jsonrpc":"2.0","method":"session\/cancel","params":{"sessionId":"s1"}}"#;
+        let parsed_notif = serde_json::from_slice::<RawJsonRpcMessage>(notif)
+            .expect("notification with escaped slash");
+        assert!(matches!(
+            parsed_notif,
+            RawJsonRpcMessage::Notification(ref n) if &*n.method == "session/cancel"
+        ));
+        let mut notif_line = notif.to_vec();
+        notif_line.push(b'\n');
+        assert_eq!(normalize_json_line(notif_line.clone()), notif_line);
+
+        let resp = br#"{"jsonrpc":"2.0","id":1,"result":{"path":"a\/b"}}"#;
+        let parsed_resp =
+            serde_json::from_slice::<RawJsonRpcMessage>(resp).expect("response with escaped slash");
+        assert!(matches!(parsed_resp, RawJsonRpcMessage::Response(_)));
+        let mut resp_line = resp.to_vec();
+        resp_line.push(b'\n');
+        assert_eq!(normalize_json_line(resp_line.clone()), resp_line);
     }
 }

@@ -441,7 +441,7 @@ impl From<MergedSession> for SessionRecord {
 mod tests {
     use super::*;
     use crate::session::info::Info;
-    use agent_client_protocol as acp;
+    use xai_acp_lib::acp;
     use chrono::{TimeZone, Utc};
 
     fn first<T: std::fmt::Debug>(xs: &[T]) -> &T {

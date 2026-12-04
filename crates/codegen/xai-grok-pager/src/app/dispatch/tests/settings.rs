@@ -1187,7 +1187,7 @@ fn every_persisting_setting_has_rollback_arm() {
 /// It deliberately does NOT mutate `agent.session.models.current`.
 #[test]
 fn clear_default_model_persists_but_keeps_live_current() {
-    use agent_client_protocol as acp;
+    use xai_acp_lib::acp;
     use std::sync::Arc;
     let mut app = test_app_with_agent();
     let id = acp::ModelId::new(Arc::from("grok-test"));
@@ -1230,7 +1230,7 @@ fn clear_default_model_persists_but_keeps_live_current() {
 /// This is the dispatch-level analog of `slash_model_valid_dispatches_set_default_model_with_switch_and_persist`.
 #[test]
 fn set_default_model_resolves_known_name() {
-    use agent_client_protocol as acp;
+    use xai_acp_lib::acp;
     use std::sync::Arc;
     let mut app = test_app_with_agent();
     let id = acp::ModelId::new(Arc::from("grok-4.5"));
@@ -1260,7 +1260,7 @@ fn set_default_model_resolves_known_name() {
 /// Re-dispatching the same model id is idempotent: no PersistSetting, no SwitchModel, no reasoning_effort reset.
 #[test]
 fn set_default_model_idempotent_when_already_current() {
-    use agent_client_protocol as acp;
+    use xai_acp_lib::acp;
     use std::sync::Arc;
     let mut app = test_app_with_agent();
     let id = acp::ModelId::new(Arc::from("grok-already"));
@@ -1600,7 +1600,7 @@ fn move_setting_away_from_default(app: &mut AppView, key: crate::settings::Setti
             let _ = dispatch(Action::SetYoloMode(true), app);
         }
         "default_model" => {
-            use agent_client_protocol as acp;
+            use xai_acp_lib::acp;
             use std::sync::Arc;
             if let ActiveView::Agent(aid) = app.active_view
                 && let Some(agent) = app.agents.get_mut(&aid)
@@ -1689,7 +1689,7 @@ fn move_setting_away_from_default(app: &mut AppView, key: crate::settings::Setti
             let _ = dispatch(Action::SetScreenMode("minimal".to_string()), app);
         }
         "fork_secondary_model" => {
-            use agent_client_protocol as acp;
+            use xai_acp_lib::acp;
             use std::sync::Arc;
             if let ActiveView::Agent(aid) = app.active_view
                 && let Some(agent) = app.agents.get_mut(&aid)

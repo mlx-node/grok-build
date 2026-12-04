@@ -199,8 +199,8 @@ async fn drain_batches_monitor_notifications_into_formatted_block() {
                 .await;
             let monitor_notif = |task: &str, line: &str| PendingNotification {
                 prompt_id: format!("monitor-{task}"),
-                prompt_blocks: vec![agent_client_protocol::ContentBlock::Text(
-                    agent_client_protocol::TextContent::new(format!(
+                prompt_blocks: vec![xai_acp_lib::acp::ContentBlock::Text(
+                    xai_acp_lib::acp::TextContent::new(format!(
                             "<monitor-event description=\"watch\" task_id=\"{task}\">\n{line}\n</monitor-event>"
                         )),
                 )],
@@ -210,8 +210,8 @@ async fn drain_batches_monitor_notifications_into_formatted_block() {
                 },
             };
             let mut bash = bash_completed_notification("bg-1");
-            bash.prompt_blocks = vec![agent_client_protocol::ContentBlock::Text(
-                agent_client_protocol::TextContent::new("Background task \"bg-1\" completed."),
+            bash.prompt_blocks = vec![xai_acp_lib::acp::ContentBlock::Text(
+                xai_acp_lib::acp::TextContent::new("Background task \"bg-1\" completed."),
             )];
             let mut state = actor.state.lock().await;
             let drained = SessionActor::drain_notifications_into_turn(
@@ -229,7 +229,7 @@ async fn drain_batches_monitor_notifications_into_formatted_block() {
                 .prompt_blocks
                 .iter()
                 .filter_map(|b| match b {
-                    agent_client_protocol::ContentBlock::Text(t) => Some(t.text.as_str()),
+                    xai_acp_lib::acp::ContentBlock::Text(t) => Some(t.text.as_str()),
                     _ => None,
                 })
                 .collect::<Vec<_>>()

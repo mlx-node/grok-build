@@ -2305,7 +2305,7 @@ mod plan_approval_model_handoff_tests {
     use crate::actions::ActionRegistry;
     use crate::key;
     use crate::views::modal::ActiveModal;
-    use agent_client_protocol as acp;
+    use xai_acp_lib::acp;
     use crossterm::event::Event;
     use std::sync::Arc;
     #[test]

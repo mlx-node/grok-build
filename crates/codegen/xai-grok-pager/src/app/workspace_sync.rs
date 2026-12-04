@@ -218,7 +218,7 @@ fn truncate(value: Option<String>, max_bytes: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol as acp;
+    use xai_acp_lib::acp;
     fn eligible_agent() -> AgentView {
         let mut agent = crate::app::agent_view::test_fixtures::make_agent();
         agent.session.session_id = Some(acp::SessionId::new("saved"));

@@ -13,7 +13,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use xai_grok_sampling_types::ReasoningEffort;

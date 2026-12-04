@@ -1145,7 +1145,7 @@ impl PromptWidget {
     /// snapshot. `tools = None` means the toolset is not yet known; tool-gated commands stay visible.
     pub fn sync_acp_commands(
         &mut self,
-        commands: &[agent_client_protocol::AvailableCommand],
+        commands: &[xai_acp_lib::acp::AvailableCommand],
         tools: Option<&std::collections::HashSet<String>>,
         models: &crate::acp::model_state::ModelState,
     ) {

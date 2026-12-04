@@ -1,6 +1,6 @@
 //! `x.ai/btw` extension handler: dispatch a side question to the active session via `SessionCommand::SideQuestion` and return the answer.
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use tokio::sync::oneshot;
 
 use super::{ExtResult, parse_params};

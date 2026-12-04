@@ -7,7 +7,7 @@ use crate::app::agent::{AgentId, AgentSession, AgentState};
 use crate::app::agent_view::AgentView;
 use crate::scrollback::block::RenderBlock;
 use crate::scrollback::state::ScrollbackState;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;

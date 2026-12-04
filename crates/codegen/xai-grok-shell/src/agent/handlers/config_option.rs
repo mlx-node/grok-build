@@ -1,4 +1,4 @@
-use agent_client_protocol::{self as acp};
+use xai_acp_lib::acp::{self as acp};
 
 use crate::agent::handlers::model_switch::{self, ConfigNotice};
 use crate::agent::mvp_agent::MvpAgent;

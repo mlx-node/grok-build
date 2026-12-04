@@ -89,7 +89,7 @@ mod tests {
     fn exec_ctx<'a>(
         models: &'a ModelState,
         mode: ScreenMode,
-        session: Option<&'a agent_client_protocol::SessionId>,
+        session: Option<&'a xai_acp_lib::acp::SessionId>,
     ) -> CommandExecCtx<'a> {
         CommandExecCtx {
             models,
@@ -102,7 +102,7 @@ mod tests {
     #[test]
     fn run_returns_relaunch_action_with_session() {
         let models = ModelState::default();
-        let sid = agent_client_protocol::SessionId::from("sess-abc".to_string());
+        let sid = xai_acp_lib::acp::SessionId::from("sess-abc".to_string());
 
         for mode in [ScreenMode::Fullscreen, ScreenMode::Inline] {
             let mut ctx = exec_ctx(&models, mode, Some(&sid));

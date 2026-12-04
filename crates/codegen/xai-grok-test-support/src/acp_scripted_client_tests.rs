@@ -1,4 +1,4 @@
-use agent_client_protocol::{self as acp, Client as _};
+use xai_acp_lib::acp::{self as acp, Client as _};
 use futures_util::FutureExt as _;
 use serde_json::{Value, json};
 

@@ -146,7 +146,7 @@ impl MvpAgent {
             };
             let ext_request = acp::ExtRequest::new("x.ai/folder_trust/request", raw_params.into());
 
-            use agent_client_protocol::Client as _;
+            use xai_acp_lib::acp::Client as _;
             let outcome = match tokio::time::timeout(
                 TRUST_PROMPT_TIMEOUT,
                 gateway.ext_method(ext_request),

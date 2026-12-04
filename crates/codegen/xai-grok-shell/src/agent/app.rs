@@ -4,7 +4,7 @@ use crate::agent::mvp_agent::MvpAgent;
 use crate::leader::CursorWorkerStartArgs;
 use crate::leader::protocol::InternalMethod;
 use crate::util::grok_home;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;

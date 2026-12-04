@@ -26,7 +26,7 @@ use session_list::{
     session_picker_entry_to_roster,
 };
 use std::path::Path;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use tokio::task::JoinSet;
 use xai_acp_lib::{AcpAgentTx, acp_send};
 use xai_grok_telemetry::startup::{self, StartupPhase};

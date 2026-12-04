@@ -5,7 +5,7 @@ use super::{build_minimal_agent_for_tests, make_live_session_handle};
 use crate::agent::subagent::{LIVE_ORPHAN_RECONCILE_REASON, SubagentMeta};
 use crate::extensions::notification::SessionUpdate;
 use crate::session::SessionCommand;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use xai_grok_tools::implementations::grok_build::task::types::{
     SubagentEvent, SubagentInspection, SubagentSnapshot, SubagentSnapshotStatus,
 };

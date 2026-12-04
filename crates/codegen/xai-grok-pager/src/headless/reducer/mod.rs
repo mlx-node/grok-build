@@ -2,7 +2,7 @@
 //! Each wire format has one `Reducer` impl, selected by [`reducer_for`].
 //! This module owns the shared [`StreamEvent`]/[`Reducer`] types; each format is a submodule.
 
-use agent_client_protocol as proto;
+use xai_acp_lib::acp as proto;
 use serde::Serialize;
 use serde_json::{Value, json};
 

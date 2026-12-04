@@ -980,7 +980,7 @@ fn unregister_best_effort_swallows_io_error() {
 /// BestEffort path fires exactly one ACP notification regardless of disk outcome.
 #[tokio::test]
 async fn persist_permission_mode_acp_notification_fires_once_on_best_effort() {
-    use agent_client_protocol as acp;
+    use xai_acp_lib::acp;
     let _guard = setup_grok_home_in_tempdir();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let counter = spawn_fake_acp_agent(rx);
@@ -1013,7 +1013,7 @@ async fn persist_permission_mode_acp_notification_fires_once_on_best_effort() {
 /// WithRollback: notification count matches disk outcome (1 on Ok, 0 on Err).
 #[tokio::test]
 async fn persist_permission_mode_acp_notification_gated_on_disk_for_with_rollback() {
-    use agent_client_protocol as acp;
+    use xai_acp_lib::acp;
     let _guard = setup_grok_home_in_tempdir();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let counter = spawn_fake_acp_agent(rx);

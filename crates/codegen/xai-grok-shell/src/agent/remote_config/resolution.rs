@@ -6,7 +6,7 @@ use indexmap::IndexMap;
 
 use super::ModelGlobSet;
 use crate::agent::config::{self, ModelEntry};
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use xai_grok_sampling_types::ReasoningEffort;
 
 /// Which sources feed the model catalog.

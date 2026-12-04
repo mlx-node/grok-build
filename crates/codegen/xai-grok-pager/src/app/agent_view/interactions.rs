@@ -149,7 +149,7 @@ impl AgentView {
                     return InputOutcome::Changed;
                 }
                 let on_reject_once = perm.options.get(perm.active_idx).is_some_and(|o| {
-                    o.kind == agent_client_protocol::PermissionOptionKind::RejectOnce
+                    o.kind == xai_acp_lib::acp::PermissionOptionKind::RejectOnce
                 });
                 if key.code == KeyCode::Char('e')
                     && key.modifiers.is_empty()
@@ -166,7 +166,7 @@ impl AgentView {
                     return InputOutcome::Changed;
                 }
                 if let Some(opt) = perm.options.get(perm.active_idx)
-                    && opt.kind == agent_client_protocol::PermissionOptionKind::RejectOnce
+                    && opt.kind == xai_acp_lib::acp::PermissionOptionKind::RejectOnce
                     && crate::input::key::is_text_input_key(key)
                     && matches!(key.code, KeyCode::Char(c) if !c.is_ascii_digit())
                 {
@@ -1435,7 +1435,7 @@ mod permission_mouse_tests {
     use super::test_fixtures::make_agent;
     use super::*;
     use crate::app::app_view::InputOutcome;
-    use agent_client_protocol as acp;
+    use xai_acp_lib::acp;
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
     use ratatui::layout::Rect;
     use std::sync::Arc;
@@ -1562,7 +1562,7 @@ mod permission_mouse_tests {
 mod permission_scope_key_tests {
     use super::test_fixtures::make_agent;
     use super::*;
-    use agent_client_protocol as acp;
+    use xai_acp_lib::acp;
     use std::sync::Arc;
     fn option(id: &str, kind: acp::PermissionOptionKind) -> acp::PermissionOption {
         acp::PermissionOption::new(

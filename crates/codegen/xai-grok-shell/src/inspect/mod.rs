@@ -1090,14 +1090,14 @@ fn list_mcp_servers(
         .map(|(server, origin)| {
             let (name, transport, target) =
                 match &server {
-                    agent_client_protocol::McpServer::Stdio(
-                        agent_client_protocol::McpServerStdio { name, command, .. },
+                    xai_acp_lib::acp::McpServer::Stdio(
+                        xai_acp_lib::acp::McpServerStdio { name, command, .. },
                     ) => (name.clone(), "stdio", command.display().to_string()),
-                    agent_client_protocol::McpServer::Http(
-                        agent_client_protocol::McpServerHttp { name, url, .. },
+                    xai_acp_lib::acp::McpServer::Http(
+                        xai_acp_lib::acp::McpServerHttp { name, url, .. },
                     ) => (name.clone(), "http", url.clone()),
-                    agent_client_protocol::McpServer::Sse(
-                        agent_client_protocol::McpServerSse { name, url, .. },
+                    xai_acp_lib::acp::McpServer::Sse(
+                        xai_acp_lib::acp::McpServerSse { name, url, .. },
                     ) => (name.clone(), "sse", url.clone()),
                     // TODO(acp-0.10): `McpServer` is #[non_exhaustive].
                     _ => ("unknown".to_string(), "unknown", String::new()),

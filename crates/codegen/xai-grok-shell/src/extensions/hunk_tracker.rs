@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use serde::{Deserialize, Serialize};
 
 use super::{ExtResult, parse_params, to_ext_response};

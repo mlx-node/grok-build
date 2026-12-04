@@ -7,8 +7,6 @@ description = "Shared test-support for grok-build crates: mock inference server,
 publish = false
 
 [dependencies]
-# `unstable` enables the model-selection types these fixtures build.
-agent-client-protocol = { workspace = true, features = ["unstable"] }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }

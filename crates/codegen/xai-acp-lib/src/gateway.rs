@@ -2,7 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
 
-use agent_client_protocol as acp;
+use crate::acp;
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 use tracing::Instrument;
@@ -524,7 +524,7 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use agent_client_protocol as acp;
+    use crate::acp;
 
     struct OrderTrackingClient {
         log: Rc<RefCell<Vec<String>>>,

@@ -3,7 +3,7 @@
 //! Callers hold a `SessionHandle` and send `SessionCommand` messages via the internal channel.
 use super::commands::SessionCommand;
 use super::persistence::PersistenceMsg;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use std::collections::{HashMap, HashSet};
 use tokio::sync::{mpsc, oneshot};
 use xai_grok_sampling_types::ReasoningEffort;
@@ -558,8 +558,8 @@ impl SessionHandle {
         &self,
         server_name: String,
         enabled: bool,
-        server_config: Option<agent_client_protocol::McpServer>,
-    ) -> Result<(), agent_client_protocol::Error> {
+        server_config: Option<xai_acp_lib::acp::McpServer>,
+    ) -> Result<(), xai_acp_lib::acp::Error> {
         let (tx, rx) = oneshot::channel();
         if self
             .cmd_tx
@@ -571,17 +571,17 @@ impl SessionHandle {
             })
             .is_err()
         {
-            return Err(agent_client_protocol::Error::internal_error().data("session closed"));
+            return Err(xai_acp_lib::acp::Error::internal_error().data("session closed"));
         }
         rx.await
-            .map_err(|_| agent_client_protocol::Error::internal_error().data("session closed"))?
+            .map_err(|_| xai_acp_lib::acp::Error::internal_error().data("session closed"))?
     }
     pub(crate) async fn toggle_mcp_tool(
         &self,
         server_name: String,
         tool_name: String,
         enabled: bool,
-    ) -> Result<(), agent_client_protocol::Error> {
+    ) -> Result<(), xai_acp_lib::acp::Error> {
         self.toggle_mcp_tool_with_source(server_name, tool_name, enabled, false)
             .await
     }
@@ -590,7 +590,7 @@ impl SessionHandle {
         server_name: String,
         tool_name: String,
         enabled: bool,
-    ) -> Result<(), agent_client_protocol::Error> {
+    ) -> Result<(), xai_acp_lib::acp::Error> {
         self.toggle_mcp_tool_with_source(server_name, tool_name, enabled, true)
             .await
     }
@@ -600,7 +600,7 @@ impl SessionHandle {
         tool_name: String,
         enabled: bool,
         is_managed_gateway: bool,
-    ) -> Result<(), agent_client_protocol::Error> {
+    ) -> Result<(), xai_acp_lib::acp::Error> {
         let (tx, rx) = oneshot::channel();
         if self
             .cmd_tx
@@ -613,10 +613,10 @@ impl SessionHandle {
             })
             .is_err()
         {
-            return Err(agent_client_protocol::Error::internal_error().data("session closed"));
+            return Err(xai_acp_lib::acp::Error::internal_error().data("session closed"));
         }
         rx.await
-            .map_err(|_| agent_client_protocol::Error::internal_error().data("session closed"))?
+            .map_err(|_| xai_acp_lib::acp::Error::internal_error().data("session closed"))?
     }
     pub(crate) async fn managed_gateway_disabled_tool_names(
         &self,

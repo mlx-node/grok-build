@@ -1339,7 +1339,7 @@ mod plan_approval_enter_tests {
     /// Like [`agent_with_revise_prompt`] but keeps the shell-side receiver so a test can prove nothing was sent.
     fn agent_with_revise_prompt_and_response() -> (
         AgentView,
-        tokio::sync::oneshot::Receiver<xai_acp_lib::AcpResult<agent_client_protocol::ExtResponse>>,
+        tokio::sync::oneshot::Receiver<xai_acp_lib::AcpResult<xai_acp_lib::acp::ExtResponse>>,
     ) {
         let mut agent = make_agent();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1975,7 +1975,7 @@ mod plan_approval_enter_tests {
 mod plan_approval_optimistic_mode_tests {
     use super::*;
     use crate::app::actions::PermissionLabel;
-    use agent_client_protocol as acp;
+    use xai_acp_lib::acp;
     fn make_agent() -> AgentView {
         let mut agent = super::test_fixtures::make_agent();
         agent.post_turn_plan_review = true;

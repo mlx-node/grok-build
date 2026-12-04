@@ -8,7 +8,7 @@
 use super::agent::AgentId;
 use crate::app::status_line::StatusLineRun;
 use crate::scrollback::entry::EntryId;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use std::num::NonZeroU64;
 use xai_grok_shell::sampling::types::ReasoningEffort;
 use xai_grok_shell::session::unified_list::SessionKind;
@@ -2560,7 +2560,7 @@ pub enum TaskResult {
         remaining: Vec<(
             String,
             String,
-            Option<Vec<agent_client_protocol::ContentBlock>>,
+            Option<Vec<xai_acp_lib::acp::ContentBlock>>,
         )>,
     },
     /// Available commands refreshed from the shell.

@@ -1475,7 +1475,7 @@ mod prompt_file_tests {
     fn prompt_file_dir_chain_is_owner_only() {
         let home = tempfile::TempDir::new().unwrap();
         let info = Info {
-            id: agent_client_protocol::SessionId::new("prompt-perm-test"),
+            id: xai_acp_lib::acp::SessionId::new("prompt-perm-test"),
             cwd: "/some/project".to_string(),
         };
 
@@ -1492,7 +1492,7 @@ mod prompt_file_tests {
     fn ensure_owner_only_session_dir_tightens_chain() {
         let home = tempfile::TempDir::new().unwrap();
         let info = Info {
-            id: agent_client_protocol::SessionId::new("chat-kind-perm-test"),
+            id: xai_acp_lib::acp::SessionId::new("chat-kind-perm-test"),
             cwd: "/some/project".to_string(),
         };
 
@@ -1515,7 +1515,7 @@ mod prompt_file_tests {
     fn ensure_owner_only_session_dir_syncs_each_parent_that_gained_an_entry() {
         let home = tempfile::TempDir::new().unwrap();
         let info = Info {
-            id: agent_client_protocol::SessionId::new("chat-kind-sync-test"),
+            id: xai_acp_lib::acp::SessionId::new("chat-kind-sync-test"),
             cwd: "/some/project".to_string(),
         };
         let dir = session_dir_in(home.path(), &info);
@@ -1550,7 +1550,7 @@ mod prompt_file_tests {
     fn ensure_owner_only_session_dir_does_not_return_ok_when_a_parent_sync_fails() {
         let home = tempfile::TempDir::new().unwrap();
         let info = Info {
-            id: agent_client_protocol::SessionId::new("chat-kind-sync-fail"),
+            id: xai_acp_lib::acp::SessionId::new("chat-kind-sync-fail"),
             cwd: "/some/project".to_string(),
         };
 
@@ -1572,7 +1572,7 @@ mod prompt_file_tests {
     fn ensure_owner_only_session_dir_skips_parent_sync_on_a_populated_session() {
         let home = tempfile::TempDir::new().unwrap();
         let info = Info {
-            id: agent_client_protocol::SessionId::new("chat-kind-occupied"),
+            id: xai_acp_lib::acp::SessionId::new("chat-kind-occupied"),
             cwd: "/some/project".to_string(),
         };
         let dir = ensure_owner_only_session_dir_in(home.path(), &info).unwrap();
@@ -1604,7 +1604,7 @@ mod prompt_file_tests {
         // URL-encoded form exceeds 255 bytes, so encode writes `.cwd`.
         let long_cwd = format!("/Users/test/{}", "中".repeat(80));
         let info = Info {
-            id: agent_client_protocol::SessionId::new("cwd-marker-sync"),
+            id: xai_acp_lib::acp::SessionId::new("cwd-marker-sync"),
             cwd: long_cwd,
         };
         let cwd_dir = crate::util::grok_home::sessions_cwd_dir_in(home.path(), &info.cwd);

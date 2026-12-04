@@ -40,7 +40,6 @@ xai-dirs = { workspace = true }
 xai-grok-config-types = { workspace = true }
 toml = { workspace = true, features = ["preserve_order"] }
 dashmap = { workspace = true }
-agent-client-protocol = { workspace = true }
 xai-acp-lib = { workspace = true }
 xai-grok-paths = { path = "../xai-grok-paths" }
 xai-grok-permission-rules = { workspace = true }

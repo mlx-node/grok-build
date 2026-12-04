@@ -1,7 +1,7 @@
 use super::{apply_turn_image_budget_and_prune, summary_must_strip_reasoning};
 use crate::sampling::{Client, ConversationItem, SamplerConfig, ToolCall};
 use crate::session::helpers::full_replace_compaction::ShellCompactionSampler;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use axum::Router;
 use axum::body::Bytes;
 use axum::response::IntoResponse;

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use serde::Serialize;
 
 use super::envelope::{FacetMap, SessionKind, SessionMetaEnvelope};

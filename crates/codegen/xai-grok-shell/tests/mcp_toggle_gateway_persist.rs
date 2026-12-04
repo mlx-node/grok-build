@@ -6,7 +6,7 @@ mod acp_harness;
 use std::sync::Arc;
 
 use acp_harness::{AutoApproveClient, RPC_TIMEOUT, connect_and_auth, new_session};
-use agent_client_protocol::{self as acp, Agent as _};
+use xai_acp_lib::acp::{self as acp, Agent as _};
 use serde_json::json;
 
 #[test]

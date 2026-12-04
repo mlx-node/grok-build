@@ -12,7 +12,7 @@ use crate::scrollback::EntryId;
 use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::SessionEvent;
 use crate::scrollback::state::ScrollbackState;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use std::time::Instant;
 
 fn page_flip_on_send() -> bool {
@@ -1322,7 +1322,7 @@ mod tests {
 
         let mut app = test_app_with_agent();
         let id = AgentId(0);
-        let wire_error = agent_client_protocol::Error::internal_error().data(compact_error_data(
+        let wire_error = xai_acp_lib::acp::Error::internal_error().data(compact_error_data(
             CompactErrorKind::Failed,
             "API error (status 500 Internal Server Error): should never be seen",
         ));
@@ -3528,10 +3528,10 @@ mod tests {
         // The model resumes with a message chunk (no Completed for the wait).
         let meta = crate::acp::meta::NotificationMeta::default();
         agent.session.handle_update(
-            agent_client_protocol::SessionUpdate::AgentMessageChunk(
-                agent_client_protocol::ContentChunk::new(
-                    agent_client_protocol::ContentBlock::Text(
-                        agent_client_protocol::TextContent::new("resuming".to_string()),
+            xai_acp_lib::acp::SessionUpdate::AgentMessageChunk(
+                xai_acp_lib::acp::ContentChunk::new(
+                    xai_acp_lib::acp::ContentBlock::Text(
+                        xai_acp_lib::acp::TextContent::new("resuming".to_string()),
                     ),
                 ),
             ),
@@ -3586,10 +3586,10 @@ mod tests {
             ..Default::default()
         };
         agent.session.handle_update(
-            agent_client_protocol::SessionUpdate::AgentThoughtChunk(
-                agent_client_protocol::ContentChunk::new(
-                    agent_client_protocol::ContentBlock::Text(
-                        agent_client_protocol::TextContent::new("thinking again".to_string()),
+            xai_acp_lib::acp::SessionUpdate::AgentThoughtChunk(
+                xai_acp_lib::acp::ContentChunk::new(
+                    xai_acp_lib::acp::ContentBlock::Text(
+                        xai_acp_lib::acp::TextContent::new("thinking again".to_string()),
                     ),
                 ),
             ),
@@ -3851,13 +3851,13 @@ mod tests {
         let meta = crate::acp::meta::NotificationMeta::default();
         // Meta-less task ToolCall (old shell): provisional Subagent wait.
         agent.session.handle_update(
-            agent_client_protocol::SessionUpdate::ToolCall(
-                agent_client_protocol::ToolCall::new(
-                    agent_client_protocol::ToolCallId::new(Arc::from("task-old-shell")),
+            xai_acp_lib::acp::SessionUpdate::ToolCall(
+                xai_acp_lib::acp::ToolCall::new(
+                    xai_acp_lib::acp::ToolCallId::new(Arc::from("task-old-shell")),
                     "task",
                 )
-                .kind(agent_client_protocol::ToolKind::Other)
-                .status(agent_client_protocol::ToolCallStatus::Pending)
+                .kind(xai_acp_lib::acp::ToolKind::Other)
+                .status(xai_acp_lib::acp::ToolCallStatus::Pending)
                 .content(vec![])
                 .locations(vec![]),
             ),
@@ -3873,10 +3873,10 @@ mod tests {
         );
         // Refinement with raw_input that omits run_in_background/background.
         agent.session.handle_update(
-            agent_client_protocol::SessionUpdate::ToolCallUpdate(
-                agent_client_protocol::ToolCallUpdate::new(
-                    agent_client_protocol::ToolCallId::new(Arc::from("task-old-shell")),
-                    agent_client_protocol::ToolCallUpdateFields::new().raw_input(Some(
+            xai_acp_lib::acp::SessionUpdate::ToolCallUpdate(
+                xai_acp_lib::acp::ToolCallUpdate::new(
+                    xai_acp_lib::acp::ToolCallId::new(Arc::from("task-old-shell")),
+                    xai_acp_lib::acp::ToolCallUpdateFields::new().raw_input(Some(
                         serde_json::json!({
                             "variant": "Task",
                             "task_id": "t-1",

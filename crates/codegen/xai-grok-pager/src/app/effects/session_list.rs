@@ -7,7 +7,7 @@ use crate::app::foreign_sessions::is_foreign_picker_source;
 use crate::app::roster::{RosterActivity, RosterEntry, RosterOrigin};
 use crate::views::session_picker::repo_name_from_cwd;
 use crate::views::session_picker_surface::SessionPickerHost;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use serde_json::Value;
 use std::collections::HashSet;
 use xai_grok_shell::session::resolve_local_session_ids_any_cwd;

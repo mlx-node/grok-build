@@ -55,7 +55,7 @@ use crate::app::app_view::{ActiveView, AppView};
 use crate::app::command_catalog::CommandCatalogSource;
 use crate::app::dispatch::settings;
 use crate::scrollback::block::RenderBlock;
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 pub(super) fn unregister_session_effect(session_id: Option<acp::SessionId>) -> Vec<Effect> {
     session_id
         .map(|sid| Effect::UnregisterActiveSession { session_id: sid })

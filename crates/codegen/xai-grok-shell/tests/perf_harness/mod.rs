@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use agent_client_protocol::{self as acp};
+use xai_acp_lib::acp::{self as acp};
 
 use crate::acp_harness;
 use serde_json::Value;

@@ -1,4 +1,4 @@
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use anyhow::Result;
 use indexmap::IndexMap;
 use std::path::PathBuf;

@@ -21,7 +21,7 @@ use crate::session::two_pass::{
     TWO_PASS_DEFAULT_SPLIT_FRACTION, build_two_pass_pass1_history, build_two_pass_pass2_history,
     note_for_two_pass_pass2, split_conversation_for_two_pass,
 };
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use std::sync::Arc;
 use xai_chat_state::compaction_image_context::CompactionImageContext;
 use xai_chat_state::compaction_utils::{

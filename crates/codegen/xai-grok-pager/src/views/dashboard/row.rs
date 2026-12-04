@@ -702,7 +702,7 @@ mod tests {
     use super::*;
     use crate::app::agent_test_fixtures::{running_bg_task, scheduled_loop};
     use crate::app::workspace_test_fixtures::snapshot as workspace_snapshot;
-    use agent_client_protocol as acp;
+    use xai_acp_lib::acp;
     use std::time::{Duration, UNIX_EPOCH};
     fn nth(rows: &[DashboardRow], i: usize) -> &DashboardRow {
         rows.get(i)
@@ -1525,7 +1525,7 @@ mod tests {
         use crate::acp::model_state::ModelState;
         use crate::app::agent::{AgentSession, AgentState};
         use crate::scrollback::state::ScrollbackState;
-        use agent_client_protocol as acp;
+        use xai_acp_lib::acp;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut models = ModelState::default();
         if let Some(m) = model {

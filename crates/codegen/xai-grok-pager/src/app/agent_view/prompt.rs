@@ -1039,7 +1039,7 @@ mod shift_tab_cycle_mode_tests {
     #[test]
     fn retired_slash_enter_does_not_rewrite_into_colliding_plugin_skill() {
         let mut skill_cmd =
-            agent_client_protocol::AvailableCommand::new("acme:privacy", "Plugin privacy skill");
+            xai_acp_lib::acp::AvailableCommand::new("acme:privacy", "Plugin privacy skill");
         if let Some(meta) = serde_json::json!({
             "scope": "plugin",
             "path": "/plugins/acme/skills/privacy/SKILL.md",

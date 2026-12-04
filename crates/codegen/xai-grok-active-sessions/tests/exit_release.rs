@@ -13,7 +13,7 @@ const CHILD_ENV: &str = "ACTIVE_SESSIONS_EXIT_CHILD";
 fn exit_with_held_lease_removes_agent_entry() {
     if std::env::var_os(CHILD_ENV).is_some() {
         let lease = hold(
-            agent_client_protocol::SessionId::new("held-at-exit"),
+            xai_acp_lib::acp::SessionId::new("held-at-exit"),
             "/work".into(),
         );
         assert!(wait_synced(Duration::from_secs(5)));

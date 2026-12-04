@@ -5,7 +5,7 @@
 use crate::session::info::Info;
 use crate::session::persistence::Summary;
 use crate::session::storage::{JsonlStorageAdapter, PersistedData, SessionUpdate, StorageAdapter};
-use agent_client_protocol as acp;
+use xai_acp_lib::acp;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize)]
