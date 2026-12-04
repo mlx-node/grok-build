@@ -24,6 +24,7 @@ use xai_grok_config::mcp_servers::{
     secret_dest,
 };
 use xai_grok_secrets::StoredValue;
+use zeroize::Zeroizing;
 
 use crate::credentials::{McpCredentialError, open_store};
 use crate::servers::McpError;
@@ -35,16 +36,16 @@ mod tests;
 /// The status of a server whose refs cannot be resolved from what is stored.
 const NEEDS_SECRET: &str = "needs_secret";
 
-/// `server` with every ref it may use replaced by its stored value. A server without refs comes
-/// back unchanged and the store is not read. `bindings` are the definitions the agent loaded
-/// itself; without one equal to `server`, no ref resolves.
+/// `server` with every ref it may use replaced by its stored value, and those values. A server
+/// without refs comes back unchanged and the store is not read. `bindings` are the definitions
+/// the agent loaded itself; without one equal to `server`, no ref resolves.
 pub(crate) async fn resolve_secret_refs(
     server: acp::McpServer,
     bindings: Option<&SecretBindings>,
-) -> Result<acp::McpServer, McpError> {
+) -> Result<(acp::McpServer, Vec<Zeroizing<String>>), McpError> {
     let binding = bindings.and_then(|bindings| bindings.binding_for(&server));
     let Some(plan) = plan(&server, binding)? else {
-        return Ok(server);
+        return Ok((server, Vec::new()));
     };
     let name = mcp_server_name(&server).to_owned();
     let ids = plan
@@ -141,7 +142,7 @@ fn apply(
     mut server: acp::McpServer,
     plan: &Plan,
     stored: &StoreRead,
-) -> Result<acp::McpServer, McpError> {
+) -> Result<(acp::McpServer, Vec<Zeroizing<String>>), McpError> {
     let name = mcp_server_name(&server).to_owned();
     let kind = match &server {
         acp::McpServer::Stdio(_) => SecretRefKind::Env,
@@ -204,7 +205,11 @@ fn apply(
         // `McpServer` is #[non_exhaustive]; `secret_dest` already refused an unknown transport.
         _ => {}
     }
-    Ok(server)
+    let values = resolved
+        .into_values()
+        .map(|stored| stored.value.clone())
+        .collect();
+    Ok((server, values))
 }
 
 /// Where a ref is configured and what its stored value must be bound to.

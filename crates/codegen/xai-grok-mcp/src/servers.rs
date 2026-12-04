@@ -4600,61 +4600,6 @@ fn contains_session_placeholder(value: &str) -> bool {
     value.contains("{{session_id}}") || value.contains("${session_id}")
 }
 
-/// Sanitize an MCP server name into a safe filename component.
-fn sanitize_mcp_log_filename(name: &str) -> String {
-    let sanitized: String = name
-        .chars()
-        .take(96)
-        .map(|c| match c {
-            c if c.is_ascii_alphanumeric() => c,
-            '.' | '_' | '-' => c,
-            _ => '_',
-        })
-        .collect();
-    if sanitized.is_empty() {
-        "server".into()
-    } else {
-        sanitized
-    }
-}
-
-/// Copy an MCP server's stderr to `~/.grok/logs/mcp/<server>.stderr.log`
-/// in a background task. Truncated per spawn.
-fn drain_mcp_stderr_to_log(server_name: &str, mut stderr: tokio::process::ChildStderr) {
-    let log_dir = xai_grok_config::grok_home().join("logs").join("mcp");
-    if let Err(e) = std::fs::create_dir_all(&log_dir) {
-        tracing::warn!("MCP stderr drain: failed to create log dir: {e}");
-        return;
-    }
-    let log_path = log_dir.join(format!(
-        "{}.stderr.log",
-        sanitize_mcp_log_filename(server_name)
-    ));
-
-    let file = match std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&log_path)
-    {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::warn!(
-                "MCP stderr drain: failed to open {}: {e}",
-                log_path.display()
-            );
-            return;
-        }
-    };
-    let mut file = tokio::fs::File::from_std(file);
-    let server_name = server_name.to_string();
-    tokio::spawn(async move {
-        if let Err(e) = tokio::io::copy(&mut stderr, &mut file).await {
-            tracing::warn!("MCP stderr drain '{server_name}': {e}");
-        }
-    });
-}
-
 fn expand_session_id_headers(
     headers: Vec<acp::HttpHeader>,
     session_id: Option<&str>,
@@ -4862,7 +4807,7 @@ pub async fn start_mcp_server(
 ) -> Result<McpClient, McpError> {
     // No whole-start timer here: `InstrumentationTimer` holds a Chrome-mode span guard that must not cross an await (it is `!Send` and tracing's span stack is per-thread), and this fn awaits on every transport. Durations are carried by the per-transport telemetry events instead.
     // The only place a stored secret value enters a server definition; never log `mcp_server` below.
-    let mcp_server =
+    let (mcp_server, secret_values) =
         crate::secret_refs::resolve_secret_refs(mcp_server, ctx.secret_bindings).await?;
     match mcp_server {
         acp::McpServer::Stdio(acp::McpServerStdio {
@@ -4930,7 +4875,10 @@ pub async fn start_mcp_server(
             tracing::debug!("MCP server '{}' spawned: PID={:?}", name, transport.id());
 
             if let Some(stderr) = stderr_handle {
-                drain_mcp_stderr_to_log(&name, stderr);
+                let scrubber = crate::stderr_log::StderrScrubber::new(
+                    secret_values.iter().map(|value| value.as_str()),
+                );
+                crate::stderr_log::drain_to_log(&name, stderr, scrubber);
             }
 
             Ok(McpClient::new_stdio(

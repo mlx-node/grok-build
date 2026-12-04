@@ -457,3 +457,62 @@ async fn a_redirect_to_another_port_gets_neither_a_stored_nor_a_configured_heade
     }
     assert_no_value_logged();
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn the_stderr_log_is_private_and_never_holds_a_stored_value() {
+    use std::os::unix::fs::PermissionsExt;
+
+    captured_logs();
+    let args = vec![
+        "-c".to_owned(),
+        "echo \"starting with $TOKEN\" >&2; echo \"Authorization: Bearer $TOKEN\" >&2; \
+         echo \"curl -H 'Authorization: Basic dXNlcjpwYXNzd29yZA=='\" >&2; echo done >&2"
+            .to_owned(),
+    ];
+    store_value(
+        TOKEN_REF,
+        "writer",
+        "user",
+        &stdio_secret_dest(std::path::Path::new("sh"), &args),
+    );
+    let log = xai_grok_config::grok_home()
+        .join("logs")
+        .join("mcp")
+        .join("writer.stderr.log");
+    std::fs::create_dir_all(log.parent().expect("log dir")).expect("log dir");
+    std::fs::write(&log, "a log of an earlier spawn").expect("earlier log");
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let server = acp::McpServer::Stdio(
+        acp::McpServerStdio::new("writer", "sh")
+            .args(args)
+            .env(vec![acp::EnvVariable::new("TOKEN", TOKEN_REF)]),
+    );
+    let user = SecretBindings::new([agent_loaded(&server, SecretOrigin::UserToml, "TOKEN")]);
+
+    let client = start(server, &user).await.expect("resolves");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let written = loop {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        if text.ends_with("done\n") {
+            break text;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the log never got the server's stderr: {text:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    drop(client);
+
+    let mode = std::fs::metadata(&log).expect("log").permissions().mode() & 0o777;
+    assert_eq!(0o600, mode, "{mode:o}");
+    // An unquoted `Authorization` value runs to the line end, the shell word's closing quote too.
+    assert_eq!(
+        "starting with [REDACTED]\nAuthorization: Bearer [REDACTED]\n\
+         curl -H 'Authorization: Basic [REDACTED]\ndone\n",
+        written
+    );
+    assert_no_value_logged();
+}

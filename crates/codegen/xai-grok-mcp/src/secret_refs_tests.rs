@@ -120,7 +120,7 @@ fn resolve(
     store: &StoreRead,
 ) -> Result<acp::McpServer, McpError> {
     let plan = plan(&server, Some(binding))?.expect("a ref to resolve");
-    apply(server, &plan, store)
+    apply(server, &plan, store).map(|(server, _)| server)
 }
 
 #[test]
@@ -166,6 +166,23 @@ fn a_user_toml_env_ref_resolves_and_leaves_other_values_alone() {
         ],
         env_of(&resolved)
     );
+}
+
+/// The stderr log scrubs exactly the values that came from refs.
+#[test]
+fn the_values_resolved_from_refs_come_back_beside_the_server() {
+    let args = ["-y", "@github/mcp"];
+    let server = stdio(&[("GITHUB_TOKEN", TOKEN_REF), ("MODE", "read")], &args);
+    let store = stored(TOKEN_REF, "github", "user", &stdio_dest(&args));
+    let binding = binding(SecretOrigin::UserToml, &["GITHUB_TOKEN"]);
+    let plan = plan(&server, Some(&binding))
+        .expect("plans")
+        .expect("a ref to resolve");
+
+    let (_, values) = apply(server, &plan, &store).expect("resolves");
+
+    let values: Vec<&str> = values.iter().map(|value| value.as_str()).collect();
+    assert_eq!(vec![SENTINEL], values);
 }
 
 #[test]

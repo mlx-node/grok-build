@@ -16,6 +16,7 @@
 //!      It works around rmcp's zero-backoff SSE reconnect loop.
 //!    - [`oauth_http_client`]: the OAuth client under it; token refreshes finish even when their request is cancelled.
 //!    - [`origin_bound_client`]: the reqwest client under both; configured headers never follow a redirect to another origin.
+//!    - `stderr_log`: copies a stdio server's stderr to its log file (0600), with secret values scrubbed.
 
 #![deny(clippy::indexing_slicing)]
 
@@ -52,6 +53,7 @@ pub mod oauth_http_client;
 pub mod origin_bound_client;
 pub mod owned_clients;
 mod secret_refs;
+mod stderr_log;
 pub use secret_refs::{RefSlot, stored_secret_refs};
 pub mod servers;
 pub mod shared_mcp_state;
