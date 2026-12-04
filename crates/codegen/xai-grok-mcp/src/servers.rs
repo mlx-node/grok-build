@@ -2421,9 +2421,10 @@ async fn probe_anonymous_access(
 }
 
 /// The credential store could not be read, so whether this server has a sign-in is unknown. A
-/// server that answers the configured headers alone needs none and connects as configured; the
-/// store error stands when the server challenges for credentials or the store holds an entry for
-/// it that cannot be read.
+/// server that answers the configured headers alone and offers no OAuth needs none and connects
+/// as configured. The store error stands when the server challenges for credentials, when it
+/// offers OAuth (it may also serve signed-in users, and the store may hold their sign-in), when
+/// that cannot be told, or when the store holds an entry for it that cannot be read.
 async fn decide_http_auth_without_store(
     server_name: &str,
     url: &str,
@@ -2434,17 +2435,66 @@ async fn decide_http_auth_without_store(
         return HttpAuthDecision::CredentialsUnavailable(error);
     }
     match probe_anonymous_access(server_name, url, headers).await {
-        AnonymousAccess::Accepted => {
-            tracing::warn!(
-                server = server_name,
-                status = error.status(),
-                error = %error,
-                "credential store unreadable; the server answers without a sign-in, connecting without OAuth"
-            );
-            HttpAuthDecision::NoOauthSupport
-        }
+        AnonymousAccess::Accepted => match oauth_offered(server_name, url).await {
+            OauthOffer::NotOffered => {
+                tracing::warn!(
+                    server = server_name,
+                    status = error.status(),
+                    error = %error,
+                    "credential store unreadable; the server answers without a sign-in and offers no OAuth, connecting without OAuth"
+                );
+                HttpAuthDecision::NoOauthSupport
+            }
+            OauthOffer::Offered | OauthOffer::Unknown => {
+                HttpAuthDecision::CredentialsUnavailable(error)
+            }
+            OauthOffer::Unreachable => HttpAuthDecision::Unreachable,
+        },
         AnonymousAccess::AuthChallenged => HttpAuthDecision::CredentialsUnavailable(error),
         AnonymousAccess::Unreachable => HttpAuthDecision::Unreachable,
+    }
+}
+
+/// Whether an MCP server publishes OAuth metadata.
+enum OauthOffer {
+    Offered,
+    NotOffered,
+    /// Discovery failed or timed out without a transport failure.
+    Unknown,
+    /// A discovery request never got an answer.
+    Unreachable,
+}
+
+/// Read from the server's metadata alone: this manager has no credential store set, so nothing
+/// is read from the agent's store.
+async fn oauth_offered(server_name: &str, url: &str) -> OauthOffer {
+    use rmcp::transport::auth::AuthError;
+
+    let manager = match rmcp::transport::auth::AuthorizationManager::new(url).await {
+        Ok(manager) => manager,
+        Err(e) => {
+            tracing::warn!(server = server_name, %e, "OAuth manager for discovery failed");
+            return OauthOffer::Unknown;
+        }
+    };
+    match crate::oauth::discover_metadata_bounded(&manager).await {
+        Ok(_) => OauthOffer::Offered,
+        Err(AuthError::NoAuthorizationSupport) => OauthOffer::NotOffered,
+        Err(e) => {
+            tracing::warn!(server = server_name, %e, "OAuth discovery failed");
+            let transport = match &e {
+                AuthError::HttpError(_) => true,
+                AuthError::DiscoveryRequestFailed { source, .. } => {
+                    source.downcast_ref::<reqwest::Error>().is_some()
+                }
+                _ => false,
+            };
+            if transport {
+                OauthOffer::Unreachable
+            } else {
+                OauthOffer::Unknown
+            }
+        }
     }
 }
 

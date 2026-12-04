@@ -5761,6 +5761,28 @@ fn locked_store() -> crate::credentials::McpCredentialError {
     xai_grok_secrets::SecretsError::Locked.into()
 }
 
+/// A server with no OAuth and no stream on GET: GET answers 405, POST answers `post_status` and
+/// records its headers.
+async fn spawn_server_without_oauth(
+    post_status: axum::http::StatusCode,
+) -> (String, FakeStreamableHttpHandles) {
+    use axum::response::IntoResponse;
+    let handles = FakeStreamableHttpHandles {
+        post_headers: Arc::new(parking_lot::Mutex::new(None)),
+    };
+    let post_handles = handles.clone();
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::get(|| async { axum::http::StatusCode::METHOD_NOT_ALLOWED }).post(
+            move |headers: axum::http::HeaderMap| async move {
+                *post_handles.post_headers.lock() = Some(headers);
+                post_status.into_response()
+            },
+        ),
+    );
+    (spawn_test_http_server(app).await, handles)
+}
+
 /// A locked or unreadable store does not stop a server that answers without a sign-in.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unreadable_store_connects_a_server_that_needs_no_sign_in() {
@@ -5768,7 +5790,7 @@ async fn an_unreadable_store_connects_a_server_that_needs_no_sign_in() {
         axum::http::StatusCode::OK,
         axum::http::StatusCode::BAD_REQUEST,
     ] {
-        let (url, handles) = spawn_fake_streamable_http(status).await;
+        let (url, handles) = spawn_server_without_oauth(status).await;
         let decision = decide_http_auth_without_store("fake", &url, &[], locked_store()).await;
         assert!(
             matches!(decision, HttpAuthDecision::NoOauthSupport),
@@ -5783,7 +5805,7 @@ async fn an_unreadable_store_connects_a_server_that_needs_no_sign_in() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unreadable_store_probes_with_the_configured_headers() {
-    let (url, handles) = spawn_fake_streamable_http(axum::http::StatusCode::OK).await;
+    let (url, handles) = spawn_server_without_oauth(axum::http::StatusCode::OK).await;
     let headers = [("X-Api-Key".to_string(), "key-123".to_string())];
     let decision = decide_http_auth_without_store("fake", &url, &headers, locked_store()).await;
     assert!(matches!(decision, HttpAuthDecision::NoOauthSupport));
@@ -5840,4 +5862,108 @@ async fn an_unreadable_stored_entry_keeps_its_error_without_a_request() {
         handles.post_headers.lock().is_none(),
         "the store holds a sign-in for it: no probe"
     );
+}
+
+/// A server with public tools: it answers a POST that carries no credentials, and it also
+/// publishes OAuth authorization-server metadata (and, with `resource_metadata`, the
+/// protected-resource document that names it).
+async fn spawn_public_server_offering_oauth(resource_metadata: bool) -> String {
+    use axum::response::IntoResponse;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("{base}/mcp");
+    let authorization_server = serde_json::json!({
+        "issuer": base,
+        "authorization_endpoint": format!("{base}/authorize"),
+        "token_endpoint": format!("{base}/token"),
+        "response_types_supported": ["code"],
+        "code_challenge_methods_supported": ["S256"],
+    });
+    let resource = serde_json::json!({ "resource": url, "authorization_servers": [base] });
+    let app = axum::Router::new()
+        .route(
+            "/mcp",
+            axum::routing::post(|| async { axum::http::StatusCode::OK }),
+        )
+        .fallback(move |req: axum::extract::Request| {
+            let authorization_server = authorization_server.clone();
+            let resource = resource.clone();
+            async move {
+                let path = req.uri().path();
+                if resource_metadata && path.starts_with("/.well-known/oauth-protected-resource") {
+                    return axum::Json(resource).into_response();
+                }
+                if path == "/.well-known/oauth-authorization-server" {
+                    return axum::Json(authorization_server).into_response();
+                }
+                axum::http::StatusCode::NOT_FOUND.into_response()
+            }
+        });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    url
+}
+
+/// The store may hold a sign-in for a server that offers OAuth, and nothing outside the store
+/// says whether it does: the store error stands even though the server answers anonymously.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_store_keeps_its_error_for_a_server_that_offers_oauth() {
+    for resource_metadata in [false, true] {
+        let url = spawn_public_server_offering_oauth(resource_metadata).await;
+        let decision = decide_http_auth_without_store("fake", &url, &[], locked_store()).await;
+        assert!(
+            matches!(
+                decision,
+                HttpAuthDecision::CredentialsUnavailable(ref e) if e.status() == "credentials_locked"
+            ),
+            "resource metadata {resource_metadata}: the store error must stand"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oauth_offer_is_read_from_metadata_alone() {
+    for resource_metadata in [false, true] {
+        let url = spawn_public_server_offering_oauth(resource_metadata).await;
+        assert!(
+            matches!(oauth_offered("fake", &url).await, OauthOffer::Offered),
+            "resource metadata {resource_metadata}"
+        );
+    }
+
+    let (url, _handles) = spawn_server_without_oauth(axum::http::StatusCode::OK).await;
+    assert!(matches!(
+        oauth_offered("fake", &url).await,
+        OauthOffer::NotOffered
+    ));
+
+    let failing = spawn_test_http_server(
+        axum::Router::new().fallback(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+    )
+    .await;
+    assert!(matches!(
+        oauth_offered("fake", &failing).await,
+        OauthOffer::Unknown
+    ));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed = format!("http://{}/mcp", listener.local_addr().unwrap());
+    drop(listener);
+    assert!(matches!(
+        oauth_offered("fake", &closed).await,
+        OauthOffer::Unreachable
+    ));
+}
+
+/// A server that streams on any GET keeps discovery from finishing: whether it offers OAuth stays
+/// unknown, so the store error stands (fail closed) even though it answers anonymously.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_store_keeps_its_error_when_discovery_cannot_finish() {
+    let (url, _handles) = spawn_fake_streamable_http(axum::http::StatusCode::OK).await;
+    let decision = decide_http_auth_without_store("fake", &url, &[], locked_store()).await;
+    assert!(matches!(
+        decision,
+        HttpAuthDecision::CredentialsUnavailable(ref e) if e.status() == "credentials_locked"
+    ));
 }
