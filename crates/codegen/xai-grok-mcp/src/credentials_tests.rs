@@ -422,6 +422,48 @@ async fn a_refresh_that_saves_after_a_removal_never_brings_the_sign_in_back() {
     }
 }
 
+/// A sign-in made while a refresh is in flight (another process, or a new sign-in after a reset)
+/// is newer than the refresh: the refresh's save, though stamped later, must not replace it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_never_replaces_a_sign_in_made_during_it() {
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    let refresher = adapter(&store, "gh");
+    refresher
+        .save(creds("at-1", Some("rt-1"), Some(10)))
+        .await
+        .unwrap();
+    let guard = refresher.acquire_refresh_guard().await.unwrap();
+    assert!(refresher.load().await.unwrap().is_some());
+
+    adapter(&store, "gh")
+        .save(creds("at-sign-in", Some("rt-sign-in"), Some(20)))
+        .await
+        .unwrap();
+    refresher
+        .save(creds("at-2", Some("rt-2"), Some(30)))
+        .await
+        .unwrap();
+    drop(guard);
+    assert_eq!(
+        access(&refresher.load().await.unwrap().unwrap()),
+        "at-sign-in"
+    );
+
+    let guard = refresher.acquire_refresh_guard().await.unwrap();
+    assert!(refresher.load().await.unwrap().is_some());
+    refresher
+        .save(creds("at-3", Some("rt-3"), Some(40)))
+        .await
+        .unwrap();
+    drop(guard);
+    assert_eq!(
+        access(&refresher.load().await.unwrap().unwrap()),
+        "at-3",
+        "a refresh of the entry it loaded saves"
+    );
+}
+
 #[test]
 fn a_failed_commit_keeps_every_sign_in() {
     let home = tempfile::tempdir().unwrap();
@@ -773,6 +815,43 @@ async fn a_refresh_cancelled_during_its_token_request_still_saves_the_rotated_to
     cancel_once_the_endpoint_has(crate::token_task::refresh(&manager), &spent, 1).await;
 
     next_refresh_spends_the_rotated_token(&store, &token_endpoint, &spent).await;
+}
+
+/// rmcp's own refresh, with a new sign-in saved while its token request is in flight: the sign-in
+/// stays, although the refresh stamps its save with a later time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sign_in_saved_during_an_rmcp_refresh_stays() {
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    sign_in(
+        &store,
+        "github",
+        &server_url(),
+        &creds("at-0", Some("rt-0"), Some(1)),
+    )
+    .unwrap();
+    let (token_endpoint, spent) = rotating_token_endpoint().await;
+    let manager = refresher(&store, &token_endpoint).await;
+
+    let refresh = tokio::spawn(async move { manager.refresh_token().await.map(drop) });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while spent.lock().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the token request never arrived"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    sign_in(
+        &store,
+        "github",
+        &server_url(),
+        &creds("at-new", Some("rt-new"), Some(now_secs())),
+    )
+    .unwrap();
+    refresh.await.unwrap().unwrap();
+
+    assert_eq!(stored_refresh_token(&store).as_deref(), Some("rt-new"));
 }
 
 /// An MCP endpoint that accepts one bearer token and answers every other with a 401 challenge.

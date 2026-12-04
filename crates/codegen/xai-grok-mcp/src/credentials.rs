@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use rmcp::transport::auth::{AuthError, CredentialRefreshGuard, StoredCredentials};
 use url::Url;
 use xai_grok_secrets::{CredentialStore, OAuthEntry, RefreshLock, SecretsError};
+use zeroize::Zeroizing;
 
 use crate::rmcp;
 
@@ -133,13 +134,16 @@ fn load_sign_in_in(
 }
 
 /// What a save ends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum SaveOf {
     /// A sign-in or token exchange: the entry is created or replaced.
     SignIn,
-    /// A refresh, which started from the stored entry: it only replaces that entry, so a removal
-    /// that ran while the refresh was in flight stays removed.
-    Refresh,
+    /// A refresh, which started from the stored entry holding `loaded_refresh_token`: it only
+    /// replaces that entry while it still holds that token, so a removal or reset that ran while
+    /// the refresh was in flight stays, and a sign-in made meanwhile is kept.
+    Refresh {
+        loaded_refresh_token: Option<Zeroizing<String>>,
+    },
 }
 
 /// A save older than the stored entry (by `token_received_at`) is skipped: a slow writer must not
@@ -157,12 +161,24 @@ fn save_sign_in_in(
         detail: json_error_detail(&e),
     })?;
     store.update(|document| {
-        if save_of == SaveOf::Refresh && !document.oauth.contains_key(&key) {
-            tracing::info!(
-                server = server_name,
-                "mcp credentials: skipping the save of a refresh whose sign-in was removed"
-            );
-            return Ok(());
+        if let SaveOf::Refresh {
+            loaded_refresh_token,
+        } = &save_of
+        {
+            let still_loaded = document
+                .oauth
+                .get(&key)
+                .and_then(|entry| decode(server_name, entry).ok())
+                .is_some_and(|stored| {
+                    refresh_token_secret(&stored).as_deref() == loaded_refresh_token.as_deref()
+                });
+            if !still_loaded {
+                tracing::info!(
+                    server = server_name,
+                    "mcp credentials: skipping the save of a refresh whose sign-in was removed or replaced"
+                );
+                return Ok(());
+            }
         }
         let stored = match document.oauth.get(&key).map(|e| decode(server_name, e)) {
             Some(Ok(stored)) => Some(stored),
@@ -343,6 +359,26 @@ fn access_token_secret(creds: Option<&StoredCredentials>) -> Option<String> {
         .map(|t| t.access_token().secret().clone())
 }
 
+fn refresh_token_secret(creds: &StoredCredentials) -> Option<Zeroizing<String>> {
+    use oauth2::TokenResponse as _;
+    creds
+        .token_response
+        .as_ref()
+        .and_then(|t| t.refresh_token())
+        .map(|t| Zeroizing::new(t.secret().clone()))
+}
+
+/// The refresh behind the guard rmcp holds now.
+#[derive(Default)]
+struct RefreshInFlight {
+    /// rmcp drops its guard when its future is dropped, but the save runs on the blocking pool
+    /// and outlives that; the save holds the lock until the rotated token is stored.
+    lock: Weak<RefreshLock>,
+    /// The refresh token the last load found; under a guard, that of the entry the refresh
+    /// started from.
+    loaded_refresh_token: Option<Zeroizing<String>>,
+}
+
 /// rmcp's view of one server's sign-in. Every load records the served token in `observed`.
 /// Refreshes hold the server's refresh lock from the load through the save, so processes sharing
 /// the store spend a rotating refresh token once.
@@ -352,10 +388,7 @@ pub struct McpCredentialStoreAdapter {
     observed: ObservedAccessToken,
     /// `None`: the store of the live agent home, opened on each call.
     store: Option<CredentialStore>,
-    /// The refresh lock behind the guard rmcp holds now. rmcp drops its guard when its future is
-    /// dropped, but the save runs on the blocking pool and outlives that; the save holds the lock
-    /// until the rotated token is stored.
-    refresh_lock: parking_lot::Mutex<Weak<RefreshLock>>,
+    refresh: parking_lot::Mutex<RefreshInFlight>,
 }
 
 impl McpCredentialStoreAdapter {
@@ -365,7 +398,7 @@ impl McpCredentialStoreAdapter {
             server_url,
             observed: ObservedAccessToken::default(),
             store: None,
-            refresh_lock: parking_lot::Mutex::new(Weak::new()),
+            refresh: parking_lot::Mutex::default(),
         }
     }
 
@@ -376,7 +409,7 @@ impl McpCredentialStoreAdapter {
             server_url: server_url.clone(),
             observed: ObservedAccessToken::default(),
             store: Some(store),
-            refresh_lock: parking_lot::Mutex::new(Weak::new()),
+            refresh: parking_lot::Mutex::default(),
         }
     }
 
@@ -412,14 +445,23 @@ impl rmcp::transport::auth::CredentialStore for McpCredentialStoreAdapter {
     async fn load(&self) -> std::result::Result<Option<StoredCredentials>, AuthError> {
         let creds = self.blocking(load_sign_in_in).await?;
         self.observed.record(access_token_secret(creds.as_ref()));
+        // rmcp's refresh loads once under its guard and refreshes from what it found; a save
+        // under the guard reads this back.
+        self.refresh.lock().loaded_refresh_token = creds.as_ref().and_then(refresh_token_secret);
         Ok(creds)
     }
 
     async fn save(&self, credentials: StoredCredentials) -> std::result::Result<(), AuthError> {
         // rmcp saves once per refresh guard; any other save is a sign-in.
-        let refresh_lock = std::mem::take(&mut *self.refresh_lock.lock()).upgrade();
+        let RefreshInFlight {
+            lock,
+            loaded_refresh_token,
+        } = std::mem::take(&mut *self.refresh.lock());
+        let refresh_lock = lock.upgrade();
         let save_of = if refresh_lock.is_some() {
-            SaveOf::Refresh
+            SaveOf::Refresh {
+                loaded_refresh_token,
+            }
         } else {
             SaveOf::SignIn
         };
@@ -442,7 +484,10 @@ impl rmcp::transport::auth::CredentialStore for McpCredentialStoreAdapter {
             self.blocking(|store, name, url| Ok(store.lock_oauth_refresh(&oauth_key(name, url))?))
                 .await?,
         );
-        *self.refresh_lock.lock() = Arc::downgrade(&lock);
+        *self.refresh.lock() = RefreshInFlight {
+            lock: Arc::downgrade(&lock),
+            loaded_refresh_token: None,
+        };
         Ok(Some(CredentialRefreshGuard::new(lock)))
     }
 }

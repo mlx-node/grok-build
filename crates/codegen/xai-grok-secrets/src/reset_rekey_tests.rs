@@ -8,7 +8,7 @@ use crate::backend::{FileBackend, KeychainBackend};
 use crate::enc::Envelope;
 use crate::error::SecretsError;
 use crate::key::KeyFetcher;
-use crate::model::StoredValue;
+use crate::model::{OAuthEntry, StoredValue};
 use crate::os::fake::FakeKeyStore;
 use crate::os::{DataKey, KeyDelete, key_account};
 use crate::select::{Selection, SelectionReason, StoreKind, UnavailableReason, canonical_home};
@@ -197,6 +197,44 @@ fn reset_in_a_process_without_the_keychain_deletes_the_files_and_says_so() {
         report.key
     );
     assert!(keys.key(&account(home.path())).is_some());
+}
+
+/// A refresh in another process holds its refresh lock and has loaded its entry when the reset
+/// runs. The reset does not wait for it; the refresh's save (which only replaces an entry that is
+/// still stored, as the MCP adapter's refresh save does) then finds no store and writes nothing:
+/// no new `credentials.enc`, no new key item.
+#[test]
+fn a_refresh_that_saves_after_a_reset_leaves_no_store_and_no_key_item() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let refreshing = keychain_process(home.path(), &keys);
+    let key = "gh:http://localhost/mcp";
+    let entry =
+        |token: &str| OAuthEntry::from_value(&serde_json::json!({ "refresh_token": token }));
+    refreshing
+        .update(|doc| {
+            doc.oauth.insert(key.to_owned(), entry("rt-0").unwrap());
+            Ok::<_, SecretsError>(())
+        })
+        .unwrap();
+    let refresh = refreshing.lock_oauth_refresh(key).unwrap();
+    assert!(refreshing.load().unwrap().oauth.contains_key(key));
+
+    keychain_process(home.path(), &keys).reset().unwrap();
+    refreshing
+        .update(|doc| {
+            if let Some(stored) = doc.oauth.get_mut(key) {
+                *stored = entry("rt-1").unwrap();
+            }
+            Ok::<_, SecretsError>(())
+        })
+        .unwrap();
+    drop(refresh);
+
+    assert!(!home.path().join(ENCRYPTED_FILE).exists());
+    assert!(keys.key(&account(home.path())).is_none());
+    assert_eq!(keys.adds(), 1, "no new key item");
+    assert!(refreshing.load().unwrap().is_empty());
 }
 
 #[test]
