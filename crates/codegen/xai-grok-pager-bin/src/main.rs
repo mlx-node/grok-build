@@ -1243,6 +1243,26 @@ fn dispatch_doctor_if_requested(args: &PagerArgs) -> bool {
     }
     true
 }
+fn dispatch_credentials_store_if_requested(args: &PagerArgs) -> bool {
+    if !matches!(args.command, Some(Command::CredentialsStore)) {
+        return false;
+    }
+    match xai_grok_secrets::open_default() {
+        Ok(store) => {
+            let selection = store.selection();
+            println!(
+                "storage={} reason={}",
+                selection.kind.as_str(),
+                selection.reason.as_str()
+            );
+        }
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::exit(1);
+        }
+    }
+    true
+}
 fn main() {
     // Before anything can open the credential store; tests and library users never make this call.
     xai_grok_secrets::allow_os_store();
@@ -1253,7 +1273,10 @@ fn main() {
         eprintln!("mlx-agent: {err:#}");
         std::process::exit(1);
     }
-    if dispatch_version_if_requested(&args) || dispatch_doctor_if_requested(&args) {
+    if dispatch_version_if_requested(&args)
+        || dispatch_doctor_if_requested(&args)
+        || dispatch_credentials_store_if_requested(&args)
+    {
         return;
     }
     xai_grok_pager_minimal::install();
@@ -1404,6 +1427,9 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
             }
             Command::Doctor(_) => {
                 unreachable!("doctor was consumed before runtime startup")
+            }
+            Command::CredentialsStore => {
+                unreachable!("credentials-store was consumed before runtime startup")
             }
             Command::Inspect { json } => {
                 let cwd = std::env::current_dir().unwrap_or_default();

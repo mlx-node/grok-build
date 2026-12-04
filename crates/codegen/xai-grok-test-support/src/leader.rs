@@ -171,7 +171,7 @@ impl LeaderFixture {
     ) -> io::Result<Self> {
         let socket = sandbox.grok_home().join("leader.sock");
         let lock = sandbox.grok_home().join("leader.lock");
-        let mut cmd = std::process::Command::new(binary);
+        let mut cmd = crate::agent_command_at(binary);
         cmd.args([
             "agent",
             "leader",
@@ -558,7 +558,7 @@ impl LeaderStdioClient {
         leader_socket: PathBuf,
         registration: FixtureClientRegistration,
     ) -> io::Result<Self> {
-        let mut cmd = tokio::process::Command::new(binary);
+        let mut cmd = crate::agent_tokio_command_at(binary);
         cmd.args(["agent", "--leader", "stdio"]).current_dir(cwd);
         let mut process = TestProcess::spawn(
             cmd,

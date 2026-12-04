@@ -94,6 +94,9 @@ See README.md in the agent home for more information.
     /// Show what the agent home (~/.mlx-agent) uses on disk
     #[command(name = "du", visible_alias = "disk-usage")]
     DiskUsage(crate::disk_usage_cmd::DiskUsageArgs),
+    /// Print the credential store this process uses as `storage=<kind> reason=<why>`
+    #[command(name = "credentials-store", hide = true)]
+    CredentialsStore,
     /// Open the Agent Dashboard view at startup.
     /// The dashboard shows every session, top-level and subagents.
     /// Disabled when `[dashboard].enabled = false` in `~/.mlx-agent/config.toml` or when the `GROK_AGENT_DASHBOARD=0` env var is set.

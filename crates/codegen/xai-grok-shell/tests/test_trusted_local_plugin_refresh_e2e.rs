@@ -219,7 +219,7 @@ async fn headless_session_refreshes_trusted_local_plugin_and_writes_session_json
     assert!(!installed.path.join("agents/new.md").exists());
 
     let workdir = git_workdir();
-    let mut cmd = tokio::process::Command::new(grok_binary());
+    let mut cmd = agent_tokio_command_at(grok_binary());
     cmd.args([
         "-p",
         "say hello",

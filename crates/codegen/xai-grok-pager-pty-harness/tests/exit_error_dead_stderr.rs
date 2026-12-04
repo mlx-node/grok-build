@@ -11,12 +11,13 @@
 use std::process::{Command, Stdio};
 
 use xai_grok_pager_pty_harness::pager_binary;
+use xai_grok_test_support::{AgentEnvClear as _, agent_command_at};
 
 /// `grok <args>` in an isolated, credential-less home.
 fn grok_command(home: &std::path::Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new(pager_binary().expect("resolve pager binary"));
+    let mut cmd = agent_command_at(pager_binary().expect("resolve pager binary"));
     cmd.args(args)
-        .env_clear()
+        .agent_env_clear()
         .env("HOME", home)
         .env("GROK_HOME", home)
         .env("PATH", std::env::var("PATH").unwrap_or_default())

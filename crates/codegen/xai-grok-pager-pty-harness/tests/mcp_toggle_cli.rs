@@ -1,9 +1,10 @@
 //! CLI-seam tests for `grok mcp enable`/`disable`/`add`/`list` against the real pager binary: no-op
 //! toggles leave config.toml alone, policy refusals fire before any write, list reports verdicts.
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use xai_grok_pager_pty_harness::pager_binary;
+use xai_grok_test_support::{AgentEnvClear as _, agent_command_at};
 
 struct ToggleEnv {
     _temp: tempfile::TempDir,
@@ -53,9 +54,9 @@ fn blocked_env(user_config: &str) -> ToggleEnv {
 
 fn run_mcp(env: &ToggleEnv, args: &[&str]) -> std::process::Output {
     let binary = pager_binary().expect("real pager binary is required when this test is selected");
-    let mut command = Command::new(binary);
+    let mut command = agent_command_at(binary);
     command
-        .env_clear()
+        .agent_env_clear()
         .env("HOME", &env.home)
         .env("GROK_HOME", &env.grok_home)
         .env("SHELL", "/bin/sh")
