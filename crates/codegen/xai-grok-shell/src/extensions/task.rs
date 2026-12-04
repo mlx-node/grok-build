@@ -1,5 +1,5 @@
-use xai_acp_lib::acp;
 use serde::{Deserialize, Serialize};
+use xai_acp_lib::acp;
 use xai_grok_tools::types::{KillOutcome, KillSource, TaskSnapshot};
 
 use xai_grok_tools::implementations::grok_build::task::types::{
@@ -349,8 +349,7 @@ impl SubagentSnapshotDto {
 // ── Helpers ──────────────────────────────────────────────────────────────
 
 fn parse<T: serde::de::DeserializeOwned>(args: &acp::ExtRequest) -> Result<T, acp::Error> {
-    serde_json::from_str(args.params.get())
-        .map_err(|e| acp::Error::invalid_params().data(format!("invalid params: {e}")))
+    serde_json::from_str(args.params.get()).map_err(|e| super::invalid_params(&e))
 }
 
 fn respond<T: Serialize>(result: Result<T, impl std::fmt::Display>) -> ExtResult {

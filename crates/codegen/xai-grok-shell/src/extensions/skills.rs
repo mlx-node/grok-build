@@ -1,5 +1,5 @@
-use xai_acp_lib::acp;
 use serde::{Deserialize, Serialize};
+use xai_acp_lib::acp;
 
 use crate::extensions::agent_runtime::AgentRuntime;
 use crate::util::config as cli_config;
@@ -321,7 +321,7 @@ pub async fn handle(
 ) -> ExtResult {
     match args.method.as_ref() {
         "x.ai/skills/add" => {
-            let req: SkillsAddRequest = serde_json::from_str(args.params.get())?;
+            let req: SkillsAddRequest = super::parse_params(args)?;
             let cwd = req.cwd.as_deref().unwrap_or(".");
 
             // Resolve to absolute path so config entries work from any cwd.
@@ -367,7 +367,7 @@ pub async fn handle(
         }
 
         "x.ai/skills/remove" => {
-            let req: SkillsRemoveRequest = serde_json::from_str(args.params.get())?;
+            let req: SkillsRemoveRequest = super::parse_params(args)?;
             let cwd = req.cwd.as_deref().unwrap_or(".");
 
             // Resolve so relative/tilde paths match what was saved by add.
@@ -422,7 +422,7 @@ pub async fn handle(
         }
 
         SKILLS_LIST_METHOD => {
-            let req: SkillsListRequest = serde_json::from_str(args.params.get())?;
+            let req: SkillsListRequest = super::parse_params(args)?;
             let skills = reload_skills(&req.cwd, plugin_registry, compat).await;
             // Sessions otherwise learn about disk changes only from inotify,
             // which misses writes made through another NFS client.
@@ -431,7 +431,7 @@ pub async fn handle(
         }
 
         "x.ai/workflows/list" => {
-            let req: WorkflowsListRequest = serde_json::from_str(args.params.get())?;
+            let req: WorkflowsListRequest = super::parse_params(args)?;
             let Some(handle) = agent.session_handle_waiting_for_load(&req.session_id).await else {
                 return super::to_ext_response(Err::<serde_json::Value, _>(anyhow::anyhow!(
                     "unknown session id: {}",
@@ -513,7 +513,7 @@ pub async fn handle(
         }
 
         SKILLS_TOGGLE_METHOD => {
-            let req: SkillsToggleRequest = serde_json::from_str(args.params.get())?;
+            let req: SkillsToggleRequest = super::parse_params(args)?;
             let cwd = req.cwd.as_deref().unwrap_or(".");
 
             // Validate the skill name exists before modifying config.

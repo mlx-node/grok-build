@@ -2,9 +2,9 @@ use crate::extensions::agent_runtime::AgentRuntime;
 use crate::extensions::routing::RequestMeta;
 use crate::session::ExtMethodResult;
 use crate::terminal::{self, KillOutcome};
-use xai_acp_lib::acp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use xai_acp_lib::acp;
 
 type ExtResult = Result<acp::ExtResponse, acp::Error>;
 
@@ -129,8 +129,7 @@ pub struct KillTerminalResponse {
 pub struct ReleaseTerminalResponse {}
 
 fn parse<T: serde::de::DeserializeOwned>(args: &acp::ExtRequest) -> Result<T, acp::Error> {
-    serde_json::from_str(args.params.get())
-        .map_err(|e| acp::Error::invalid_params().data(format!("invalid params: {e}")))
+    serde_json::from_str(args.params.get()).map_err(|e| super::invalid_params(&e))
 }
 
 fn respond<T: Serialize>(result: Result<T, impl std::fmt::Display>) -> ExtResult {

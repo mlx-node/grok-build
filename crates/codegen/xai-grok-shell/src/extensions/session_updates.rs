@@ -327,8 +327,8 @@ pub async fn handle(
 ) -> ExtResult {
     let _timer = crate::instrumentation_timer!("session.ext.bulk_updates");
 
-    let request: Request = serde_json::from_str(args.params.get())
-        .map_err(|e| acp::Error::invalid_params().data(e.to_string()))?;
+    let request: Request =
+        serde_json::from_str(args.params.get()).map_err(|e| super::invalid_params(&e))?;
 
     let target_client_id = request
         .meta
