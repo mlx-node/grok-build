@@ -34,7 +34,7 @@ pub enum SecretsError {
     Moved,
     #[error(
         "the system keychain no longer holds the key of {}; the MCP sign-ins and secret values in \
-         it cannot be read and are set aside at the next change: sign in and set them again",
+         it cannot be read and are set aside on the next try: sign in and set them again",
         .enc.display()
     )]
     Reset { enc: PathBuf },

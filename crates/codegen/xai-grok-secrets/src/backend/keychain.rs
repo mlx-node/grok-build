@@ -26,14 +26,15 @@ mod tests;
 ///        account ≠ this home's ─► credentials_moved
 ///        (gen, mtime, len) as last seen ─► cached document
 ///        key Found ─► decrypt (tag fails ─► corrupt, left as it is)
-///        key NotFound ─► credentials_reset; under the lock the file is set aside and the store
-///                        starts empty
+///        key NotFound ─► under the lock the file is set aside and the store starts empty;
+///                        the store reports the reset once
 ///        Locked / Denied / TimedOut ─► credentials_locked, never the file store
 /// write  file exists ─► its key, never a new one
 ///        no file ─► the existing key item, or an add-only new one after an explicit NotFound
 /// ```
 #[derive(Debug)]
 pub(crate) struct KeychainBackend {
+    home: PathBuf,
     path: PathBuf,
     key: Arc<KeyFetcher>,
     cache: Mutex<Option<Cached>>,
@@ -65,6 +66,7 @@ enum Loaded {
 impl KeychainBackend {
     pub(crate) fn new(home: &Path, key: Arc<KeyFetcher>) -> Self {
         Self {
+            home: home.to_path_buf(),
             path: home.join(ENCRYPTED_FILE),
             key,
             cache: Mutex::new(None),
@@ -159,9 +161,12 @@ impl Backend for KeychainBackend {
         match self.load()? {
             Loaded::Missing => Ok(Credentials::default()),
             Loaded::Document(document) => Ok(document),
-            Loaded::KeyGone => Err(SecretsError::Reset {
-                enc: self.path.clone(),
-            }),
+            // Set aside now, not at the next write: the sign-in that would write first reads the
+            // store, so a read that kept failing would block the only way out.
+            Loaded::KeyGone => {
+                let lock = StoreLock::acquire(&self.home)?;
+                self.read_for_update(&lock)
+            }
         }
     }
 

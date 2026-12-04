@@ -13,8 +13,9 @@
 //! Invariants:
 //! - Every write holds `$GROK_HOME/credentials.lock`. A lock that cannot be taken fails the write.
 //! - A document that exists but cannot be read is an error, never an empty store. The one
-//!   exception: `credentials.enc` whose key item is gone can never be read again; reads report
-//!   `credentials_reset`, and the next update renames the file aside and starts empty.
+//!   exception: `credentials.enc` whose key item is gone can never be read again; the first read
+//!   or update renames it aside under the lock and starts empty, and the store reports the reset
+//!   once.
 //! - The data key is created only after an explicit `NotFound`, under the lock, add-only; a failed
 //!   or slow keychain read never leads to a new key.
 //! - OS key store calls run on their own thread; a caller waits at most 8 s.
@@ -45,7 +46,7 @@ pub use model::{Credentials, OAuthEntry, StoredValue};
 pub use select::{
     STORE_ENV, Selection, SelectionReason, StoreKind, UnavailableReason, allow_os_store,
 };
-pub use store::{CredentialStore, open_at, open_default};
+pub use store::{CredentialStore, KEY_RESET_NOTICE, open_at, open_default};
 
 /// The plaintext document of the file backend, inside the agent home.
 pub const PLAINTEXT_FILE: &str = "credentials.json";

@@ -17,6 +17,11 @@ use crate::select::{Backing, Selection, StoreKind, canonical_home, select};
 #[path = "store_tests.rs"]
 mod tests;
 
+/// What the agent tells the user once after this process set aside an encrypted store whose
+/// keychain key is gone.
+pub const KEY_RESET_NOTICE: &str = "MCP sign-ins and secret values were reset because the system \
+     keychain no longer holds the key of the credential store; sign in and set them again.";
+
 /// One store per canonical agent home, decided on first open and kept for the life of the process.
 static PINNED: LazyLock<Mutex<HashMap<PathBuf, CredentialStore>>> = LazyLock::new(Default::default);
 
@@ -34,6 +39,8 @@ struct Inner {
     backend: Box<dyn Backend>,
     /// This process deleted the old OAuth file and has not reported it yet.
     legacy_reset: AtomicBool,
+    /// [`KEY_RESET_NOTICE`] was handed out.
+    key_reset_reported: AtomicBool,
 }
 
 impl CredentialStore {
@@ -49,6 +56,7 @@ impl CredentialStore {
                 selection,
                 backend,
                 legacy_reset: AtomicBool::new(false),
+                key_reset_reported: AtomicBool::new(false),
             }),
         }
     }
@@ -66,19 +74,21 @@ impl CredentialStore {
         &self.inner.home
     }
 
-    /// The encrypted file this process set aside because the keychain no longer holds its key
-    /// (status `credentials_reset`): the sign-ins and values in it are gone from the store.
+    /// The encrypted file this process set aside because the keychain no longer holds its key:
+    /// the sign-ins and values in it are gone from the store.
     pub fn set_aside(&self) -> Option<PathBuf> {
         self.inner.backend.set_aside()
     }
 
-    /// [`LEGACY_RESET_NOTICE`] the first time it is asked for after this process deleted the old
-    /// OAuth file; `None` after that and in every other process.
+    /// A reset this process caused and has not reported yet, each once: [`LEGACY_RESET_NOTICE`]
+    /// after it deleted the old OAuth file, [`KEY_RESET_NOTICE`] after it set aside an encrypted
+    /// store whose key is gone. `None` once both are reported and in every other process.
     pub fn take_reset_notice(&self) -> Option<&'static str> {
-        self.inner
-            .legacy_reset
-            .swap(false, Ordering::SeqCst)
-            .then_some(LEGACY_RESET_NOTICE)
+        if self.inner.legacy_reset.swap(false, Ordering::SeqCst) {
+            return Some(LEGACY_RESET_NOTICE);
+        }
+        (self.set_aside().is_some() && !self.inner.key_reset_reported.swap(true, Ordering::SeqCst))
+            .then_some(KEY_RESET_NOTICE)
     }
 
     /// Serialize OAuth refreshes of one `"<server>:<url>"` entry across processes. Hold it from
@@ -148,6 +158,7 @@ fn open_with(
             selection,
             backend,
             legacy_reset: AtomicBool::new(legacy_reset),
+            key_reset_reported: AtomicBool::new(false),
         }),
     };
     pinned.insert(home, store.clone());

@@ -12,7 +12,7 @@ use crate::model::StoredValue;
 use crate::os::fake::FakeKeyStore;
 use crate::os::{DataKey, KeyRead, key_account};
 use crate::select::{Selection, SelectionReason, StoreKind, canonical_home};
-use crate::store::CredentialStore;
+use crate::store::{CredentialStore, KEY_RESET_NOTICE};
 use crate::{ENCRYPTED_FILE, PLAINTEXT_FILE};
 
 const SECRET: &str = "lin_api_SECRET_0123456789";
@@ -155,7 +155,7 @@ fn a_tampered_file_is_corrupt_and_left_as_it_is() {
 }
 
 #[test]
-fn a_lost_key_reports_reset_then_sets_the_file_aside_on_the_next_change() {
+fn a_lost_key_sets_the_file_aside_on_the_first_read_and_reports_it_once() {
     let home = tempfile::tempdir().unwrap();
     let keys = FakeKeyStore::new();
     put(&process(home.path(), &keys), "old", SECRET).unwrap();
@@ -163,16 +163,11 @@ fn a_lost_key_reports_reset_then_sets_the_file_aside_on_the_next_change() {
     keys.remove(&account(home.path()));
 
     let store = process(home.path(), &keys);
-    let err = store.load().unwrap_err();
-    assert!(matches!(err, SecretsError::Reset { .. }), "{err:?}");
-    assert_eq!(err.status(), "credentials_reset");
-    assert_eq!(store.set_aside(), None, "a plain read changes nothing");
-    assert_eq!(
-        std::fs::read(home.path().join(ENCRYPTED_FILE)).unwrap(),
-        sealed
+    assert_eq!(store.take_reset_notice(), None, "nothing was reset yet");
+    assert!(
+        store.load().unwrap().is_empty(),
+        "a read starts the store empty, so a sign-in can follow"
     );
-
-    put(&store, "new", "fresh").unwrap();
     let orphan = store
         .set_aside()
         .expect("the unreadable file was set aside");
@@ -185,7 +180,39 @@ fn a_lost_key_reports_reset_then_sets_the_file_aside_on_the_next_change() {
         "{orphan:?}"
     );
     assert_eq!(std::fs::read(&orphan).unwrap(), sealed);
+    assert!(!home.path().join(ENCRYPTED_FILE).exists());
+    assert_eq!(store.take_reset_notice(), Some(KEY_RESET_NOTICE));
+    assert_eq!(store.take_reset_notice(), None, "reported once");
+
+    let other = process(home.path(), &keys);
+    assert!(other.load().unwrap().is_empty());
+    assert_eq!(
+        other.set_aside(),
+        None,
+        "only one process sets the file aside"
+    );
+    assert_eq!(other.take_reset_notice(), None);
+
+    put(&store, "new", "fresh").unwrap();
     assert_eq!(keys.adds(), 2, "a new key for the new file");
+    let doc = process(home.path(), &keys).load().unwrap();
+    assert!(!doc.values.contains_key("old"));
+    assert_eq!(doc.values["new"].value.as_str(), "fresh");
+}
+
+#[test]
+fn a_lost_key_found_by_an_update_sets_the_file_aside_before_writing() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    put(&process(home.path(), &keys), "old", SECRET).unwrap();
+    let sealed = std::fs::read(home.path().join(ENCRYPTED_FILE)).unwrap();
+    keys.remove(&account(home.path()));
+
+    let store = process(home.path(), &keys);
+    put(&store, "new", "fresh").unwrap();
+    let orphan = store.set_aside().expect("set aside by the update");
+    assert_eq!(std::fs::read(&orphan).unwrap(), sealed);
+    assert_eq!(store.take_reset_notice(), Some(KEY_RESET_NOTICE));
     let doc = process(home.path(), &keys).load().unwrap();
     assert!(!doc.values.contains_key("old"));
     assert_eq!(doc.values["new"].value.as_str(), "fresh");
