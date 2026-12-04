@@ -10221,6 +10221,7 @@ dependencies = [
  "xai-grok-extra-ca",
  "xai-grok-pager",
  "xai-grok-pager-minimal",
+ "xai-grok-secrets",
  "xai-grok-shell",
  "xai-grok-telemetry",
  "xai-grok-version",

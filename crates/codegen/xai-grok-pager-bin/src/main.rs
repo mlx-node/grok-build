@@ -1244,6 +1244,8 @@ fn dispatch_doctor_if_requested(args: &PagerArgs) -> bool {
     true
 }
 fn main() {
+    // Before anything can open the credential store; tests and library users never make this call.
+    xai_grok_secrets::allow_os_store();
     xai_grok_version::set_full_version(env!("VERSION_WITH_COMMIT"));
     xai_grok_telemetry::startup::mark_process_start();
     let args = PagerArgs::parse_cli();
