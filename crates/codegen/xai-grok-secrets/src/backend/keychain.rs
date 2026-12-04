@@ -326,7 +326,14 @@ impl Backend for KeychainBackend {
             },
         };
         let generation = current.map_or(1, |(envelope, _)| envelope.generation.wrapping_add(1));
-        self.seal(&key, generation, credentials)
+        // A link under the agent home is written through (dotfile-managed homes); a link to
+        // another home's store never gets here, its envelope names that home's key item.
+        self.seal(
+            &key,
+            generation,
+            credentials,
+            xai_grok_config::fs_atomic::write_user_file_atomically,
+        )
     }
 
     fn set_aside(&self) -> Option<PathBuf> {
@@ -336,7 +343,8 @@ impl Backend for KeychainBackend {
     /// The file names the key item of the home it was written in, which is not this one after the
     /// home moved. Its document is opened with that item's key and sealed again with this home's
     /// key (an add-only new item after an explicit `NotFound`). The other item is left in place:
-    /// a copy of the old home may still use it.
+    /// a copy of the old home may still use it. The sealed file replaces the name in this home: a
+    /// link to the old home's store is replaced, never written through.
     fn rekey(&self, lock: &StoreLock) -> Result<Rekeyed> {
         let Some((envelope, _)) = self.envelope_of_any_account()? else {
             return Ok(Rekeyed::NoStore);
@@ -361,7 +369,24 @@ impl Backend for KeychainBackend {
             Some(key) => key,
             None => self.key.create(lock)?,
         };
-        self.seal(&key, envelope.generation.wrapping_add(1), &document)?;
+        let link_target = match other_copy(&self.path)? {
+            Some(OtherCopy::LinkTarget(target)) => Some(target),
+            _ => None,
+        };
+        self.seal(
+            &key,
+            envelope.generation.wrapping_add(1),
+            &document,
+            xai_grok_config::fs_atomic::write_atomically,
+        )?;
+        if let Some(target) = link_target {
+            tracing::warn!(
+                link = %self.path.display(),
+                target = %target.display(),
+                "credentials: rekey replaced the link with this agent home's own store; the file \
+                 it pointed at belongs to another agent home and was left as it is"
+            );
+        }
         tracing::info!(
             path = %self.path.display(),
             "credentials: sealed the encrypted store with the key item of this agent home"
@@ -410,16 +435,21 @@ impl KeychainBackend {
         }
     }
 
-    /// Seal `credentials` as write number `generation` and replace the file. Only callable with
-    /// the store lock held.
-    fn seal(&self, key: &DataKey, generation: u64, credentials: &Credentials) -> Result<()> {
+    /// Seal `credentials` as write number `generation` and replace the file with `write`. Only
+    /// callable with the store lock held.
+    fn seal(
+        &self,
+        key: &DataKey,
+        generation: u64,
+        credentials: &Credentials,
+        write: fn(&Path, &str, Option<u32>) -> std::io::Result<()>,
+    ) -> Result<()> {
         let envelope = enc::seal(key, self.key.account(), generation, credentials)
             .map_err(|detail| invalid_data(&self.path, detail))?;
         let text = envelope
             .to_json()
             .map_err(|e| invalid_data(&self.path, e.to_string()))?;
-        xai_grok_config::fs_atomic::write_user_file_atomically(&self.path, &text, Some(0o600))
-            .map_err(|e| SecretsError::io(&self.path, e))?;
+        write(&self.path, &text, Some(0o600)).map_err(|e| SecretsError::io(&self.path, e))?;
         let metadata =
             std::fs::metadata(&self.path).map_err(|e| SecretsError::io(&self.path, e))?;
         *self.cache.lock() = Some(Cached {

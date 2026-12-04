@@ -294,6 +294,121 @@ fn rekey_seals_a_moved_store_with_this_homes_key_and_keeps_every_value() {
     assert_eq!(envelope(new_home.path()).generation, old_generation + 1);
 }
 
+/// `GROK_HOME` pointed at a test home while held; tests that set it run one at a time. A store
+/// writes through a link under the live agent home, so link tests need their home to be it.
+#[cfg(unix)]
+struct LiveHome {
+    previous: Option<std::ffi::OsString>,
+    _serial: parking_lot::MutexGuard<'static, ()>,
+}
+
+#[cfg(unix)]
+impl LiveHome {
+    fn set(home: &Path) -> LiveHome {
+        static SERIAL: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let serial = SERIAL.lock();
+        let previous = std::env::var_os("GROK_HOME");
+        // SAFETY: the tests that change GROK_HOME hold SERIAL; every other reader goes through
+        // std's own environment lock.
+        unsafe { std::env::set_var("GROK_HOME", canonical_home(home).unwrap()) };
+        LiveHome {
+            previous,
+            _serial: serial,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LiveHome {
+    fn drop(&mut self) {
+        // SAFETY: as in `LiveHome::set`.
+        unsafe {
+            match self.previous.take() {
+                Some(previous) => std::env::set_var("GROK_HOME", previous),
+                None => std::env::remove_var("GROK_HOME"),
+            }
+        }
+    }
+}
+
+/// `credentials.enc` here is a link to another home's store, which names that home's key item
+/// (so this home reports `credentials_moved`). Rekey gives this home its own file in place of the
+/// link and leaves the other home's store byte for byte as it was.
+#[cfg(unix)]
+#[test]
+fn rekey_through_a_link_to_another_homes_store_leaves_that_store_as_it_is() {
+    use crate::test_logs::warnings_of;
+
+    let other = tempfile::tempdir().unwrap();
+    let here = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    put(&keychain_process(other.path(), &keys), "a", SECRET).unwrap();
+    let other_file = canonical_home(other.path()).unwrap().join(ENCRYPTED_FILE);
+    let before = std::fs::read(&other_file).unwrap();
+    let link = here.path().join(ENCRYPTED_FILE);
+    std::os::unix::fs::symlink(&other_file, &link).unwrap();
+
+    let (rekeyed, warnings) = {
+        let _live = LiveHome::set(here.path());
+        warnings_of(|| keychain_process(here.path(), &keys).rekey())
+    };
+
+    assert_eq!(rekeyed.unwrap(), Rekeyed::Rekeyed);
+    assert!(
+        std::fs::read(&other_file).unwrap() == before,
+        "the other home's store is untouched"
+    );
+    assert!(
+        !std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(envelope(here.path()).account, account(here.path()));
+    assert!(
+        warnings.contains(&other_file.display().to_string()),
+        "the warning names the file left alone: {warnings}"
+    );
+    for home in [other.path(), here.path()] {
+        assert_eq!(
+            keychain_process(home, &keys).load().unwrap().values["a"]
+                .value
+                .as_str(),
+            SECRET
+        );
+    }
+}
+
+/// A link under the live agent home to this home's own store (a dotfile-managed home) is
+/// written through: the link stays and its target gets the write.
+#[cfg(unix)]
+#[test]
+fn a_write_follows_a_link_to_this_homes_own_store() {
+    let here = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let _live = LiveHome::set(here.path());
+    let store = keychain_process(here.path(), &keys);
+    put(&store, "a", SECRET).unwrap();
+    let managed = canonical_home(here.path()).unwrap().join("managed");
+    std::fs::create_dir(&managed).unwrap();
+    let target = managed.join(ENCRYPTED_FILE);
+    let link = here.path().join(ENCRYPTED_FILE);
+    std::fs::rename(&link, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    put(&store, "b", "second").unwrap();
+
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let doc = keychain_process(here.path(), &keys).load().unwrap();
+    assert_eq!(doc.values["b"].value.as_str(), "second");
+    assert_eq!(envelope(&managed).generation, 2);
+}
+
 #[test]
 fn rekey_uses_a_key_item_this_home_already_has() {
     let old_home = tempfile::tempdir().unwrap();
