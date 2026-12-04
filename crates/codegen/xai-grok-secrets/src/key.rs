@@ -16,7 +16,7 @@ use zeroize::Zeroize;
 
 use crate::error::{Result, SecretsError};
 use crate::lock::StoreLock;
-use crate::os::{DataKey, KeyAdd, KeyRead, OsKeyStore};
+use crate::os::{DataKey, KeyAdd, KeyDelete, KeyRead, OsKeyStore};
 
 #[cfg(test)]
 #[path = "key_tests.rs"]
@@ -71,6 +71,11 @@ impl KeyFetcher {
 
     pub(crate) fn account(&self) -> &str {
         &self.account
+    }
+
+    /// A fetcher for another account's item in the same OS store, with the same wait.
+    pub(crate) fn for_account(&self, account: &str) -> Arc<Self> {
+        Self::new(Arc::clone(&self.store), account.to_owned(), self.wait)
     }
 
     /// The key item's state. Concurrent callers share one OS read; once found, the key is
@@ -192,6 +197,22 @@ impl KeyFetcher {
                 detail: "the new key item cannot be read back".to_owned(),
             }),
         }
+    }
+
+    /// Delete the key item. Only for a caller that holds the store lock and has already removed
+    /// every file the key sealed. A held key is dropped whatever the OS answers, so this process
+    /// never seals a new file with it.
+    pub(crate) fn delete(self: &Arc<Self>, lock: &StoreLock) -> Result<KeyDelete> {
+        let store = Arc::clone(&self.store);
+        let account = self.account.clone();
+        let held = lock.keep_held();
+        let delete = move || {
+            let deleted = store.delete(&account);
+            drop(held);
+            deleted
+        };
+        self.state.lock().key = None;
+        self.on_thread(delete)
     }
 
     fn found(&self, read: KeyRead) -> Result<Option<DataKey>> {

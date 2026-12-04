@@ -15,6 +15,7 @@ use crate::error::Result;
 use crate::lock::StoreLock;
 use crate::model::Credentials;
 use crate::select::StoreKind;
+use crate::store::Rekeyed;
 
 pub(crate) trait Backend: Send + Sync + std::fmt::Debug {
     fn kind(&self) -> StoreKind;
@@ -36,4 +37,13 @@ pub(crate) trait Backend: Send + Sync + std::fmt::Debug {
     fn set_aside(&self) -> Option<PathBuf> {
         None
     }
+
+    /// Seal the encrypted store of a home that moved under the key item of the home in use. Only
+    /// callable with the store lock held.
+    fn rekey(&self, _lock: &StoreLock) -> Result<Rekeyed> {
+        Ok(Rekeyed::NoStore)
+    }
+
+    /// The encrypted store files were deleted: forget what was read from them.
+    fn forget_encrypted(&self) {}
 }

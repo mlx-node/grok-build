@@ -366,7 +366,7 @@ fn file_process(home: &Path) -> CredentialStore {
             kind: StoreKind::File,
             reason: SelectionReason::Unavailable(crate::select::UnavailableReason::NotBuilt),
         },
-        Box::new(FileBackend::new(&home)),
+        Box::new(FileBackend::new(&home, false)),
     )
 }
 

@@ -6,16 +6,25 @@ use std::sync::{Arc, LazyLock};
 use parking_lot::Mutex;
 use xai_grok_config::CredentialStoreSetting;
 
+use crate::ENCRYPTED_FILE;
 use crate::backend::{Backend, FileBackend, KeychainBackend, MemoryBackend};
 use crate::error::{Result, SecretsError};
 use crate::legacy::{LEGACY_RESET_NOTICE, remove_legacy_oauth_file};
 use crate::lock::{RefreshLock, StoreLock};
 use crate::model::Credentials;
-use crate::select::{Backing, Selection, StoreKind, canonical_home, select};
+use crate::os::{KeyDelete, key_account};
+use crate::select::{
+    Backing, OsKey, Selection, SelectionReason, StoreKind, UnavailableReason, canonical_home,
+    select,
+};
 
 #[cfg(test)]
 #[path = "store_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "reset_rekey_tests.rs"]
+mod reset_rekey_tests;
 
 /// What the agent tells the user once after this process set aside an encrypted store whose
 /// keychain key is gone.
@@ -37,6 +46,8 @@ struct Inner {
     home: PathBuf,
     selection: Selection,
     backend: Box<dyn Backend>,
+    /// The home's key item, whichever backend is in use, or why this process cannot reach it.
+    os_key: OsKey,
     /// This process deleted the old OAuth file and has not reported it yet.
     legacy_reset: AtomicBool,
     /// [`KEY_RESET_NOTICE`] was handed out.
@@ -50,11 +61,22 @@ impl CredentialStore {
         selection: Selection,
         backend: Box<dyn Backend>,
     ) -> Self {
+        Self::with_backend_and_key(home, selection, backend, Err(UnavailableReason::NotAllowed))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_backend_and_key(
+        home: &Path,
+        selection: Selection,
+        backend: Box<dyn Backend>,
+        os_key: OsKey,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 home: home.to_path_buf(),
                 selection,
                 backend,
+                os_key,
                 legacy_reset: AtomicBool::new(false),
                 key_reset_reported: AtomicBool::new(false),
             }),
@@ -117,6 +139,108 @@ impl CredentialStore {
         }
         Ok(output)
     }
+
+    /// Seal an encrypted store that names another agent home's key item (`credentials_moved`)
+    /// with this home's key, under the store lock. Its sign-ins and values stay as they are.
+    pub fn rekey(&self) -> Result<Rekeyed> {
+        let lock = StoreLock::acquire(&self.inner.home)?;
+        self.inner.backend.rekey(&lock)
+    }
+
+    /// Delete the encrypted store of this home, the files set aside beside it, and its key item,
+    /// under the store lock. Every sign-in and secret value in them is gone; `credentials.json`
+    /// (the file store) is left as it is. The files go first: a key item left behind by a failed
+    /// delete seals nothing that still exists.
+    pub fn reset(&self) -> Result<ResetReport> {
+        let lock = StoreLock::acquire(&self.inner.home)?;
+        let mut removed = Vec::new();
+        for path in encrypted_files(&self.inner.home)? {
+            match std::fs::remove_file(&path) {
+                Ok(()) => removed.push(path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(SecretsError::io(&path, e)),
+            }
+        }
+        self.inner.backend.forget_encrypted();
+        let key = match &self.inner.os_key {
+            Ok(key) => match key.delete(&lock) {
+                Ok(KeyDelete::Deleted) => KeyReset::Deleted,
+                Ok(KeyDelete::NotFound) => KeyReset::NotFound,
+                Ok(KeyDelete::Locked) => KeyReset::Failed(SecretsError::Locked),
+                Ok(KeyDelete::Denied) => KeyReset::Failed(SecretsError::Denied),
+                Ok(KeyDelete::Failed { detail }) => {
+                    KeyReset::Failed(SecretsError::KeyStore { detail })
+                }
+                Err(e) => KeyReset::Failed(e),
+            },
+            Err(reason) => KeyReset::Unavailable(*reason),
+        };
+        tracing::warn!(
+            files = removed.len(),
+            "credentials: reset the encrypted store of this agent home"
+        );
+        Ok(ResetReport {
+            removed,
+            key,
+            key_account: key_account(&self.inner.home),
+        })
+    }
+}
+
+/// What [`CredentialStore::rekey`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rekeyed {
+    /// There is no encrypted store.
+    NoStore,
+    /// The encrypted store already uses this home's key item.
+    AlreadyCurrent,
+    /// The encrypted store is now sealed with this home's key item.
+    Rekeyed,
+}
+
+/// What [`CredentialStore::reset`] removed.
+#[derive(Debug)]
+pub struct ResetReport {
+    /// `credentials.enc` and the `credentials.enc.orphan-*` files that were deleted.
+    pub removed: Vec<PathBuf>,
+    pub key: KeyReset,
+    /// The account of this home's key item (service [`crate::os::KEY_SERVICE`]).
+    pub key_account: String,
+}
+
+/// What happened to the key item.
+#[derive(Debug)]
+pub enum KeyReset {
+    Deleted,
+    /// There was none.
+    NotFound,
+    /// This process cannot reach the OS key store; an item made by another build stays.
+    Unavailable(UnavailableReason),
+    /// The OS key store refused or failed; the item stays. It seals nothing that still exists.
+    Failed(SecretsError),
+}
+
+/// `credentials.enc` and every `credentials.enc.orphan-*` beside it, sorted.
+fn encrypted_files(home: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(home) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(SecretsError::io(home, e)),
+    };
+    let orphan_prefix = format!("{ENCRYPTED_FILE}.orphan-");
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| SecretsError::io(home, e))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name == ENCRYPTED_FILE || name.starts_with(&orphan_prefix) {
+            files.push(entry.path());
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 /// The store of the live agent home (`$GROK_HOME`, else `~/.mlx-agent`), selected from
@@ -126,6 +250,13 @@ pub fn open_default() -> Result<CredentialStore> {
     open_with(&home, || {
         Ok(xai_grok_config::load_credential_store_setting()?)
     })
+}
+
+/// The store of the live agent home if this process already opened it. Never opens one, so a
+/// caller that only reports never selects a store or touches the keychain.
+pub fn opened_default() -> Option<CredentialStore> {
+    let home = canonical_home(&xai_dirs::resolve_grok_home()?).ok()?;
+    PINNED.lock().get(&home).cloned()
 }
 
 /// The store of `home` with an explicit setting (`MLX_AGENT_CREDENTIALS_STORE` still wins). A home
@@ -144,12 +275,18 @@ fn open_with(
     if let Some(store) = pinned.get(&home) {
         return Ok(store.clone());
     }
-    let (backing, selection) = select(&home, setting)?;
+    let (backing, selection, os_key) = select(&home, setting)?;
     // Before pinning: a failed delete leaves the home unpinned, so the next open tries again.
     let legacy_reset = remove_legacy_oauth_file(&home)?;
     let backend: Box<dyn Backend> = match backing {
         Backing::Keychain(key) => Box::new(KeychainBackend::new(&home, key)),
-        Backing::File => Box::new(FileBackend::new(&home)),
+        Backing::File => Box::new(FileBackend::new(
+            &home,
+            matches!(
+                selection.reason,
+                SelectionReason::Env | SelectionReason::Setting
+            ),
+        )),
         Backing::Memory => Box::new(MemoryBackend::default()),
     };
     let store = CredentialStore {
@@ -157,6 +294,7 @@ fn open_with(
             home: home.clone(),
             selection,
             backend,
+            os_key,
             legacy_reset: AtomicBool::new(legacy_reset),
             key_reset_reported: AtomicBool::new(false),
         }),

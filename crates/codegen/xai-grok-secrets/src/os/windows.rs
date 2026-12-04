@@ -7,12 +7,13 @@ use ::windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_NO_SUCH_LOGON_SESSION, ERROR_NOT_FOUND, ERROR_TIMEOUT, WIN32_ERROR,
 };
 use ::windows::Win32::Security::Credentials::{
-    CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW, CredWriteW,
+    CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
+    CredWriteW,
 };
 use ::windows::core::{PCWSTR, PWSTR};
 use zeroize::Zeroizing;
 
-use super::{DataKey, KEY_SERVICE, KeyAdd, KeyRead, OsKeyStore, Protection};
+use super::{DataKey, KEY_SERVICE, KeyAdd, KeyDelete, KeyRead, OsKeyStore, Protection};
 
 pub(crate) struct WindowsKeyStore;
 
@@ -121,6 +122,22 @@ impl OsKeyStore for WindowsKeyStore {
                 KeyRead::Locked => KeyAdd::Locked,
                 KeyRead::Denied => KeyAdd::Denied,
                 _ => KeyAdd::Failed {
+                    detail: format!("{error}"),
+                },
+            },
+        }
+    }
+
+    fn delete(&self, account: &str) -> KeyDelete {
+        let target = target_name(account);
+        // SAFETY: `target` is NUL-terminated and outlives the call.
+        match unsafe { CredDeleteW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None) } {
+            Ok(()) => KeyDelete::Deleted,
+            Err(error) => match failure(&error) {
+                KeyRead::NotFound => KeyDelete::NotFound,
+                KeyRead::Locked => KeyDelete::Locked,
+                KeyRead::Denied => KeyDelete::Denied,
+                _ => KeyDelete::Failed {
                     detail: format!("{error}"),
                 },
             },

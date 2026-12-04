@@ -22,9 +22,9 @@ use security_framework_sys::item::{
     kSecAttrAccount, kSecAttrLabel, kSecAttrService, kSecAttrSynchronizable, kSecClass,
     kSecClassGenericPassword, kSecMatchSearchList, kSecReturnData, kSecUseKeychain, kSecValueData,
 };
-use security_framework_sys::keychain_item::{SecItemAdd, SecItemCopyMatching};
+use security_framework_sys::keychain_item::{SecItemAdd, SecItemCopyMatching, SecItemDelete};
 
-use super::{DataKey, KEY_SERVICE, KeyAdd, KeyRead, OsKeyStore, Protection};
+use super::{DataKey, KEY_SERVICE, KeyAdd, KeyDelete, KeyRead, OsKeyStore, Protection};
 
 #[cfg(test)]
 #[path = "macos_tests.rs"]
@@ -161,6 +161,21 @@ impl OsKeyStore for MacKeyStore {
             ERR_SEC_INTERACTION_NOT_ALLOWED => KeyAdd::Locked,
             ERR_SEC_AUTH_FAILED | ERR_SEC_USER_CANCELED => KeyAdd::Denied,
             other => KeyAdd::Failed {
+                detail: describe(other),
+            },
+        }
+    }
+
+    fn delete(&self, account: &str) -> KeyDelete {
+        let query = CFDictionary::from_CFType_pairs(&self.attributes(account, Purpose::Read));
+        // SAFETY: `query` is a valid dictionary for the call.
+        let status = unsafe { SecItemDelete(query.as_concrete_TypeRef()) };
+        match status {
+            ERR_SEC_SUCCESS => KeyDelete::Deleted,
+            ERR_SEC_ITEM_NOT_FOUND => KeyDelete::NotFound,
+            ERR_SEC_INTERACTION_NOT_ALLOWED => KeyDelete::Locked,
+            ERR_SEC_AUTH_FAILED | ERR_SEC_USER_CANCELED => KeyDelete::Denied,
+            other => KeyDelete::Failed {
                 detail: describe(other),
             },
         }

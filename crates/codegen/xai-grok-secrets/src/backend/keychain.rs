@@ -13,7 +13,9 @@ use crate::error::{Result, SecretsError};
 use crate::key::KeyFetcher;
 use crate::lock::StoreLock;
 use crate::model::Credentials;
+use crate::os::{DataKey, is_key_account};
 use crate::select::StoreKind;
+use crate::store::Rekeyed;
 use crate::{ENCRYPTED_FILE, PLAINTEXT_FILE};
 
 #[cfg(test)]
@@ -84,6 +86,17 @@ impl KeychainBackend {
 
     /// The file and its envelope, read through one handle so the stamp and the bytes agree.
     fn envelope(&self) -> Result<Option<(Envelope, Stamp)>> {
+        let read = self.envelope_of_any_account()?;
+        if let Some((envelope, _)) = &read
+            && envelope.account != self.key.account()
+        {
+            return Err(SecretsError::Moved);
+        }
+        Ok(read)
+    }
+
+    /// [`Self::envelope`], also when the file names the key item of another agent home.
+    fn envelope_of_any_account(&self) -> Result<Option<(Envelope, Stamp)>> {
         let mut file = match File::open(&self.path) {
             Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -96,9 +109,6 @@ impl KeychainBackend {
         file.read_to_end(&mut bytes)
             .map_err(|e| SecretsError::io(&self.path, e))?;
         let envelope = Envelope::parse(&bytes).map_err(|detail| self.corrupt(detail))?;
-        if envelope.account != self.key.account() {
-            return Err(SecretsError::Moved);
-        }
         let stamp = Stamp {
             generation: envelope.generation,
             modified: metadata.modified().ok(),
@@ -248,7 +258,60 @@ impl Backend for KeychainBackend {
             },
         };
         let generation = current.map_or(1, |(envelope, _)| envelope.generation.wrapping_add(1));
-        let envelope = enc::seal(&key, self.key.account(), generation, credentials)
+        self.seal(&key, generation, credentials)
+    }
+
+    fn set_aside(&self) -> Option<PathBuf> {
+        self.set_aside.lock().clone()
+    }
+
+    /// The file names the key item of the home it was written in, which is not this one after the
+    /// home moved. Its document is opened with that item's key and sealed again with this home's
+    /// key (an add-only new item after an explicit `NotFound`). The other item is left in place:
+    /// a copy of the old home may still use it.
+    fn rekey(&self, lock: &StoreLock) -> Result<Rekeyed> {
+        let Some((envelope, _)) = self.envelope_of_any_account()? else {
+            return Ok(Rekeyed::NoStore);
+        };
+        if envelope.account == self.key.account() {
+            return Ok(Rekeyed::AlreadyCurrent);
+        }
+        if !is_key_account(&envelope.account) {
+            return Err(self.corrupt("the file names no key item of this program".to_owned()));
+        }
+        let old_key = self
+            .key
+            .for_account(&envelope.account)
+            .fetch_from_os()?
+            .ok_or_else(|| SecretsError::MovedKeyMissing {
+                enc: self.path.clone(),
+            })?;
+        let document = enc::open(&old_key, &envelope.account, &envelope)
+            .map_err(|detail| self.corrupt(detail))?;
+        drop(old_key);
+        let key = match self.key.fetch_from_os()? {
+            Some(key) => key,
+            None => self.key.create(lock)?,
+        };
+        self.seal(&key, envelope.generation.wrapping_add(1), &document)?;
+        tracing::info!(
+            path = %self.path.display(),
+            "credentials: sealed the encrypted store with the key item of this agent home"
+        );
+        Ok(Rekeyed::Rekeyed)
+    }
+
+    fn forget_encrypted(&self) {
+        *self.cache.lock() = None;
+        *self.set_aside.lock() = None;
+    }
+}
+
+impl KeychainBackend {
+    /// Seal `credentials` as write number `generation` and replace the file. Only callable with
+    /// the store lock held.
+    fn seal(&self, key: &DataKey, generation: u64, credentials: &Credentials) -> Result<()> {
+        let envelope = enc::seal(key, self.key.account(), generation, credentials)
             .map_err(|detail| invalid_data(&self.path, detail))?;
         let text = envelope
             .to_json()
@@ -266,10 +329,6 @@ impl Backend for KeychainBackend {
             document: credentials.clone(),
         });
         Ok(())
-    }
-
-    fn set_aside(&self) -> Option<PathBuf> {
-        self.set_aside.lock().clone()
     }
 }
 

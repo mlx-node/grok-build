@@ -162,11 +162,15 @@ fn env_request(raw: Option<OsString>) -> Result<Option<Request>> {
     }
 }
 
+/// The OS key item of one agent home, or why this process cannot reach it.
+pub(crate) type OsKey = Result<Arc<KeyFetcher>, UnavailableReason>;
+
 /// Decide the backend for `canonical_home`. `setting` is read only when [`STORE_ENV`] is unset.
+/// Also returns the home's key item access whatever the backend, for `mcp secrets reset`.
 pub(crate) fn select(
     canonical_home: &Path,
     setting: impl FnOnce() -> Result<CredentialStoreSetting>,
-) -> Result<(Backing, Selection)> {
+) -> Result<(Backing, Selection, OsKey)> {
     let (request, explicit) = match env_request(std::env::var_os(STORE_ENV))? {
         Some(request) => (request, SelectionReason::Env),
         None => (Request::from(setting()?), SelectionReason::Setting),
@@ -184,7 +188,9 @@ pub(crate) fn select(
         Err(e) if e.kind() == ErrorKind::NotFound => false,
         Err(e) => return Err(SecretsError::io(encrypted, e)),
     };
-    decide(request, explicit, availability, encrypted_exists)
+    let os_key = availability.clone();
+    let (backing, selection) = decide(request, explicit, availability, encrypted_exists)?;
+    Ok((backing, selection, os_key))
 }
 
 /// The OS key store if this process may use it, checked in a fixed order so the reason is stable.

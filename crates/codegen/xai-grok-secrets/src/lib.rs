@@ -27,6 +27,8 @@
 //! - The old `mcp_credentials.json` is deleted, unread, on the first open of a home; the store
 //!   reports that reset once.
 //! - OAuth refreshes of one entry run one at a time across processes (`locks/mcp-refresh/`).
+//! - `rekey` and `reset` run only on request (`mlx agent mcp secrets`), under the lock. `reset`
+//!   deletes the encrypted files before the key item, so no file outlives its key by its doing.
 
 #![deny(clippy::indexing_slicing)]
 
@@ -49,7 +51,10 @@ pub use model::{Credentials, OAuthEntry, StoredValue};
 pub use select::{
     STORE_ENV, Selection, SelectionReason, StoreKind, UnavailableReason, allow_os_store,
 };
-pub use store::{CredentialStore, KEY_RESET_NOTICE, open_at, open_default};
+pub use store::{
+    CredentialStore, KEY_RESET_NOTICE, KeyReset, Rekeyed, ResetReport, open_at, open_default,
+    opened_default,
+};
 pub use values::{ValueBinding, new_ref};
 pub use zeroize::Zeroizing;
 

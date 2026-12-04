@@ -1,0 +1,345 @@
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use zeroize::Zeroizing;
+
+use crate::backend::{FileBackend, KeychainBackend};
+use crate::enc::Envelope;
+use crate::error::SecretsError;
+use crate::key::KeyFetcher;
+use crate::model::StoredValue;
+use crate::os::fake::FakeKeyStore;
+use crate::os::{DataKey, KeyDelete, key_account};
+use crate::select::{Selection, SelectionReason, StoreKind, UnavailableReason, canonical_home};
+use crate::store::{CredentialStore, KeyReset, Rekeyed};
+use crate::{ENCRYPTED_FILE, PLAINTEXT_FILE};
+
+const SECRET: &str = "ghp_reset_rekey_SECRET_0123";
+
+fn fetcher(home: &Path, keys: &Arc<FakeKeyStore>) -> Arc<KeyFetcher> {
+    KeyFetcher::new(keys.clone(), key_account(home), Duration::from_secs(5))
+}
+
+/// One keychain process of `home` over the shared fake key store.
+fn keychain_process(home: &Path, keys: &Arc<FakeKeyStore>) -> CredentialStore {
+    let home = canonical_home(home).unwrap();
+    let key = fetcher(&home, keys);
+    CredentialStore::with_backend_and_key(
+        &home,
+        Selection {
+            kind: StoreKind::Keychain,
+            reason: SelectionReason::Default,
+        },
+        Box::new(KeychainBackend::new(&home, key.clone())),
+        Ok(key),
+    )
+}
+
+/// A process told to use the file store (`[credentials] store = "file"`), which can still reach
+/// the key item when `keys` is given.
+fn file_process(home: &Path, keys: Option<&Arc<FakeKeyStore>>) -> CredentialStore {
+    let home = canonical_home(home).unwrap();
+    CredentialStore::with_backend_and_key(
+        &home,
+        Selection {
+            kind: StoreKind::File,
+            reason: SelectionReason::Setting,
+        },
+        Box::new(FileBackend::new(&home, true)),
+        keys.map(|keys| fetcher(&home, keys))
+            .ok_or(UnavailableReason::NotBuilt),
+    )
+}
+
+fn put(store: &CredentialStore, id: &str, text: &str) -> Result<(), SecretsError> {
+    store.update(|doc| {
+        doc.values.insert(
+            id.to_owned(),
+            StoredValue {
+                value: Zeroizing::new(text.to_owned()),
+                origin: "user".to_owned(),
+                server: "github".to_owned(),
+                dest: "url:https://api.github.com:443".to_owned(),
+                created_at: 1,
+            },
+        );
+        Ok::<_, SecretsError>(())
+    })
+}
+
+fn account(home: &Path) -> String {
+    key_account(&canonical_home(home).unwrap())
+}
+
+fn envelope(home: &Path) -> Envelope {
+    Envelope::parse(&std::fs::read(home.join(ENCRYPTED_FILE)).unwrap()).unwrap()
+}
+
+#[test]
+fn reset_deletes_the_encrypted_store_its_orphans_and_the_key_item_and_keeps_the_file_store() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let store = keychain_process(home.path(), &keys);
+    put(&store, "a", SECRET).unwrap();
+    let orphan = home
+        .path()
+        .join(format!("{ENCRYPTED_FILE}.orphan-1700000000"));
+    let orphan_2 = home
+        .path()
+        .join(format!("{ENCRYPTED_FILE}.orphan-1700000000-1"));
+    std::fs::write(&orphan, "old").unwrap();
+    std::fs::write(&orphan_2, "older").unwrap();
+    let plaintext = home.path().join(PLAINTEXT_FILE);
+    let unrelated = home.path().join("credentials.encrypted-notes");
+    std::fs::write(&unrelated, "keep").unwrap();
+
+    let report = store.reset().unwrap();
+
+    assert_eq!(report.removed.len(), 3, "{:?}", report.removed);
+    assert!(matches!(report.key, KeyReset::Deleted), "{:?}", report.key);
+    assert_eq!(report.key_account, account(home.path()));
+    assert!(!home.path().join(ENCRYPTED_FILE).exists());
+    assert!(!orphan.exists() && !orphan_2.exists());
+    assert!(unrelated.exists(), "only the store's own files go");
+    assert!(!plaintext.exists());
+    assert!(keys.key(&account(home.path())).is_none());
+    assert!(
+        store.load().unwrap().is_empty(),
+        "no cached document survives"
+    );
+
+    put(&store, "b", "after-the-reset").unwrap();
+    assert_eq!(keys.adds(), 2, "the next write makes a new key item");
+    let doc = keychain_process(home.path(), &keys).load().unwrap();
+    assert_eq!(doc.values["b"].value.as_str(), "after-the-reset");
+    assert!(!doc.values.contains_key("a"));
+}
+
+#[test]
+fn reset_lets_an_explicit_file_store_write_again_beside_a_deleted_encrypted_store() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    put(&keychain_process(home.path(), &keys), "a", SECRET).unwrap();
+    let file = file_process(home.path(), Some(&keys));
+
+    let err = put(&file, "b", "plain").unwrap_err();
+    assert_eq!(err.status(), "credentials_store_changed");
+    let message = err.to_string();
+    assert!(
+        message.contains("mlx agent mcp secrets reset"),
+        "an explicit file store names the way out: {message}"
+    );
+    assert!(!message.contains("restart"), "{message}");
+
+    let report = file.reset().unwrap();
+    assert_eq!(report.removed.len(), 1);
+    assert!(matches!(report.key, KeyReset::Deleted), "{:?}", report.key);
+    assert!(keys.key(&account(home.path())).is_none());
+
+    put(&file, "b", "plain").unwrap();
+    let text = std::fs::read_to_string(home.path().join(PLAINTEXT_FILE)).unwrap();
+    assert!(text.contains("plain"), "{text}");
+}
+
+#[test]
+fn a_file_store_picked_by_auto_still_asks_for_a_restart() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join(ENCRYPTED_FILE), "{}").unwrap();
+    let home = canonical_home(home.path()).unwrap();
+    let file = CredentialStore::with_backend(
+        &home,
+        Selection {
+            kind: StoreKind::File,
+            reason: SelectionReason::KeychainUnreachable,
+        },
+        Box::new(FileBackend::new(&home, false)),
+    );
+    let message = put(&file, "a", "x").unwrap_err().to_string();
+    assert!(message.contains("restart the agent"), "{message}");
+    assert!(!message.contains("secrets reset"), "{message}");
+}
+
+#[test]
+fn reset_with_a_locked_keychain_still_deletes_the_files_and_reports_the_kept_item() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let store = keychain_process(home.path(), &keys);
+    put(&store, "a", SECRET).unwrap();
+    keys.answer_deletes(Some(KeyDelete::Locked));
+
+    let report = store.reset().unwrap();
+
+    assert!(!home.path().join(ENCRYPTED_FILE).exists());
+    assert!(
+        matches!(&report.key, KeyReset::Failed(e) if e.status() == "credentials_locked"),
+        "{:?}",
+        report.key
+    );
+    assert!(keys.key(&account(home.path())).is_some(), "the item stays");
+}
+
+#[test]
+fn reset_in_a_process_without_the_keychain_deletes_the_files_and_says_so() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    put(&keychain_process(home.path(), &keys), "a", SECRET).unwrap();
+
+    let report = file_process(home.path(), None).reset().unwrap();
+
+    assert_eq!(report.removed.len(), 1);
+    assert!(
+        matches!(
+            report.key,
+            KeyReset::Unavailable(UnavailableReason::NotBuilt)
+        ),
+        "{:?}",
+        report.key
+    );
+    assert!(keys.key(&account(home.path())).is_some());
+}
+
+#[test]
+fn reset_of_an_empty_home_removes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let report = keychain_process(home.path(), &keys).reset().unwrap();
+    assert!(report.removed.is_empty());
+    assert!(matches!(report.key, KeyReset::NotFound), "{:?}", report.key);
+}
+
+/// Copy `from`'s encrypted store into `to`, as a moved or renamed agent home has it.
+fn move_store(from: &Path, to: &Path) {
+    std::fs::copy(from.join(ENCRYPTED_FILE), to.join(ENCRYPTED_FILE)).unwrap();
+}
+
+#[test]
+fn rekey_seals_a_moved_store_with_this_homes_key_and_keeps_every_value() {
+    let old_home = tempfile::tempdir().unwrap();
+    let new_home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    put(&keychain_process(old_home.path(), &keys), "a", SECRET).unwrap();
+    let old_generation = envelope(old_home.path()).generation;
+    move_store(old_home.path(), new_home.path());
+
+    let store = keychain_process(new_home.path(), &keys);
+    let err = store.load().unwrap_err();
+    assert_eq!(err.status(), "credentials_moved");
+    assert!(err.to_string().contains("secrets rekey"), "{err}");
+
+    assert_eq!(store.rekey().unwrap(), Rekeyed::Rekeyed);
+
+    let sealed = envelope(new_home.path());
+    assert_eq!(sealed.account, account(new_home.path()));
+    assert_eq!(sealed.generation, old_generation + 1);
+    assert!(
+        keys.key(&account(new_home.path())).is_some(),
+        "the new home got its own item"
+    );
+    assert!(
+        keys.key(&account(old_home.path())).is_some(),
+        "the old home's item stays: a copy may still use it"
+    );
+    let text = std::fs::read_to_string(new_home.path().join(ENCRYPTED_FILE)).unwrap();
+    assert!(!text.contains(SECRET), "{text}");
+    for reader in [store.clone(), keychain_process(new_home.path(), &keys)] {
+        assert_eq!(reader.load().unwrap().values["a"].value.as_str(), SECRET);
+    }
+    let doc = keychain_process(old_home.path(), &keys).load().unwrap();
+    assert_eq!(
+        doc.values["a"].value.as_str(),
+        SECRET,
+        "the old copy still opens"
+    );
+
+    assert_eq!(store.rekey().unwrap(), Rekeyed::AlreadyCurrent);
+    assert_eq!(envelope(new_home.path()).generation, old_generation + 1);
+}
+
+#[test]
+fn rekey_uses_a_key_item_this_home_already_has() {
+    let old_home = tempfile::tempdir().unwrap();
+    let new_home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    put(&keychain_process(old_home.path(), &keys), "a", SECRET).unwrap();
+    move_store(old_home.path(), new_home.path());
+    let existing = DataKey::new([7; 32]);
+    keys.insert(&account(new_home.path()), existing.clone());
+    let adds = keys.adds();
+
+    assert_eq!(
+        keychain_process(new_home.path(), &keys).rekey().unwrap(),
+        Rekeyed::Rekeyed
+    );
+
+    assert_eq!(keys.adds(), adds, "no second item");
+    let kept = keys.key(&account(new_home.path())).unwrap();
+    assert_eq!(kept.as_bytes(), existing.as_bytes());
+    let doc = keychain_process(new_home.path(), &keys).load().unwrap();
+    assert_eq!(doc.values["a"].value.as_str(), SECRET);
+}
+
+#[test]
+fn rekey_without_the_old_homes_key_fails_and_leaves_the_file() {
+    let old_home = tempfile::tempdir().unwrap();
+    let new_home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    put(&keychain_process(old_home.path(), &keys), "a", SECRET).unwrap();
+    move_store(old_home.path(), new_home.path());
+    keys.remove(&account(old_home.path()));
+    let before = std::fs::read(new_home.path().join(ENCRYPTED_FILE)).unwrap();
+
+    let err = keychain_process(new_home.path(), &keys)
+        .rekey()
+        .unwrap_err();
+
+    assert!(
+        matches!(err, SecretsError::MovedKeyMissing { .. }),
+        "{err:?}"
+    );
+    assert_eq!(err.status(), "credentials_moved");
+    assert!(err.to_string().contains("secrets reset"), "{err}");
+    assert_eq!(
+        std::fs::read(new_home.path().join(ENCRYPTED_FILE)).unwrap(),
+        before
+    );
+    assert!(
+        keys.key(&account(new_home.path())).is_none(),
+        "nothing made"
+    );
+}
+
+#[test]
+fn rekey_never_reads_an_item_the_file_names_outside_this_programs_accounts() {
+    let old_home = tempfile::tempdir().unwrap();
+    let new_home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    put(&keychain_process(old_home.path(), &keys), "a", SECRET).unwrap();
+    let text = std::fs::read_to_string(old_home.path().join(ENCRYPTED_FILE)).unwrap();
+    let forged = text.replace(&account(old_home.path()), "some-other-app-item");
+    std::fs::write(new_home.path().join(ENCRYPTED_FILE), forged).unwrap();
+    let reads = keys.reads();
+
+    let err = keychain_process(new_home.path(), &keys)
+        .rekey()
+        .unwrap_err();
+
+    assert!(matches!(err, SecretsError::Corrupt { .. }), "{err:?}");
+    assert_eq!(keys.reads(), reads, "no key item was read");
+}
+
+#[test]
+fn rekey_in_a_file_store_process_beside_an_encrypted_store_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    put(&keychain_process(home.path(), &keys), "a", SECRET).unwrap();
+
+    let err = file_process(home.path(), Some(&keys)).rekey().unwrap_err();
+    assert_eq!(err.status(), "credentials_store_changed");
+
+    let empty = tempfile::tempdir().unwrap();
+    assert_eq!(
+        file_process(empty.path(), None).rekey().unwrap(),
+        Rekeyed::NoStore
+    );
+}

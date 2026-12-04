@@ -17,7 +17,7 @@ use crate::backend::KeychainBackend;
 use crate::error::SecretsError;
 use crate::key::{KEY_WAIT, KeyFetcher};
 use crate::model::StoredValue;
-use crate::os::{DataKey, KeyAdd, KeyRead, OsKeyStore, key_account};
+use crate::os::{DataKey, KeyAdd, KeyDelete, KeyRead, OsKeyStore, key_account};
 use crate::select::{Selection, SelectionReason, StoreKind, canonical_home};
 use crate::store::CredentialStore;
 
@@ -136,4 +136,8 @@ fn the_keychain_backend_round_trips_through_a_throwaway_keychain_file() {
         keys.read("credentials-key:v1:00000000000000000000000000000000"),
         KeyRead::NotFound
     ));
+
+    assert!(matches!(keys.delete(&account), KeyDelete::Deleted));
+    assert!(matches!(keys.read(&account), KeyRead::NotFound));
+    assert!(matches!(keys.delete(&account), KeyDelete::NotFound));
 }

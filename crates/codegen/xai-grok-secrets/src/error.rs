@@ -41,11 +41,17 @@ pub enum SecretsError {
     #[error("the system keychain failed: {detail}")]
     KeyStore { detail: String },
     #[error(
-        "{} exists, but this process uses the file store; restart the agent so it opens the \
-         keychain store",
+        "the system keychain holds no key for the agent home that wrote {}, so it cannot be read \
+         here; run `mlx agent mcp secrets reset` to start an empty store",
         .enc.display()
     )]
-    StoreChanged { enc: PathBuf },
+    MovedKeyMissing { enc: PathBuf },
+    #[error("{}", store_changed_message(.enc, *.explicit))]
+    StoreChanged {
+        enc: PathBuf,
+        /// The file store was asked for (`[credentials] store` or the env), not picked by `auto`.
+        explicit: bool,
+    },
     #[error("{} is unreadable ({detail}); it was left as it is", .path.display())]
     Corrupt { path: PathBuf, detail: String },
     #[error("{}: {source}", .path.display())]
@@ -63,7 +69,7 @@ impl SecretsError {
     pub fn status(&self) -> &'static str {
         match self {
             Self::Locked | Self::Denied | Self::TimedOut { .. } => "credentials_locked",
-            Self::Moved => "credentials_moved",
+            Self::Moved | Self::MovedKeyMissing { .. } => "credentials_moved",
             Self::Reset { .. } => "credentials_reset",
             Self::StoreChanged { .. } => "credentials_store_changed",
             Self::NoHome
@@ -87,6 +93,23 @@ impl SecretsError {
             path: path.into(),
             source,
         }
+    }
+}
+
+fn store_changed_message(enc: &std::path::Path, explicit: bool) -> String {
+    if explicit {
+        format!(
+            "{} exists, but the credential store is set to \"file\"; run `mlx agent mcp secrets \
+             reset` to delete the encrypted store and the sign-ins and values in it, or remove \
+             the \"file\" setting ([credentials] store, {STORE_ENV}) to use it",
+            enc.display()
+        )
+    } else {
+        format!(
+            "{} exists, but this process uses the file store; restart the agent so it opens the \
+             keychain store",
+            enc.display()
+        )
     }
 }
 

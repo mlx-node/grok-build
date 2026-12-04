@@ -75,6 +75,19 @@ pub enum KeyAdd {
     },
 }
 
+/// What deleting the key item did.
+#[derive(Debug, Clone)]
+pub enum KeyDelete {
+    Deleted,
+    /// There was no item to delete.
+    NotFound,
+    Locked,
+    Denied,
+    Failed {
+        detail: String,
+    },
+}
+
 /// How far the OS store protects the key from other processes of the same user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protection {
@@ -98,6 +111,8 @@ pub trait OsKeyStore: Send + Sync {
     fn read(&self, account: &str) -> KeyRead;
     /// Create the item; never overwrite an existing one.
     fn add(&self, account: &str, key: &DataKey) -> KeyAdd;
+    /// Delete the item. Only `mcp secrets reset` calls this, with the store lock held.
+    fn delete(&self, account: &str) -> KeyDelete;
     fn protection(&self) -> Protection;
 }
 
@@ -119,11 +134,21 @@ pub(crate) fn platform_key_store() -> Option<Arc<dyn OsKeyStore>> {
     None
 }
 
+const ACCOUNT_PREFIX: &str = "credentials-key:v1:";
+
+/// Whether `account` has the form [`key_account`] gives, so an account read from a file can only
+/// name one of this program's key items.
+pub(crate) fn is_key_account(account: &str) -> bool {
+    account.strip_prefix(ACCOUNT_PREFIX).is_some_and(|hex| {
+        hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 /// Account of the key item for an agent home: `credentials-key:v1:<first 16 bytes of
 /// blake3(canonical home), hex>`. Always derived from the home in use, never read from a file.
 pub fn key_account(canonical_home: &Path) -> String {
     let hash = blake3::hash(canonical_home.as_os_str().as_encoded_bytes());
     let hex = hash.to_hex();
     let short = hex.get(..32).unwrap_or(hex.as_str());
-    format!("credentials-key:v1:{short}")
+    format!("{ACCOUNT_PREFIX}{short}")
 }

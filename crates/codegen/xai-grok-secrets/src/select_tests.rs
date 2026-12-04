@@ -10,7 +10,7 @@ use super::{
 };
 use crate::error::SecretsError;
 use crate::key::KeyFetcher;
-use crate::os::{DataKey, KeyAdd, KeyRead, OsKeyStore, Protection, key_account};
+use crate::os::{DataKey, KeyAdd, KeyDelete, KeyRead, OsKeyStore, Protection, key_account};
 
 /// Answers every read with a fixed state and counts reads; never creates anything.
 struct FakeStore {
@@ -40,6 +40,10 @@ impl OsKeyStore for FakeStore {
 
     fn add(&self, _account: &str, _key: &DataKey) -> KeyAdd {
         panic!("selection must never create a key");
+    }
+
+    fn delete(&self, _account: &str) -> KeyDelete {
+        panic!("selection must never delete a key");
     }
 
     fn protection(&self) -> Protection {

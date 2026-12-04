@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
-use super::{DataKey, KeyAdd, KeyRead, OsKeyStore, Protection};
+use super::{DataKey, KeyAdd, KeyDelete, KeyRead, OsKeyStore, Protection};
 
 #[derive(Default)]
 pub(crate) struct FakeKeyStore {
@@ -17,6 +17,7 @@ pub(crate) struct FakeKeyStore {
     /// Answered by every read while set.
     read_state: Mutex<Option<KeyRead>>,
     add_state: Mutex<Option<KeyAdd>>,
+    delete_state: Mutex<Option<KeyDelete>>,
     read_delay: Mutex<Duration>,
     /// The next add checks, waits this long, then writes over whatever is there (Windows
     /// `CredWriteW` after the absence check).
@@ -52,6 +53,10 @@ impl FakeKeyStore {
 
     pub(crate) fn answer_adds(&self, answer: Option<KeyAdd>) {
         *self.add_state.lock() = answer;
+    }
+
+    pub(crate) fn answer_deletes(&self, answer: Option<KeyDelete>) {
+        *self.delete_state.lock() = answer;
     }
 
     pub(crate) fn delay_reads(&self, delay: Duration) {
@@ -110,6 +115,16 @@ impl OsKeyStore for FakeKeyStore {
         }
         items.insert(account.to_owned(), key.clone());
         KeyAdd::Added
+    }
+
+    fn delete(&self, account: &str) -> KeyDelete {
+        if let Some(answer) = self.delete_state.lock().clone() {
+            return answer;
+        }
+        match self.items.lock().remove(account) {
+            Some(_) => KeyDelete::Deleted,
+            None => KeyDelete::NotFound,
+        }
     }
 
     fn protection(&self) -> Protection {

@@ -8,6 +8,7 @@ use crate::error::{Result, SecretsError};
 use crate::lock::StoreLock;
 use crate::model::Credentials;
 use crate::select::StoreKind;
+use crate::store::Rekeyed;
 use crate::{ENCRYPTED_FILE, PLAINTEXT_FILE};
 
 /// `$GROK_HOME/credentials.json`, mode 0600, replaced atomically.
@@ -15,13 +16,16 @@ use crate::{ENCRYPTED_FILE, PLAINTEXT_FILE};
 pub(crate) struct FileBackend {
     path: PathBuf,
     encrypted: PathBuf,
+    /// The file store was asked for rather than picked by `auto`.
+    explicit: bool,
 }
 
 impl FileBackend {
-    pub(crate) fn new(home: &Path) -> Self {
+    pub(crate) fn new(home: &Path, explicit: bool) -> Self {
         Self {
             path: home.join(PLAINTEXT_FILE),
             encrypted: home.join(ENCRYPTED_FILE),
+            explicit,
         }
     }
 
@@ -32,6 +36,7 @@ impl FileBackend {
         match std::fs::symlink_metadata(&self.encrypted) {
             Ok(_) => Err(SecretsError::StoreChanged {
                 enc: self.encrypted.clone(),
+                explicit: self.explicit,
             }),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(SecretsError::io(&self.encrypted, e)),
@@ -65,6 +70,11 @@ impl Backend for FileBackend {
         })?;
         xai_grok_config::fs_atomic::write_user_file_atomically(&self.path, text, Some(0o600))
             .map_err(|e| SecretsError::io(&self.path, e))
+    }
+
+    fn rekey(&self, _lock: &StoreLock) -> Result<Rekeyed> {
+        self.refuse_beside_encrypted()?;
+        Ok(Rekeyed::NoStore)
     }
 }
 
