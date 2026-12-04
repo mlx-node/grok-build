@@ -4255,8 +4255,12 @@ async fn ensure_initialized_inflight_wait_times_out_when_holder_silent() {
 
 #[tokio::test]
 async fn ensure_initialized_drop_guard_restores_state_after_holder_aborted() {
+    // A listener that is never accepted from: the kernel completes the connect
+    // and the request is never answered, so the holder stays in the handshake.
+    // An unroutable address fails at once on hosts with no route to it.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let config = HttpConfig {
-        url: "http://192.0.2.1:1/unreachable".to_string(),
+        url: format!("http://{}/mcp", silent.local_addr().unwrap()),
         headers: vec![],
         local_agent_endpoint: false,
         ..HttpConfig::default()
@@ -4279,6 +4283,12 @@ async fn ensure_initialized_drop_guard_restores_state_after_holder_aborted() {
     loop {
         if matches!(&*client.state.lock().await, ClientState::Initializing) {
             break;
+        }
+        if holder.is_finished() {
+            panic!(
+                "holder finished before the handshake could be aborted: {:?}",
+                holder.await.map(|result| result.map(|_| ()))
+            );
         }
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
