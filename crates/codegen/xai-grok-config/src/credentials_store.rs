@@ -42,7 +42,8 @@ impl CredentialStoreSetting {
     }
 }
 
-/// Why `[credentials] store` could not be read.
+/// Why `[credentials] store` could not be read. The loader has already expanded `${VAR}` in the
+/// value, so no variant carries it.
 #[derive(Debug, thiserror::Error)]
 pub enum CredentialStoreSettingError {
     #[error("[credentials] must be a table, found {found}")]
@@ -56,8 +57,8 @@ pub enum CredentialStoreSettingError {
          MLX_AGENT_CREDENTIALS_STORE environment variable can select it"
     )]
     MemoryInConfig,
-    #[error("[credentials] store must be \"auto\", \"keychain\" or \"file\", found \"{value}\"")]
-    Unknown { value: String },
+    #[error("[credentials] store must be \"auto\", \"keychain\" or \"file\"")]
+    Unknown,
     #[error("failed to read the config for [credentials] store: {0}")]
     Load(#[from] std::io::Error),
 }
@@ -85,9 +86,7 @@ pub fn credential_store_setting(
     if text == "memory" {
         return Err(CredentialStoreSettingError::MemoryInConfig);
     }
-    CredentialStoreSetting::parse(text).ok_or_else(|| CredentialStoreSettingError::Unknown {
-        value: text.to_owned(),
-    })
+    CredentialStoreSetting::parse(text).ok_or(CredentialStoreSettingError::Unknown)
 }
 
 /// `[credentials] store` from the managed, user and requirements layers of the live `$GROK_HOME`.

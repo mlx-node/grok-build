@@ -5972,6 +5972,19 @@ fn config_warns_on_field_typos() {
         "got: {unused:?}"
     );
 }
+/// The config loader expands `${VAR}`, so `[credentials] store` may hold a secret; `Debug` of the
+/// parsed config must not print it.
+#[test]
+fn credentials_store_value_is_not_in_config_debug() {
+    let sentinel = "ghp_SENTINEL_0123456789";
+    let raw: toml::Value =
+        toml::from_str(&format!("[credentials]\nstore = \"{sentinel}\"\n")).unwrap();
+    let config = Config::new_from_toml_cfg(&raw).expect("should parse");
+    assert!(config.credentials.store.is_some());
+    let text = format!("{config:?}");
+    assert!(text.contains("credentials"), "{text}");
+    assert!(!text.contains(sentinel), "{text}");
+}
 #[test]
 fn config_accepts_all_known_sections() {
     let unused = unused_keys_from_toml(

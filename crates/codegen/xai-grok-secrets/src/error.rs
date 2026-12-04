@@ -13,8 +13,8 @@ pub enum SecretsError {
     NoHome,
     #[error(transparent)]
     Setting(#[from] CredentialStoreSettingError),
-    #[error("{STORE_ENV} must be \"keychain\", \"file\" or \"memory\", found \"{value}\"")]
-    InvalidEnv { value: String },
+    #[error("{STORE_ENV} must be \"keychain\", \"file\" or \"memory\"")]
+    InvalidEnv,
     #[error(
         "the credential store is set to \"keychain\", but {}; set [credentials] store = \"file\" \
          to keep secrets in a 0600 file instead",
@@ -68,7 +68,7 @@ impl SecretsError {
             Self::StoreChanged { .. } => "credentials_store_changed",
             Self::NoHome
             | Self::Setting(_)
-            | Self::InvalidEnv { .. }
+            | Self::InvalidEnv
             | Self::KeychainUnavailable { .. }
             | Self::KeyStore { .. }
             | Self::Corrupt { .. }

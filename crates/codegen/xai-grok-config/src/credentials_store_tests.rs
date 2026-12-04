@@ -38,7 +38,7 @@ fn memory_is_refused_in_config() {
 fn unknown_values_and_wrong_types_are_errors_not_auto() {
     let err = parse("[credentials]\nstore = \"Keychain\"").unwrap_err();
     assert!(
-        matches!(&err, CredentialStoreSettingError::Unknown { value } if value == "Keychain"),
+        matches!(err, CredentialStoreSettingError::Unknown),
         "{err:?}"
     );
     let err = parse("[credentials]\nstore = true").unwrap_err();
@@ -57,4 +57,30 @@ fn unknown_values_and_wrong_types_are_errors_not_auto() {
         ),
         "{err:?}"
     );
+}
+
+/// The loader expands `${VAR}` before this check sees the value, so an unknown value can be a
+/// secret: neither the message nor `Debug` may carry it.
+#[test]
+fn an_unknown_value_from_an_expanded_variable_is_never_echoed() {
+    let home = std::env::var("HOME").expect("HOME is set for tests");
+    assert!(!home.is_empty());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[credentials]\nstore = \"${HOME}\"\n").unwrap();
+    let config = crate::load_toml_file(&path).unwrap();
+    assert_eq!(
+        config["credentials"]["store"].as_str(),
+        Some(home.as_str()),
+        "the loader expanded the reference"
+    );
+
+    let err = credential_store_setting(&config).unwrap_err();
+    assert!(
+        matches!(err, CredentialStoreSettingError::Unknown),
+        "{err:?}"
+    );
+    for text in [err.to_string(), format!("{err:?}")] {
+        assert!(!text.contains(&home), "{text}");
+    }
 }

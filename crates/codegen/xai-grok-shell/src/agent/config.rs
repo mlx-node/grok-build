@@ -616,10 +616,19 @@ pub struct ShellEnvironmentPolicyKnownKeys {
 }
 /// `[credentials]` known keys, for the unrecognized-key scan only.
 /// The value is read by `xai_grok_secrets` through [`xai_grok_config::load_credential_store_setting`].
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct CredentialsKnownKeys {
     pub store: Option<toml::Value>,
+}
+
+/// The value went through `${VAR}` expansion and may be a secret.
+impl std::fmt::Debug for CredentialsKnownKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialsKnownKeys")
+            .field("store", &self.store.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {

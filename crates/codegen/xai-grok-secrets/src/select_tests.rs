@@ -89,10 +89,18 @@ fn env_values_parse_and_empty_counts_as_unset() {
     );
     for bad in ["auto", "FILE", " file"] {
         let err = env_request(Some(bad.into())).unwrap_err();
-        assert!(
-            matches!(&err, SecretsError::InvalidEnv { value } if value == bad),
-            "{err:?}"
-        );
+        assert!(matches!(err, SecretsError::InvalidEnv), "{err:?}");
+    }
+}
+
+#[test]
+fn an_invalid_env_value_is_never_echoed() {
+    let sentinel = "ghp_SENTINEL_0123456789";
+    let err = env_request(Some(sentinel.into())).unwrap_err();
+    assert_eq!(err.status(), "credentials_error");
+    assert!(err.to_string().contains(crate::STORE_ENV), "{err}");
+    for text in [err.to_string(), format!("{err:?}")] {
+        assert!(!text.contains(sentinel), "{text}");
     }
 }
 

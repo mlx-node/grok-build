@@ -158,9 +158,7 @@ fn env_request(raw: Option<OsString>) -> Result<Option<Request>> {
         Some("keychain") => Ok(Some(Request::Keychain)),
         Some("file") => Ok(Some(Request::File)),
         Some("memory") => Ok(Some(Request::Memory)),
-        _ => Err(SecretsError::InvalidEnv {
-            value: raw.to_string_lossy().into_owned(),
-        }),
+        _ => Err(SecretsError::InvalidEnv),
     }
 }
 
