@@ -264,6 +264,35 @@ fn removing_a_definition_drops_only_the_sign_in_of_its_name_and_url() {
     assert!(!removal(Some(&a)));
 }
 
+/// A removal waits only for a refresh of the sign-in it removes: the sign-in of the same name at
+/// another URL is another definition's, and a refresh of it does not hold the removal up.
+#[test]
+fn a_removal_never_waits_for_a_refresh_of_the_name_at_another_url() {
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    let other = Url::parse("http://localhost/other").unwrap();
+    sign_in(&store, "gh", &server_url(), &creds("at", None, None)).unwrap();
+    sign_in(&store, "gh", &other, &creds("at-other", None, None)).unwrap();
+    let refreshing_other = store.lock_oauth_refresh(&oauth_key("gh", &other)).unwrap();
+
+    let started = std::time::Instant::now();
+    let removed = remove_sign_in_with_in(
+        &store,
+        "gh",
+        Some(&server_url()),
+        Duration::from_secs(5),
+        || Ok::<_, ()>(()),
+        |_| false,
+    )
+    .unwrap();
+    let waited = started.elapsed();
+    drop(refreshing_other);
+
+    assert!(removed);
+    assert!(waited < Duration::from_secs(2), "{waited:?}");
+    assert!(load_sign_in_in(&store, "gh", &other).unwrap().is_some());
+}
+
 /// Another definition of that name at that URL still signs in with the entry: it stays. The
 /// check runs after the commit, so it sees the config without the removed definition.
 #[test]
