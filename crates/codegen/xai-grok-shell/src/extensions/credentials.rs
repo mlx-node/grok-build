@@ -48,6 +48,11 @@ pub struct CredentialsStatus {
     /// `credentials_error`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<&'static str>,
+    /// A finer code under `error` where the code alone would send the user the wrong way:
+    /// `no_session` (`credentials_locked` from a Windows logon session with no Credential
+    /// Manager, where nothing is locked and unlocking cannot help).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_reason: Option<&'static str>,
     /// What the store did that the user has not been told yet (old sign-ins reset, a plaintext
     /// copy left behind), each once per agent process: the first surface that asks reports it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -72,7 +77,8 @@ pub fn credentials_status(cwd: &Path) -> CredentialsStatus {
         }
         Err(e) => (None, None, None, Err(e), Vec::new()),
     };
-    let error = read.err().map(|e| e.status());
+    let failure = read.err();
+    let error = failure.as_ref().map(xai_grok_secrets::SecretsError::status);
     CredentialsStatus {
         store,
         reason,
@@ -80,6 +86,9 @@ pub fn credentials_status(cwd: &Path) -> CredentialsStatus {
         protection,
         plaintext_values,
         error,
+        error_reason: failure
+            .as_ref()
+            .and_then(xai_grok_secrets::SecretsError::reason),
         notices: notices.iter().map(ToString::to_string).collect(),
     }
 }

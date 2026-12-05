@@ -834,6 +834,7 @@ pub async fn run_doctor(cwd: &Path, name_filter: Option<&str>) -> DoctorReport {
                 protection: None,
                 plaintext_values: 0,
                 error: Some("credentials_error"),
+                error_reason: None,
                 notices: Vec::new(),
             }
         })
@@ -943,6 +944,10 @@ fn credentials_lines(status: &CredentialsStatus) -> Vec<String> {
     }
     let state = match status.error {
         None => "readable".to_owned(),
+        // Nothing is locked: the Windows logon session has no Credential Manager.
+        Some("credentials_locked") if status.error_reason == Some("no_session") => {
+            format!("unavailable: {}", xai_grok_secrets::SecretsError::NoSession)
+        }
         Some("credentials_locked") => {
             "locked: unlock the system keychain, then run the doctor again".to_owned()
         }
@@ -996,8 +1001,28 @@ mod tests {
             protection: store.map(|_| "acl"),
             plaintext_values,
             error,
+            error_reason: None,
             notices: Vec::new(),
         }
+    }
+
+    /// A Windows logon session with no Credential Manager is `credentials_locked`, but nothing is
+    /// locked: the doctor says what the store said and never asks to unlock.
+    #[test]
+    fn a_store_with_no_logon_session_is_not_told_to_unlock() {
+        let lines = credentials_lines(&CredentialsStatus {
+            error_reason: Some("no_session"),
+            ..status(Some("keychain"), Some("credentials_locked"), 0)
+        });
+        let state = format!(
+            "state        unavailable: {}",
+            xai_grok_secrets::SecretsError::NoSession
+        );
+        assert!(lines.contains(&state), "{lines:?}");
+        assert!(
+            !lines.iter().any(|line| line.contains("unlock")),
+            "{lines:?}"
+        );
     }
 
     #[test]

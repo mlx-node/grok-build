@@ -145,3 +145,23 @@ fn protection_names_what_guards_the_values() {
     };
     assert_eq!(keychain, protection(StoreKind::Keychain));
 }
+
+/// The reason under a status code goes to the client only when there is one.
+#[test]
+fn a_finer_reason_of_the_error_goes_to_the_client() {
+    let status = |error_reason| CredentialsStatus {
+        store: Some("keychain"),
+        reason: Some("default"),
+        locked: true,
+        protection: Some("user-readable"),
+        plaintext_values: 0,
+        error: Some("credentials_locked"),
+        error_reason,
+        notices: Vec::new(),
+    };
+    let wire = serde_json::to_value(status(Some("no_session"))).unwrap();
+    assert_eq!(wire["error"], "credentials_locked", "{wire}");
+    assert_eq!(wire["errorReason"], "no_session", "{wire}");
+    let wire = serde_json::to_value(status(None)).unwrap();
+    assert!(wire.get("errorReason").is_none(), "{wire}");
+}
