@@ -17,7 +17,7 @@ pub enum MigrationError {
         action: &'static str,
         path: PathBuf,
         #[source]
-        source: toml::de::Error,
+        source: xai_grok_config::toml_de::ParseError,
     },
 
     #[error("{section} is not a table")]

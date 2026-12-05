@@ -12,7 +12,7 @@ fn parse_for_edit(path: &Path, content: &str) -> Option<toml_edit::DocumentMut> 
     if content.trim().is_empty() {
         return Some(toml_edit::DocumentMut::new());
     }
-    match content.parse() {
+    match xai_grok_config::toml_de::parse_document(content) {
         Ok(doc) => Some(doc),
         Err(e) => {
             tracing::warn!(
@@ -128,6 +128,37 @@ mod tests {
         let wrote = edit_user_config_document(&path, |_| Ok(())).unwrap();
         assert!(!wrote);
         assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+    }
+
+    /// toml_edit's own message prints the line the error is on, which may hold a secret.
+    #[test]
+    fn an_unparseable_file_is_logged_by_line_and_column_only() {
+        #[derive(Clone, Default)]
+        struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Logs {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        const SENTINEL: &str = "sk-edit-sentinel-c41a";
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let path = Path::new("config.toml");
+        let parsed = tracing::subscriber::with_default(subscriber, || {
+            parse_for_edit(path, &format!("[ui]\napi_key = \"{SENTINEL}\n"))
+        });
+        assert!(parsed.is_none());
+        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("line 2, column"), "{logged}");
+        assert!(!logged.contains(SENTINEL), "{logged}");
     }
 
     #[test]

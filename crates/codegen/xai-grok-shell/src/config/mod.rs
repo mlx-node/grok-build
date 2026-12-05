@@ -1237,7 +1237,8 @@ fn update_config_toml_locked(
     let mut config: toml::Value = if content.is_empty() {
         toml::Value::Table(toml::map::Map::new())
     } else {
-        toml::from_str(&content).map_err(|e| format!("failed to parse config.toml: {e}"))?
+        xai_grok_config::toml_de::parse_value(&content)
+            .map_err(|e| format!("failed to parse config.toml: {e}"))?
     };
     let table = config
         .as_table_mut()

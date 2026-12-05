@@ -189,6 +189,24 @@ fn unknown_keys_are_collected_with_their_path() {
 }
 
 #[test]
+fn a_syntax_error_names_its_place_but_not_the_line() {
+    let src = format!("[server]\nname = \"ok\"\napi_key = \"{SENTINEL}\n");
+    for message in [
+        parse_value(&src).expect_err("unterminated").to_string(),
+        parse_document(&src).expect_err("unterminated").to_string(),
+    ] {
+        assert!(
+            message.starts_with("TOML parse error at line 3, column "),
+            "{message}"
+        );
+        assert!(!message.contains(SENTINEL), "{message}");
+        assert!(!message.contains('\n'), "{message}");
+    }
+    assert!(parse_value("").expect("empty").as_table().is_some());
+    assert!(parse_document("").expect("empty").is_empty());
+}
+
+#[test]
 fn a_toml_error_is_kept_without_toml_s_own_path() {
     #[derive(Debug, Deserialize)]
     struct Pair {

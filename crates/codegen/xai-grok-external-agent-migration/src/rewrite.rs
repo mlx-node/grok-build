@@ -159,12 +159,13 @@ fn edit_config_root<T>(
     };
     let (dest, contents) = read_config(config_path, leaf)
         .map_err(|source| MigrationError::io("read", config_path, source))?;
-    let mut root: TomlValue =
-        toml::from_str(&contents).map_err(|source| MigrationError::InvalidToml {
+    let mut root = xai_grok_config::toml_de::parse_value(&contents).map_err(|source| {
+        MigrationError::InvalidToml {
             action,
             path: config_path.to_path_buf(),
             source,
-        })?;
+        }
+    })?;
     let table = root.as_table_mut().ok_or(MigrationError::NotATable {
         section: "config root",
     })?;

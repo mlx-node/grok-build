@@ -11,11 +11,13 @@ use xai_grok_config::fs_atomic::BoundDest;
 /// Serializes the read-modify-write in `save_config` so two rapid settings toggles can't interleave and clobber each other.
 static SAVE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Blank (first-run 0-byte file) is an empty table; other unparseable TOML is an error so a silent fallback cannot drop unmodeled sections.
-pub(crate) fn parse_existing_config_toml(s: &str) -> Result<TomlValue, toml::de::Error> {
+pub(crate) fn parse_existing_config_toml(
+    s: &str,
+) -> Result<TomlValue, xai_grok_config::toml_de::ParseError> {
     if s.trim().is_empty() {
         return Ok(TomlValue::Table(TomlMap::new()));
     }
-    toml::from_str(s)
+    xai_grok_config::toml_de::parse_value(s)
 }
 /// Settings-save body. Caller must hold [`ConfigWriteGuard`].
 /// Re-resolve `dest` before publish. A retarget must not merge A onto B.

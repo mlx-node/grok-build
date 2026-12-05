@@ -675,7 +675,7 @@ async fn set_project_server_enabled_field(
             if original.is_empty() {
                 return Ok(false);
             }
-            let mut doc: toml_edit::DocumentMut = original.parse().map_err(|e| {
+            let mut doc = xai_grok_config::toml_de::parse_document(&original).map_err(|e| {
                 anyhow::anyhow!("refusing to rewrite unparseable {}: {e}", path.display())
             })?;
             let Some(server_table) = doc

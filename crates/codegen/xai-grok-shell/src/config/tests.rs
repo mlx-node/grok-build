@@ -3279,6 +3279,23 @@ fn update_config_toml_locked_refuses_retarget_between_read_and_write() {
     );
     assert_eq!(b, std::fs::read_link(&link).unwrap());
 }
+/// toml's own message prints the line the error is on, which may hold a secret.
+#[test]
+fn update_config_toml_locked_reports_a_syntax_error_by_place_only() {
+    const SENTINEL: &str = "sk-plugins-sentinel-0d9e";
+    let home = tempfile::tempdir().unwrap();
+    let broken = format!("[ui]\napi_key = \"{SENTINEL}\n");
+    std::fs::write(home.path().join("config.toml"), &broken).unwrap();
+    let message = update_config_toml_locked(home.path(), |_| Ok(true))
+        .expect_err("a file that does not parse is not rewritten")
+        .to_string();
+    assert!(message.contains("line 2, column"), "{message}");
+    assert!(!message.contains(SENTINEL), "{message}");
+    assert_eq!(
+        broken,
+        std::fs::read_to_string(home.path().join("config.toml")).unwrap()
+    );
+}
 /// Pins the blocking-pool hop behind the session `[plugins]` writers: LocalSet tasks keep running during a flock poll.
 #[test]
 fn plugin_config_writes_keep_the_caller_local_set_live() {

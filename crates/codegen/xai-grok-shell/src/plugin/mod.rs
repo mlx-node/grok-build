@@ -1186,7 +1186,7 @@ pub fn add_marketplace_source(
         let _ = std::fs::create_dir_all(parent);
     }
     let (dest, existing) = crate::util::config::read_follow_bound(config_path)?;
-    let mut doc = existing.parse::<toml_edit::DocumentMut>().map_err(|e| {
+    let mut doc = xai_grok_config::toml_de::parse_document(&existing).map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("invalid TOML: {e}"),
@@ -1353,7 +1353,7 @@ pub(crate) fn set_marketplace_bool_flag_in_toml(
     content: &str,
     key: &str,
 ) -> std::io::Result<String> {
-    let mut doc = content.parse::<toml_edit::DocumentMut>().map_err(|e| {
+    let mut doc = xai_grok_config::toml_de::parse_document(content).map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("invalid TOML: {e}"),
@@ -1576,6 +1576,20 @@ mod tests {
     use super::test_fixtures::{git_source, local_source, marketplace_allowlist};
     use super::*;
     use std::collections::HashMap;
+
+    /// toml_edit's own message prints the line the error is on, which may hold a secret.
+    #[test]
+    fn a_marketplace_flag_write_reports_a_syntax_error_by_place_only() {
+        const SENTINEL: &str = "sk-marketplace-sentinel-5f20";
+        let message = set_marketplace_bool_flag_in_toml(
+            &format!("[ui]\napi_key = \"{SENTINEL}\n"),
+            OFFICIAL_MARKETPLACE_FLAG,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(message.contains("line 2, column"), "{message}");
+        assert!(!message.contains(SENTINEL), "{message}");
+    }
 
     #[test]
     fn expands_github_shorthand() {

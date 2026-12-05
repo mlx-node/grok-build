@@ -140,6 +140,22 @@ fn write_import_marker_preserves_existing_content() {
     );
 }
 
+/// toml's own message prints the line the error is on, which may hold a secret.
+#[test]
+fn an_unparseable_config_is_refused_by_line_and_column_only() {
+    const SENTINEL: &str = "sk-import-sentinel-7a3c";
+    let dir = tempfile::tempdir().unwrap();
+    let path = user_config_file(dir.path());
+    let broken = format!("[other]\napi_key = \"{SENTINEL}\n");
+    std::fs::write(&path, &broken).unwrap();
+
+    let message = write_import_marker(dir.path()).unwrap_err().to_string();
+
+    assert!(message.contains("line 2, column"), "{message}");
+    assert!(!message.contains(SENTINEL), "{message}");
+    assert_eq!(broken, std::fs::read_to_string(&path).unwrap());
+}
+
 #[test]
 fn write_import_marker_idempotent() {
     let dir = tempfile::tempdir().unwrap();

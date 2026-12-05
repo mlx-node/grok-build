@@ -158,14 +158,8 @@ fn rewrite_user_config_table(
 ) -> Result<()> {
     let (destination, content) = crate::util::config::persist::read_follow_bound(path)
         .map_err(|error| anyhow::anyhow!("read {} to save {what}: {error}", path.display()))?;
-    let mut document =
-        crate::util::config::persist::parse_existing_config_toml(&content).map_err(|error| {
-            anyhow::anyhow!(
-                "parse {} to save {what}: {}",
-                path.display(),
-                xai_grok_config::toml_error_detail(&content, &error)
-            )
-        })?;
+    let mut document = crate::util::config::persist::parse_existing_config_toml(&content)
+        .map_err(|error| anyhow::anyhow!("parse {} to save {what}: {error}", path.display()))?;
     let root = document
         .as_table_mut()
         .with_context(|| format!("{} must contain a TOML table", path.display()))?;

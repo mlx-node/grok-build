@@ -221,7 +221,8 @@ fn plan(path: &Path, original: &str) -> Result<Plan, McpUpsertError> {
             path.display()
         ))
     };
-    let mut doc: toml_edit::DocumentMut = original.parse().map_err(|e| unparseable(&e))?;
+    let mut doc =
+        xai_grok_config::toml_de::parse_document(original).map_err(|e| unparseable(&e))?;
     let root =
         super::super::persist::parse_existing_config_toml(original).map_err(|e| unparseable(&e))?;
     let configs = parse_mcp_servers_from_toml(&root);

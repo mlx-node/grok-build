@@ -393,12 +393,14 @@ async fn a_project_file_binds_its_values_to_the_project() {
 #[serial_test::serial]
 async fn an_unparseable_file_is_refused_and_left_alone() {
     let home = Home::new();
-    let broken = format!("[mcp_servers.gh\nenv = {{ T = \"{TOKEN}\" }}\n");
+    let broken = format!("[mcp_servers.gh]\nenv = {{ T = \"{TOKEN} }}\n");
     home.write(&broken);
 
     let err = migrate_mcp_secrets_at(&home.config()).await.unwrap_err();
 
     assert!(err.to_string().contains("unparseable"), "{err}");
+    assert!(err.to_string().contains("line 2, column"), "{err}");
+    assert!(!err.to_string().contains(TOKEN), "{err}");
     assert_eq!(broken, home.text());
     assert!(!home.store_file().exists());
 }

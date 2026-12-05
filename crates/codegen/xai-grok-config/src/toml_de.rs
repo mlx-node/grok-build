@@ -8,7 +8,11 @@
 //! ```text
 //! port = "sk-live"       `server.port`: invalid type: a string, expected u16
 //! mode = "sk-live"       `mode`: unknown variant, expected one of `auto`, `manual`
+//! key = "sk-live         TOML parse error at line 1, column 15: invalid basic string, expected `"`
 //! ```
+//!
+//! [`parse_value`] and [`parse_document`] do the same for syntax errors: toml's and toml_edit's
+//! `Display` print the line the error is on, so [`ParseError`] keeps only its place and message.
 
 use std::cell::RefCell;
 use std::fmt;
@@ -160,6 +164,68 @@ impl fmt::Display for OneOf {
         }
         Ok(())
     }
+}
+
+/// A TOML syntax error: where it is and what the parser expected, never the text there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseError {
+    /// 1-based line and column.
+    at: Option<(usize, usize)>,
+    message: String,
+}
+
+impl ParseError {
+    fn new(src: &str, span: Option<std::ops::Range<usize>>, message: &str) -> ParseError {
+        ParseError {
+            at: span.map(|span| line_col(src, span.start)),
+            message: message.trim_end().to_owned(),
+        }
+    }
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.at {
+            Some((line, column)) => write!(
+                f,
+                "TOML parse error at line {line}, column {column}: {}",
+                self.message
+            ),
+            None => f.write_str(&self.message),
+        }
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+/// 1-based (line, column) of a byte offset within `src`.
+fn line_col(src: &str, byte: usize) -> (usize, usize) {
+    let mut line = 1;
+    let mut column = 1;
+    for (i, ch) in src.char_indices() {
+        if i >= byte {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    (line, column)
+}
+
+/// Parse a TOML document.
+pub fn parse_value(src: &str) -> Result<toml::Value, ParseError> {
+    toml::from_str(src)
+        .map_err(|error: toml::de::Error| ParseError::new(src, error.span(), error.message()))
+}
+
+/// Parse a TOML document for an edit that keeps its comments and layout.
+pub fn parse_document(src: &str) -> Result<toml_edit::DocumentMut, ParseError> {
+    src.parse::<toml_edit::DocumentMut>()
+        .map_err(|error| ParseError::new(src, error.span(), error.message()))
 }
 
 /// Deserialize `T` from a copy of `value`.

@@ -15,6 +15,16 @@ fn locked_write(slot: &std::path::Path, bound: &BoundDest, content: &str) -> std
     let lock = ConfigWriteLock::acquire(slot.parent().expect("config parent"))?;
     atomic_write_follow_bound(&lock, slot, bound, content)
 }
+/// toml's own message prints the line the error is on, which may hold a secret.
+#[test]
+fn an_unparseable_config_is_reported_by_line_and_column_only() {
+    const SENTINEL: &str = "sk-persist-sentinel-91be";
+    let message = parse_existing_config_toml(&format!("[ui]\napi_key = \"{SENTINEL}\n"))
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("line 2, column"), "{message}");
+    assert!(!message.contains(SENTINEL), "{message}");
+}
 /// First-run `ensure` creates a 0-byte `$GROK_HOME/config.toml`.
 /// Empty and whitespace-only files must parse as an empty table so the first settings write is not "refusing to overwrite unparseable".
 /// Non-empty garbage still refuses.

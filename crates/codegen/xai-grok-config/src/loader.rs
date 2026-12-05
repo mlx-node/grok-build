@@ -13,12 +13,9 @@ fn parse_toml_source(path: &Path, source: &str) -> std::io::Result<toml::Value> 
     if source.trim().is_empty() {
         return Ok(toml::Value::Table(toml::map::Map::new()));
     }
-    toml::from_str::<toml::Value>(source).map_err(|e| {
-        // The detail is built from the span, never from Display: Display echoes the offending source line, which may carry a secret
-        // Safe to log and to return to a client
-        let detail = toml_error_detail(source, &e);
-        tracing::error!(file = %path.display(), "config toml has syntax errors: {detail}");
-        std::io::Error::other(detail)
+    crate::toml_de::parse_value(source).map_err(|error| {
+        tracing::error!(file = %path.display(), "config toml has syntax errors: {error}");
+        std::io::Error::other(error)
     })
 }
 
@@ -37,40 +34,6 @@ pub fn load_toml_file(path: &Path) -> std::io::Result<toml::Value> {
     };
     expand_env_vars_in_config(&mut v);
     Ok(v)
-}
-
-/// A snippet-free description of a TOML parse error: `"TOML parse error at line L, column C: <what>"` (or just the message when there's no span).
-/// Never includes the offending source line (`Display` echoes it and it may carry a secret), so this is safe to log or return to a client.
-/// Shared with the trace `config_files` artifact so the redaction rule lives in one place.
-pub fn toml_error_detail(src: &str, e: &toml::de::Error) -> String {
-    match e.span() {
-        Some(span) => {
-            let (line, col) = line_col(src, span.start);
-            format!(
-                "TOML parse error at line {line}, column {col}: {}",
-                e.message()
-            )
-        }
-        None => e.message().to_owned(),
-    }
-}
-
-/// 1-based (line, column) of a byte offset within `src`.
-fn line_col(src: &str, byte: usize) -> (usize, usize) {
-    let mut line = 1;
-    let mut col = 1;
-    for (i, ch) in src.char_indices() {
-        if i >= byte {
-            break;
-        }
-        if ch == '\n' {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
-        }
-    }
-    (line, col)
 }
 
 /// [`load_toml_file`] plus that layer's `[[version_overrides]]`.
