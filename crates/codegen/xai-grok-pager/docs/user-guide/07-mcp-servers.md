@@ -355,7 +355,7 @@ store = "auto"        # "auto" (default), "keychain", or "file"
 - `file` keeps everything in `credentials.json`. While a `credentials.enc` exists, a `file` store refuses to read or write and asks you to run `mlx-agent mcp secrets reset`; reset (or remove the setting) first.
 - The environment variable `MLX_AGENT_CREDENTIALS_STORE=keychain|file` overrides the setting (`memory` exists for tests). Project `.mlx-agent/config.toml` files and `GROK_CONFIG` cannot set the store.
 
-Once `credentials.enc` exists, a locked keychain or a refused access prompt is an error (`credentials_locked`), never a quiet switch to a plaintext file. Unlock the keychain and retry.
+Once `credentials.enc` exists, a locked keychain or a refused access prompt is an error (`credentials_locked`), never a quiet switch to a plaintext file. Unlock the keychain and retry. On macOS the keychain answers "locked" also when it cannot show its access prompt in this session (an SSH login): run `security unlock-keychain`, or run `mlx-agent` from the desktop session.
 
 On macOS the key item's access list names the `mlx-agent` program that created it, by its code signature; another program that asks for the key gets a keychain prompt.
 
@@ -387,7 +387,7 @@ A server whose ref cannot be resolved does not start and reports a status; other
 | Status | Meaning | What to do |
 |--------|---------|------------|
 | `needs_secret` | No stored value matches the ref (other file, server, or destination) | Set the value again with `mlx-agent mcp add` |
-| `credentials_locked` | The keychain is locked, refused access, or did not answer in 8 s; on Windows also a logon session with no Credential Manager (an SSH key logon or a service) | Unlock the keychain and retry; on Windows run from the desktop session |
+| `credentials_locked` | The keychain is locked, refused access, or did not answer in 8 s; on macOS also a keychain that cannot show its access prompt (an SSH login, no GUI session); on Windows also a logon session with no Credential Manager (an SSH key logon or a service) | Unlock the keychain and retry (on macOS over SSH, `security unlock-keychain`); otherwise run `mlx-agent` from the desktop session |
 | `credentials_moved` | `credentials.enc` was written by another agent home (copied or moved) | `mlx-agent mcp secrets rekey` (or `reset` if that home's key is gone) |
 | `credentials_reset` | The keychain lost the key; the unreadable file was set aside as `credentials.enc.orphan-<time>` | Sign in and set the values again |
 | `credentials_store_changed` | `credentials.enc` exists but this process uses the file store | Restart, or `mlx-agent mcp secrets reset` when you chose `file` |

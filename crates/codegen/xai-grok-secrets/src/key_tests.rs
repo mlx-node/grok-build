@@ -98,6 +98,23 @@ fn fetch_maps_states_to_typed_errors() {
     assert_eq!(err.status(), "credentials_locked");
 }
 
+/// macOS answers "locked" (`errSecInteractionNotAllowed`) also when the keychain may not show
+/// its access prompt: an SSH login, no GUI session. Unlocking alone does not help there.
+#[test]
+fn a_locked_keychain_names_both_ways_out_on_macos() {
+    let store = FakeKeyStore::new();
+    store.answer_reads(Some(KeyRead::Locked));
+    let err = fetcher(&store, Duration::from_secs(5)).fetch().unwrap_err();
+    assert_eq!(err.status(), "credentials_locked");
+    let expected = if cfg!(target_os = "macos") {
+        "the system keychain is locked or cannot show its access prompt in this session; unlock \
+         it (security unlock-keychain) or run mlx agent from the desktop session"
+    } else {
+        "the system keychain is locked; unlock it and try again"
+    };
+    assert_eq!(err.to_string(), expected);
+}
+
 #[test]
 fn create_adds_once_and_uses_the_key_read_back() {
     let home = tempfile::tempdir().unwrap();

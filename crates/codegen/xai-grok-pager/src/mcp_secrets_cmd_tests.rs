@@ -212,8 +212,9 @@ fn reset_summary_says_what_happened_to_the_files_and_the_key() {
             None
         ),
         format!(
-            "Deleted /h/credentials.enc\nThe keychain key item {ITEM} could not be checked: the \
-             system keychain is locked; unlock it and try again.\n{SIGN_IN}"
+            "Deleted /h/credentials.enc\nThe keychain key item {ITEM} could not be checked: {}.\n\
+             {SIGN_IN}",
+            SecretsError::Locked
         )
     );
     assert_eq!(

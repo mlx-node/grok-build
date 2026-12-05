@@ -6,6 +6,15 @@ use xai_grok_file_lock::LockError;
 
 use crate::select::{STORE_ENV, UnavailableReason};
 
+/// macOS answers "locked" (`errSecInteractionNotAllowed`) also when the keychain may not show its
+/// access prompt (an SSH login, no GUI session), where unlocking alone does not help.
+#[cfg(target_os = "macos")]
+const LOCKED: &str = "the system keychain is locked or cannot show its access prompt in this \
+                      session; unlock it (security unlock-keychain) or run mlx agent from the \
+                      desktop session";
+#[cfg(not(target_os = "macos"))]
+const LOCKED: &str = "the system keychain is locked; unlock it and try again";
+
 /// Every way the credential store can fail. No variant carries a secret value.
 #[derive(Debug, thiserror::Error)]
 pub enum SecretsError {
@@ -21,7 +30,7 @@ pub enum SecretsError {
         .reason.describe()
     )]
     KeychainUnavailable { reason: UnavailableReason },
-    #[error("the system keychain is locked; unlock it and try again")]
+    #[error("{LOCKED}")]
     Locked,
     /// Only Windows answers this (`ERROR_NO_SUCH_LOGON_SESSION`): unlocking cannot help.
     #[error(
