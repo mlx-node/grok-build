@@ -115,3 +115,84 @@ fn removing_values_of_an_origin_leaves_other_origins_values() {
     assert_eq!("a", credentials.values.get(&a_id).unwrap().value.as_str());
     assert!(!credentials.values.contains_key(&b_id));
 }
+
+#[test]
+fn rebind_moves_only_values_bound_to_that_origin_server_and_dest() {
+    let mut credentials = Credentials::default();
+    let at = |binding: ValueBinding<'_>, credentials: &mut Credentials| {
+        let secret_ref = new_ref("x", SecretRefKind::Env, "T").unwrap();
+        assert!(credentials.insert_value(&secret_ref, Zeroizing::new("v".into()), binding));
+        secret_ref
+    };
+    let from = ValueBinding {
+        origin: "user",
+        server: "x",
+        dest: "cmd:old",
+    };
+    let moves = at(from, &mut credentials);
+    let other_dest = at(
+        ValueBinding {
+            dest: "cmd:other",
+            ..from
+        },
+        &mut credentials,
+    );
+    let other_origin = at(
+        ValueBinding {
+            origin: "project:/r",
+            ..from
+        },
+        &mut credentials,
+    );
+    let other_server = at(
+        ValueBinding {
+            server: "y",
+            ..from
+        },
+        &mut credentials,
+    );
+    let ids: Vec<String> = [&moves, &other_dest, &other_origin, &other_server]
+        .iter()
+        .map(|secret_ref| secret_ref.id())
+        .chain(["mcp.x.env.T.00000000".to_owned()])
+        .collect();
+
+    let moved = credentials.rebind_values(ids.iter().map(String::as_str), from, "cmd:new");
+
+    assert_eq!(1, moved);
+    assert!(credentials.value_is_bound(
+        &moves,
+        ValueBinding {
+            dest: "cmd:new",
+            ..from
+        }
+    ));
+    for (secret_ref, binding) in [
+        (
+            &other_dest,
+            ValueBinding {
+                dest: "cmd:other",
+                ..from
+            },
+        ),
+        (
+            &other_origin,
+            ValueBinding {
+                origin: "project:/r",
+                ..from
+            },
+        ),
+        (
+            &other_server,
+            ValueBinding {
+                server: "y",
+                ..from
+            },
+        ),
+    ] {
+        assert!(
+            credentials.value_is_bound(secret_ref, binding),
+            "{binding:?}"
+        );
+    }
+}

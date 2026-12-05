@@ -1,4 +1,5 @@
-//! Secret env and header values: new refs and their stored values.
+//! Secret values of MCP servers (env, headers, args, URL query values): new refs and their
+//! stored values.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -68,6 +69,28 @@ impl Credentials {
                 && value.server == binding.server
                 && value.dest == binding.dest
         })
+    }
+
+    /// Bind the values with these ids that are bound to exactly `from` to `to_dest` instead: a
+    /// server whose destination changed keeps them. Returns how many moved.
+    pub fn rebind_values<'a>(
+        &mut self,
+        ids: impl IntoIterator<Item = &'a str>,
+        from: ValueBinding<'_>,
+        to_dest: &str,
+    ) -> usize {
+        let mut moved = 0;
+        for id in ids {
+            if let Some(value) = self.values.get_mut(id)
+                && value.origin == from.origin
+                && value.server == from.server
+                && value.dest == from.dest
+            {
+                to_dest.clone_into(&mut value.dest);
+                moved += 1;
+            }
+        }
+        moved
     }
 
     /// Drop the values with these ids; returns how many were stored.
