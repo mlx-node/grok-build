@@ -11,9 +11,20 @@ fn mcp_add(home: &Path, args: &[&str], stdin: Option<&str>) -> Output {
 }
 
 fn mcp(home: &Path, command: &str, args: &[&str], stdin: Option<&str>) -> Output {
+    mcp_with_env(home, command, args, stdin, &[])
+}
+
+fn mcp_with_env(
+    home: &Path,
+    command: &str,
+    args: &[&str],
+    stdin: Option<&str>,
+    env: &[(&str, &str)],
+) -> Output {
     let mut cmd = xai_grok_test_support::agent_command_at(env!("CARGO_BIN_EXE_mlx-agent"));
     cmd.args(["mcp", command])
         .args(args)
+        .envs(env.iter().copied())
         .env("HOME", home)
         .env("USERPROFILE", home)
         .env("GROK_HOME", home.join(".mlx-agent"))
@@ -320,4 +331,104 @@ fn mcp_doctor_reports_the_store_and_warns_about_a_secret_arg_without_printing_it
         printed.contains("! argument 2 (the value of --api-key)"),
         "{printed}"
     );
+}
+
+#[test]
+fn a_secret_arg_is_stored_and_list_shows_only_its_ref() {
+    let home = tempfile::tempdir().expect("home");
+    let dsn = format!("postgres://app:{SENTINEL}@db.internal/app");
+    let output = mcp_add(
+        home.path(),
+        &[
+            "pg",
+            "--secret-arg",
+            "2",
+            "--",
+            "npx",
+            "server-postgres",
+            &dsn,
+        ],
+        None,
+    );
+    let printed = all_output(&output);
+    assert!(output.status.success(), "{printed}");
+    assert!(
+        printed.contains("Stored in the credential store: argument 2"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("with command: npx server-postgres secret:mcp.pg.arg.2."),
+        "{printed}"
+    );
+    assert!(!printed.contains(SENTINEL), "{printed}");
+    let (config, store) = written(home.path());
+    assert!(config.contains("\"secret:mcp.pg.arg.2."), "{config}");
+    assert!(!config.contains(SENTINEL), "{config}");
+    assert!(store.contains(&dsn), "the value is in the file store");
+
+    for args in [&[][..], &["--json"][..], &["--json", "--show-values"][..]] {
+        let output = mcp(home.path(), "list", args, None);
+        let printed = all_output(&output);
+        assert!(output.status.success(), "{printed}");
+        assert!(!printed.contains(SENTINEL), "{args:?}: {printed}");
+        if args.is_empty() {
+            assert!(
+                printed.contains("pg: npx server-postgres secret:mcp.pg.arg.2."),
+                "{printed}"
+            );
+            continue;
+        }
+        let listed: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("list prints JSON");
+        let listed_args = &listed[0]["args"];
+        assert_eq!("server-postgres", listed_args[0], "{listed}");
+        assert!(
+            listed_args[1]
+                .as_str()
+                .is_some_and(|arg| arg.starts_with("secret:mcp.pg.arg.2.")),
+            "{listed}"
+        );
+    }
+}
+
+#[test]
+fn list_prints_args_and_url_as_written() {
+    const VAR: &str = "MLX_AGENT_TEST_LIST_TOKEN";
+    const EXPANDED: &str = "tok-list-sentinel-8a2f";
+    let home = tempfile::tempdir().expect("home");
+    let agent_home = home.path().join(".mlx-agent");
+    std::fs::create_dir_all(&agent_home).expect("agent home");
+    std::fs::write(
+        agent_home.join("config.toml"),
+        format!(
+            "[mcp_servers.db]\ncommand = \"npx\"\nargs = [\"--t\", \"${{{VAR}}}\", \"--token\", \
+             \"{SENTINEL}\"]\n\n[mcp_servers.api]\nurl = \"https://h.test/mcp?team=${{{VAR}}}&key={SENTINEL}\"\n"
+        ),
+    )
+    .expect("config");
+    let list = |args: &[&str]| {
+        let output = mcp_with_env(home.path(), "list", args, None, &[(VAR, EXPANDED)]);
+        let printed = all_output(&output);
+        assert!(output.status.success(), "{printed}");
+        assert!(!printed.contains(EXPANDED), "{args:?}: {printed}");
+        printed
+    };
+
+    let text = list(&[]);
+    assert!(
+        text.contains(&format!("db: npx --t ${{{VAR}}} --token <redacted>")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "api: https://h.test/mcp?team=${{{VAR}}}&key=REDACTED"
+        )),
+        "{text}"
+    );
+    assert!(!text.contains(SENTINEL), "{text}");
+    let json = list(&["--json"]);
+    assert!(!json.contains(SENTINEL), "{json}");
+    assert!(json.contains(&format!("${{{VAR}}}")), "{json}");
+    let shown = list(&["--json", "--show-values"]);
+    assert!(shown.contains(SENTINEL), "{shown}");
 }

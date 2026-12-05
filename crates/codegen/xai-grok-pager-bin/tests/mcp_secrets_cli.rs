@@ -358,3 +358,57 @@ fn credentials_store_prints_the_notices_of_the_store_it_opens_on_stderr() {
     assert_eq!(1, stderr.matches(LEGACY_RESET).count(), "{stderr}");
     assert!(other_name.exists());
 }
+
+/// An argument moves only when named; a name no config file defines stops the run before any
+/// file or the store is written.
+#[test]
+fn migrate_with_an_unknown_selection_exits_1_and_writes_nothing() {
+    let home = tempfile::tempdir().expect("home");
+    let text = format!("[mcp_servers.gh]\ncommand = \"npx\"\nargs = [\"--token\", \"{TOKEN}\"]\n");
+    let config = write_config(home.path(), &text);
+    let store = agent_home(home.path()).join("credentials.json");
+
+    let output = mlx_agent(home.path(), &["mcp", "secrets", "migrate"]);
+    let summary = printed(&output);
+    assert!(output.status.success(), "{summary}");
+    assert!(
+        summary.contains(
+            "gh argument 2 (the value of --token) looks like a secret: move it with --arg gh:2"
+        ),
+        "{summary}"
+    );
+    assert_eq!(text, std::fs::read_to_string(&config).expect("config"));
+
+    let output = mlx_agent(
+        home.path(),
+        &[
+            "mcp", "secrets", "migrate", "--arg", "gh:2", "--query", "nope:key",
+        ],
+    );
+    let refused = printed(&output);
+    assert_eq!(Some(1), output.status.code(), "{refused}");
+    assert!(
+        refused.contains("nope URL query parameter key"),
+        "{refused}"
+    );
+    assert!(!refused.contains(TOKEN), "{refused}");
+    assert_eq!(text, std::fs::read_to_string(&config).expect("config"));
+    assert!(!store.exists());
+
+    let output = mlx_agent(home.path(), &["mcp", "secrets", "migrate", "--arg", "gh:2"]);
+    let moved = printed(&output);
+    assert!(output.status.success(), "{moved}");
+    assert!(
+        moved.contains("moved 1 value into the credential store: gh argument 2"),
+        "{moved}"
+    );
+    assert!(!moved.contains(TOKEN), "{moved}");
+    let after = std::fs::read_to_string(&config).expect("config");
+    assert!(after.contains("secret:mcp.gh.arg.2."), "{after}");
+    assert!(!after.contains(TOKEN), "{after}");
+    assert!(
+        std::fs::read_to_string(&store)
+            .expect("store")
+            .contains(TOKEN)
+    );
+}

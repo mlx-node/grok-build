@@ -24,6 +24,17 @@ pub fn displayed_url(url: &str) -> String {
     secrets::scan_url(url).0
 }
 
+/// `target` with every secret-looking argument, URL password, path segment and query value
+/// replaced; empty values, `${VAR}` and whole refs are kept as written.
+pub fn redacted_target(target: &WrittenTarget) -> WrittenTarget {
+    secrets::scan_target(target).shown
+}
+
+/// [`redacted_target`] as one line: the command and its args, or the URL.
+pub fn displayed_target(target: &WrittenTarget) -> String {
+    target_line(&redacted_target(target))
+}
+
 /// Where `target` holds text that looks like a secret.
 pub fn target_findings(target: &WrittenTarget) -> Vec<TargetFinding> {
     secrets::scan_target(target).findings

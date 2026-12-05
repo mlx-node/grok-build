@@ -5,21 +5,30 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use clap::Subcommand;
-use xai_grok_config::mcp_servers::SecretOrigin;
+use xai_grok_config::mcp_servers::{RefPlace, SecretOrigin};
 use xai_grok_secrets::{CredentialStore, KeyReset, Rekeyed, ResetReport, UnavailableReason};
+use xai_grok_shell::mcp_doctor::{TargetFinding, TargetPlace};
 use xai_grok_shell::util::config::{McpSecretsMigration, McpValueName};
 
 use super::{McpScope, current_dir_or_exit};
 
 #[derive(Debug, Subcommand, Clone)]
 pub enum SecretsCommand {
-    /// Move env and header values written as text in config.toml into the credential store.
-    /// Files other tools own (.mcp.json, ~/.claude.json, Cursor, plugins) are listed, never
-    /// changed.
+    /// Move env and header values written as text in config.toml into the credential store, and
+    /// the arguments and URL query values named with --arg and --query. Files other tools own
+    /// (.mcp.json, ~/.claude.json, Cursor, plugins) are listed, never changed.
     Migrate {
         /// Only the user config or only the project config files; both when omitted
         #[arg(short = 's', long, value_enum)]
         scope: Option<McpScope>,
+        /// Also move argument N of SERVER, counted from 1 after the command (repeatable). An
+        /// argument moves only when named: a server with a stored value runs in its config's
+        /// folder.
+        #[arg(long = "arg", value_name = "SERVER:N", value_parser = arg_selection)]
+        arg: Vec<McpValueName>,
+        /// Also move the value of the URL query parameter PARAM of SERVER (repeatable)
+        #[arg(long = "query", value_name = "SERVER:PARAM", value_parser = query_selection)]
+        query: Vec<McpValueName>,
     },
     /// Use an encrypted credential store copied or moved from another agent home with this
     /// home's keychain key
@@ -35,7 +44,9 @@ pub enum SecretsCommand {
 
 pub(super) async fn run(command: SecretsCommand) -> Result<()> {
     match command {
-        SecretsCommand::Migrate { scope } => run_migrate(scope).await,
+        SecretsCommand::Migrate { scope, arg, query } => {
+            run_migrate(scope, &[arg, query].concat()).await
+        }
         SecretsCommand::Rekey => run_rekey().await,
         SecretsCommand::Reset { yes } => run_reset(yes, &mut Terminal).await,
     }
@@ -47,6 +58,39 @@ async fn open_store() -> Result<CredentialStore> {
 
 // ── migrate ──────────────────────────────────────────────────────────
 
+/// `SERVER:N` of `--arg`.
+fn arg_selection(text: &str) -> Result<McpValueName, String> {
+    let (server, position) = selection_parts(text, "SERVER:N")?;
+    let position = position
+        .parse::<usize>()
+        .ok()
+        .filter(|position| *position > 0)
+        .ok_or_else(|| format!("'{position}' is not an argument position counted from 1"))?;
+    Ok(McpValueName {
+        server,
+        place: RefPlace::Arg(position),
+    })
+}
+
+/// `SERVER:PARAM` of `--query`.
+fn query_selection(text: &str) -> Result<McpValueName, String> {
+    let (server, param) = selection_parts(text, "SERVER:PARAM")?;
+    Ok(McpValueName {
+        server,
+        place: RefPlace::Query(param.to_owned()),
+    })
+}
+
+/// The server and the place of a selection, split at its last `:`.
+fn selection_parts<'a>(text: &'a str, shape: &str) -> Result<(String, &'a str), String> {
+    match text.rsplit_once(':') {
+        Some((server, place)) if !server.is_empty() && !place.is_empty() => {
+            Ok((server.to_owned(), place))
+        }
+        _ => Err(format!("expected {shape}")),
+    }
+}
+
 /// One config file migrate went through.
 struct MigratedFile {
     path: PathBuf,
@@ -54,7 +98,7 @@ struct MigratedFile {
     tracked_by_git: bool,
 }
 
-async fn run_migrate(scope: Option<McpScope>) -> Result<()> {
+async fn run_migrate(scope: Option<McpScope>, selections: &[McpValueName]) -> Result<()> {
     let cwd = current_dir_or_exit();
     let mut files = Vec::new();
     if scope != Some(McpScope::Project) {
@@ -63,12 +107,32 @@ async fn run_migrate(scope: Option<McpScope>) -> Result<()> {
     if scope != Some(McpScope::User) {
         files.extend(xai_grok_shell::config::find_project_configs(&cwd));
     }
+    if !selections.is_empty() {
+        let mut defined = std::collections::BTreeSet::new();
+        for path in files.iter().filter(|path| path.is_file()) {
+            defined.extend(
+                xai_grok_shell::util::config::mcp_server_names_at(path)
+                    .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?,
+            );
+        }
+        let unknown: Vec<String> = selections
+            .iter()
+            .filter(|selection| !defined.contains(&selection.server))
+            .map(McpValueName::qualified)
+            .collect();
+        if !unknown.is_empty() {
+            bail!(
+                "no config file this command reads defines the server of {}; nothing was changed",
+                unknown.join(", ")
+            );
+        }
+    }
     let mut migrated = Vec::new();
     for path in files {
         if !path.is_file() {
             continue;
         }
-        let migration = xai_grok_shell::util::config::migrate_mcp_secrets_at(&path, &[])
+        let migration = xai_grok_shell::util::config::migrate_mcp_secrets_at(&path, selections)
             .await
             .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
         let tracked_by_git =
@@ -132,11 +196,13 @@ fn foreign_plaintext(cwd: &Path) -> Vec<(String, &'static str, Vec<String>)> {
                 SecretOrigin::Cursor => "Cursor's mcp.json",
                 SecretOrigin::Client => return None,
             };
+            let findings = xai_grok_shell::mcp_doctor::target_findings(&values.target);
             let names: Vec<String> = values
                 .values
                 .into_iter()
                 .filter(|value| value.plaintext)
                 .map(|value| value.name)
+                .chain(findings.iter().map(TargetFinding::label))
                 .collect();
             (!names.is_empty()).then_some((server, owner, names))
         })
@@ -151,6 +217,23 @@ fn qualified(names: &[McpValueName]) -> String {
         .map(McpValueName::qualified)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// How to move what a finding names out of the file, or why it cannot be stored.
+fn migrate_hint(server: &str, finding: &TargetFinding) -> String {
+    match &finding.place {
+        TargetPlace::Arg(position) => format!("move it with --arg {server}:{position}"),
+        TargetPlace::Query(param) => format!("move it with --query {server}:{param}"),
+        TargetPlace::Password => {
+            "a URL password cannot be stored; send it as an Authorization header".to_owned()
+        }
+        TargetPlace::Path => "a token in the URL path cannot be stored; send it in a header if \
+                              the server takes one"
+            .to_owned(),
+        TargetPlace::Text => {
+            "the URL does not parse; send the token in a header if the server takes one".to_owned()
+        }
+    }
 }
 
 fn plural(count: usize, one: &str, many: &str) -> String {
@@ -169,7 +252,7 @@ fn migrate_summary(
         let McpSecretsMigration {
             moved,
             skipped,
-            flagged: _,
+            flagged,
         } = &file.migration;
         if !moved.is_empty() {
             moved_total += moved.len();
@@ -188,8 +271,20 @@ fn migrate_summary(
                 skip.describe()
             ));
         }
+        for (server, finding) in flagged {
+            out.push_str(&format!(
+                "{}: {server} {} looks like a secret: {}\n",
+                file.path.display(),
+                finding.label(),
+                migrate_hint(server, finding)
+            ));
+        }
     }
-    if moved_total == 0 && files.iter().all(|file| file.migration.skipped.is_empty()) {
+    if moved_total == 0
+        && files
+            .iter()
+            .all(|file| file.migration.skipped.is_empty() && file.migration.flagged.is_empty())
+    {
         out.push_str("No env or header value is written as text in the agent's config files.\n");
     }
     for (server, owner, names) in foreign {

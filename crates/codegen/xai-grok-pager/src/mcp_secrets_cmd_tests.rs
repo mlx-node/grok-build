@@ -2,8 +2,8 @@ use super::*;
 use crate::app::{Command, PagerArgs};
 use crate::mcp_cmd::{McpArgs, McpCommand};
 use clap::Parser as _;
-use xai_grok_config::mcp_servers::RefPlace;
 use xai_grok_secrets::{SecretsError, UnavailableReason};
+use xai_grok_shell::mcp_doctor::{TargetFinding, TargetPlace};
 use xai_grok_shell::util::config::McpMigrateSkip;
 
 fn parse(argv: &[&str]) -> SecretsCommand {
@@ -20,12 +20,13 @@ fn parse(argv: &[&str]) -> SecretsCommand {
 fn the_secrets_commands_parse() {
     assert!(matches!(
         parse(&["grok", "mcp", "secrets", "migrate"]),
-        SecretsCommand::Migrate { scope: None }
+        SecretsCommand::Migrate { scope: None, ref arg, ref query } if arg.is_empty() && query.is_empty()
     ));
     assert!(matches!(
         parse(&["grok", "mcp", "secrets", "migrate", "--scope", "project"]),
         SecretsCommand::Migrate {
-            scope: Some(McpScope::Project)
+            scope: Some(McpScope::Project),
+            ..
         }
     ));
     assert!(matches!(
@@ -299,4 +300,101 @@ fn rekey_messages_follow_the_outcome() {
     assert!(rekey_message(Rekeyed::NoStore, home).contains("nothing to rekey"));
     assert!(rekey_message(Rekeyed::AlreadyCurrent, home).contains("already uses"));
     assert!(rekey_message(Rekeyed::Rekeyed, home).contains("are kept"));
+}
+
+#[test]
+fn migrate_takes_argument_and_query_selections() {
+    let SecretsCommand::Migrate { arg, query, .. } = parse(&[
+        "grok", "mcp", "secrets", "migrate", "--arg", "pg:2", "--arg", "a:b:3", "--query",
+        "api:key",
+    ]) else {
+        panic!("expected migrate");
+    };
+    assert_eq!(
+        vec![
+            McpValueName {
+                server: "pg".to_owned(),
+                place: RefPlace::Arg(2),
+            },
+            McpValueName {
+                server: "a:b".to_owned(),
+                place: RefPlace::Arg(3),
+            },
+        ],
+        arg
+    );
+    assert_eq!(
+        vec![McpValueName {
+            server: "api".to_owned(),
+            place: RefPlace::Query("key".to_owned()),
+        }],
+        query
+    );
+    for bad in [
+        &["--arg", "pg:0"][..],
+        &["--arg", "pg"][..],
+        &["--arg", "pg:x"][..],
+        &["--query", "api:"][..],
+    ] {
+        let argv = [&["grok", "mcp", "secrets", "migrate"][..], bad].concat();
+        assert!(PagerArgs::try_parse_from(argv).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn migrate_summary_tells_how_to_move_what_looks_like_a_secret() {
+    let finding = |place: TargetPlace, what: &str| TargetFinding {
+        place,
+        what: what.to_owned(),
+    };
+    let files = [MigratedFile {
+        path: PathBuf::from("/home/u/.mlx-agent/config.toml"),
+        migration: McpSecretsMigration {
+            moved: vec![McpValueName {
+                server: "pg".to_owned(),
+                place: RefPlace::Arg(3),
+            }],
+            skipped: vec![(
+                McpValueName {
+                    server: "pg".to_owned(),
+                    place: RefPlace::Arg(9),
+                },
+                McpMigrateSkip::NoSuchPlace,
+            )],
+            flagged: vec![
+                (
+                    "pg".to_owned(),
+                    finding(TargetPlace::Arg(2), "the value of --token"),
+                ),
+                (
+                    "api".to_owned(),
+                    finding(
+                        TargetPlace::Query("key".to_owned()),
+                        "query parameter `key`",
+                    ),
+                ),
+                ("api".to_owned(), finding(TargetPlace::Password, "password")),
+                ("api".to_owned(), finding(TargetPlace::Path, "path")),
+            ],
+        },
+        tracked_by_git: false,
+    }];
+
+    let summary = migrate_summary(&files, &[]);
+
+    for line in [
+        "/home/u/.mlx-agent/config.toml: moved 1 value into the credential store: pg argument 3",
+        "/home/u/.mlx-agent/config.toml: left pg argument 9 as text: the server has no such argument",
+        "/home/u/.mlx-agent/config.toml: pg argument 2 (the value of --token) looks like a secret: \
+         move it with --arg pg:2",
+        "/home/u/.mlx-agent/config.toml: api URL query parameter key looks like a secret: move it \
+         with --query api:key",
+        "/home/u/.mlx-agent/config.toml: api URL password looks like a secret: a URL password \
+         cannot be stored; send it as an Authorization header",
+        "/home/u/.mlx-agent/config.toml: api URL path looks like a secret: a token in the URL path \
+         cannot be stored; send it in a header if the server takes one",
+        "rotate them",
+    ] {
+        assert!(summary.contains(line), "{line}\nin:\n{summary}");
+    }
 }

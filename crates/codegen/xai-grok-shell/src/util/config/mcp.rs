@@ -756,7 +756,7 @@ pub use upsert::{McpServerUpsert, McpUpsertError, McpValueEdit, upsert_mcp_serve
 #[path = "mcp_migrate.rs"]
 mod migrate;
 pub use migrate::{
-    McpMigrateSkip, McpSecretsMigration, McpValueName, migrate_mcp_secrets_at,
+    McpMigrateSkip, McpSecretsMigration, McpValueName, mcp_server_names_at, migrate_mcp_secrets_at,
     plaintext_values_warning,
 };
 

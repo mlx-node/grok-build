@@ -38,6 +38,18 @@ pub struct TargetFinding {
 }
 
 impl TargetFinding {
+    /// How messages name the place: `argument 2 (the value of --token)`, `URL query parameter
+    /// key`, `URL password`, `URL path` or `URL`.
+    pub fn label(&self) -> String {
+        match &self.place {
+            TargetPlace::Arg(position) => format!("argument {position} ({})", self.what),
+            TargetPlace::Query(param) => format!("URL query parameter {param}"),
+            TargetPlace::Password => "URL password".to_owned(),
+            TargetPlace::Path => "URL path".to_owned(),
+            TargetPlace::Text => "URL".to_owned(),
+        }
+    }
+
     /// The doctor's warning for this finding of `server`, with how to move the value.
     pub fn warning(&self, server: &str) -> String {
         match &self.place {

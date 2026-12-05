@@ -18,6 +18,7 @@
 //! An argument or query value moves only when selected: a stored value makes a stdio server run in
 //! its config's folder, so a guess must never move one.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use toml::Value as TomlValue;
@@ -208,6 +209,30 @@ pub async fn migrate_mcp_secrets_at(
         .map_err(|e| McpUpsertError::Config(anyhow::anyhow!("config write task failed: {e}")))?
 }
 
+/// The server names of `path`'s `[mcp_servers]` table, read as [`migrate_mcp_secrets_at`] reads
+/// the file; a missing file has none.
+pub fn mcp_server_names_at(path: &Path) -> Result<BTreeSet<String>, McpUpsertError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(read_error(path, e)),
+    };
+    let root = super::super::persist::parse_existing_config_toml(&text)
+        .map_err(|e| unparseable(path, &e))?;
+    Ok(root
+        .get("mcp_servers")
+        .and_then(TomlValue::as_table)
+        .map(|servers| servers.keys().cloned().collect())
+        .unwrap_or_default())
+}
+
+fn unparseable(path: &Path, e: &dyn std::fmt::Display) -> McpUpsertError {
+    McpUpsertError::Config(anyhow::anyhow!(
+        "refusing to rewrite unparseable {}: {e}; fix the syntax before retrying",
+        path.display()
+    ))
+}
+
 fn read_error(path: &Path, e: std::io::Error) -> McpUpsertError {
     McpUpsertError::Config(anyhow::anyhow!("failed to read {}: {e}", path.display()))
 }
@@ -297,16 +322,10 @@ fn plan(path: &Path, original: &str, selections: &[McpValueName]) -> Result<Plan
             ..Plan::default()
         });
     }
-    let unparseable = |e: &dyn std::fmt::Display| {
-        McpUpsertError::Config(anyhow::anyhow!(
-            "refusing to rewrite unparseable {}: {e}; fix the syntax before retrying",
-            path.display()
-        ))
-    };
     let mut doc =
-        xai_grok_config::toml_de::parse_document(original).map_err(|e| unparseable(&e))?;
-    let root =
-        super::super::persist::parse_existing_config_toml(original).map_err(|e| unparseable(&e))?;
+        xai_grok_config::toml_de::parse_document(original).map_err(|e| unparseable(path, &e))?;
+    let root = super::super::persist::parse_existing_config_toml(original)
+        .map_err(|e| unparseable(path, &e))?;
     let configs = parse_mcp_servers_from_toml(&root);
     let mut plan = Plan::default();
     let Some(servers) = doc.get_mut("mcp_servers").and_then(Item::as_table_like_mut) else {
