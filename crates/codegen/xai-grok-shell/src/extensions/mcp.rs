@@ -1679,6 +1679,11 @@ pub struct McpAuthStatusEntry {
     /// (a `secret:` ref with no usable stored value), `credentials_locked`, `credentials_moved`,
     /// `credentials_reset`, `credentials_store_changed`, `credentials_error`.
     pub status: &'static str,
+    /// A finer code under `status` where the status alone would send the user the wrong way:
+    /// `no_session` (`credentials_locked` from a Windows logon session with no Credential
+    /// Manager, where nothing is locked).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
 }
 
 /// One entry per server that needs the user: a sign-in, a stored secret value, or a readable
@@ -1692,13 +1697,15 @@ pub(crate) fn auth_status_entries(
         .map(|name| McpAuthStatusEntry {
             server_name: name.clone(),
             status: "needs_auth",
+            reason: None,
         })
         .chain(
             state
                 .credential_failures()
-                .map(|(name, status)| McpAuthStatusEntry {
+                .map(|(name, failure)| McpAuthStatusEntry {
                     server_name: name.clone(),
-                    status,
+                    status: failure.status,
+                    reason: failure.reason,
                 }),
         )
         .collect();
@@ -2613,21 +2620,35 @@ mod tests {
         state.auth_required.insert("linear".to_string());
         state.record_credential_failure(
             "github",
-            "credentials_locked",
-            "the system keychain is locked".to_string(),
+            crate::session::mcp_servers::CredentialFailure {
+                status: "credentials_locked",
+                reason: Some("no_session"),
+            },
+            "no logon session".to_string(),
         );
+        let entries = auth_status_entries(&state);
         assert_eq!(
-            auth_status_entries(&state),
+            entries,
             vec![
                 McpAuthStatusEntry {
                     server_name: "github".to_string(),
                     status: "credentials_locked",
+                    reason: Some("no_session"),
                 },
                 McpAuthStatusEntry {
                     server_name: "linear".to_string(),
                     status: "needs_auth",
+                    reason: None,
                 },
             ]
+        );
+        assert_eq!(
+            serde_json::to_value(&entries).unwrap(),
+            serde_json::json!([
+                { "server_name": "github", "status": "credentials_locked", "reason": "no_session" },
+                { "server_name": "linear", "status": "needs_auth" },
+            ]),
+            "the reason goes to the client; a status that says it all sends none"
         );
     }
 

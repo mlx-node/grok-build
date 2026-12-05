@@ -100,6 +100,15 @@ impl SecretsError {
         }
     }
 
+    /// A stable code under [`Self::status`] where the status alone would send the user the wrong
+    /// way: `no_session` is `credentials_locked`, but nothing is locked and unlocking cannot help.
+    pub fn reason(&self) -> Option<&'static str> {
+        match self {
+            Self::NoSession => Some("no_session"),
+            _ => None,
+        }
+    }
+
     /// Another process holds the store lock past the wait: nothing is broken, retry later.
     pub fn is_busy(&self) -> bool {
         matches!(self, Self::Lock(e) if e.is_busy())

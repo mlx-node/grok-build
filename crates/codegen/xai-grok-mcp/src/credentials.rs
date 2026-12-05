@@ -36,6 +36,14 @@ impl McpCredentialError {
         }
     }
 
+    /// A finer code under [`Self::status`], e.g. `no_session` ([`SecretsError::reason`]).
+    pub fn reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Store(e) => e.reason(),
+            Self::Entry { .. } | Self::Encode { .. } | Self::Task(_) => None,
+        }
+    }
+
     /// The store was read and holds an entry for the server, but the entry cannot be decoded.
     pub fn has_stored_entry(&self) -> bool {
         matches!(self, Self::Entry { .. })

@@ -32,6 +32,39 @@ fn store_statuses_are_grouped_into_one_notice_each_with_what_to_run() {
     assert!(found[1].text.contains("mlx agent mcp secrets reset"));
 }
 
+/// A Windows logon session with no Credential Manager (an SSH key logon) fails closed as
+/// `credentials_locked`, but nothing is locked: the notice says what the store said.
+#[test]
+fn a_store_with_no_logon_session_is_not_told_to_unlock() {
+    let found = notices(serde_json::json!({
+        "servers": [
+            { "server_name": "gh", "status": "credentials_locked", "reason": "no_session" },
+            { "server_name": "linear", "status": "credentials_locked" },
+        ],
+        "plaintext_values": 0,
+    }));
+
+    assert_eq!(2, found.len(), "{found:?}");
+    let no_session = found
+        .iter()
+        .find(|notice| notice.text.contains("MCP servers gh did not start"))
+        .expect("a notice for gh");
+    assert_eq!(
+        no_session.text,
+        format!(
+            "MCP servers gh did not start: {}.",
+            xai_grok_secrets::SecretsError::NoSession
+        )
+    );
+    assert!(!no_session.text.contains("nlock"), "{}", no_session.text);
+    let locked = found
+        .iter()
+        .find(|notice| notice.text.contains("MCP servers linear did not start"))
+        .expect("a notice for linear");
+    assert!(locked.text.contains("Unlock it"), "{}", locked.text);
+    assert_ne!(no_session.key, locked.key, "each is shown once on its own");
+}
+
 #[test]
 fn the_reset_notice_and_written_values_become_notices() {
     let found = notices(serde_json::json!({

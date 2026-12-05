@@ -106,6 +106,7 @@ fn a_locked_keychain_names_both_ways_out_on_macos() {
     store.answer_reads(Some(KeyRead::Locked));
     let err = fetcher(&store, Duration::from_secs(5)).fetch().unwrap_err();
     assert_eq!(err.status(), "credentials_locked");
+    assert_eq!(err.reason(), None, "the status says it all");
     let expected = if cfg!(target_os = "macos") {
         "the system keychain is locked or cannot show its access prompt in this session; unlock \
          it (security unlock-keychain) or run mlx agent from the desktop session"

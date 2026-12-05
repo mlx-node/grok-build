@@ -187,7 +187,11 @@ async fn a_server_that_challenges_reports_the_store_status() {
             else {
                 panic!("{status} ({mode:?}): a server that challenges must not start");
             };
-            assert_eq!(err.credential_status(), Some(status), "{mode:?}: {err}");
+            assert_eq!(
+                err.credential_failure().map(|failure| failure.status),
+                Some(status),
+                "{mode:?}: {err}"
+            );
             assert!(!err.is_auth_rejection(), "{mode:?}: {err}");
             assert!(!err.to_string().contains("tok"), "{err}");
         }
@@ -216,7 +220,11 @@ async fn an_unreadable_entry_of_the_server_keeps_the_error_without_a_request() {
     else {
         panic!("a stored entry that cannot be read must not be replaced by no auth");
     };
-    assert_eq!(err.credential_status(), Some("credentials_error"), "{err}");
+    assert_eq!(
+        err.credential_failure().map(|failure| failure.status),
+        Some("credentials_error"),
+        "{err}"
+    );
     assert_eq!(requests.load(Ordering::SeqCst), 0);
 }
 

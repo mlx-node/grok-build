@@ -20,6 +20,11 @@ fn a_logon_with_no_credential_set_says_so_and_never_asks_to_unlock() {
         .fetch()
         .unwrap_err();
     assert_eq!(err.status(), "credentials_locked", "still fails closed");
+    assert_eq!(
+        err.reason(),
+        Some("no_session"),
+        "what a status surface tells apart from a locked store"
+    );
     let text = err.to_string();
     assert!(
         text.contains("not available in this logon session"),

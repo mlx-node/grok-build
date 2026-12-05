@@ -27,7 +27,7 @@ use xai_grok_secrets::StoredValue;
 use zeroize::Zeroizing;
 
 use crate::credentials::{McpCredentialError, open_store};
-use crate::servers::McpError;
+use crate::servers::{CredentialFailure, McpError};
 
 #[cfg(test)]
 #[path = "secret_refs_tests.rs"]
@@ -57,11 +57,7 @@ pub(crate) async fn resolve_secret_refs(
         .await
         .map_err(|e| McpCredentialError::Task(e.to_string()))
         .and_then(|read| read)
-        .map_err(|e| McpError::Credentials {
-            server: name,
-            status: e.status(),
-            detail: e.to_string(),
-        })?;
+        .map_err(|e| McpError::credentials(name, &e))?;
     apply(server, &plan, &stored)
 }
 
@@ -172,7 +168,7 @@ fn apply(
         if stored.reset {
             return Err(McpError::Credentials {
                 server: name,
-                status: "credentials_reset",
+                failure: CredentialFailure::of_status("credentials_reset"),
                 detail: format!(
                     "the credential store was reset because the system keychain lost its key; set \
                      {keys} again"
@@ -318,7 +314,7 @@ fn key_list(refs: &[(String, SecretRef)]) -> String {
 fn needs_secret(server: &acp::McpServer, detail: String) -> McpError {
     McpError::Credentials {
         server: mcp_server_name(server).to_owned(),
-        status: NEEDS_SECRET,
+        failure: CredentialFailure::of_status(NEEDS_SECRET),
         detail,
     }
 }

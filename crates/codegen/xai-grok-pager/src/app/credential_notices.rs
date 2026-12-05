@@ -35,35 +35,43 @@ struct AuthStatus {
 struct ServerStatus {
     server_name: String,
     status: String,
+    /// A finer code under `status`, e.g. `no_session`.
+    #[serde(default)]
+    reason: Option<String>,
 }
 
-/// What to say about servers that did not start for a credential store `status`; `None` for a
-/// status shown elsewhere (`needs_auth` in the MCP list) or unknown.
-fn status_text(status: &str, servers: &str) -> Option<String> {
-    let text = match status {
-        "credentials_moved" => format!(
+/// What to say about servers that did not start for a credential store `status` and its finer
+/// `reason`; `None` for a status shown elsewhere (`needs_auth` in the MCP list) or unknown.
+fn status_text(status: &str, reason: Option<&str>, servers: &str) -> Option<String> {
+    let text = match (status, reason) {
+        // Nothing is locked: the Windows logon session has no Credential Manager.
+        ("credentials_locked", Some("no_session")) => format!(
+            "MCP servers {servers} did not start: {}.",
+            xai_grok_secrets::SecretsError::NoSession
+        ),
+        ("credentials_moved", _) => format!(
             "MCP servers {servers} did not start: the credential store belongs to another agent \
              home. Run `mlx agent mcp secrets rekey` to use it here."
         ),
-        "credentials_store_changed" => format!(
+        ("credentials_store_changed", _) => format!(
             "MCP servers {servers} did not start: credentials.enc exists, but this agent uses the \
              file store. Restart the agent; if the file store is set on purpose, run `mlx agent \
              mcp secrets reset`."
         ),
-        "credentials_reset" => format!(
+        ("credentials_reset", _) => format!(
             "MCP servers {servers} did not start: the system keychain no longer holds the key of \
              the credential store, so their sign-ins and secret values are gone. Sign in and set \
              them again."
         ),
-        "credentials_locked" => format!(
+        ("credentials_locked", _) => format!(
             "MCP servers {servers} did not start: the system keychain is locked or refused \
              access. Unlock it and restart the agent."
         ),
-        "needs_secret" => format!(
+        ("needs_secret", _) => format!(
             "MCP servers {servers} did not start: a secret value they refer to is not in the \
              credential store. Set it again with `mlx agent mcp add`."
         ),
-        "credentials_error" => format!(
+        ("credentials_error", _) => format!(
             "MCP servers {servers} did not start: the credential store cannot be read. Run `mlx \
              agent mcp doctor` for details."
         ),
@@ -84,17 +92,21 @@ pub(crate) fn notices_from_auth_status(
             text,
         });
     }
-    let mut by_status: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut by_status: BTreeMap<(String, Option<String>), Vec<String>> = BTreeMap::new();
     for server in status.servers {
         by_status
-            .entry(server.status)
+            .entry((server.status, server.reason))
             .or_default()
             .push(server.server_name);
     }
-    for (status, mut servers) in by_status {
+    for ((status, reason), mut servers) in by_status {
         servers.sort();
-        if let Some(text) = status_text(&status, &servers.join(", ")) {
-            notices.push(CredentialNotice { key: status, text });
+        if let Some(text) = status_text(&status, reason.as_deref(), &servers.join(", ")) {
+            let key = match reason {
+                Some(reason) => format!("{status}:{reason}"),
+                None => status,
+            };
+            notices.push(CredentialNotice { key, text });
         }
     }
     if let Some(text) =

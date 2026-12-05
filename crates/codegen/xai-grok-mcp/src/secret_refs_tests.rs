@@ -104,7 +104,10 @@ fn refused(result: Result<acp::McpServer, McpError>) -> &'static str {
     for text in [error.to_string(), format!("{error:?}")] {
         assert!(!text.contains(SENTINEL), "{text}");
     }
-    error.credential_status().expect("a credential status")
+    error
+        .credential_failure()
+        .expect("a credential failure")
+        .status
 }
 
 fn env_or_headers(server: &acp::McpServer) -> Vec<(String, String)> {

@@ -5104,25 +5104,39 @@ fn unreachable_error_is_retryable_not_auth() {
 }
 
 /// An unreadable credential store is neither an auth verdict (a browser sign-in cannot help) nor a
-/// connectivity blip; it keeps its status for the auth status reply.
+/// connectivity blip; it keeps its status, and the store's finer reason, for the auth status reply.
 #[test]
 fn credential_store_error_is_not_auth_and_keeps_its_status() {
-    let err = McpError::Credentials {
-        server: "srv".to_string(),
-        status: "credentials_locked",
-        detail: "the system keychain is locked; unlock it and try again".to_string(),
-    };
+    let err = McpError::credentials(
+        "srv".to_string(),
+        &McpCredentialError::Store(xai_grok_secrets::SecretsError::Locked),
+    );
     assert!(!err.is_auth_rejection());
     assert!(!err.is_unreachable());
     assert!(!err.is_transient_connectivity());
     assert!(!err.is_connect_failure());
     assert_eq!(err.server_name(), Some("srv"));
-    assert_eq!(err.credential_status(), Some("credentials_locked"));
+    assert_eq!(
+        err.credential_failure(),
+        Some(CredentialFailure::of_status("credentials_locked"))
+    );
+    assert_eq!(
+        McpError::credentials(
+            "srv".to_string(),
+            &McpCredentialError::Store(xai_grok_secrets::SecretsError::NoSession),
+        )
+        .credential_failure(),
+        Some(CredentialFailure {
+            status: "credentials_locked",
+            reason: Some("no_session"),
+        }),
+        "a logon session with no Credential Manager is not a locked keychain"
+    );
     assert_eq!(
         McpError::AuthRequired {
             server: "srv".to_string()
         }
-        .credential_status(),
+        .credential_failure(),
         None
     );
 }
@@ -5134,30 +5148,34 @@ fn credential_failures_are_recorded_with_status_and_cleared_with_init_failed() {
         make_http_server("other", "https://b.example/mcp"),
     ]);
     state.record_init_failure("locked", true, None);
-    state.record_credential_failure(
-        "locked",
-        "credentials_locked",
-        "keychain locked".to_string(),
-    );
+    let no_session = CredentialFailure {
+        status: "credentials_locked",
+        reason: Some("no_session"),
+    };
+    state.record_credential_failure("locked", no_session, "no logon session".to_string());
     assert!(
         !state.auth_required.contains("locked"),
         "a store failure is not a missing sign-in"
     );
     assert_eq!(
         state.init_failed.get("locked").map(String::as_str),
-        Some("keychain locked")
+        Some("no logon session")
     );
     let failures: Vec<_> = state
         .credential_failures()
-        .map(|(name, status)| (name.clone(), status))
+        .map(|(name, failure)| (name.clone(), failure))
         .collect();
-    assert_eq!(failures, vec![("locked".to_string(), "credentials_locked")]);
+    assert_eq!(failures, vec![("locked".to_string(), no_session)]);
 
     state.clear_init_failed("locked");
     assert_eq!(state.credential_failures().count(), 0);
     assert!(!state.init_failed.contains_key("locked"));
 
-    state.record_credential_failure("other", "credentials_moved", "moved".to_string());
+    state.record_credential_failure(
+        "other",
+        CredentialFailure::of_status("credentials_moved"),
+        "moved".to_string(),
+    );
     assert!(state.update_configs(vec![make_http_server("other", "https://c.example/mcp")]));
     assert_eq!(state.credential_failures().count(), 0);
 }

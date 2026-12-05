@@ -448,10 +448,10 @@ pub struct McpState {
     /// Servers whose background init failed (handshake error, `tools/list` error, or overall init timeout) even though a client object exists.
     /// Surfaced as `Unavailable` in status snapshots, so a server that never finished init does not show as `Ready`.
     pub init_failed: std::collections::HashMap<McpServerName, String>,
-    /// Servers whose last spawn failed because the credential store could not be read, with the
-    /// status code (`credentials_locked`, ...). Its keys are a subset of [`Self::init_failed`]'s;
-    /// cleared together with it.
-    credential_failures: std::collections::HashMap<McpServerName, &'static str>,
+    /// Servers whose last spawn failed because the credential store could not be read, with what
+    /// the failure was (`credentials_locked`, ...). Its keys are a subset of
+    /// [`Self::init_failed`]'s; cleared together with it.
+    credential_failures: std::collections::HashMap<McpServerName, CredentialFailure>,
     /// Servers whose last spawn failed because the endpoint was unreachable (connectivity, not auth; see [`McpError::Unreachable`]).
     /// Its keys are a subset of [`Self::init_failed`]'s; cleared together with it.
     /// Drives `retry_unreachable_servers` so a transient network blip in a handshake does not permanently strip the session of the server's tools.
@@ -934,17 +934,23 @@ impl McpState {
     /// Record a spawn failure for a credential reason ([`McpError::Credentials`]): an unreadable
     /// store or a missing secret value. Not retried on a timer: both last until the user acts
     /// (unlock, restart, set the value).
-    pub fn record_credential_failure(&mut self, name: &str, status: &'static str, detail: String) {
+    pub fn record_credential_failure(
+        &mut self,
+        name: &str,
+        failure: CredentialFailure,
+        detail: String,
+    ) {
         self.auth_required.remove(name);
         self.init_failed.insert(name.to_string(), detail);
-        self.credential_failures.insert(name.to_string(), status);
+        self.credential_failures.insert(name.to_string(), failure);
     }
 
-    /// Servers that could not start because the credential store could not be read, with status.
-    pub fn credential_failures(&self) -> impl Iterator<Item = (&McpServerName, &'static str)> {
+    /// Servers that could not start because the credential store could not be read, with what
+    /// the failure was.
+    pub fn credential_failures(&self) -> impl Iterator<Item = (&McpServerName, CredentialFailure)> {
         self.credential_failures
             .iter()
-            .map(|(name, status)| (name, *status))
+            .map(|(name, failure)| (name, *failure))
     }
 
     /// Minimum wait between spawn attempts for an unreachable server.
@@ -1258,6 +1264,26 @@ pub fn parse_mcp_meta_config(
 /// MCP initialization strategy. Defined in `xai-grok-telemetry`; re-exported here so existing call sites continue to work.
 pub use xai_grok_telemetry::enums::McpInitStrategy;
 
+/// Why a server could not get what it needs from the credential store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CredentialFailure {
+    /// Stable status code, e.g. `credentials_locked`.
+    pub status: &'static str,
+    /// A finer stable code where the status alone would send the user the wrong way, e.g.
+    /// `no_session` ([`McpCredentialError::reason`]).
+    pub reason: Option<&'static str>,
+}
+
+impl CredentialFailure {
+    /// A failure its status says all about.
+    pub const fn of_status(status: &'static str) -> Self {
+        Self {
+            status,
+            reason: None,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum McpError {
     #[error("MCP client error: {0}")]
@@ -1298,8 +1324,7 @@ pub enum McpError {
     #[error("MCP server '{server}': {detail}")]
     Credentials {
         server: String,
-        /// Stable status code, e.g. `credentials_locked`.
-        status: &'static str,
+        failure: CredentialFailure,
         detail: String,
     },
 
@@ -1361,10 +1386,22 @@ impl McpError {
         }
     }
 
-    /// The stable status of a credential store failure (see [`Self::Credentials`]).
-    pub fn credential_status(&self) -> Option<&'static str> {
+    /// `server` could not read the credential store.
+    pub(crate) fn credentials(server: String, error: &McpCredentialError) -> Self {
+        Self::Credentials {
+            server,
+            failure: CredentialFailure {
+                status: error.status(),
+                reason: error.reason(),
+            },
+            detail: error.to_string(),
+        }
+    }
+
+    /// What a credential store failure was (see [`Self::Credentials`]).
+    pub fn credential_failure(&self) -> Option<CredentialFailure> {
         match self {
-            Self::Credentials { status, .. } => Some(status),
+            Self::Credentials { failure, .. } => Some(*failure),
             _ => None,
         }
     }
@@ -5070,11 +5107,9 @@ pub async fn start_mcp_server(
                 HttpAuthDecision::Unreachable => Err(McpError::Unreachable {
                     server: name.clone(),
                 }),
-                HttpAuthDecision::CredentialsUnavailable(e) => Err(McpError::Credentials {
-                    server: name.clone(),
-                    status: e.status(),
-                    detail: e.to_string(),
-                }),
+                HttpAuthDecision::CredentialsUnavailable(e) => {
+                    Err(McpError::credentials(name.clone(), &e))
+                }
             }
         }
         // TODO(acp-0.10): `McpServer` is #[non_exhaustive]; reject unknown transports.

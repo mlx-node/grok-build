@@ -57,7 +57,7 @@ async fn init_outcome(cwd: &std::path::Path, configs: Vec<acp::McpServer>) -> In
                     status: state
                         .credential_failures()
                         .find(|(name, _)| name.as_str() == "jsonsrv")
-                        .map(|(_, status)| status),
+                        .map(|(_, failure)| failure.status),
                     auth_status: crate::extensions::mcp::auth_status_entries(&state),
                     plain_started: state.owned_clients.contains_key("plain"),
                 };
@@ -86,6 +86,7 @@ async fn a_session_spawn_checks_refs_against_its_own_definitions() {
                 vec![crate::extensions::mcp::McpAuthStatusEntry {
                     server_name: "jsonsrv".to_owned(),
                     status: "needs_secret",
+                    reason: None,
                 }],
                 own.auth_status
             );
