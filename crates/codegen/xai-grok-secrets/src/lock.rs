@@ -54,6 +54,8 @@ pub const REFRESH_LOCK_DIR: &str = "locks/mcp-refresh";
 
 /// A token request is a network round trip; the holder may sit through slow IdP answers.
 const REFRESH_WAIT: Duration = Duration::from_secs(60);
+/// How long an update waits in all for file-store refreshes of `credentials.json` entries to save.
+pub(crate) const FILE_STORE_SAVE_WAIT: Duration = REFRESH_WAIT;
 const REFRESH_POLL: Duration = Duration::from_millis(50);
 
 /// Held from loading an OAuth entry through its token refresh and save, so two processes never
@@ -126,10 +128,14 @@ pub(crate) fn try_hold_file_store_save(home: &Path, oauth_key: &str) -> Result<F
     }
 }
 
-/// Wait until no one holds the lock at `path`, for what is left of [`REFRESH_WAIT`] counted from
-/// `started`; past it, a busy lock error. Nothing stays held.
-pub(crate) fn wait_for_file_store_save(path: &Path, started: Instant) -> Result<()> {
-    let remaining = REFRESH_WAIT.saturating_sub(started.elapsed());
+/// Wait until no one holds the lock at `path`, for what is left of `wait` counted from `started`;
+/// past it, a busy lock error. Nothing stays held.
+pub(crate) fn wait_for_file_store_save(
+    path: &Path,
+    started: Instant,
+    wait: Duration,
+) -> Result<()> {
+    let remaining = wait.saturating_sub(started.elapsed());
     if remaining.is_zero() {
         return Err(LockError::Timeout {
             path: path.to_path_buf(),

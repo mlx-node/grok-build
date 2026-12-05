@@ -10,7 +10,7 @@ use xai_grok_config::CredentialStoreSetting;
 use crate::backend::{Backend, FileBackend, ForUpdate, KeychainBackend, MemoryBackend};
 use crate::error::{Result, SecretsError};
 use crate::legacy::{LEGACY_RESET_NOTICE, remove_legacy_oauth_file};
-use crate::lock::{RefreshLock, StoreLock, wait_for_file_store_save};
+use crate::lock::{FILE_STORE_SAVE_WAIT, RefreshLock, StoreLock, wait_for_file_store_save};
 use crate::model::Credentials;
 use crate::os::{KeyDelete, key_account};
 use crate::select::{
@@ -53,6 +53,8 @@ struct Inner {
     legacy_reset: AtomicBool,
     /// [`KEY_RESET_NOTICE`] was handed out.
     key_reset_reported: AtomicBool,
+    /// How long an update waits in all for file-store refreshes to save.
+    file_store_save_wait: Duration,
 }
 
 impl CredentialStore {
@@ -80,8 +82,18 @@ impl CredentialStore {
                 os_key,
                 legacy_reset: AtomicBool::new(false),
                 key_reset_reported: AtomicBool::new(false),
+                file_store_save_wait: FILE_STORE_SAVE_WAIT,
             }),
         }
+    }
+
+    /// Bound the wait of updates for file-store refreshes to save. Before the store is cloned.
+    #[cfg(test)]
+    pub(crate) fn with_file_store_save_wait(mut self, wait: Duration) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("the store is not shared yet")
+            .file_store_save_wait = wait;
+        self
     }
 
     pub fn kind(&self) -> StoreKind {
@@ -139,7 +151,8 @@ impl CredentialStore {
     /// Read-modify-write under `credentials.lock`. `f` sees the latest document; it is written
     /// back only when `f` succeeds and changed it. A lock, read or write failure fails the call.
     /// While a file-store process refreshes an entry that `credentials.json` still holds, the
-    /// update waits for that refresh to save (up to 60 s in all, then a busy lock error).
+    /// update waits for that refresh to save (up to [`FILE_STORE_SAVE_WAIT`] in all, then a busy
+    /// lock error).
     pub fn update<R, E>(&self, f: impl FnOnce(&mut Credentials) -> Result<R, E>) -> Result<R, E>
     where
         E: From<SecretsError>,
@@ -152,7 +165,7 @@ impl CredentialStore {
                 // The refresher takes the store lock to save, so it is let go before the wait.
                 ForUpdate::FileStoreSavePending(save_lock) => {
                     drop(lock);
-                    wait_for_file_store_save(&save_lock, started)?;
+                    wait_for_file_store_save(&save_lock, started, self.inner.file_store_save_wait)?;
                 }
             }
         };
@@ -330,6 +343,7 @@ fn open_with(
             os_key,
             legacy_reset: AtomicBool::new(legacy_reset),
             key_reset_reported: AtomicBool::new(false),
+            file_store_save_wait: FILE_STORE_SAVE_WAIT,
         }),
     };
     pinned.insert(home, store.clone());

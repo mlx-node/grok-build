@@ -775,6 +775,34 @@ fn an_update_during_a_file_process_refresh_waits_for_its_save_then_moves() {
     assert!(!home.path().join(PLAINTEXT_FILE).exists());
 }
 
+/// A file-store refresh that never saves: the update gives up at its bound with a busy lock error
+/// and both files stay as they were.
+#[test]
+fn an_update_gives_up_on_a_file_process_refresh_that_never_saves() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let file = file_process(home.path());
+    sign_in(&file, REFRESHED, 100, "rt1");
+    let stuck = file.lock_oauth_refresh(REFRESHED).unwrap();
+    let keychain =
+        process(home.path(), &keys).with_file_store_save_wait(Duration::from_millis(200));
+
+    let started = Instant::now();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(put(&keychain, "v", "from-the-keychain-process")));
+    let result = finished.recv_timeout(Duration::from_secs(1));
+    let elapsed = started.elapsed();
+    drop(stuck);
+
+    let err = result
+        .expect("the update gives up within its bound")
+        .expect_err("nothing is written while the refresh may still save");
+    assert!(err.is_busy(), "{err:?}");
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    assert!(home.path().join(PLAINTEXT_FILE).exists());
+    assert!(!home.path().join(ENCRYPTED_FILE).exists());
+}
+
 #[test]
 fn the_move_run_inside_a_refresh_of_this_process_does_not_wait_on_it() {
     let home = tempfile::tempdir().unwrap();
