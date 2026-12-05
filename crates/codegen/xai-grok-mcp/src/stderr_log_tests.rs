@@ -229,6 +229,28 @@ fn a_log_name_that_is_a_link_is_replaced_and_its_target_left_alone() {
     );
 }
 
+/// A link made at the log name after the link check (another process) fails the open: the file it
+/// points at is neither truncated nor chmodded.
+#[cfg(unix)]
+#[test]
+fn a_link_made_after_the_check_fails_the_open_and_is_never_followed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("notes.txt");
+    std::fs::write(&target, "kept as it is").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let path = dir.path().join("server.stderr.log");
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+
+    assert!(open_no_follow(&path).is_err());
+
+    assert_eq!("kept as it is", std::fs::read_to_string(&target).unwrap());
+    let target_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+    assert_eq!(0o644, target_mode);
+}
+
 #[tokio::test]
 async fn the_copy_scrubs_what_it_writes() {
     let text = format!("Authorization: Bearer {SECRET}\nvalue {SECRET}\n");

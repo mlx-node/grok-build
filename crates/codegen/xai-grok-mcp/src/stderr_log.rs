@@ -65,12 +65,17 @@ pub(crate) fn drain_to_log(
 /// `path` is replaced by a file of its own: the file it pointed at is never written or chmodded.
 fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
     remove_link(path)?;
+    open_no_follow(path)
+}
+
+/// [`open_private`] after the link check: a link at `path` (one made after the check) fails the
+/// open on unix instead of being followed.
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.create(true).write(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        // A link made after the removal fails the open instead of being followed.
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         let file = options.open(path)?;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
