@@ -476,6 +476,7 @@ fn a_write_follows_a_link_to_this_homes_own_store() {
     assert_eq!(envelope(&managed).generation, 2);
 }
 
+#[cfg(unix)]
 fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
         .unwrap()
