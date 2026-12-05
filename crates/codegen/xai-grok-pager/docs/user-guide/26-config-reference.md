@@ -85,7 +85,7 @@ User-level configuration lives in `$GROK_HOME/config.toml` (default `$HOME/.mlx-
 | Key | Type / Values | Requirements | Managed | Details |
 | --- | --- | --- | --- | --- |
 | `cli.session_picker_grouped` | `boolean` | `yes` | `user` | Group sessions by repo in the picker and CLI listings. |
-| `cli.session_registry` | `boolean` | `yes` | `user` | Participate in the cross-process session registry. |
+| `cli.session_registry` | `boolean` | `yes` | `user` | `false` skips the session registry lookup when a resumed session is not found locally. |
 | `cli.show_tips` | `boolean` | `pin` | `user` | Startup tips. |
 | `cli.use_leader` | `boolean` | `pin` | `user` | Use the leader daemon for config reload and MCP watches. Default false; also `--leader` / `--no-leader`. |
 | `cli.worktree_type` | `string` | `yes` | `user` | Worktree creation mode: `linked`, `standalone`, or `git`. |

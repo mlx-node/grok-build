@@ -655,9 +655,6 @@ pub struct MvpAgent {
     pub(crate) worktree_type: crate::util::config::WorktreeType,
     /// Restore codebase state on worktree resume (resolved: local config, then remote, then default false).
     pub(crate) restore_code: bool,
-    /// Local session-registry override: `GROK_SESSION_REGISTRY` env, else `[cli] session_registry`.
-    /// `Some(true)` enables, `Some(false)` disables, `None` defers to remote settings.
-    session_registry_local: Option<bool>,
     /// Managed MCP configs and gateway tool catalog; lazily fetched.
     managed_mcp_cache: crate::session::managed_mcp::ManagedMcpStateHandle,
     /// Agent-level MCP server state. LEADER-SAFE(shared): MCP servers are agent-scoped, not per-client.
@@ -723,10 +720,6 @@ pub struct MvpAgent {
     /// Idempotency guard: the join-handle supervisor task is spawned at most once (on the first `spawn_and_register_session`).
     /// See `ensure_session_supervisor`.
     supervisor_started: std::cell::Cell<bool>,
-    /// Test-only spy recording every session id whose cloud replica was finalized via `finalize_session_replica`.
-    /// Lets the no-evict tests assert that `finalize()` does NOT fire on a mere client disconnect (only on a terminal/explicit close).
-    #[cfg(test)]
-    finalize_spy: RefCell<Vec<String>>,
     /// Test-only spy recording every terminal roster delta `(session_id, final_state)` emitted by `record_roster_delta`.
     /// A reap records `DeadFailed`; an explicit close records `Completed`.
     /// Lets tests observe a terminal demotion even though the `session_live_state` entry is dropped on removal (the map is kept bounded).
@@ -1092,7 +1085,6 @@ mod session_setup;
 pub use session_setup::SessionSetupPhase;
 mod subagent_spawn;
 pub(crate) mod test_hooks;
-mod turn_end;
 use session_registry::{
     IdentityStamp, SessionRegistry, StampResolution, WithdrawnInstall,
 };

@@ -58,10 +58,6 @@ impl AgentRuntime for MvpAgent {
         self.background_copy_context()
     }
 
-    fn session_registry_client(&self) -> Option<SessionRegistryClient> {
-        self.session_registry_client()
-    }
-
     fn resolve_workspace_ops(&self) -> Result<xai_grok_workspace::WorkspaceOps, acp::Error> {
         self.resolve_workspace_ops()
     }

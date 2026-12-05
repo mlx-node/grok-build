@@ -1970,11 +1970,6 @@ pub(super) async fn run_session(
                             });
                             let _ = respond_to.send(result);
                         }
-                        SessionCommand::PersistGitHead { commit, branch } => {
-                            let _ = session.notifications.persistence_tx.send(
-                                PersistenceMsg::GitHead { commit, branch },
-                            );
-                        }
                         SessionCommand::PersistResumeStatus { respond_to } => {
                             session.persist_resume_status().await;
                             let _ = respond_to.send(());

@@ -103,27 +103,11 @@ pub struct MemoryRestoreResult {
     pub sessions_copied: usize,
 }
 
-impl MemoryRestoreResult {
-    pub fn skipped(_reason: &str) -> Self {
-        Self { sessions_copied: 0 }
-    }
-}
-
 #[derive(Debug, Default)]
 pub struct SessionStateRestoreResult {
     pub files_copied: u32,
     pub summary_restored: bool,
     pub updates_restored: bool,
-}
-
-impl SessionStateRestoreResult {
-    pub fn skipped() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn is_skipped(&self) -> bool {
-        self.files_copied == 0
-    }
 }
 
 pub(crate) async fn restore_session(
@@ -173,38 +157,6 @@ pub async fn restore_session_with_storage(
     bail!(UNAVAILABLE)
 }
 
-pub(crate) fn resolve_restore_turn(record: &SessionRecord, turn_override: Option<i32>) -> i32 {
-    turn_override.unwrap_or_else(|| {
-        record
-            .restorable_turn_number
-            .unwrap_or(record.last_turn_number)
-    })
-}
-
-pub(crate) async fn download_to_tempfile(
-    _client: &SessionRegistryClient,
-    _session_id: &str,
-    _filename: &str,
-    _turn: i32,
-) -> anyhow::Result<tempfile::NamedTempFile> {
-    bail!(UNAVAILABLE)
-}
-
-pub(crate) async fn apply_memory_download(
-    _download: anyhow::Result<tempfile::NamedTempFile>,
-    _target_cwd: &str,
-) -> MemoryRestoreResult {
-    MemoryRestoreResult::skipped(UNAVAILABLE)
-}
-
-pub(crate) async fn apply_session_state_download(
-    _download: anyhow::Result<tempfile::NamedTempFile>,
-    _session_id: &str,
-    _target_cwd: &str,
-) -> (SessionStateRestoreResult, String) {
-    (SessionStateRestoreResult::skipped(), String::new())
-}
-
 pub fn format_session_line(r: &SessionRecord) -> String {
     r.session_id.clone()
 }
@@ -219,12 +171,4 @@ pub fn format_search_results(sessions: &[SessionRecord]) -> String {
             .collect::<Vec<_>>()
             .join("\n")
     }
-}
-
-pub(crate) async fn apply_session_state_in_place(
-    _download: anyhow::Result<tempfile::NamedTempFile>,
-    _session_id: &str,
-    _target_cwd: &str,
-) -> SessionStateRestoreResult {
-    SessionStateRestoreResult::skipped()
 }

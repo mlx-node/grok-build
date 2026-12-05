@@ -1852,7 +1852,6 @@ pub(super) fn make_test_handle(
         context_window_selection: Default::default(),
         cmd_tx,
         persistence_tx,
-        registry_write_order: Default::default(),
         current_prompt_id: std::sync::Arc::new(std::sync::Mutex::new(None)),
         pending_interactions: std::sync::Arc::new(std::sync::Mutex::new(
             std::collections::HashMap::new(),
@@ -2819,6 +2818,28 @@ async fn workflows_stop_route_stops_the_run_through_the_sessions_request_service
         .await
         .expect_err("unknown session is a JSON-RPC error");
     assert_eq!(err.code, acp::Error::invalid_params().code);
+}
+/// Rehydration restored a session from the session registry, which this agent never has.
+#[test]
+fn rehydrate_is_not_an_agent_method() {
+    run_local_for_bridge_test(|| async {
+        let agent = build_minimal_agent_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let request = acp::ExtRequest::new(
+            "x.ai/session/rehydrate",
+            serde_json::value::to_raw_value(&serde_json::json!({
+                "sessionId": "rehydrate-sess",
+                "sourceCwd": dir.path().join("wt").to_string_lossy(),
+                "repoRoot": dir.path().to_string_lossy(),
+            }))
+            .unwrap()
+            .into(),
+        );
+        let err = acp::Agent::ext_method(&agent, request)
+            .await
+            .expect_err("rehydrate is not served");
+        assert_eq!(err.code, acp::Error::method_not_found().code, "{err:?}");
+    });
 }
 #[test]
 #[serial_test::serial]
@@ -5629,7 +5650,7 @@ async fn drive_disconnect_many(agent: &MvpAgent, sids: &[&acp::SessionId]) {
         .expect("evict_sessions notification must be handled");
 }
 /// Drive `x.ai/session/close` through the real `ext_method` dispatch (`ext_method`, then `handlers::session::handle`, then `handle_session_close`).
-/// This exercises the exact production path that finalizes the replica.
+/// This exercises the production close path.
 async fn drive_close(agent: &MvpAgent, session_id: &str) -> Result<acp::ExtResponse, acp::Error> {
     use acp::Agent as _;
     let params = serde_json::json!({ "sessionId": session_id });
@@ -5890,9 +5911,9 @@ async fn ext_notification_queue_edit_survives_dropped_actor_mailbox() {
         .expect("queue edit must not error when the session actor mailbox is gone");
 }
 /// No-evict keystone: a client disconnecting mid-turn must NOT destroy the session. The actor stays resident and no `Shutdown` is sent.
-/// The resident session's command channel still **delivers** commands, so a reconnecting `session/load` can keep driving the turn. `finalize()` is NOT called on a mere disconnect.
+/// The resident session's command channel still **delivers** commands, so a reconnecting `session/load` can keep driving the turn.
 #[test]
-fn disconnect_keeps_live_session_resident_without_finalize() {
+fn disconnect_keeps_live_session_resident() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
         let sid = acp::SessionId::new("sess-live");
@@ -5926,10 +5947,6 @@ fn disconnect_keeps_live_session_resident_without_finalize() {
                 Ok(TestSessionCommand::ResetPermissionState)
             ),
             "the resident session's receiver must observe the delivered command"
-        );
-        assert!(
-            agent.finalize_spy.borrow().is_empty(),
-            "finalize() must NOT fire on client disconnect"
         );
         assert_eq!(
             agent.session_live_state_for(&sid),
@@ -6014,9 +6031,9 @@ fn remove_session_keeps_a_running_thread_tracked() {
     });
 }
 /// Idle-unload stub (memory bound) and its supervisor interaction. A *fully idle* session is unloaded to disk on disconnect (actor `Shutdown`, handle dropped).
-/// The `SessionThread` is **retained** for `drain_old_session_thread`. It is not finalized, and once the kept thread finishes the supervisor reaps it as a *clean* exit, never `DeadFailed`.
+/// The `SessionThread` is **retained** for `drain_old_session_thread`. Once the kept thread finishes the supervisor reaps it as a *clean* exit, never `DeadFailed`.
 #[test]
-fn disconnect_unloads_idle_session_without_finalize() {
+fn disconnect_unloads_idle_session() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
         let sid = acp::SessionId::new("sess-idle");
@@ -6047,10 +6064,6 @@ fn disconnect_unloads_idle_session_without_finalize() {
         assert!(
             matches!(shutdown, TestSessionCommand::Shutdown(_)),
             "idle-unload must send SessionCommand::Shutdown"
-        );
-        assert!(
-            agent.finalize_spy.borrow().is_empty(),
-            "idle-unload on disconnect must NOT finalize the cloud replica"
         );
         assert_eq!(
             agent.session_live_state_for(&sid),
@@ -6252,10 +6265,6 @@ fn disconnect_mixed_batch_keeps_busy_unloads_idle() {
             ),
             "the busy session must not be sent Shutdown in a mixed batch"
         );
-        assert!(
-            agent.finalize_spy.borrow().is_empty(),
-            "neither batch outcome may finalize on a mere disconnect"
-        );
     });
 }
 /// The bounded `session_live_state` map does not grow without bound across repeated create/close cycles.
@@ -6283,9 +6292,9 @@ fn session_live_state_map_is_bounded_across_cycles() {
         );
     });
 }
-/// Finalize fires on a genuine terminal close, driven through the real `x.ai/session/close` dispatch rather than the internal helper.
+/// A genuine terminal close, driven through the real `x.ai/session/close` dispatch rather than the internal helper, cancels the turn and removes the session.
 #[test]
-fn explicit_close_finalizes_the_replica() {
+fn explicit_close_removes_the_session() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
         let sid = acp::SessionId::new("sess-close");
@@ -6295,10 +6304,6 @@ fn explicit_close_finalizes_the_replica() {
         drive_close(&agent, "no-such-session")
             .await
             .expect("close of a missing session must succeed as a no-op");
-        assert!(
-            agent.finalize_spy.borrow().is_empty(),
-            "closing a missing session must NOT finalize"
-        );
         drive_close(&agent, sid.0.as_ref())
             .await
             .expect("session close must be handled");
@@ -6336,11 +6341,6 @@ fn explicit_close_finalizes_the_replica() {
              turn; a graceful one would let the turn answer EndTurn as the \
              actor tears down"
         );
-        assert_eq!(
-            agent.finalize_spy.borrow().as_slice(),
-            &[sid.0.to_string()],
-            "explicit close must finalize the cloud replica exactly once"
-        );
         assert!(
             !agent.is_resident(&sid),
             "explicit close removes the session"
@@ -6361,7 +6361,7 @@ fn explicit_close_finalizes_the_replica() {
     });
 }
 /// Join-handle supervisor: a *resident* actor that panics is reaped promptly. It is removed from `sessions`/`session_threads` and demoted to `DeadFailed` (seen via the roster delta; the live-state entry is dropped).
-/// It is NOT finalized (the conversation persists). Polls in real time (the panic unwinds on a real OS thread, independent of the tokio clock); the reap lands within a few supervisor ticks.
+/// Polls in real time (the panic unwinds on a real OS thread, independent of the tokio clock); the reap lands within a few supervisor ticks.
 /// The injected-panic backtrace on stderr is expected and harmless.
 #[test]
 fn supervisor_reaps_panicked_resident_actor() {
@@ -6404,10 +6404,6 @@ fn supervisor_reaps_panicked_resident_actor() {
                 .iter()
                 .any(|(id, st)| id == sid.0.as_ref() && *st == SessionLiveState::DeadFailed),
             "a reaped resident actor must emit a DeadFailed roster delta"
-        );
-        assert!(
-            agent.finalize_spy.borrow().is_empty(),
-            "reaping a dead actor must NOT finalize (conversation persists)"
         );
     });
 }

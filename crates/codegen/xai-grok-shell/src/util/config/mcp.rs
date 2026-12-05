@@ -1175,10 +1175,6 @@ pub fn session_registry_local_override_sourced(
         .map(|v| (v, RegistrySource::ConfigToml))
 }
 
-pub(crate) fn session_registry_local_override(root: Option<&TomlValue>) -> Option<bool> {
-    session_registry_local_override_sourced(root).map(|(v, _)| v)
-}
-
 /// `config.toml` links to a writable folder and the store's lock files exist, so the config
 /// write and both locks succeed in a read-only agent home while the store's atomic write
 /// (temp file beside `credentials.json`) fails. Returns the config target and the store path.

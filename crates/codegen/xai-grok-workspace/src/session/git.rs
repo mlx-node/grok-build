@@ -2023,12 +2023,6 @@ pub fn warn_registry_disabled_restore(session_id: &str) {
         "session registry disabled — staged/unstaged/untracked will not be restored"
     );
 }
-/// Gate for [`warn_registry_disabled_restore`]: the warn should fire only when the working tree is a real git repo AND the registry is unavailable.
-/// (jj has its own changeset model that bypasses the staged/unstaged/untracked concept.)
-/// Exposed so the production gate and its regression test share the same predicate.
-pub fn should_warn_registry_disabled(is_jj: bool, registry_present: bool) -> bool {
-    !is_jj && !registry_present
-}
 /// Outcome of a [`checkout_session_commit`] call. `checked_out: true` means HEAD is at the requested commit after this call returned.
 /// That includes the no-op early-return where HEAD was already at the target.
 #[derive(Debug, Default, Clone)]

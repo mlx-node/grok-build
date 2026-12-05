@@ -2,7 +2,6 @@ mod cursor;
 mod envelope;
 mod facets;
 mod row;
-use crate::agent::session_registry_client::SessionRegistryClient;
 pub use crate::session::merge::CwdScope;
 pub use crate::session::visibility::HeadlessPolicy;
 use xai_acp_lib::acp;
@@ -201,10 +200,7 @@ pub(crate) fn force_kind(req: &mut ListReq, kind: SessionKind) {
     );
     req.meta = Some(serde_json::Value::Object(meta));
 }
-pub async fn build_unified_list(
-    registry_client: Option<&SessionRegistryClient>,
-    mut req: ListReq,
-) -> UnifiedListResult {
+pub async fn build_unified_list(mut req: ListReq) -> UnifiedListResult {
     if crate::agent::chat_modes::process_chat_mode_enabled() && !client_sent_kind_filter(&req) {
         force_kind_chat(&mut req);
     }
@@ -237,15 +233,9 @@ pub async fn build_unified_list(
     } else {
         let cwd = req.cwd.as_deref();
         if can_relax {
-            let lanes = crate::session::merge::fetch_lanes(
-                registry_client,
-                cwd,
-                cwd_scope,
-                None,
-                over,
-                headless,
-            )
-            .await;
+            let lanes =
+                crate::session::merge::fetch_lanes(None, cwd, cwd_scope, None, over, headless)
+                    .await;
             let rows = to_rows(
                 crate::session::merge::merge(
                     lanes.remote.clone(),
@@ -266,7 +256,7 @@ pub async fn build_unified_list(
             }
         } else {
             let merged = crate::session::merge::fetch_merged(
-                registry_client,
+                None,
                 cwd,
                 cwd_scope,
                 query.as_deref(),
@@ -809,7 +799,7 @@ mod tests {
             cwd: Some("/nonexistent/unified-list-canary".into()),
             ..ListReq::default()
         };
-        let result = build_unified_list(None, req).await;
+        let result = build_unified_list(req).await;
         assert_eq!(
             result.conversations_partial, None,
             "no client ⇒ lane skipped, never reported as degraded"

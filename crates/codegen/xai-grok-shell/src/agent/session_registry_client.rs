@@ -1,67 +1,11 @@
 //! REST client for the session replicas registry (cli-chat-proxy).
 //!
-//! Registers, updates, finalizes, searches, and downloads session replicas for cross-host session replication.
-//! The write methods (`register`, `update`, `finalize`) are safe to call without checking the result.
+//! Searches and downloads session replicas for cross-host session replication.
 //! The read methods (`search`, `get_session`, `download_file`) return typed results.
 
 use anyhow::{Context, Result};
 use reqwest::RequestBuilder;
-use serde::{Deserialize, Serialize};
-
-// ============================================================================
-// Request and response types. They live here rather than in cli-chat-proxy because only the agent uses them.
-// ============================================================================
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RegisterRequest {
-    pub session_id: String,
-    pub cwd: String,
-    pub gcs_trace_prefix: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repo_remote_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repo_branch: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repo_head_at_start: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hostname: Option<String>,
-    /// Opaque id for this machine (telemetry's `agent_id()`), so the server can tell machines apart.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub device_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent_session_id: Option<String>,
-    // --- Subagent-specific fields (optional, backward-compatible) ---
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subagent_type: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subagent_persona: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subagent_role: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fork_context_source: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subagent_depth: Option<u32>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UpdateRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub first_prompt: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_turn_number: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repo_head_at_end: Option<String>,
-    /// The latest turn whose restore artifacts are confirmed durable.
-    /// Omitted from the wire when `None`; old servers ignore unknown fields.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub restorable_turn_number: Option<i32>,
-}
+use serde::Deserialize;
 
 // ============================================================================
 // Response types
@@ -133,17 +77,6 @@ pub struct DownloadResponse {
 pub(crate) struct RegistryStatusError {
     op: &'static str,
     status: reqwest::StatusCode,
-}
-
-impl RegistryStatusError {
-    /// A 4xx the same request will get again; 408 and 429 are throttling, not refusal.
-    pub(crate) fn is_permanent_refusal(&self) -> bool {
-        self.status.is_client_error()
-            && !matches!(
-                self.status,
-                reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::TOO_MANY_REQUESTS
-            )
-    }
 }
 
 // ============================================================================
@@ -226,51 +159,8 @@ impl SessionRegistryClient {
         }
     }
 
-    fn post(&self, url: &str) -> RequestBuilder {
-        self.add_common_headers(self.raw_client.post(url))
-    }
-
     fn get(&self, url: &str) -> RequestBuilder {
         self.add_common_headers(self.raw_client.get(url))
-    }
-
-    /// POST /v1/sessions/register (idempotent via ON CONFLICT)
-    pub async fn register(&self, req: &RegisterRequest) -> Result<()> {
-        let url = format!("{}/sessions/register", self.base_url);
-        let response = self
-            .send_authed(self.post(&url).json(req), "session register")
-            .await?;
-        if !response.status().is_success() {
-            return Err(self.check_response(response, "session register"));
-        }
-        Ok(())
-    }
-
-    /// POST /v1/sessions/{id}/replicas/update
-    pub async fn update(&self, session_id: &str, req: &UpdateRequest) -> Result<()> {
-        let url = format!("{}/sessions/{}/replicas/update", self.base_url, session_id);
-        let response = self
-            .send_authed(self.post(&url).json(req), "session update")
-            .await?;
-        if !response.status().is_success() {
-            return Err(self.check_response(response, "session update"));
-        }
-        Ok(())
-    }
-
-    /// POST /v1/sessions/{id}/replicas/finalize
-    pub async fn finalize(&self, session_id: &str) -> Result<()> {
-        let url = format!(
-            "{}/sessions/{}/replicas/finalize",
-            self.base_url, session_id
-        );
-        let response = self
-            .send_authed(self.post(&url), "session finalize")
-            .await?;
-        if !response.status().is_success() {
-            return Err(self.check_response(response, "session finalize"));
-        }
-        Ok(())
     }
 
     /// GET /v1/sessions/search
@@ -374,134 +264,6 @@ impl SessionRegistryClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // ── UpdateRequest wire shapes ──────────────────────────────────────────── The registry writer sends two distinct update payloads at different times: Immediately after a turn: `last_turn_number` and `repo_head_at_end`
-    // Once restore artifacts are durable: `restorable_turn_number` only These tests verify `skip_serializing_if = "Option::is_none"` for each shape
-    // Old servers then silently ignore the new field and clients never overwrite unrelated fields with nulls
-
-    #[test]
-    fn immediate_turn_update_omits_restorable_field() {
-        let req = UpdateRequest {
-            summary: None,
-            first_prompt: None,
-            last_turn_number: Some(5),
-            repo_head_at_end: Some("abc123".into()),
-            restorable_turn_number: None,
-        };
-        let json = serde_json::to_value(&req).unwrap();
-        assert_eq!(json.get("lastTurnNumber").and_then(|v| v.as_u64()), Some(5));
-        assert_eq!(
-            json.get("repoHeadAtEnd").and_then(|v| v.as_str()),
-            Some("abc123")
-        );
-        assert!(json.get("restorableTurnNumber").is_none());
-        assert!(json.get("summary").is_none());
-        assert!(json.get("firstPrompt").is_none());
-    }
-
-    #[test]
-    fn restorable_turn_update_omits_last_turn_and_head_fields() {
-        let req = UpdateRequest {
-            summary: None,
-            first_prompt: None,
-            last_turn_number: None,
-            repo_head_at_end: None,
-            restorable_turn_number: Some(5),
-        };
-        let json = serde_json::to_value(&req).unwrap();
-        assert_eq!(
-            json.get("restorableTurnNumber").and_then(|v| v.as_u64()),
-            Some(5)
-        );
-        assert!(json.get("lastTurnNumber").is_none());
-        assert!(json.get("repoHeadAtEnd").is_none());
-        assert!(json.get("summary").is_none());
-        assert!(json.get("firstPrompt").is_none());
-    }
-
-    #[test]
-    fn summary_update_omits_all_turn_fields() {
-        let req = UpdateRequest {
-            summary: Some("My session summary".into()),
-            first_prompt: None,
-            last_turn_number: None,
-            repo_head_at_end: None,
-            restorable_turn_number: None,
-        };
-        let json = serde_json::to_value(&req).unwrap();
-        assert_eq!(
-            json.get("summary").and_then(|v| v.as_str()),
-            Some("My session summary")
-        );
-        assert!(json.get("lastTurnNumber").is_none());
-        assert!(json.get("restorableTurnNumber").is_none());
-        assert!(json.get("repoHeadAtEnd").is_none());
-    }
-
-    #[test]
-    fn empty_summary_is_sent_not_omitted() {
-        let req = UpdateRequest {
-            summary: Some(String::new()),
-            first_prompt: None,
-            last_turn_number: None,
-            repo_head_at_end: None,
-            restorable_turn_number: None,
-        };
-        let json = serde_json::to_value(&req).unwrap();
-        assert_eq!(
-            json.get("summary"),
-            Some(&serde_json::json!("")),
-            "unpin must POST summary:\"\" so a merge replica drops the prior title"
-        );
-    }
-
-    // Wire-contract tests: server reads the camelCase `deviceId` key.
-
-    fn minimal_register_request(device_id: Option<String>) -> RegisterRequest {
-        RegisterRequest {
-            session_id: "s1".into(),
-            cwd: "/x".into(),
-            gcs_trace_prefix: "t".into(),
-            model_id: None,
-            repo_remote_url: None,
-            repo_branch: None,
-            repo_head_at_start: None,
-            hostname: None,
-            device_id,
-            parent_session_id: None,
-            subagent_type: None,
-            subagent_persona: None,
-            subagent_role: None,
-            fork_context_source: None,
-            subagent_depth: None,
-        }
-    }
-
-    #[test]
-    fn register_request_serializes_device_id_as_camel_case() {
-        let req = minimal_register_request(Some("machine-uuid-123".into()));
-        let json = serde_json::to_value(&req).unwrap();
-        assert_eq!(
-            json.get("deviceId").and_then(|v| v.as_str()),
-            Some("machine-uuid-123")
-        );
-        assert!(json.get("device_id").is_none());
-    }
-
-    #[test]
-    fn register_request_serializes_empty_device_id_as_present() {
-        let req = minimal_register_request(Some(String::new()));
-        let json = serde_json::to_value(&req).unwrap();
-        assert_eq!(json.get("deviceId").and_then(|v| v.as_str()), Some(""));
-    }
-
-    #[test]
-    fn register_request_omits_device_id_when_none() {
-        let req = minimal_register_request(None);
-        let json = serde_json::to_value(&req).unwrap();
-        assert!(json.get("deviceId").is_none());
-        assert!(json.get("device_id").is_none());
-    }
 
     // ── SessionRecord backward compatibility ─────────────────────────────────
     // Older servers do not include `restorable_turn_number` in their response.

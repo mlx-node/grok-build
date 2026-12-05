@@ -1167,8 +1167,7 @@ impl acp::Agent for MvpAgent {
             "x.ai/session/search" => {
                 crate::extensions::session_search::handle(self, &args).await
             }
-            "x.ai/session/resolve_local_for_worktree_resume"
-            | "x.ai/session/rehydrate" => {
+            "x.ai/session/resolve_local_for_worktree_resume" => {
                 let ops = self.resolve_workspace_ops()?;
                 crate::extensions::worktree::handle(self, &ops, &args).await
             }

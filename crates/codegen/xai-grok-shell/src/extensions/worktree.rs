@@ -9,10 +9,10 @@ use crate::session::ExtMethodResult;
 use crate::session::persistence::LocalSessionResolutionKind;
 use crate::session::worktree::{
     ApplyWorktreeRequest, CreateWorktreeFromWorktreeRequest, CreateWorktreeRequest,
-    CreateWorktreeResponse, RehydrateSessionRequest, RemoveWorktreeRequest,
-    ResumeSessionInWorktreeRequest, WorktreeNotificationSender, WorktreeStatus, WorktreeType,
-    create_jj_workspace, create_worktree_async, create_worktree_from_worktree_async,
-    rehydrate_session_in_worktree, resolve_session_repo_wide, resume_session_in_worktree,
+    CreateWorktreeResponse, RemoveWorktreeRequest, ResumeSessionInWorktreeRequest,
+    WorktreeNotificationSender, WorktreeStatus, WorktreeType, create_jj_workspace,
+    create_worktree_async, create_worktree_from_worktree_async, resolve_session_repo_wide,
+    resume_session_in_worktree,
 };
 use xai_grok_telemetry::instrument_task;
 use xai_grok_telemetry::region::Parent;
@@ -372,7 +372,6 @@ pub async fn handle(
             let mut grove_worktree = None;
             let grove_gate_source = apply_grove_worktree_flag(agent, &mut grove_worktree);
             let grove_worktree = grove_worktree.unwrap_or(false);
-            let registry_client = agent.session_registry_client();
             let agent_id = xai_grok_telemetry::id::agent_id();
 
             to_response(
@@ -381,7 +380,6 @@ pub async fn handle(
                     ops,
                     worktree_type_default,
                     restore_code_default,
-                    registry_client.as_ref(),
                     Some(agent.auth_manager().clone()),
                     &agent_id,
                     grove_worktree,
@@ -412,24 +410,6 @@ pub async fn handle(
                         .data(format!("repo-wide resolution failed: {e}")))
                 }
             }
-        }
-        // ── Session rehydration (devbox recovery) ─────────────────────────
-        "x.ai/session/rehydrate" => {
-            let req = super::parse_params::<RehydrateSessionRequest>(args)?;
-            let registry_client = agent.session_registry_client();
-            let (grove_worktree, grove_gate_source) =
-                crate::util::config::grove_worktree_gate(agent.remote_settings().as_ref());
-
-            to_response(
-                rehydrate_session_in_worktree(
-                    &req,
-                    ops,
-                    registry_client.as_ref(),
-                    grove_worktree,
-                    grove_gate_source,
-                )
-                .await,
-            )
         }
         // ── Worktree management methods ──────────────────────────────────
         "x.ai/git/worktree/list" => {

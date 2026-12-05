@@ -942,13 +942,6 @@ pub enum SessionCommand {
         #[allow(private_interfaces)]
         respond_to: oneshot::Sender<Option<crate::session::acp_session::StreamingTurnCapture>>,
     },
-    /// Persist the current git HEAD commit and branch to summary.json.
-    ///
-    /// Sent at the end of each prompt turn so `--restore-code` sees the latest HEAD even when the `GitHeadChanged` filesystem watcher misses events.
-    PersistGitHead {
-        commit: Option<String>,
-        branch: Option<String>,
-    },
 }
 #[cfg(test)]
 mod cancellation_category_meta_tests {

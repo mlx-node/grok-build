@@ -226,8 +226,8 @@ pub fn gate_grove_worktree(
     )
 }
 
-/// Same gate as session create, with no client request slot (subagent spawn,
-/// rehydrate). Does not emit `WORKTREE_REQUEST_SHELL`.
+/// Same gate as session create, with no client request slot (subagent spawn).
+/// Does not emit `WORKTREE_REQUEST_SHELL`.
 pub fn grove_worktree_gate(remote: Option<&RemoteSettings>) -> (bool, &'static str) {
     let root: TomlValue = match crate::config::load_effective_config() {
         Ok(r) => r,

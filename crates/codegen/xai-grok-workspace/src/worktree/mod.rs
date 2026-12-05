@@ -2631,38 +2631,6 @@ pub struct ResumeSessionInWorktreeResponse {
     pub strategy: Option<StrategyReport>,
 }
 
-/// Request to rehydrate a session in a worktree, preserving the original session identity.
-/// Designed for host recovery after restart.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RehydrateSessionRequest {
-    /// Original session ID to restore (preserved as-is).
-    pub session_id: String,
-    /// The CWD the session was using.
-    pub source_cwd: String,
-    /// Path to the main git repository root.
-    pub repo_root: String,
-    /// Worktree path to recreate.
-    #[serde(default)]
-    pub worktree_path: Option<String>,
-}
-
-/// Response from `x.ai/session/rehydrate`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RehydrateSessionResponse {
-    /// Same session ID as the request (identity preserved).
-    pub session_id: String,
-    /// Same worktree path as the request (recreated in place).
-    pub worktree_path: String,
-    /// Same CWD as the request.
-    pub effective_cwd: String,
-    pub codebase_restored: bool,
-    pub session_state_restored: bool,
-    pub memory_restored: bool,
-    pub warnings: Vec<String>,
-}
-
 use xai_fast_worktree::{
     DbStats, GcOptions, GcReport, ListFilter, WorktreeAutoGcLayer, WorktreeDb, WorktreeKind,
     WorktreeRecord, gc_worktrees as fw_gc_worktrees, rebuild_worktree_db, resolve_grok_home,
