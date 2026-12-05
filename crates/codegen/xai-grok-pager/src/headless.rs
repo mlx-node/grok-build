@@ -1346,6 +1346,7 @@ pub async fn run_single_turn(
             "headless: a signal during the turn ends the run"
         );
         drop(agent_guard);
+        let _ = tokio::task::spawn_blocking(xai_grok_mcp::token_task::finish_at_exit).await;
         crate::app::signal_handler::force_exit(code);
     }
     let outcome: Result<()> = match prompt_result {

@@ -720,7 +720,7 @@ The runtime binary preserves `GROK_*` and `XAI_API_KEY` environment variable nam
 | `GROK_WORKFLOWS` | Enable (`1`) or disable (`0`) background workflows and select the `/goal` driver (default on: host-owned workflow driver; off: legacy `update_goal`) |
 | `GROK_AGENT` | Custom agent definition path or name |
 | `GROK_DEFAULT_SELECTED_PERMISSION` | Override `[ui] default_selected_permission` |
-| `GROK_EXIT_TIMEOUT_SECS` | Seconds after a quit is requested before the process is force-exited if teardown hangs (default: 20, `0` disables; a hard exit follows 5s later) |
+| `GROK_EXIT_TIMEOUT_SECS` | Seconds after a quit is requested before the process is force-exited if teardown hangs (default: 25, `0` disables; a hard exit follows 5s later) |
 
 ### Local debug & performance logging
 

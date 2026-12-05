@@ -324,7 +324,7 @@ The Claude and Cursor MCP sources are scanned by default. To disable scanning fo
 
 ## MCP OAuth
 
-For MCP servers that require OAuth authentication, `mlx-agent` handles the credential flow automatically. When an MCP server requests OAuth credentials, `mlx-agent` opens a browser-based authorization flow and stores the resulting tokens in the credential store (see below). Refreshes are serialized across `mlx-agent` processes, so two sessions never spend the same refresh token.
+For MCP servers that require OAuth authentication, `mlx-agent` handles the credential flow automatically. When an MCP server requests OAuth credentials, `mlx-agent` opens a browser-based authorization flow and stores the resulting tokens in the credential store (see below). Refreshes are serialized across `mlx-agent` processes, so two sessions never spend the same refresh token. A refresh or a sign-in's code exchange that is under way when its session closes or `mlx-agent` exits still saves its tokens: an orderly exit waits up to 5 seconds for it.
 
 ---
 

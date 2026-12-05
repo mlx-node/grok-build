@@ -17,6 +17,8 @@
 //!    - [`oauth_http_client`]: the OAuth client under it; token refreshes finish even when their request is cancelled.
 //!    - [`origin_bound_client`]: the reqwest client under both; configured headers never follow a redirect to another origin.
 //!    - `stderr_log`: copies a stdio server's stderr to its log file (0600), with secret values scrubbed.
+//!    - [`token_task`]: OAuth refreshes and code exchanges in tasks of their own that outlive their
+//!      caller and its session; an orderly exit waits for them.
 
 #![deny(clippy::indexing_slicing)]
 
@@ -57,6 +59,6 @@ mod stderr_log;
 pub use secret_refs::{RefSlot, stored_secret_refs};
 pub mod servers;
 pub mod shared_mcp_state;
-mod token_task;
+pub mod token_task;
 mod tool_name;
 pub mod wire;

@@ -84,6 +84,8 @@ xai-chat-state = { path = "../xai-chat-state", optional = true }
 # Crash-recovery registry of open TUI sessions.
 xai-grok-active-sessions = { workspace = true }
 xai-grok-config = { workspace = true }
+# A relaunch or a headless signal exit waits for MCP token refreshes still saving.
+xai-grok-mcp = { workspace = true }
 xai-grok-secrets = { workspace = true }
 xai-grok-external-agent-migration = { workspace = true }
 xai-grok-sampling-types = { path = "../xai-grok-sampling-types", optional = true }

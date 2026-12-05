@@ -25,6 +25,8 @@ xai-grok-pager-minimal = { path = "../xai-grok-pager-minimal", default-features 
 
 # Agent runtime + leader/stdio entry points.
 xai-grok-shell = { path = "../xai-grok-shell", default-features = false }
+# An orderly exit waits for MCP token refreshes still saving.
+xai-grok-mcp = { workspace = true }
 xai-grok-version = { workspace = true }
 xai-grok-telemetry = { workspace = true }
 xai-grok-workspace = { workspace = true }

@@ -931,6 +931,115 @@ async fn a_refresh_cancelled_during_its_token_request_still_saves_the_rotated_to
     next_refresh_spends_the_rotated_token(&store, &token_endpoint, &spent).await;
 }
 
+/// Holds the store lock on a thread of its own until the returned sender is used or dropped.
+fn hold_store_lock(
+    store: &CredentialStore,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let store = store.clone();
+    let holder = std::thread::spawn(move || {
+        store
+            .update(|_| {
+                locked_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+                Ok::<_, SecretsError>(())
+            })
+            .unwrap();
+    });
+    locked_rx.recv().unwrap();
+    (release_tx, holder)
+}
+
+/// The process exits while a refresh whose caller is gone has its rotated token but has not saved
+/// it yet: the exit waits for the save. A refresh whose save cannot land is given up on at the
+/// bound, and the exit goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exit_waits_for_a_refresh_to_save_and_never_past_its_bound() {
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    sign_in(
+        &store,
+        "github",
+        &server_url(),
+        &creds("at-0", Some("rt-0"), Some(1)),
+    )
+    .unwrap();
+    let (token_endpoint, spent) = rotating_token_endpoint().await;
+    let manager = shared(refresher(&store, &token_endpoint).await);
+
+    let (release, holder) = hold_store_lock(&store);
+    cancel_once_the_endpoint_has(crate::token_task::refresh(&manager), &spent, 1).await;
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        drop(release);
+    });
+    tokio::task::spawn_blocking(|| crate::token_task::wait_for_running(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_refresh_token(&store).as_deref(),
+        Some("rt-1"),
+        "the exit waited for the save"
+    );
+    holder.join().unwrap();
+
+    let (release, holder) = hold_store_lock(&store);
+    cancel_once_the_endpoint_has(crate::token_task::refresh(&manager), &spent, 2).await;
+    let started = std::time::Instant::now();
+    let all_done = tokio::task::spawn_blocking(|| {
+        crate::token_task::wait_for_running(Duration::from_millis(300))
+    })
+    .await
+    .unwrap();
+    let waited = started.elapsed();
+    drop(release);
+    holder.join().unwrap();
+    assert!(!all_done, "the stuck save was still running");
+    assert!(
+        waited >= Duration::from_millis(300) && waited < Duration::from_secs(2),
+        "{waited:?}"
+    );
+    tokio::task::spawn_blocking(|| crate::token_task::wait_for_running(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert_eq!(stored_refresh_token(&store).as_deref(), Some("rt-2"));
+}
+
+/// Each session runs on a runtime of its own, which goes with the session. A refresh it started
+/// and gave up on still saves, also when the exit waits only after the session is gone.
+#[test]
+fn a_refresh_outlives_the_session_runtime_that_started_it() {
+    let endpoint = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    sign_in(
+        &store,
+        "github",
+        &server_url(),
+        &creds("at-0", Some("rt-0"), Some(1)),
+    )
+    .unwrap();
+    let (token_endpoint, spent) = endpoint.block_on(rotating_token_endpoint());
+
+    let session = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    session.block_on(async {
+        let manager = shared(refresher(&store, &token_endpoint).await);
+        cancel_once_the_endpoint_has(crate::token_task::refresh(&manager), &spent, 1).await;
+    });
+    drop(session);
+
+    crate::token_task::wait_for_running(Duration::from_secs(5));
+    assert_eq!(stored_refresh_token(&store).as_deref(), Some("rt-1"));
+}
+
 /// rmcp's own refresh, with a new sign-in saved while its token request is in flight: the sign-in
 /// stays, although the refresh stamps its save with a later time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
