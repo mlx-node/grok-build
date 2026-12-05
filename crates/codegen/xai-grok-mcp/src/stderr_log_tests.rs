@@ -169,6 +169,66 @@ fn the_log_file_is_private_and_truncated_even_when_it_existed() {
     assert_eq!(0o600, mode);
 }
 
+/// Log output at WARN and above while `f` runs on this thread.
+#[cfg(unix)]
+fn warnings_of<T>(f: impl FnOnce() -> T) -> (T, String) {
+    #[derive(Clone, Default)]
+    struct Logs(std::sync::Arc<parking_lot::Mutex<Vec<u8>>>);
+    impl std::io::Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let output = tracing::subscriber::with_default(subscriber, f);
+    let text = String::from_utf8(logs.0.lock().clone()).unwrap();
+    (output, text)
+}
+
+/// A log name that is a link gets a private file of its own; the file the link pointed at is
+/// neither written nor made private, and a warning names it.
+#[cfg(unix)]
+#[test]
+fn a_log_name_that_is_a_link_is_replaced_and_its_target_left_alone() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("notes.txt");
+    std::fs::write(&target, "kept as it is").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let path = dir.path().join("server.stderr.log");
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+
+    let (opened, warnings) = warnings_of(|| open_private(&path));
+    let mut file = opened.unwrap();
+    file.write_all(b"server output").unwrap();
+    drop(file);
+
+    assert_eq!("kept as it is", std::fs::read_to_string(&target).unwrap());
+    let target_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+    assert_eq!(0o644, target_mode);
+    let log = std::fs::symlink_metadata(&path).unwrap();
+    assert!(log.file_type().is_file());
+    assert_eq!(0o600, log.permissions().mode() & 0o777);
+    assert_eq!("server output", std::fs::read_to_string(&path).unwrap());
+    assert!(
+        warnings.contains(&target.display().to_string()),
+        "the warning names the file left alone: {warnings}"
+    );
+}
+
 #[tokio::test]
 async fn the_copy_scrubs_what_it_writes() {
     let text = format!("Authorization: Bearer {SECRET}\nvalue {SECRET}\n");

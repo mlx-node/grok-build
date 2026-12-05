@@ -61,20 +61,43 @@ pub(crate) fn drain_to_log(
     });
 }
 
-/// Truncated, and 0600 on unix also when the file already existed with another mode.
+/// Truncated, and 0600 on unix also when the file already existed with another mode. A link at
+/// `path` is replaced by a file of its own: the file it pointed at is never written or chmodded.
 fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
+    remove_link(path)?;
     let mut options = std::fs::OpenOptions::new();
     options.create(true).write(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        options.mode(0o600);
+        // A link made after the removal fails the open instead of being followed.
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         let file = options.open(path)?;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         Ok(file)
     }
     #[cfg(not(unix))]
     options.open(path)
+}
+
+/// Remove `path` if it is a link, and name the file it pointed at, which stays as it is.
+fn remove_link(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            let target = std::fs::read_link(path)?;
+            std::fs::remove_file(path)?;
+            tracing::warn!(
+                log = %path.display(),
+                target = %target.display(),
+                "MCP stderr log: replaced the link with a private file; the file it pointed at was \
+                 left as it is"
+            );
+            Ok(())
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 async fn copy_scrubbed(
