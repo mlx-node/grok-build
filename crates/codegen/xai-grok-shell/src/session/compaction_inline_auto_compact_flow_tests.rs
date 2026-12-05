@@ -504,9 +504,8 @@ async fn model_switch_keeps_account_state_suppression() {
         })
         .await;
 }
-/// Auth suppress clears on credential recovery, not on a model 200.
 #[tokio::test(flavor = "current_thread")]
-async fn auth_suppress_clears_on_credential_recovery() {
+async fn clear_auth_suppress_resets_to_none() {
     use crate::session::compaction_config::{SUPPRESS_AUTH, SUPPRESS_NONE};
     let local = tokio::task::LocalSet::new();
     local
@@ -531,7 +530,6 @@ async fn auth_suppress_clears_on_credential_recovery() {
         })
         .await;
 }
-/// Auth recovery must not clear credit suppress.
 #[tokio::test(flavor = "current_thread")]
 async fn clear_auth_suppress_leaves_credit_suppress() {
     use crate::session::compaction_config::SUPPRESS_UNTIL_SUCCESS;
@@ -548,13 +546,11 @@ async fn clear_auth_suppress_leaves_credit_suppress() {
             assert_eq!(
                 actor.compaction.auto_compact_suppressed.load(Relaxed),
                 SUPPRESS_UNTIL_SUCCESS,
-                "credential recovery must not clear a credit-block suppress"
+                "clearing auth suppress must not clear a credit-block suppress"
             );
         })
         .await;
 }
-/// After /login, clearing auth suppress must re-enable pre-sampling compact before the next sample.
-/// This ordering broke when prepare_sampler ran after the gate.
 #[tokio::test(flavor = "current_thread")]
 async fn clear_auth_suppress_rearms_pre_sampling_compact_gate() {
     use crate::session::compaction_config::SUPPRESS_AUTH;
@@ -578,7 +574,7 @@ async fn clear_auth_suppress_rearms_pre_sampling_compact_gate() {
             actor.clear_auth_compact_suppression();
             assert!(
                 actor.check_auto_compact_needed().await.is_some(),
-                "after credential recovery, pre-sampling compact must re-arm"
+                "after the clear, pre-sampling compact must re-arm"
             );
         })
         .await;
@@ -951,7 +947,7 @@ async fn family_switch_compacts_lossy_with_new_model() {
         })
         .await;
 }
-/// 401 auto-compact: SUPPRESS_AUTH and a reauthable RetryState (abort for /login).
+/// 401 auto-compact: SUPPRESS_AUTH and a reauthable RetryState.
 #[tokio::test(flavor = "current_thread")]
 async fn e2e_auto_compact_401_suppresses_auth_and_surfaces_reauth() {
     use crate::extensions::notification::SessionUpdate as XaiSessionUpdate;
@@ -993,7 +989,7 @@ async fn e2e_auto_compact_401_suppresses_auth_and_surfaces_reauth() {
             assert_eq!(
                 actor.compaction.auto_compact_suppressed.load(Relaxed),
                 SUPPRESS_AUTH,
-                "auth compact failure must use SUPPRESS_AUTH (cleared on re-login)"
+                "auth compact failure must use SUPPRESS_AUTH"
             );
             let surfaced = actor.surface_compact_auth_failure(err).await;
             assert_eq!(surfaced.code, acp::Error::auth_required().code);

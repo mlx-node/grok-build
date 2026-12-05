@@ -486,7 +486,7 @@ pub(crate) enum SuppressReason {
 impl SuppressReason {
     /// `size` and `schema` get [`SUPPRESS_STICKY`]: cleared only on a context-budget change.
     /// `credit_block` gets [`SUPPRESS_UNTIL_SUCCESS`]: wait for a model `200`.
-    /// `auth` gets [`SUPPRESS_AUTH`]: cleared on login/token refresh, not on a `200` (an over-window session never gets one).
+    /// `auth` gets [`SUPPRESS_AUTH`]: like `credit_block`, but a rewind also clears it.
     fn suppress_state(self) -> u8 {
         match self {
             SuppressReason::Size | SuppressReason::Schema => SUPPRESS_STICKY,
@@ -808,7 +808,6 @@ impl SessionActor {
             xai_grok_sampler::SamplingErrorKind::Auth,
         ))
     }
-    /// Clear [`SUPPRESS_AUTH`] on login/token refresh (credit suppress waits for a 200).
     pub(crate) fn clear_auth_compact_suppression(&self) {
         let _ = self.compaction.auto_compact_suppressed.compare_exchange(
             SUPPRESS_AUTH,
