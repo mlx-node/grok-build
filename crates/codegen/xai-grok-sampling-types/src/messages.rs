@@ -335,6 +335,25 @@ pub struct StopDetails {
     pub explanation: Option<String>,
 }
 
+/// mlx-node fork: lenient deserializers for optional measured-prefill extension
+/// fields on `MessageDeltaUsage` so a malformed extension value never fails
+/// deserialization of the terminal `message_delta` SSE event.
+fn deserialize_lenient_opt_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(serde_json::Value::deserialize(deserializer)?.as_f64())
+}
+
+fn deserialize_lenient_opt_u32<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(serde_json::Value::deserialize(deserializer)?
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok()))
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MessageDeltaUsage {
     pub output_tokens: u32,
@@ -356,6 +375,18 @@ pub struct MessageDeltaUsage {
     pub prefill_input_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_prefix_tokens: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient_opt_f64"
+    )]
+    pub prefill_ms: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient_opt_u32"
+    )]
+    pub prefill_tokens: Option<u32>,
 }
 
 /// Content delta within a content_block_delta event
@@ -500,7 +531,7 @@ mod tests {
     #[test]
     fn message_delta_parses_mlx_perf_extension_fields() {
         let event: MessageStreamEvent = serde_json::from_str(
-            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":123,"input_tokens":2300,"cache_read_input_tokens":2100,"cache_creation_input_tokens":0,"time_to_first_token_ms":450.2,"prefill_tokens_per_second":412.5,"decode_tokens_per_second":38.1,"prefill_input_tokens":200,"cached_prefix_tokens":2100}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":123,"input_tokens":2300,"cache_read_input_tokens":2100,"cache_creation_input_tokens":0,"time_to_first_token_ms":450.2,"prefill_tokens_per_second":412.5,"decode_tokens_per_second":38.1,"prefill_input_tokens":200,"cached_prefix_tokens":2100,"prefill_ms":410.5,"prefill_tokens":1850}}"#,
         )
         .expect("mlx perf message_delta must deserialize");
         let MessageStreamEvent::MessageDelta { usage, .. } = event else {
@@ -512,6 +543,8 @@ mod tests {
         assert_eq!(usage.decode_tokens_per_second, Some(38.1));
         assert_eq!(usage.prefill_input_tokens, Some(200));
         assert_eq!(usage.cached_prefix_tokens, Some(2100));
+        assert_eq!(usage.prefill_ms, Some(410.5));
+        assert_eq!(usage.prefill_tokens, Some(1850));
 
         let event: MessageStreamEvent = serde_json::from_str(
             r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
@@ -522,6 +555,61 @@ mod tests {
         };
         assert_eq!(usage.time_to_first_token_ms, None);
         assert_eq!(usage.cached_prefix_tokens, None);
+        assert_eq!(usage.prefill_ms, None);
+        assert_eq!(usage.prefill_tokens, None);
+    }
+
+    /// mlx-node fork: malformed `prefill_ms` / `prefill_tokens` extension values must never fail
+    /// parsing the terminal `message_delta` event; they fall back to `None` while core fields stay intact.
+    #[test]
+    fn message_delta_ignores_malformed_measured_prefill_extension_fields() {
+        let cases = [
+            r#"{"prefill_ms":"bad","prefill_tokens":-1}"#,
+            r#"{"prefill_ms":"12ms","prefill_tokens":12.5}"#,
+            r#"{"prefill_ms":true,"prefill_tokens":999999999999}"#,
+            r#"{"prefill_ms":{},"prefill_tokens":{}}"#,
+            r#"{"prefill_ms":[1,2],"prefill_tokens":["x"]}"#,
+            r#"{"prefill_ms":null,"prefill_tokens":null}"#,
+            r#"{"prefill_ms":{"nested":[true,"x"]},"prefill_tokens":false}"#,
+        ];
+        for ext in cases {
+            let ext_inner = ext
+                .strip_prefix('{')
+                .and_then(|s| s.strip_suffix('}'))
+                .unwrap();
+            let raw = format!(
+                r#"{{"type":"message_delta","delta":{{"stop_reason":"end_turn"}},"usage":{{"output_tokens":42,{ext_inner}}}}}"#
+            );
+            let event: MessageStreamEvent = serde_json::from_str(&raw)
+                .unwrap_or_else(|e| panic!("malformed extension {ext} must not fail parse: {e}"));
+            let MessageStreamEvent::MessageDelta { delta, usage } = event else {
+                panic!("expected MessageDelta");
+            };
+            assert!(matches!(delta.stop_reason, Some(StopReason::EndTurn)));
+            assert_eq!(usage.output_tokens, 42);
+            assert_eq!(usage.prefill_ms, None, "case {ext}");
+            assert_eq!(usage.prefill_tokens, None, "case {ext}");
+        }
+
+        // Valid numeric boundary values still parse, and required fields stay strictly typed.
+        let event: MessageStreamEvent = serde_json::from_str(
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7,"prefill_ms":410,"prefill_tokens":4294967295}}"#,
+        )
+        .expect("valid integer prefill_ms and u32::MAX prefill_tokens must parse");
+        let MessageStreamEvent::MessageDelta { usage, .. } = event else {
+            panic!("expected MessageDelta");
+        };
+        assert_eq!(usage.output_tokens, 7);
+        assert_eq!(usage.prefill_ms, Some(410.0));
+        assert_eq!(usage.prefill_tokens, Some(u32::MAX));
+
+        assert!(
+            serde_json::from_str::<MessageStreamEvent>(
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":"bad"}}"#,
+            )
+            .is_err(),
+            "required output_tokens must remain strictly parsed"
+        );
     }
 
     /// mlx-node fork: a plain ping must parse and serialize unchanged.

@@ -637,6 +637,8 @@ mod tests {
                 prefill_input_tokens: Some(1095),
                 cached_prefix_tokens: Some(2100),
                 prefill_ms: Some(2400.0),
+                prefill_tokens: None,
+                prefill_calls: None,
             }),
         };
         // 912.5 tok/s × 2.4 s = 2190 work tokens: a throughput, not a per-call cost.
@@ -658,11 +660,54 @@ mod tests {
                 prefill_input_tokens: Some(360),
                 cached_prefix_tokens: Some(3240),
                 prefill_ms: Some(900.0),
+                prefill_tokens: None,
+                prefill_calls: None,
             }),
         };
         assert_eq!(
             event.message(),
             "Worked for 12s · ↑360 tok in 0.9 s · ↓50 tok/s decode · 90% cached"
+        );
+    }
+
+    #[test]
+    fn turn_completed_message_shows_small_prefill_for_multiple_small_measured_calls() {
+        // mlx-node fork: three 200-token measured calls sum to 600 >= 512, but each call is
+        // below the 512-token floor so the footer renders total work + time, not tok/s.
+        let event = SessionEvent::TurnCompleted {
+            elapsed: Some(Duration::from_secs(12)),
+            perf: Some(xai_grok_shell::extensions::notification::TurnPerf {
+                ttft_ms: Some(120.0),
+                prefill_tokens_per_second: Some(2000.0),
+                decode_tokens_per_second: Some(50.0),
+                prefill_input_tokens: Some(600),
+                cached_prefix_tokens: Some(5400),
+                prefill_ms: Some(300.0),
+                prefill_tokens: Some(600),
+                prefill_calls: Some(3),
+            }),
+        };
+        assert_eq!(
+            event.message(),
+            "Worked for 12s · ↑600 tok in 0.3 s · ↓50 tok/s decode · 90% cached"
+        );
+
+        let single_call = SessionEvent::TurnCompleted {
+            elapsed: Some(Duration::from_secs(12)),
+            perf: Some(xai_grok_shell::extensions::notification::TurnPerf {
+                ttft_ms: Some(120.0),
+                prefill_tokens_per_second: Some(2000.0),
+                decode_tokens_per_second: Some(50.0),
+                prefill_input_tokens: Some(600),
+                cached_prefix_tokens: Some(5400),
+                prefill_ms: Some(300.0),
+                prefill_tokens: Some(600),
+                prefill_calls: Some(1),
+            }),
+        };
+        assert_eq!(
+            single_call.message(),
+            "Worked for 12s · ↑2000 tok/s prefill · ↓50 tok/s decode · 90% cached"
         );
     }
 

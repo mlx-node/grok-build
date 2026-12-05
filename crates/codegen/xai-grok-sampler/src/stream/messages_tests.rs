@@ -1095,6 +1095,8 @@ fn message_delta_with_perf(perf: xai_grok_sampling_types::TurnPerf) -> MessageSt
             decode_tokens_per_second: perf.decode_tokens_per_second,
             prefill_input_tokens: perf.prefill_input_tokens,
             cached_prefix_tokens: perf.cached_prefix_tokens,
+            prefill_ms: perf.prefill_ms,
+            prefill_tokens: perf.prefill_tokens,
         },
     }
 }
@@ -1180,6 +1182,8 @@ async fn message_delta_perf_fields_land_on_response() {
         prefill_input_tokens: Some(200),
         cached_prefix_tokens: Some(2100),
         prefill_ms: None,
+        prefill_tokens: None,
+        prefill_calls: None,
     };
     let events = vec![
         Ok(message_start()),
@@ -1197,6 +1201,112 @@ async fn message_delta_perf_fields_land_on_response() {
 }
 
 #[tokio::test]
+async fn message_delta_measured_prefill_pair_lands_on_response() {
+    let perf = xai_grok_sampling_types::TurnPerf {
+        ttft_ms: Some(450.2),
+        prefill_tokens_per_second: Some(412.5),
+        decode_tokens_per_second: Some(38.1),
+        prefill_input_tokens: Some(200),
+        cached_prefix_tokens: Some(2100),
+        prefill_ms: Some(410.5),
+        prefill_tokens: Some(1850),
+        prefill_calls: None,
+    };
+    let events = vec![
+        Ok(message_start()),
+        Ok(message_delta_with_perf(perf)),
+        Ok(MessageStreamEvent::MessageStop),
+    ];
+    let raw = stream::iter(events).boxed();
+    let evs = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
+    match evs.last().unwrap() {
+        SamplingEvent::Completed { response, .. } => {
+            assert_eq!(response.perf, Some(perf));
+            assert_eq!(response.perf.unwrap().prefill_calls, None);
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn message_delta_invalid_or_unpaired_measured_prefill_is_ignored() {
+    let cases = [
+        (Some(410.5), None),
+        (None, Some(1850)),
+        (Some(0.0), Some(1850)),
+        (Some(-5.0), Some(1850)),
+        (Some(f64::NAN), Some(1850)),
+        (Some(f64::INFINITY), Some(1850)),
+        (Some(f64::NEG_INFINITY), Some(1850)),
+        (Some(410.5), Some(0)),
+    ];
+    for (prefill_ms, prefill_tokens) in cases {
+        let delta = MessageStreamEvent::MessageDelta {
+            delta: MessageDeltaBody {
+                stop_reason: Some(messages::StopReason::EndTurn),
+                stop_sequence: None,
+                stop_details: None,
+            },
+            usage: MessageDeltaUsage {
+                output_tokens: 10,
+                prefill_ms,
+                prefill_tokens,
+                ..Default::default()
+            },
+        };
+        let events = vec![
+            Ok(message_start()),
+            Ok(delta),
+            Ok(MessageStreamEvent::MessageStop),
+        ];
+        let raw = stream::iter(events).boxed();
+        let evs = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
+        match evs.last().unwrap() {
+            SamplingEvent::Completed { response, .. } => {
+                assert_eq!(
+                    response.perf, None,
+                    "invalid/unpaired ({prefill_ms:?}, {prefill_tokens:?}) must not populate perf"
+                );
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // Also when another perf field is present, invalid/unpaired measured prefill stays None.
+        let delta_with_ttft = MessageStreamEvent::MessageDelta {
+            delta: MessageDeltaBody {
+                stop_reason: Some(messages::StopReason::EndTurn),
+                stop_sequence: None,
+                stop_details: None,
+            },
+            usage: MessageDeltaUsage {
+                output_tokens: 10,
+                time_to_first_token_ms: Some(250.0),
+                prefill_ms,
+                prefill_tokens,
+                ..Default::default()
+            },
+        };
+        let events = vec![
+            Ok(message_start()),
+            Ok(delta_with_ttft),
+            Ok(MessageStreamEvent::MessageStop),
+        ];
+        let raw = stream::iter(events).boxed();
+        let evs = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
+        match evs.last().unwrap() {
+            SamplingEvent::Completed { response, .. } => {
+                let perf = response.perf.expect("ttft populates perf");
+                assert_eq!(perf.ttft_ms, Some(250.0));
+                assert_eq!(perf.prefill_ms, None);
+                assert_eq!(perf.prefill_tokens, None);
+                assert_eq!(perf.prefill_calls, None);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
 async fn absent_perf_fields_leave_response_perf_none() {
     let events = vec![
         Ok(message_start()),
@@ -1210,6 +1320,83 @@ async fn absent_perf_fields_leave_response_perf_none() {
             assert_eq!(response.perf, None);
         }
         other => panic!("expected Completed, got {other:?}"),
+    }
+}
+
+/// mlx-node fork: a raw SSE stream whose terminal `message_delta` carries malformed
+/// `prefill_tokens` / `prefill_ms` extension values must still deserialize and complete
+/// with `stop_reason` and usage intact and both measured-prefill fields `None`.
+#[tokio::test]
+async fn raw_sse_message_delta_with_malformed_measured_prefill_completes_stream() {
+    use eventsource_stream::Eventsource;
+
+    let cases = [
+        (
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5,"input_tokens":10,"prefill_tokens":-1,"prefill_ms":"bad"}}"#,
+            None,
+        ),
+        (
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5,"input_tokens":10,"time_to_first_token_ms":250.0,"prefill_tokens":-1,"prefill_ms":"bad"}}"#,
+            Some(250.0),
+        ),
+    ];
+
+    for (delta_json, expected_ttft) in cases {
+        let sse_payload = format!(
+            concat!(
+                "event: message_start\n",
+                "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_sse\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"messages-compatible-model\",\"stop_reason\":null,\"usage\":{{\"input_tokens\":10,\"output_tokens\":0}}}}}}\n\n",
+                "event: content_block_start\n",
+                "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n",
+                "event: content_block_delta\n",
+                "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"hello\"}}}}\n\n",
+                "event: content_block_stop\n",
+                "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n",
+                "event: message_delta\n",
+                "data: {delta_json}\n\n",
+                "event: message_stop\n",
+                "data: {{\"type\":\"message_stop\"}}\n\n",
+            ),
+            delta_json = delta_json,
+        );
+
+        let byte_stream = stream::iter(vec![Ok::<_, std::io::Error>(sse_payload.into_bytes())]);
+        let raw = byte_stream
+            .eventsource()
+            .map(|res| match res {
+                Ok(ev) => serde_json::from_str::<MessageStreamEvent>(&ev.data)
+                    .map_err(SamplingError::Serialization),
+                Err(err) => Err(SamplingError::EventStreamError(err.to_string())),
+            })
+            .boxed();
+
+        let evs = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
+        assert!(
+            !evs.iter()
+                .any(|e| matches!(e, SamplingEvent::Failed { .. })),
+            "malformed measured-prefill extension must not fail stream: {evs:?}"
+        );
+        match evs.last().expect("stream yields Completed") {
+            SamplingEvent::Completed { response, .. } => {
+                assert_eq!(response.assistant_text(), "hello");
+                assert_eq!(response.stop_reason, Some(StopReason::Stop));
+                assert_eq!(response.raw_stop_reason.as_deref(), Some("end_turn"));
+                let usage = response.usage.as_ref().expect("usage intact");
+                assert_eq!(usage.prompt_tokens, 10);
+                assert_eq!(usage.completion_tokens, 5);
+                assert_eq!(usage.total_tokens, 15);
+                match expected_ttft {
+                    None => assert_eq!(response.perf, None),
+                    Some(ttft) => {
+                        let perf = response.perf.expect("ttft populates perf");
+                        assert_eq!(perf.ttft_ms, Some(ttft));
+                        assert_eq!(perf.prefill_ms, None);
+                        assert_eq!(perf.prefill_tokens, None);
+                    }
+                }
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
     }
 }
 

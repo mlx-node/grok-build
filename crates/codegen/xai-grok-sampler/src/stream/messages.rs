@@ -534,6 +534,14 @@ pub fn stream_messages<'a>(
                     if let Some(n) = usage.cached_prefix_tokens {
                         final_perf.cached_prefix_tokens = Some(n);
                     }
+                    if let (Some(ms), Some(tokens)) = (usage.prefill_ms, usage.prefill_tokens)
+                        && ms.is_finite()
+                        && ms > 0.0
+                        && tokens > 0
+                    {
+                        final_perf.prefill_ms = Some(ms);
+                        final_perf.prefill_tokens = Some(tokens);
+                    }
                 }
 
                 MessageStreamEvent::MessageStop => {

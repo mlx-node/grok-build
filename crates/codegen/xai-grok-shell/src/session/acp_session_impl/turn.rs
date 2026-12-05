@@ -4242,6 +4242,8 @@ mod last_sample_span_tests {
                 prefill_input_tokens: Some(1000),
                 cached_prefix_tokens: Some(500),
                 prefill_ms: None,
+                prefill_tokens: None,
+                prefill_calls: None,
             });
             r
         };
@@ -4256,9 +4258,67 @@ mod last_sample_span_tests {
         let perf = turn.perf.finish().expect("perf");
         assert_eq!(perf.ttft_ms, Some(2000.0));
         assert_eq!(perf.prefill_ms, Some(2500.0));
+        assert_eq!(perf.prefill_tokens, None);
+        assert_eq!(perf.prefill_calls, None);
         assert_eq!(perf.prefill_tokens_per_second, Some(840.0));
         assert_eq!(perf.decode_tokens_per_second, Some(80.0));
         assert_eq!(perf.prefill_input_tokens, Some(2000));
         assert_eq!(perf.cached_prefix_tokens, Some(1000));
+    }
+
+    // mlx-node fork: multi-round turn with measured calls plus an unmeasured call
+    // sums only the measured prefill windows and sets `prefill_calls`.
+    #[test]
+    fn turn_perf_totals_measured_prefill_across_rounds() {
+        use xai_grok_sampling_types::TurnPerf;
+        let span = tracing::Span::none();
+        let measured = |out: u32, ttft: f64, prefill_ms: f64, prefill_tokens: u32| {
+            let mut r = sample(Some(StopReason::ToolCalls), true, out);
+            r.perf = Some(TurnPerf {
+                ttft_ms: Some(ttft),
+                prefill_tokens_per_second: Some(f64::from(prefill_tokens) / (prefill_ms / 1000.0)),
+                decode_tokens_per_second: Some(50.0),
+                prefill_input_tokens: Some(prefill_tokens),
+                cached_prefix_tokens: Some(400),
+                prefill_ms: Some(prefill_ms),
+                prefill_tokens: Some(prefill_tokens),
+                prefill_calls: None,
+            });
+            r
+        };
+        let unmeasured = |out: u32, ttft: f64, prefill_tps: f64| {
+            let mut r = sample(Some(StopReason::ToolCalls), true, out);
+            r.perf = Some(TurnPerf {
+                ttft_ms: Some(ttft),
+                prefill_tokens_per_second: Some(prefill_tps),
+                decode_tokens_per_second: Some(50.0),
+                prefill_input_tokens: Some(900),
+                cached_prefix_tokens: Some(100),
+                prefill_ms: None,
+                prefill_tokens: None,
+                prefill_calls: None,
+            });
+            r
+        };
+
+        let mut turn = super::TurnSampling::default();
+        let mut round1 = TurnSpanTotals::default();
+        round1.record(&span, &measured(101, 450.0, 300.0, 600));
+        round1.record(&span, &unmeasured(51, 3000.0, 800.0));
+        turn.fold(round1);
+
+        let mut round2 = TurnSpanTotals::default();
+        round2.record(&span, &measured(101, 900.0, 700.0, 1400));
+        round2.record(&span, &sample(Some(StopReason::Stop), false, 15));
+        turn.fold(round2);
+
+        let perf = turn.perf.finish().expect("perf");
+        assert_eq!(perf.ttft_ms, Some(450.0));
+        assert_eq!(perf.prefill_ms, Some(1000.0));
+        assert_eq!(perf.prefill_tokens, Some(2000));
+        assert_eq!(perf.prefill_calls, Some(2));
+        assert_eq!(perf.prefill_tokens_per_second, Some(2000.0));
+        assert_eq!(perf.prefill_input_tokens, Some(2900));
+        assert_eq!(perf.cached_prefix_tokens, Some(900));
     }
 }
