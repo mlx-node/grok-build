@@ -936,8 +936,13 @@ mod tests {
             urlencoding_encode(TEST_ISSUER)
         );
 
-        let flow = await_callback_or_disk_token("gh", server_url.as_str(), &mgr, listener, None);
-        tokio::pin!(flow);
+        let mut flow = Box::pin(await_callback_or_disk_token(
+            "gh",
+            server_url.as_str(),
+            &mgr,
+            listener,
+            None,
+        ));
         tokio::spawn(reqwest::get(callback));
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         while received.load(Ordering::SeqCst) == 0 {
