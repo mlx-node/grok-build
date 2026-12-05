@@ -715,10 +715,11 @@ async fn read_parent_sampling_config(
                 creds.alpha_test_key.as_deref(),
                 &cfg.base_url,
             );
-            let auth_scheme = crate::agent::config::try_resolve_model_credentials(&cfg.model, None)
-                .map(|r| r.auth_scheme)
-                .unwrap_or_default();
+            let auth = crate::agent::config::resolve_model_auth_state(&cfg.model);
             let inherited_base_url = cfg.base_url.clone();
+            let bearer_resolver = auth
+                .stored_key
+                .map(|key| crate::agent::model_keys::shared(key, &inherited_base_url));
             let catalog_model_id = parent_catalog_model_id(ctx, &cfg.model);
             let supports_backend_search = ctx
                 .models_manager
@@ -737,7 +738,7 @@ async fn read_parent_sampling_config(
                 temperature: cfg.temperature,
                 top_p: cfg.top_p,
                 api_backend: cfg.api_backend,
-                auth_scheme,
+                auth_scheme: auth.facts.auth_scheme,
                 request_compression: crate::util::config::request_compression_for_url(
                     &inherited_base_url,
                 ),
@@ -760,7 +761,7 @@ async fn read_parent_sampling_config(
                 deployment_id: ctx.sampling_config.deployment_id.clone(),
                 user_id: ctx.sampling_config.user_id.clone(),
                 origin_client: ctx.sampling_config.origin_client.clone(),
-                bearer_resolver: None,
+                bearer_resolver,
                 supports_backend_search,
                 compactions_remaining: ctx
                     .models_manager

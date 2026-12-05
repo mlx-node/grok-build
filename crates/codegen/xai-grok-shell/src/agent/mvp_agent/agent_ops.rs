@@ -12,7 +12,7 @@ struct SessionConfigInputs {
     effort_options: Vec<ReasoningEffortOption>,
     current_effort: Option<xai_grok_sampling_types::ReasoningEffort>,
 }
-/// `preferred` model, else catalog `current`, else first with own credentials.
+/// `preferred` model, else catalog `current`, else first with an own key sent as written. A stored key never becomes the process key.
 fn byok_from_models(
     models: &indexmap::IndexMap<String, ModelEntry>,
     preferred: Option<&str>,
@@ -20,10 +20,13 @@ fn byok_from_models(
 ) -> Option<String> {
     preferred
         .and_then(|id| models.get(id))
-        .and_then(|m| m.own_credential())
-        .or_else(|| models.get(current).and_then(|m| m.own_credential()))
-        .or_else(|| models.values().find_map(|m| m.own_credential()))
+        .and_then(ModelEntry::own_key)
+        .or_else(|| models.get(current).and_then(ModelEntry::own_key))
+        .or_else(|| models.values().find_map(ModelEntry::own_key))
 }
+#[cfg(test)]
+#[path = "agent_ops_tests.rs"]
+mod tests;
 /// The stored fields a settings poll may replace. Snapshotted before the fetch so a full reapply landing mid-fetch makes the poll skip.
 type PolledFields = Vec<xai_grok_config_types::RemoteRequestEncoding>;
 fn polled_fields(settings: &crate::util::config::RemoteSettings) -> PolledFields {
@@ -120,7 +123,7 @@ impl MvpAgent {
         self.auth_method_id.store(Some(std::sync::Arc::new(id)));
     }
     /// Publish model-owned credentials for voice/tools static fallthrough.
-    /// Only [`ModelEntry::own_credential`], not `sampling_config.api_key` (which may be a session JWT).
+    /// Only [`ModelEntry::own_key`], not `sampling_config.api_key` (which may be a session JWT).
     pub(crate) fn sync_process_static_api_key(&self, preferred_model_id: Option<&str>) {
         let models = self.models_manager.models();
         let current = self.models_manager.current_model_id();

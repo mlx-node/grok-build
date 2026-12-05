@@ -2601,6 +2601,23 @@ pub(crate) fn resolve_model_list(
             explicit_menu_keys.insert(key.as_str());
         }
         let mut entry = effective.apply(key, base, &cfg.endpoints);
+        entry.api_key_slot = if model_override.has_own_api_key() {
+            Some(xai_grok_config::model_keys::ModelKeySlot::model(
+                key.as_str(),
+            ))
+        } else {
+            model_override
+                .model_provider
+                .as_deref()
+                .filter(|pid| {
+                    !model_override.has_own_auth()
+                        && cfg
+                            .model_providers
+                            .get(*pid)
+                            .is_some_and(|provider| provider.api_key.is_some())
+                })
+                .map(xai_grok_config::model_keys::ModelKeySlot::provider)
+        };
         let session_bearer_unsafe = !crate::util::is_xai_api_bearer_url(&entry.info.base_url)
             || entry
                 .api_base_url
@@ -3222,6 +3239,18 @@ pub struct ConfigModelOverride {
     pub reasoning_summary: Option<ReasoningSummary>,
 }
 impl ConfigModelOverride {
+    /// A non-empty (trimmed) `api_key` of this table's own.
+    pub(crate) fn has_own_api_key(&self) -> bool {
+        self.api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty())
+    }
+    /// The table names its own credential (`api_key`, `env_key` or `auth_provider`), so it inherits none from its `model_provider`.
+    pub(crate) fn has_own_auth(&self) -> bool {
+        self.has_own_api_key()
+            || self.env_key.as_ref().and_then(EnvKeys::primary).is_some()
+            || self.auth_provider.is_some()
+    }
     pub(crate) fn apply(
         &self,
         key: &str,
@@ -3647,6 +3676,10 @@ pub struct ModelEntry {
     pub auth_provider: Option<xai_grok_login::AuthProviderRef>,
     /// When set, `base_url` is used for session auth, `api_base_url` for API-key auth.
     pub api_base_url: Option<String>,
+    /// The `config.toml` table this entry's `api_key` was written in, set by `resolve_model_list`.
+    /// A `secret:` api_key resolves only through it.
+    #[serde(skip)]
+    pub(crate) api_key_slot: Option<xai_grok_config::model_keys::ModelKeySlot>,
 }
 impl ModelEntry {
     /// Minimal fallback entry for an unknown model slug.
@@ -3660,6 +3693,7 @@ impl ModelEntry {
             env_key: None,
             auth_provider: None,
             api_base_url: None,
+            api_key_slot: None,
         }
     }
     pub fn info(&self) -> &ModelInfo {
@@ -3673,13 +3707,31 @@ impl ModelEntry {
             env_key: entry.env_key.clone(),
             auth_provider: None,
             api_base_url: entry.api_base_url.clone(),
+            api_key_slot: None,
         }
     }
     /// Non-empty `api_key`, else first non-empty resolved `env_key`.
     /// `None` falls through to the session / global key.
     /// Static only: never consults auth-provider tokens.
-    pub(crate) fn own_credential(&self) -> Option<String> {
+    pub(crate) fn own_credential(&self) -> Option<OwnCredential> {
         first_own_credential(self.api_key.as_deref(), self.env_key.as_ref())
+    }
+    /// [`Self::own_credential`] when it is a key sent as written.
+    pub(crate) fn own_key(&self) -> Option<String> {
+        match self.own_credential()? {
+            OwnCredential::Key(key) => Some(key),
+            OwnCredential::Stored => None,
+        }
+    }
+    /// The `secret:` api_key and the table it was written in, when the own credential is one.
+    pub(crate) fn stored_api_key(&self) -> Option<crate::agent::model_keys::StoredApiKey> {
+        match self.own_credential()? {
+            OwnCredential::Stored => Some(crate::agent::model_keys::StoredApiKey {
+                text: self.api_key.clone()?,
+                slot: self.api_key_slot.clone(),
+            }),
+            OwnCredential::Key(_) => None,
+        }
     }
     /// The provider governing this model's bearer: `None` when a static `api_key`/`env_key` resolves.
     /// The turn paths consult this, so a shadowed provider never runs.
@@ -4000,26 +4052,45 @@ pub(crate) struct ResolvedCredentials {
     pub auth_type: xai_chat_state::AuthType,
     pub auth_scheme: AuthScheme,
 }
+/// A model's own static credential.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OwnCredential {
+    /// Sent as written: an `api_key` literal or an `env_key` value.
+    Key(String),
+    /// A `secret:` api_key. Its value is read from the credential store right before each request
+    /// (`agent::model_keys`); it is never sent as text, and never falls through to another key.
+    Stored,
+}
 /// First usable BYOK credential: a non-empty (trimmed) api_key, else the first set, non-empty env_key value.
 /// Single source of truth for has_own_credentials, resolve_credentials, and the JWT-reload path.
 pub(crate) fn first_own_credential(
     api_key: Option<&str>,
     env_key: Option<&EnvKeys>,
-) -> Option<String> {
-    api_key
-        .filter(|k| !k.trim().is_empty())
-        .map(str::to_owned)
-        .or_else(|| env_key.and_then(EnvKeys::resolve_value))
+) -> Option<OwnCredential> {
+    match api_key.filter(|k| !k.trim().is_empty()) {
+        Some(key) if xai_grok_config::secret_refs::is_secret_text(key) => {
+            Some(OwnCredential::Stored)
+        }
+        Some(key) => Some(OwnCredential::Key(key.to_owned())),
+        None => env_key
+            .and_then(EnvKeys::resolve_value)
+            .map(OwnCredential::Key),
+    }
 }
 /// Priority: model api_key/env_key > cached auth-provider token > session token > XAI_API_KEY.
+/// A stored api_key gives no key here: the sampler's resolver reads it at send time.
 pub(crate) fn resolve_credentials(
     model: &ModelEntry,
     session_key: Option<&str>,
 ) -> ResolvedCredentials {
     let info = model.info();
-    let (api_key, base_url, auth_type) = if let Some(key) = model.own_credential() {
+    let (api_key, base_url, auth_type) = if let Some(own) = model.own_credential() {
+        let api_key = match own {
+            OwnCredential::Key(key) => Some(key),
+            OwnCredential::Stored => None,
+        };
         (
-            Some(key),
+            api_key,
             info.base_url.clone(),
             xai_chat_state::AuthType::ApiKey,
         )
@@ -4101,20 +4172,26 @@ pub(crate) struct ModelAuthFacts {
     pub byok: ModelByok,
     pub auth_scheme: AuthScheme,
 }
-/// Resolve `model_id` to its auth facts and auth-provider reference from one effective-config load. Both ride the same memo (see `SessionActor::model_auth_memo`).
+/// A model's auth facts, auth provider and stored api_key, from one effective-config load.
+#[derive(Clone)]
+pub(crate) struct ModelAuthState {
+    pub facts: ModelAuthFacts,
+    pub provider: Option<xai_grok_login::AuthProviderRef>,
+    pub stored_key: Option<crate::agent::model_keys::StoredApiKey>,
+}
+/// Resolve `model_id` to its [`ModelAuthState`]. All of it rides the same memo (see `SessionActor::model_auth_memo`).
 /// A load/parse failure yields `byok = Unknown`; a model absent from the catalog yields `NotByok`.
 /// An empty `model_id` (no sampling config yet) yields `Unknown`, not `NotByok`, so the gate isn't activated for an unidentified model.
-pub(crate) fn resolve_model_auth_facts_and_provider(
-    model_id: &str,
-) -> (ModelAuthFacts, Option<xai_grok_login::AuthProviderRef>) {
+pub(crate) fn resolve_model_auth_state(model_id: &str) -> ModelAuthState {
     if model_id.is_empty() {
-        return (
-            ModelAuthFacts {
+        return ModelAuthState {
+            facts: ModelAuthFacts {
                 byok: ModelByok::Unknown,
                 auth_scheme: AuthScheme::default(),
             },
-            None,
-        );
+            provider: None,
+            stored_key: None,
+        };
     }
     with_resolved_model(model_id, |lookup| {
         let facts = ModelAuthFacts {
@@ -4124,11 +4201,17 @@ pub(crate) fn resolve_model_auth_facts_and_provider(
                 _ => AuthScheme::default(),
             },
         };
-        let provider = match lookup {
-            ModelLookup::Loaded(Some(e)) => e.effective_auth_provider().cloned(),
-            _ => None,
+        let (provider, stored_key) = match lookup {
+            ModelLookup::Loaded(Some(e)) => {
+                (e.effective_auth_provider().cloned(), e.stored_api_key())
+            }
+            _ => (None, None),
         };
-        (facts, provider)
+        ModelAuthState {
+            facts,
+            provider,
+            stored_key,
+        }
     })
 }
 fn byok_from_lookup(lookup: &ModelLookup) -> ModelByok {
@@ -4183,7 +4266,7 @@ pub(crate) fn resolve_aux_model_sampling_config(
             None,
             None,
         );
-        if sampler.api_key.is_some() {
+        if sampler.api_key.is_some() || sampler.bearer_resolver.is_some() {
             return Some(sampler);
         }
         if entry.effective_auth_provider().is_some() {
@@ -4255,6 +4338,7 @@ pub(crate) fn resolve_aux_model_sampling_config(
             env_key: None,
             auth_provider: None,
             api_base_url: None,
+            api_key_slot: None,
         };
         let credentials = resolve_credentials(&entry, session_key);
         let sampler = sampling_config_for_model(
@@ -4273,8 +4357,9 @@ pub(crate) fn resolve_aux_model_sampling_config(
     );
     None
 }
-/// Stamp the session-local identity, bearer resolver, and retries from the active session onto a routed aux `SamplerConfig`. A helper model then keeps the session's auth.
-/// Shared by image-describe and the auto-mode classifier so the two can't drift. The resolver is stamped only onto an xAI API bearer URL, never a third-party endpoint.
+/// Stamp the session-local identity and retries from the active session onto a routed aux `SamplerConfig`.
+/// Shared by image-describe and the auto-mode classifier so the two can't drift.
+/// The session's bearer resolver is never copied: it reads the active model's stored key, bound to the active model's endpoint, and the aux config keeps its own.
 pub(crate) fn stamp_session_local_sampler_fields(
     cfg: &mut SamplerConfig,
     active_session_config: &SamplerConfig,
@@ -4283,9 +4368,6 @@ pub(crate) fn stamp_session_local_sampler_fields(
 ) {
     cfg.client_identifier = client_identifier;
     cfg.conversation_group_id = active_session_config.conversation_group_id.clone();
-    if crate::util::is_xai_api_bearer_url(&cfg.base_url) {
-        cfg.bearer_resolver = active_session_config.bearer_resolver.clone();
-    }
     cfg.max_retries = max_retries;
 }
 /// Finalize the image-describe model and sampler config for user attachments. Shared so the aux resolve happy path and the `None` fallback cannot diverge between those entry points.
@@ -4368,6 +4450,9 @@ pub(crate) fn sampling_config_for_model(
     );
     let request_compression =
         crate::util::config::request_compression_for_url(&credentials.base_url);
+    let bearer_resolver = model
+        .stored_api_key()
+        .map(|key| crate::agent::model_keys::shared(key, &credentials.base_url));
     SamplerConfig {
         api_key: credentials.api_key,
         model: model_name,
@@ -4401,7 +4486,7 @@ pub(crate) fn sampling_config_for_model(
         user_id,
         conversation_group_id: None,
         origin_client: None,
-        bearer_resolver: None,
+        bearer_resolver,
         supports_backend_search: info.supports_backend_search,
         compactions_remaining: info.compactions_remaining,
         compaction_at_tokens: info.compaction_at_tokens,
@@ -4491,6 +4576,7 @@ fn resolve_hidden_default_web_search_sampling_config(
         env_key: None,
         auth_provider: None,
         api_base_url: None,
+        api_key_slot: None,
     };
     let credentials = resolve_credentials(&entry, session_key);
     sampling_config_for_model(

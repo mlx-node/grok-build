@@ -161,6 +161,7 @@ async fn loopback_actor(
                 auth_scheme: Default::default(),
             },
             provider: shape.provider,
+            stored_key: None,
         }));
 
     actor

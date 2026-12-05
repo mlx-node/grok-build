@@ -3323,3 +3323,45 @@ async fn progress_ticks_count_from_attempt_start() {
         })
         .await;
 }
+const STORED_REF: &str = "secret:model_providers.gw.api_key.1a2b3c4d";
+fn stored_key_entry(routing: &str) -> crate::agent::config::ModelEntry {
+    let mut entry = test_model_entry(routing);
+    entry.info.base_url = "https://gw.example/v1".to_owned();
+    entry.api_key = Some(STORED_REF.to_owned());
+    entry.api_key_slot = Some(xai_grok_config::model_keys::ModelKeySlot::provider("gw"));
+    entry
+}
+/// A subagent pinned to a stored-key model gets that model's resolver, bound to its base URL, and no key.
+#[tokio::test]
+async fn a_subagent_on_a_stored_key_model_keeps_its_stored_resolver() {
+    let mut models = indexmap::IndexMap::new();
+    models.insert("gw-model".to_string(), stored_key_entry("gw-routing"));
+    let ctx = ctx_with_parent_chat_state("auto", "grok-4.5", "auto", models);
+    let (config, model_id) =
+        resolve_model_override_to_config("gw-model", &ctx).expect("the pinned model resolves");
+    assert_eq!(model_id.0.as_ref(), "gw-model");
+    assert_eq!(config.api_key, None);
+    let resolver = format!("{:?}", config.bearer_resolver.expect("a stored-key resolver"));
+    assert!(resolver.contains("base_url: \"https://gw.example/v1\""), "{resolver}");
+}
+/// A subagent that inherits a parent on a stored-key model keeps a resolver for the parent's base URL.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_subagent_inheriting_a_stored_key_parent_gets_its_resolver() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            "[model_providers.gw]\nbase_url = \"https://api.test/v1\"\napi_key = \"{STORED_REF}\"\n\n[model.gw-model]\nmodel = \"gw-routing\"\nmodel_provider = \"gw\"\n"
+        ),
+    )
+    .unwrap();
+    let mut models = indexmap::IndexMap::new();
+    models.insert("gw-model".to_string(), stored_key_entry("gw-routing"));
+    let ctx = ctx_with_parent_chat_state("gw-model", "gw-routing", "gw-model", models);
+    let (config, _) = read_parent_sampling_config(&ctx).await;
+    assert_eq!(config.api_key, None);
+    let resolver = format!("{:?}", config.bearer_resolver.expect("a stored-key resolver"));
+    assert!(resolver.contains("base_url: \"https://api.test/v1\""), "{resolver}");
+}

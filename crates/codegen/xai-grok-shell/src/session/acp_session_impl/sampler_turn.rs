@@ -349,14 +349,14 @@ impl SessionActor {
     }
 
     pub(super) fn model_auth_facts(&self, model_id: &str) -> crate::agent::config::ModelAuthFacts {
-        self.model_auth_state(model_id).0
+        self.model_auth_state(model_id).facts
     }
 
     pub(super) fn model_auth_provider(
         &self,
         model_id: &str,
     ) -> Option<xai_grok_login::AuthProviderRef> {
-        self.model_auth_state(model_id).1
+        self.model_auth_state(model_id).provider
     }
 
     /// Drop the memoized per-model auth state; see [`Self::model_auth_memo`] for why each model/credential chokepoint must call this.
@@ -365,37 +365,43 @@ impl SessionActor {
     }
 
     /// Reads and populates [`Self::model_auth_memo`]; a fresh `Unknown` falls back to the last definite entry (see the field's contract).
-    fn model_auth_state(
-        &self,
-        model_id: &str,
-    ) -> (
-        crate::agent::config::ModelAuthFacts,
-        Option<xai_grok_login::AuthProviderRef>,
-    ) {
+    /// A memo whose stored api_key is no longer the one `config.toml` writes is read again, so a key set again
+    /// (`mlx agent secrets set-api-key` writes a new ref) applies from the next request.
+    pub(super) fn model_auth_state(&self, model_id: &str) -> crate::agent::config::ModelAuthState {
         use crate::agent::auth_method::ModelByok;
+        use crate::agent::config::ModelAuthState;
         use crate::session::acp_session::ModelAuthMemo;
+        let memo_state = |memo: &ModelAuthMemo| ModelAuthState {
+            facts: memo.facts,
+            provider: memo.provider.clone(),
+            stored_key: memo.stored_key.clone(),
+        };
         if let Some(memo) = self.model_auth_memo.borrow().as_ref()
             && memo.model_id == model_id
             && memo.facts.byok != ModelByok::Unknown
+            && memo
+                .stored_key
+                .as_ref()
+                .is_none_or(stored_key_is_still_written)
         {
-            return (memo.facts, memo.provider.clone());
+            return memo_state(memo);
         }
-        let (fresh, provider) =
-            crate::agent::config::resolve_model_auth_facts_and_provider(model_id);
-        if fresh.byok == ModelByok::Unknown {
+        let fresh = crate::agent::config::resolve_model_auth_state(model_id);
+        if fresh.facts.byok == ModelByok::Unknown {
             if let Some(memo) = self.model_auth_memo.borrow().as_ref()
                 && memo.model_id == model_id
             {
-                return (memo.facts, memo.provider.clone());
+                return memo_state(memo);
             }
-            return (fresh, provider);
+            return fresh;
         }
         *self.model_auth_memo.borrow_mut() = Some(ModelAuthMemo {
             model_id: model_id.to_string(),
-            facts: fresh,
-            provider: provider.clone(),
+            facts: fresh.facts,
+            provider: fresh.provider.clone(),
+            stored_key: fresh.stored_key.clone(),
         });
-        (fresh, provider)
+        fresh
     }
 
     /// The single writer of a provider mint/rotation into chat-state credentials.
@@ -521,7 +527,11 @@ impl SessionActor {
             });
         let creds = self.chat_state_handle.get_credentials().await;
         let api_key = creds.api_key;
-        let auth_scheme = self.model_auth_facts(cfg.model.as_str()).auth_scheme;
+        let auth = self.model_auth_state(cfg.model.as_str());
+        let auth_scheme = auth.facts.auth_scheme;
+        let bearer_resolver = auth
+            .stored_key
+            .map(|key| crate::agent::model_keys::shared(key, &cfg.base_url));
         let mut extra_headers = cfg.extra_headers;
         crate::agent::config::inject_url_derived_headers(
             &mut extra_headers,
@@ -598,7 +608,7 @@ impl SessionActor {
                 .filter(|a| a.is_xai_auth())
                 .map(|a| a.user_id),
             origin_client: self.origin_client.clone(),
-            bearer_resolver: None,
+            bearer_resolver,
             supports_backend_search: self.supports_backend_search.get(),
             compactions_remaining: self.compactions_remaining.get(),
             compaction_at_tokens: self.compaction_at_tokens.get(),
@@ -1714,20 +1724,7 @@ impl SessionActor {
             return None;
         };
 
-        let key = crate::agent::config::first_own_credential(
-            model.api_key.as_deref(),
-            model.env_key.as_ref(),
-        );
-
-        if key.is_none() {
-            tracing::warn!(
-                model = %current_model_id,
-                env_key = ?model.env_key,
-                "No api_key or env_key resolved for model"
-            );
-        }
-
-        key
+        reloadable_token(model, current_model_id)
     }
 
     /// Propagate the model-reported token usage from a turn response into chat state, the per-prompt usage ledger, and per-turn signals.
@@ -1804,6 +1801,44 @@ impl SessionActor {
         } else {
             self.chat_state_handle
                 .push_unreported_model_output(assistant_item);
+        }
+    }
+}
+
+/// Whether the user `config.toml` still writes `key` in its table. A key from no table never
+/// resolves, so it never goes stale either.
+fn stored_key_is_still_written(key: &crate::agent::model_keys::StoredApiKey) -> bool {
+    key.slot.as_ref().is_none_or(|slot| {
+        xai_grok_config::model_keys::written_api_key(&crate::util::config::user_config_path(), slot)
+            .is_some_and(|written| written == key.text)
+    })
+}
+
+/// The token a `[model.*]` table gives the JWT reload: its own `api_key` or `env_key` value. A
+/// stored api_key is no token: its value is read at send time.
+fn reloadable_token(
+    model: &crate::agent::config::ConfigModelOverride,
+    model_id: &str,
+) -> Option<String> {
+    match crate::agent::config::first_own_credential(
+        model.api_key.as_deref(),
+        model.env_key.as_ref(),
+    ) {
+        Some(crate::agent::config::OwnCredential::Key(key)) => Some(key),
+        Some(crate::agent::config::OwnCredential::Stored) => {
+            tracing::debug!(
+                model = %model_id,
+                "api_key is a stored key; there is no token to reload"
+            );
+            None
+        }
+        None => {
+            tracing::warn!(
+                model = %model_id,
+                env_key = ?model.env_key,
+                "No api_key or env_key resolved for model"
+            );
+            None
         }
     }
 }

@@ -281,6 +281,10 @@ required-features = ["test-support"]
 name = "test_startup_boot_current_thread"
 required-features = ["test-support"]
 
+[[test]]
+name = "stored_api_key"
+required-features = ["test-support"]
+
 [lints]
 workspace = true
 

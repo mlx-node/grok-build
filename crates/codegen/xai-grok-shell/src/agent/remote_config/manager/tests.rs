@@ -869,6 +869,7 @@ fn make_model_entry(model_id: &str) -> ModelEntry {
         env_key: None,
         auth_provider: None,
         api_base_url: None,
+        api_key_slot: None,
     }
 }
 fn make_prefetched(ids: &[&str]) -> IndexMap<String, ModelEntry> {

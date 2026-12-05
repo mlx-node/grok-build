@@ -3477,6 +3477,7 @@ fn find_model_by_id_prefers_key_then_falls_back_to_slug() {
         env_key: None,
         auth_provider: None,
         api_base_url: None,
+        api_key_slot: None,
     };
     let mut models = indexmap::IndexMap::new();
     models.insert("a".to_string(), entry("target"));

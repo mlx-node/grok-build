@@ -653,6 +653,7 @@ pub(crate) struct ModelAuthMemo {
     pub(crate) model_id: String,
     pub(crate) facts: crate::agent::config::ModelAuthFacts,
     pub(crate) provider: Option<xai_grok_login::AuthProviderRef>,
+    pub(crate) stored_key: Option<crate::agent::model_keys::StoredApiKey>,
 }
 pub(crate) struct PendingImageStrip {
     pub(crate) urls: Vec<std::sync::Arc<str>>,

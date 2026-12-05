@@ -336,6 +336,7 @@ async fn model_auth_memo_serves_cached_status_and_keys_on_model() {
                         auth_scheme: Default::default(),
                     },
                     provider: None,
+                    stored_key: None,
                 }));
 
             // Cache hit: served without consulting config.
@@ -478,6 +479,7 @@ async fn set_session_model_invalidates_byok_memo_for_same_model_id() {
                         auth_scheme: Default::default(),
                     },
                     provider: None,
+                    stored_key: None,
                 }));
 
             // Switch to the same model_id, now a per-model BYOK model on a third-party endpoint
@@ -533,6 +535,7 @@ async fn seed_provider_memo(actor: &Arc<SessionActor>, provider: xai_grok_login:
                 auth_scheme: Default::default(),
             },
             provider: Some(provider),
+            stored_key: None,
         }));
 }
 
@@ -819,6 +822,45 @@ async fn sampler_401_on_fresh_provider_token_surfaces_error() {
                 Some(token.as_str()),
                 "credentials must be unchanged when the guard blocks the re-mint"
             );
+        })
+        .await;
+}
+
+/// `mlx agent secrets set-api-key` writes a new ref each time. A memo that holds the old one is
+/// read again, so the next request resolves the ref `config.toml` now has.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn a_stored_key_set_again_reaches_the_next_request() {
+    use xai_grok_config::model_keys::{ModelKeyRef, ModelKeySlot};
+    let home = tempfile::tempdir().unwrap();
+    let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+    let slot = ModelKeySlot::provider("gw");
+    let write = |key_ref: &ModelKeyRef| {
+        std::fs::write(
+            home.path().join("config.toml"),
+            format!(
+                "[model_providers.gw]\nbase_url = \"https://gw.example/v1\"\napi_key = \"{key_ref}\"\n\n\
+                 [model.gw-model]\nmodel = \"gw-routing\"\nmodel_provider = \"gw\"\n"
+            ),
+        )
+        .unwrap();
+    };
+    let first = ModelKeyRef::new(&slot, 1);
+    let second = ModelKeyRef::new(&slot, 2);
+    write(&first);
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (actor, _rx) = make_actor_with_auth_manager(None).await;
+            let stored_text = || {
+                actor
+                    .model_auth_state("gw-routing")
+                    .stored_key
+                    .map(|key| key.text)
+            };
+            assert_eq!(Some(first.to_string()), stored_text());
+            write(&second);
+            assert_eq!(Some(second.to_string()), stored_text());
         })
         .await;
 }
