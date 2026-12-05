@@ -2679,7 +2679,9 @@ url = "https://mcp.example.test/sse"
     }
 
     #[test]
+    #[serial_test::serial]
     fn a_secret_arg_with_no_text_of_its_own_is_refused() {
+        let _set = xai_grok_test_support::EnvGuard::set("MLX_AGENT_TEST_SET_WORD", "1");
         for arg in ["${DB_URL}", "secret:mcp.pg.arg.1.0a1b2c3d"] {
             let err = add_error(&[
                 "grok",
@@ -2706,6 +2708,18 @@ url = "https://mcp.example.test/sse"
             "${DB_URL:-pg_target_SENTINEL_77c1}",
         ]);
         assert!(err.contains("fallback"), "{err}");
+        let err = add_error(&[
+            "grok",
+            "mcp",
+            "add",
+            "pg",
+            "--secret-arg",
+            "1",
+            "--",
+            "npx",
+            "pg_target_SENTINEL_77c1$MLX_AGENT_TEST_SET_WORD",
+        ]);
+        assert!(err.contains("set here ($MLX_AGENT_TEST_SET_WORD)"), "{err}");
     }
 
     fn http_add(url: &str, param: &str) -> Vec<String> {
@@ -2751,6 +2765,12 @@ url = "https://mcp.example.test/sse"
                 .contains("letters, digits"),
         );
         assert!(refused("https://h.test/mcp?key=%ff", "key").contains("percent-encoded"),);
+        let mut twice = http_add(&format!("https://h.test/mcp?k={TARGET_SENTINEL}"), "k");
+        twice.extend(["--secret-query".to_owned(), "k".to_owned()]);
+        assert!(
+            add_error(&twice.iter().map(String::as_str).collect::<Vec<_>>())
+                .contains("--secret-query k is given more than once")
+        );
 
         let resolved = resolve_http(
             "https://h.test/mcp?team=a%20b&key=pg_target%5FSENTINEL_77c1&x",

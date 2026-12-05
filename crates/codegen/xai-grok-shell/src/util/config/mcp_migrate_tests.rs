@@ -570,7 +570,7 @@ async fn a_named_argument_that_is_not_a_literal_is_skipped() {
     let home = Home::new();
     let config = "[mcp_servers.pg]\ncommand = \"npx\"\n\
                   args = [\"${DB_URL}\", \"secret:mcp.pg.arg.2.0a1b2c3d\", \"\"]\n\n\
-                  [mcp_servers.api]\nurl = \"https://h.test/mcp?k=1&k=2&bad=%ff&bare\"\n";
+                  [mcp_servers.api]\nurl = \"https://h.test/mcp?k=${K}&k=2&bad=%ff&bare\"\n";
     home.write(config);
     let query = |name: &str| RefPlace::Query(name.to_owned());
     let selections = [
@@ -636,6 +636,90 @@ async fn a_named_argument_that_is_not_a_literal_is_skipped() {
     assert!(migration.flagged.is_empty(), "{:?}", migration.flagged);
     assert_eq!(config, home.text());
     assert!(!home.store_file().exists());
+}
+
+/// A named argument stays, and is reported, for the same reasons an env or header value does (a
+/// missing destination before a server name no ref can hold); a run that names places flags
+/// nothing else.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_named_argument_that_cannot_be_bound_stays_and_is_reported() {
+    let home = Home::new();
+    let _set = xai_grok_test_support::EnvGuard::set("MLX_AGENT_TEST_SET_WORD", "1");
+    let config = format!(
+        "[mcp_servers.pg]\ncommand = \"npx\"\n\
+         args = [\"${{DB_URL:-{DSN}}}\", \"{TOKEN}$MLX_AGENT_TEST_SET_WORD\"]\n\n\
+         [mcp_servers.\"rel.ative\"]\ncommand = \"./server\"\nargs = [\"{TOKEN}\"]\n\n\
+         [mcp_servers.setup-server]\ncommand = \"npx\"\nargs = [\"{TOKEN}\"]\n\
+         [mcp_servers.setup-server.setup]\nfields = []\n\n\
+         [mcp_servers.gh]\ncommand = \"npx\"\nargs = [\"--token\", \"{TOKEN}\"]\n"
+    );
+    home.write(&config);
+    let selections = [
+        selected("pg", RefPlace::Arg(1)),
+        selected("pg", RefPlace::Arg(2)),
+        selected("rel.ative", RefPlace::Arg(1)),
+        selected("setup-server", RefPlace::Arg(1)),
+    ];
+
+    let migration = migrate_mcp_secrets_at(&home.config(), &selections)
+        .await
+        .unwrap();
+
+    assert!(migration.moved.is_empty(), "{:?}", migration.moved);
+    assert_eq!(
+        vec![
+            (
+                selected("pg", RefPlace::Arg(1)),
+                McpMigrateSkip::EnvFallback
+            ),
+            (
+                selected("pg", RefPlace::Arg(2)),
+                McpMigrateSkip::NamesSetVariable
+            ),
+            (
+                selected("rel.ative", RefPlace::Arg(1)),
+                McpMigrateSkip::NoDestination
+            ),
+            (
+                selected("setup-server", RefPlace::Arg(1)),
+                McpMigrateSkip::NeedsSetup
+            ),
+        ],
+        {
+            let mut skipped = migration.skipped;
+            skipped.sort_by(|a, b| a.0.server.cmp(&b.0.server));
+            skipped
+        }
+    );
+    assert!(migration.flagged.is_empty(), "{:?}", migration.flagged);
+    assert_eq!(config, home.text());
+    assert!(!home.store_file().exists());
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_place_named_twice_moves_once() {
+    let home = Home::new();
+    home.write(&format!(
+        "[mcp_servers.pg]\ncommand = \"npx\"\nargs = [\"{DSN}\"]\n"
+    ));
+
+    let migration = migrate_mcp_secrets_at(
+        &home.config(),
+        &[
+            selected("pg", RefPlace::Arg(1)),
+            selected("pg", RefPlace::Arg(1)),
+        ],
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(vec![selected("pg", RefPlace::Arg(1))], migration.moved);
+    let store = home.store();
+    assert_eq!(1, store.values.len());
+    let dsn_ref = arg_ref(&home.text(), "pg", 1);
+    assert_eq!(DSN, store.values[&dsn_ref.id()].value.as_str());
 }
 
 #[test]

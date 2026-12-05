@@ -392,6 +392,22 @@ fn a_secret_arg_is_stored_and_list_shows_only_its_ref() {
 }
 
 #[test]
+fn an_add_notes_an_argument_left_as_text_with_the_flag_that_stores_it() {
+    let home = tempfile::tempdir().expect("home");
+    let output = mcp_add(home.path(), &["gh", "--", "npx", "--token", SENTINEL], None);
+    let printed = all_output(&output);
+    assert!(output.status.success(), "{printed}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(
+            "note: argument 2 (the value of --token) looks like a secret and is written in \
+             config.toml as text: add the server again with --secret-arg 2 to store it"
+        ),
+        "{printed}"
+    );
+    assert!(!printed.contains(SENTINEL), "{printed}");
+}
+
+#[test]
 fn list_prints_args_and_url_as_written() {
     const VAR: &str = "MLX_AGENT_TEST_LIST_TOKEN";
     const EXPANDED: &str = "tok-list-sentinel-8a2f";

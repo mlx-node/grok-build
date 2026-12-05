@@ -205,6 +205,7 @@ fn a_whole_ref_or_env_ref_is_never_a_finding() {
         stdio(&["--api-key=${API_KEY}"]),
         http("https://mcp.example.test/mcp?api_key=secret:mcp.srv.query.api_key.0a1b2c3d"),
         http("https://mcp.example.test/mcp?token=${TOKEN}"),
+        http("https://user:${PASSWORD}@mcp.example.test/mcp"),
     ] {
         let scan = scan(&server);
         assert!(scan.warnings.is_empty(), "{server:?}: {:?}", scan.warnings);

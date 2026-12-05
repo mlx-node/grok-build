@@ -1435,6 +1435,33 @@ mod tests {
         assert_eq!(check.detail.as_deref(), Some("MCP client error: boom"));
     }
 
+    /// The transport rewrites the URLs reqwest names; an error text it does not make can still
+    /// quote one.
+    #[test]
+    fn error_details_never_quote_a_url_query_value() {
+        const KEY: &str = "sk-doctor-detail-sentinel-1c9e";
+        let text = format!("error sending request for url (http://127.0.0.1:9/mcp?key={KEY})");
+        for err in [
+            McpError::ClientError(text.clone()),
+            McpError::HandshakeFailed {
+                server: "test".into(),
+                source: Box::new(
+                    xai_grok_mcp::rmcp::service::ClientInitializeError::ConnectionClosed(
+                        text.clone(),
+                    ),
+                ),
+            },
+            McpError::SpawnFailed {
+                server: "test".into(),
+                source: std::io::Error::other(text.clone()),
+            },
+        ] {
+            let detail = format_mcp_error("ignored", &err).detail.unwrap_or_default();
+            assert!(detail.contains("/mcp?key=REDACTED"), "{detail}");
+            assert!(!detail.contains(KEY), "{detail}");
+        }
+    }
+
     #[test]
     fn spawn_failed_shows_io_error() {
         let err = McpError::SpawnFailed {
