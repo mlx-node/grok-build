@@ -642,6 +642,31 @@ mod tests {
     }
 
     #[test]
+    fn the_file_layer_keeps_sdk_trace_output_out_when_rust_log_asks_for_it() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let _lock = flush_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("debug.log");
+        let layer = build_file_layer::<tracing_subscriber::Registry>(
+            &path,
+            EnvFilter::new("agent_client_protocol=trace"),
+        )
+        .unwrap();
+        let subscriber = tracing_subscriber::registry().with(layer);
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::trace!(target: "agent_client_protocol::jsonrpc", "message body");
+            tracing::debug!(target: "agent_client_protocol::jsonrpc", "message sent");
+        });
+        crate::appender::flush_file_log_guards();
+
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(log.contains("message sent"), "{log:?}");
+        assert!(!log.contains("message body"), "{log:?}");
+    }
+
+    #[test]
     fn resolve_target_unset_is_none() {
         assert!(resolve_debug_target_inner(None, None, Path::new("/debug")).is_none());
     }
