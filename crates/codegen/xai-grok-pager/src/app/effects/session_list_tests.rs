@@ -300,10 +300,6 @@ fn session_list_partial_parses_reasons() {
         })
     };
     assert_eq!(
-        parse_session_list_partial(&payload("no_oauth")),
-        Some(ConversationsPartial::NoOauth)
-    );
-    assert_eq!(
         parse_session_list_partial(&payload("timeout")),
         Some(ConversationsPartial::Timeout)
     );

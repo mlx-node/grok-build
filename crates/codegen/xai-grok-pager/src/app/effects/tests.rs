@@ -2626,25 +2626,19 @@ fn format_session_info_api_key_without_env() {
     assert!(text.contains("Auth method: API key\n"), "{text}");
     assert!(!text.contains("XAI_API_KEY"), "{text}");
     assert!(!text.contains("Manage account and credits"), "{text}");
-    assert!(
-            text.contains("Run `grok login` to use your SuperGrok subscription instead."),
-            "{text}"
-        );
     assert!(!text.contains("grok.com"), "{text}");
 }
+/// API-key auth names the key and nothing else: there is no `grok login` to suggest.
 #[test]
-fn format_session_info_api_key_auth_suggests_grok_login() {
+fn session_info_api_key_auth_has_no_login_suggestion() {
     let info = make_session_info("auto", None, 1000, 10000);
-    let text = format_session_info(&info, None, false, true, true);
-    assert!(text.contains("Auth method: API key (XAI_API_KEY)"), "{text}");
-    assert!(!text.contains("Manage account and credits"), "{text}");
-    assert!(
-            text.contains("Run `grok login` to use your SuperGrok subscription instead."),
-            "{text}"
-        );
-    assert!(!text.contains("Also present: XAI_API_KEY"), "{text}");
-    assert!(!text.contains("console.x.ai"), "{text}");
-    assert!(!text.contains("grok.com"), "{text}");
+    let with_env = format_session_info(&info, None, false, true, true);
+    assert!(with_env.contains("  Auth method: API key (XAI_API_KEY)\n"), "{with_env}");
+    assert!(!with_env.contains("grok login"), "{with_env}");
+    assert!(!with_env.contains("SuperGrok"), "{with_env}");
+    let without_env = format_session_info(&info, None, false, true, false);
+    assert!(without_env.contains("  Auth method: API key\n"), "{without_env}");
+    assert!(!without_env.contains("grok login"), "{without_env}");
 }
 #[test]
 fn format_session_info_session_only_shows_oauth() {

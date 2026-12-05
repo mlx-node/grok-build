@@ -7,27 +7,17 @@ use xai_acp_lib::{AcpAgentTx, acp_send};
 #[derive(Debug, PartialEq, Eq)]
 pub enum AuthStatus {
     ApiKey,
-    /// Auth host from `grok_ws_origin` (scheme stripped).
-    LoggedIn(String),
     /// Catalog key of the first model with own `api_key`/`env_key`.
     ModelCredentials(String),
     DeploymentKey,
     NotAuthenticated,
 }
 impl AuthStatus {
-    /// Banner status precedence: env key, then session, then BYOK, then deployment, then none.
-    /// Differs from sampling (`resolve_credentials`: BYOK, then session, then env) so a logged-in user sees the login host.
+    /// Banner status precedence: env key, then BYOK, then deployment, then none.
     /// BYOK uses [`crate::agent::auth_method::should_advertise_xai_api_key`] so `disable_api_key_auth` is honored.
     pub fn resolve(agent_config: &AgentConfig) -> Self {
         if crate::agent::auth_method::has_xai_api_key_env() {
             return Self::ApiKey;
-        }
-        if agent_config.create_auth_manager().current().is_some() {
-            let backend = xai_grok_login::backend::ActiveAuthBackend::default();
-            return Self::LoggedIn(xai_grok_login::backend::AuthBackend::login_host(
-                &backend,
-                &agent_config.grok_com_config,
-            ));
         }
         let models = crate::agent::config::resolve_model_list(agent_config, None);
         if crate::agent::auth_method::should_advertise_xai_api_key(

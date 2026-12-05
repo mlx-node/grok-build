@@ -24,7 +24,6 @@ pub const DEFAULT_LIMIT: usize = 30;
 pub enum PartialReason {
     Timeout,
     Error,
-    NoOauth,
 }
 static FACET_REGISTRY: LazyLock<FacetRegistry> = LazyLock::new(build_facet_registry);
 pub(crate) fn facet_registry() -> &'static FacetRegistry {
@@ -909,7 +908,6 @@ mod tests {
     #[test]
     fn ext_list_response_serializes_partial_reasons() {
         for (reason, wire) in [
-            (PartialReason::NoOauth, "no_oauth"),
             (PartialReason::Timeout, "timeout"),
             (PartialReason::Error, "error"),
         ] {

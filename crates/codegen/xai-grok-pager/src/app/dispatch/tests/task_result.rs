@@ -2566,29 +2566,6 @@ fn rollback_to_always_approve_blocked_by_policy_pin() {
     assert!(!app.default_yolo);
 }
 
-/// A degraded conversations lane surfaces an actionable notice instead of the misleading "No sessions found" toast.
-#[test]
-fn session_list_partial_no_oauth_surfaces_login_hint() {
-    let mut app = test_app_with_agent();
-    open_session_picker_with(&mut app, vec![]);
-    let _ = dispatch(
-        Action::TaskComplete(TaskResult::SessionListLoaded {
-            host: SessionPickerHost::AgentModal,
-            generation: modal_picker_generation(&app),
-            scope: ListScope::Cwd,
-            sessions: vec![],
-            partial: Some(crate::app::effects::ConversationsPartial::NoOauth),
-            seq: 0,
-            query: None,
-        }),
-        &mut app,
-    );
-    assert!(
-        read_toast(&app).contains("/login"),
-        "no_oauth must point at /login"
-    );
-}
-
 /// The notice fires once per relaxed run; it survives search and comes back on a cwd-scoped browse.
 #[test]
 fn session_list_relax_surfaces_notice_once() {

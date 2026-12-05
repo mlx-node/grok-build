@@ -33,14 +33,12 @@ impl LocalPresence {
 /// Degraded conversations lane on `x.ai/session/list`, parsed from the response's `_meta["x.ai/partial"]` envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConversationsPartial {
-    NoOauth,
     Timeout,
     Error,
 }
 impl ConversationsPartial {
     pub(crate) fn picker_notice(self) -> &'static str {
         match self {
-            Self::NoOauth => "Couldn't load your chats: log in with /login",
             Self::Timeout | Self::Error => "Couldn't load conversations: retry",
         }
     }
@@ -63,7 +61,6 @@ pub(super) fn parse_session_list_partial(payload: &Value) -> Option<Conversation
         return None;
     }
     Some(match partial.get("reason").and_then(Value::as_str) {
-        Some("no_oauth") => ConversationsPartial::NoOauth,
         Some("timeout") => ConversationsPartial::Timeout,
         _ => ConversationsPartial::Error,
     })

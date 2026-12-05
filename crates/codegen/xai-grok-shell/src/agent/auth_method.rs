@@ -118,7 +118,7 @@ pub(crate) enum ModelByok {
 
 pub fn auth_error_api_key() -> String {
     format!(
-        "Authentication failed. Run `grok login`, set XAI_API_KEY, or add api_key to {}/config.toml.",
+        "Authentication failed. Set XAI_API_KEY or add api_key/env_key to {}/config.toml.",
         xai_dirs::display_grok_home()
     )
 }
@@ -376,6 +376,18 @@ mod tests {
         let _new = EnvGuard::set(XAI_API_KEY_ENV_VAR, "new-key");
         let _legacy = EnvGuard::set(LEGACY_XAI_API_KEY_ENV_VAR, "old-key");
         assert_eq!(read_xai_api_key_env().unwrap(), "new-key");
+    }
+
+    /// The agent has no login command, so the auth error names only the key settings.
+    #[test]
+    fn auth_error_api_key_names_only_key_settings() {
+        assert_eq!(
+            auth_error_api_key(),
+            format!(
+                "Authentication failed. Set XAI_API_KEY or add api_key/env_key to {}/config.toml.",
+                xai_dirs::display_grok_home()
+            )
+        );
     }
 
     #[test]

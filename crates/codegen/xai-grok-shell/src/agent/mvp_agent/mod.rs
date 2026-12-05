@@ -605,8 +605,7 @@ pub struct MvpAgent {
     pub(crate) gateway: GatewaySender,
     /// Agent configuration. LEADER-SAFE(init-once): never mutated after construction.
     pub(crate) cfg: RefCell<AgentConfig>,
-    /// Current auth method. LEADER-SAFE(shared): all clients share the same auth; last authenticate() call wins, which is correct (same user, same creds). Held as a shared live handle cloned into every running session.
-    /// So a mid-session `authenticate` (`/login`) is observed by each session's per-turn auth gate without re-spawning.
+    /// Current auth method. LEADER-SAFE(shared): all clients share the same auth; last authenticate() call wins, which is correct (same user, same creds). Held as a shared live handle cloned into every running session, which reports it with auth errors.
     pub(crate) auth_method_id: crate::agent::auth_method::SharedAuthMethodId,
     /// Global sampling config (API key and default base_url).
     /// LEADER-SAFE(shared): only api_key is written here (same for all clients).

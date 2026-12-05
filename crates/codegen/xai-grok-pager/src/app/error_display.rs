@@ -3,13 +3,11 @@
 //! Turns raw ACP / `RetryState` dumps (`API error (status 500): {"error":…}`) into the same kind of short warning banner used for 401 re-auth.
 
 /// Wire `RetryState::Failed.error_type` values the pager understands.
-/// The vocabulary is the shell's `SamplingErrorKind::as_str` tags plus its special-cased tags (`context_length`, `legacy_auth`, …).
+/// The vocabulary is the shell's `SamplingErrorKind::as_str` tags plus its special-cased tags (`context_length`, `disk_full`, …).
 /// Unknown strings map to [`WireErrorType::Other`] rather than being matched as raw `&str` at call sites.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WireErrorType {
     Auth,
-    AuthTransient,
-    LegacyAuth,
     ContextLength,
     EncryptedContentMismatch,
     DiskFull,
@@ -31,8 +29,6 @@ impl WireErrorType {
             return Self::Other;
         };
         match s {
-            "auth_transient" => Self::AuthTransient,
-            "legacy_auth" => Self::LegacyAuth,
             s if s == xai_grok_shell::extensions::notification::CONTEXT_LENGTH_ERROR_TYPE => {
                 Self::ContextLength
             }
@@ -166,7 +162,7 @@ pub(crate) fn format_request_failure(
         error_type.unwrap_or(WireErrorType::Other)
     };
     // A sniffed status must not demote a dedicated wire-type headline to generic status copy
-    // An `auth_transient` message contains "Unauthorized (401)", so only `Api` and `Other` recover a status from the text
+    // A typed message can quote "Unauthorized (401)", so only `Api` and `Other` recover a status from the text
     let status = status.or_else(|| {
         matches!(wire, WireErrorType::Api | WireErrorType::Other)
             .then(|| parse_http_status(raw))
@@ -324,11 +320,6 @@ fn classify(status: Option<u16>, wire: WireErrorType) -> Classified {
         WireErrorType::Api => (
             "Server error",
             Some("Something went wrong on our side. Wait a minute and send again."),
-            None,
-        ),
-        WireErrorType::AuthTransient => (
-            "Authentication temporarily unavailable",
-            Some("Try sending again in a moment."),
             None,
         ),
         _ => (
@@ -822,15 +813,15 @@ mod tests {
 
     #[test]
     fn typed_headline_survives_status_in_message_text() {
-        // `auth_transient` copy routinely embeds "Unauthorized (401)"
+        // A typed message can quote "Unauthorized (401)"
         // The sniffed status must not demote the dedicated headline to generic "Request failed (401)" copy
         let formatted = format_request_failure(
             None,
-            Some(WireErrorType::AuthTransient),
-            "Unauthorized (401): token refresh already in progress",
+            Some(WireErrorType::Http),
+            "Unauthorized (401): connection reset by the gateway",
         );
         assert_eq!(formatted.status, None);
-        assert_eq!(formatted.headline, "Authentication temporarily unavailable");
+        assert_eq!(formatted.headline, "Connection failed");
 
         // An explicit caller-parsed status still wins over the wire type.
         let formatted =
@@ -943,10 +934,6 @@ mod tests {
     #[test]
     fn wire_error_type_parse_known_and_unknown() {
         assert_eq!(WireErrorType::parse(Some("auth")), WireErrorType::Auth);
-        assert_eq!(
-            WireErrorType::parse(Some("auth_transient")),
-            WireErrorType::AuthTransient
-        );
         assert_eq!(
             WireErrorType::parse(Some("encrypted_content_mismatch")),
             WireErrorType::EncryptedContentMismatch
