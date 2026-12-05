@@ -46,8 +46,6 @@ struct CatalogState {
     has_fetched_real_catalog: bool,
     /// `allowed_models` matched nothing; the prompt path blocks instead.
     allowlist_excludes_all: bool,
-    /// Bumped on identity change; a fetch captured before it must not apply.
-    generation: u64,
 }
 
 struct Inner {
@@ -91,7 +89,6 @@ impl Drop for RefreshInFlightGuard {
 /// Begin before spawning the task; beginning supersedes an earlier `Failed`.
 struct FetchAttemptGuard {
     inner: Arc<Inner>,
-    generation: u64,
 }
 impl FetchAttemptGuard {
     fn begin(inner: &Arc<Inner>) -> Self {
@@ -104,10 +101,8 @@ impl FetchAttemptGuard {
             }
             supersede
         });
-        let generation = inner.catalog.read().generation;
         Self {
             inner: inner.clone(),
-            generation,
         }
     }
 }
@@ -117,11 +112,7 @@ impl Drop for FetchAttemptGuard {
             return;
         }
         // Last attempt out with no outcome: latch so waiters return
-        // The lock makes the generation check atomic against an identity change
-        let cat = self.inner.catalog.read();
-        if cat.generation != self.generation
-            || self.inner.fetches_in_flight.load(Ordering::Acquire) > 0
-        {
+        if self.inner.fetches_in_flight.load(Ordering::Acquire) > 0 {
             return;
         }
         self.inner.catalog_progress.send_if_modified(|p| {
@@ -970,9 +961,7 @@ impl ModelsManager {
             tracing::debug!("model catalog refresh already in flight, skipping");
             return;
         }
-        // Generation first: an identity change after this point fails the apply fence instead of publishing an old-credential fetch
         let attempt = FetchAttemptGuard::begin(&self.inner);
-        let generation = attempt.generation;
         let cfg = self.inner.cfg.read().clone();
         let endpoints = cfg.endpoints.clone();
         let fetch_auth = *self.inner.fetch_auth.read();
@@ -996,7 +985,7 @@ impl ModelsManager {
                     None
                 }
             };
-            if !mgr.apply_refresh_result_fenced(&cfg, new_prefetched, new_etag, generation) {
+            if !mgr.apply_refresh_result(&cfg, new_prefetched, new_etag) {
                 return;
             }
             tracing::info!("models manager refreshed");
@@ -1014,8 +1003,7 @@ impl ModelsManager {
             tracing::info!("model catalog refresh skipped: remote_fetch disabled");
             return;
         }
-        let attempt = FetchAttemptGuard::begin(&self.inner);
-        let generation = attempt.generation;
+        let _attempt = FetchAttemptGuard::begin(&self.inner);
         let auth = Self::bounded_startup_auth(&self.inner.auth_manager).await;
         let has_auth = auth.is_some();
         let fetch_auth = *self.inner.fetch_auth.read();
@@ -1044,7 +1032,7 @@ impl ModelsManager {
                 None
             }
         };
-        let success = self.apply_refresh_result_fenced(&cfg, new_prefetched, None, generation);
+        let success = self.apply_refresh_result(&cfg, new_prefetched, None);
         if success {
             xai_grok_telemetry::unified_log::info(
                 "model catalog: fetch succeeded",
@@ -1063,32 +1051,14 @@ impl ModelsManager {
         models: IndexMap<String, ModelEntry>,
         new_etag: Option<String>,
     ) {
-        let _ = self.apply_catalog_fenced(cfg, models, new_etag, None);
-    }
-
-    /// Discards a result captured before an identity change; returns whether the catalog applied.
-    fn apply_catalog_fenced(
-        &self,
-        cfg: &config::Config,
-        models: IndexMap<String, ModelEntry>,
-        new_etag: Option<String>,
-        generation: Option<u64>,
-    ) -> bool {
         let (first_real_catalog, excludes_all) = {
             let mut cat = self.inner.catalog.write();
-            if let Some(generation) = generation
-                && cat.generation != generation
-            {
-                tracing::info!("model catalog result discarded: identity changed during fetch");
-                return false;
-            }
             let first_real_catalog = !cat.has_fetched_real_catalog;
             cat.has_fetched_real_catalog = true;
             cat.prefetched = Some(models);
             cat.models = resolve_model_catalog(cfg, cat.prefetched.clone());
             cat.etag = new_etag;
             cat.allowlist_excludes_all = allowlist_matches_nothing(cfg, &cat.models);
-            // In the lock: the flag and its mirror can't desync vs `clear()`.
             self.inner
                 .catalog_progress
                 .send_replace(CatalogProgress::Ready);
@@ -1105,43 +1075,24 @@ impl ModelsManager {
         } else {
             self.reselect_current_model_if_missing(cfg);
         }
-        true
     }
 
-    /// A same-identity refresh, as the fetch paths see it.
-    #[cfg(test)]
+    /// Applies a fetched catalog; `None` (a failed fetch) keeps the current models and returns false.
     fn apply_refresh_result(
         &self,
         config: &config::Config,
         new_prefetched: Option<IndexMap<String, ModelEntry>>,
         new_etag: Option<String>,
     ) -> bool {
-        let generation = self.inner.catalog.read().generation;
-        self.apply_refresh_result_fenced(config, new_prefetched, new_etag, generation)
-    }
-
-    fn apply_refresh_result_fenced(
-        &self,
-        config: &config::Config,
-        new_prefetched: Option<IndexMap<String, ModelEntry>>,
-        new_etag: Option<String>,
-        generation: u64,
-    ) -> bool {
         let Some(new_prefetched) = new_prefetched else {
             tracing::warn!("model refresh failed, leaving existing models unchanged");
-            // Lock held across the send: atomic against a racing identity change.
-            {
-                let cat = self.inner.catalog.read();
-                if cat.generation == generation {
-                    self.inner.catalog_progress.send_if_modified(|p| {
-                        let first_failure = *p == CatalogProgress::Pending;
-                        if first_failure {
-                            *p = CatalogProgress::Failed;
-                        }
-                        first_failure
-                    });
+            self.inner.catalog_progress.send_if_modified(|p| {
+                let first_failure = *p == CatalogProgress::Pending;
+                if first_failure {
+                    *p = CatalogProgress::Failed;
                 }
-            }
+                first_failure
+            });
             xai_grok_telemetry::unified_log::warn(
                 "model catalog refresh failed",
                 None,
@@ -1151,7 +1102,8 @@ impl ModelsManager {
             );
             return false;
         };
-        self.apply_catalog_fenced(config, new_prefetched, new_etag, Some(generation))
+        self.apply_catalog(config, new_prefetched, new_etag);
+        true
     }
 
     pub fn allowlist_excludes_all(&self) -> bool {
