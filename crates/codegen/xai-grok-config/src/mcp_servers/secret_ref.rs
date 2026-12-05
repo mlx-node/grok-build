@@ -25,10 +25,9 @@ use crate::mcp_servers::{
     McpServerSource, SessionMcpServer, ValueClass, mcp_server_definitions_equal, mcp_server_name,
     query_pairs_raw,
 };
+use crate::secret_refs::{SECRET_PREFIX, StoredRef, is_nonce, is_ref_word};
 
-const PREFIX: &str = "secret:";
 const NAMESPACE: &str = "mcp";
-const NONCE_LEN: usize = 8;
 
 /// Where a ref's value goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +82,7 @@ impl SecretRef {
     /// The ref `value` is, if the whole value is one. No trimming: surrounding text means the value
     /// is a literal.
     pub fn parse(value: &str) -> Option<SecretRef> {
-        let mut segments = value.strip_prefix(PREFIX)?.split('.');
+        let mut segments = value.strip_prefix(SECRET_PREFIX)?.split('.');
         if segments.next()? != NAMESPACE {
             return None;
         }
@@ -140,22 +139,14 @@ impl SecretRef {
 
 impl fmt::Display for SecretRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{PREFIX}{}", self.id())
+        write!(f, "{SECRET_PREFIX}{}", self.id())
     }
 }
 
-fn is_ref_word(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-fn is_nonce(segment: &str) -> bool {
-    segment.len() == NONCE_LEN
-        && segment
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+impl StoredRef for SecretRef {
+    fn id(&self) -> String {
+        SecretRef::id(self)
+    }
 }
 
 /// Whether a configured env or header `value` holds no secret of its own and is written as it is

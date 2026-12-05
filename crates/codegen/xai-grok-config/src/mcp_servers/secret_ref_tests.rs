@@ -80,6 +80,24 @@ fn anything_but_a_whole_ref_is_a_literal() {
 }
 
 #[test]
+fn mcp_and_model_refs_never_parse_as_each_other() {
+    use crate::model_keys::ModelKeyRef;
+    for model_ref in [
+        "secret:model_providers.gw.api_key.1a2b3c4d",
+        "secret:model.gpt-5_1.api_key.0f9e8d7c",
+    ] {
+        assert!(ModelKeyRef::parse(model_ref).is_some(), "{model_ref}");
+        assert_eq!(None, SecretRef::parse(model_ref), "{model_ref}");
+    }
+    assert_eq!(None, ModelKeyRef::parse(REF));
+    assert_eq!(
+        None,
+        ModelKeyRef::parse("secret:mcp.gw.api_key.1a2b3c4d"),
+        "an MCP namespace is never a model table"
+    );
+}
+
+#[test]
 fn a_new_ref_round_trips_and_refuses_names_a_ref_cannot_hold() {
     let made = SecretRef::new("github", SecretRefKind::Env, "GITHUB_TOKEN", 0x3f9a_1c07)
         .expect("valid words");
