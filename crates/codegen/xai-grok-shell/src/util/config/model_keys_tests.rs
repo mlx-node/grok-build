@@ -186,25 +186,78 @@ async fn a_table_that_is_not_in_config_toml_is_refused_and_nothing_is_stored() {
     assert!(home.store_never_opened());
 }
 
+/// A key is bound to the host the agent sends it to: a provider with no such host, or one the
+/// agent does not load, gets no key.
 #[tokio::test]
 #[serial_test::serial]
-async fn a_provider_without_a_base_url_host_is_refused() {
-    let home = Home::new("[model_providers.gw]\nbase_url = \"unix:/run/gw.sock\"\n");
-
-    let err = set_model_api_key(gw(), key(KEY)).await.unwrap_err();
-
-    assert!(
-        matches!(
-            err,
-            ModelKeyWriteError::Unbindable {
-                reason: ModelKeySkip::NoHost | ModelKeySkip::NotLoaded,
-                ..
-            }
+async fn a_provider_without_a_host_or_that_the_agent_does_not_load_is_refused() {
+    for (config, reason) in [
+        (
+            "[model_providers.gw]\nbase_url = \"unix:/run/gw.sock\"\n",
+            ModelKeySkip::NoHost,
         ),
-        "{err}"
-    );
-    assert!(home.store_never_opened());
-    assert!(!home.text().contains("api_key"));
+        (
+            "[model_providers.gw]\nenv_key = \"GW_KEY\"\n",
+            ModelKeySkip::NoHost,
+        ),
+        (
+            "[model_providers.gw]\nbase_url = 5\n",
+            ModelKeySkip::NotLoaded,
+        ),
+    ] {
+        let home = Home::new(config);
+
+        let err = set_model_api_key(gw(), key(KEY)).await.unwrap_err();
+
+        assert!(
+            matches!(
+                &err,
+                ModelKeyWriteError::Unbindable { reason: got, .. } if *got == reason
+            ),
+            "{config}: {err}"
+        );
+        assert!(home.store_never_opened(), "{config}");
+        assert!(!home.text().contains("api_key"), "{config}");
+    }
+}
+
+/// What the replaced `api_key` held decides the summary: a key written as text, also as a
+/// `${VAR:-text}` fallback or with `$$`, is one to rotate; a ref another table made is not this
+/// table's key.
+#[tokio::test]
+#[serial_test::serial]
+async fn setting_a_key_reports_what_the_field_held() {
+    for (written, kind) in [
+        ("${GW_KEY:-sk-old}", ApiKeyKind::Text),
+        ("sk-$$old", ApiKeyKind::Text),
+        ("${GW_KEY}", ApiKeyKind::Variable),
+        ("  ", ApiKeyKind::Empty),
+        (
+            "secret:model_providers.other.api_key.0a0b0c0d",
+            ApiKeyKind::OtherSecret,
+        ),
+    ] {
+        let _home = Home::new(&format!(
+            "[model_providers.gw]\nbase_url = \"https://api.example.com/v1\"\napi_key = \"{written}\"\n"
+        ));
+
+        let set = set_model_api_key(gw(), key(KEY)).await.unwrap();
+
+        assert_eq!(Some(kind), set.replaced, "{written}");
+        assert!(set.old_key_deleted.is_none(), "{written}");
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn setting_a_provider_key_names_the_auth_helper_it_comes_before() {
+    let _home = Home::new(&format!(
+        "{GW}\n[model_providers.gw.auth]\ncommand = \"printf gw-token\"\n"
+    ));
+
+    let set = set_model_api_key(gw(), key(KEY)).await.unwrap();
+
+    assert_eq!(vec!["env_key", "auth"], set.shadowed);
 }
 
 #[tokio::test]
@@ -263,6 +316,30 @@ async fn removing_a_ref_copied_from_a_table_with_the_same_label_keeps_that_table
     let removed = remove_model_api_key(ModelKeySlot::model("a.b"))
         .await
         .unwrap();
+
+    assert!(matches!(removed.stored_key_deleted, Some(Ok(false))));
+    assert_eq!(BTreeSet::from([set.key_ref.id()]), home.store_ids());
+}
+
+/// Only a key the user config stored for this exact table is deleted with its ref.
+#[tokio::test]
+#[serial_test::serial]
+async fn removing_a_ref_whose_stored_key_has_another_origin_keeps_that_key() {
+    let home = Home::new(GW);
+    let set = set_model_api_key(gw(), key(KEY)).await.unwrap();
+    xai_grok_secrets::open_default()
+        .unwrap()
+        .update(|credentials| {
+            credentials
+                .values
+                .get_mut(&set.key_ref.id())
+                .unwrap()
+                .origin = "project:/work".to_owned();
+            Ok::<_, SecretsError>(())
+        })
+        .unwrap();
+
+    let removed = remove_model_api_key(gw()).await.unwrap();
 
     assert!(matches!(removed.stored_key_deleted, Some(Ok(false))));
     assert_eq!(BTreeSet::from([set.key_ref.id()]), home.store_ids());

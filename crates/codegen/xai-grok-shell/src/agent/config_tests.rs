@@ -600,6 +600,14 @@ fn a_stored_ref_is_an_own_credential_but_never_a_bearer() {
     assert_eq!(Some(OwnCredential::Stored), model.own_credential());
     assert!(model.has_own_credentials());
     assert_eq!(None, model.own_key());
+    assert_eq!(
+        Some(crate::agent::model_keys::StoredApiKey {
+            text: STORED_REF.to_owned(),
+            slot: None,
+        }),
+        model.stored_api_key(),
+        "an entry not read from a config table has no slot, so its resolver refuses the ref"
+    );
     for session_key in [Some("session-jwt"), None] {
         let creds = resolve_credentials(&model, session_key);
         assert_eq!(
