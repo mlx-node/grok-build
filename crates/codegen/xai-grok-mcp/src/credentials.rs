@@ -447,7 +447,7 @@ impl McpCredentialStoreAdapter {
     }
 
     #[cfg(test)]
-    fn with_store(server_name: &str, server_url: &Url, store: CredentialStore) -> Self {
+    pub(crate) fn with_store(server_name: &str, server_url: &Url, store: CredentialStore) -> Self {
         Self {
             server_name: server_name.to_string(),
             server_url: server_url.clone(),

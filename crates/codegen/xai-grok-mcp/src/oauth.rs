@@ -499,17 +499,20 @@ async fn await_callback_or_disk_token(
     tokio::select! {
         result = callback_rx => {
             callback_server.abort();
-            let callback = result
+            let OAuthCallbackPayload { code, state, issuer } = result
                 .map_err(|_| "Callback channel dropped".to_string())?
                 .map_err(|e| format!("OAuth callback failed: {e}"))?;
 
-            // Pass RFC 9207 `iss` when present (required if the AS advertises it).
-            let mgr = auth_manager.lock().await;
-            mgr.exchange_code_for_token_with_issuer(
-                &callback.code,
-                &callback.state,
-                callback.issuer.as_deref(),
-            )
+            // The code is spent once sent: the exchange and its save run to the end in a task of
+            // their own even if this caller stops waiting. Pass RFC 9207 `iss` when present
+            // (required if the AS advertises it).
+            crate::token_task::run(auth_manager, move |mgr| {
+                Box::pin(async move {
+                    mgr.exchange_code_for_token_with_issuer(&code, &state, issuer.as_deref())
+                        .await
+                        .map(drop)
+                })
+            })
             .await
             .map_err(|e| format!("Token exchange failed: {e}"))?;
 
@@ -873,5 +876,95 @@ mod tests {
 
     fn urlencoding_encode(s: &str) -> String {
         s.replace(':', "%3A").replace('/', "%2F")
+    }
+
+    /// A token endpoint that answers a code exchange after 300 ms, in full even when its client
+    /// hangs up, as an identity provider does. Counts the requests it received.
+    async fn slow_token_endpoint() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let received = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&received);
+        let app = axum::Router::new().route(
+            "/token",
+            axum::routing::post(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let answer = async {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    axum::Json(serde_json::json!({
+                        "access_token": "at-signed-in",
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "refresh_token": "rt-signed-in",
+                    }))
+                };
+                async move { tokio::spawn(answer).await.unwrap() }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}/token"), received)
+    }
+
+    /// The first sign-in's caller gives up after the browser sent the code and while the identity
+    /// provider answers the exchange: the code is spent, so the tokens it bought must still be
+    /// saved.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sign_in_cancelled_during_its_code_exchange_still_saves_the_tokens() {
+        use std::sync::atomic::Ordering;
+
+        let home = tempfile::tempdir().unwrap();
+        let store =
+            xai_grok_secrets::open_at(home.path(), xai_grok_config::CredentialStoreSetting::File)
+                .unwrap();
+        let server_url = url::Url::parse("http://localhost/mcp").unwrap();
+        let (token_endpoint, received) = slow_token_endpoint().await;
+        let (mut mgr, state) = manager_ready_for_exchange(token_endpoint).await;
+        mgr.set_credential_store(crate::credentials::McpCredentialStoreAdapter::with_store(
+            "gh",
+            &server_url,
+            store.clone(),
+        ));
+        let mgr = Arc::new(Mutex::new(mgr));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let callback = format!(
+            "http://{}/callback?code=auth-code&state={state}&iss={}",
+            listener.local_addr().unwrap(),
+            urlencoding_encode(TEST_ISSUER)
+        );
+
+        let flow = await_callback_or_disk_token("gh", server_url.as_str(), &mgr, listener, None);
+        tokio::pin!(flow);
+        tokio::spawn(reqwest::get(callback));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while received.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the code never reached the token endpoint"
+            );
+            tokio::select! {
+                _ = &mut flow => panic!("the exchange finished before the caller gave up"),
+                () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+            }
+        }
+        drop(flow);
+
+        let key = crate::credentials::oauth_key("gh", &server_url);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let saved = loop {
+            if let Some(entry) = store.load().unwrap().oauth.get(&key) {
+                break entry.to_value::<serde_json::Value>().unwrap();
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the tokens of the spent code were never saved"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert_eq!(saved["token_response"]["access_token"], "at-signed-in");
+        assert_eq!(saved["token_response"]["refresh_token"], "rt-signed-in");
     }
 }

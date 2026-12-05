@@ -1,10 +1,12 @@
-//! Every call into rmcp's `AuthorizationManager` that can refresh a token runs in a task of its own.
+//! Every call into rmcp's `AuthorizationManager` that can refresh a token, and the exchange of a
+//! sign-in's authorization code, runs in a task of its own.
 //!
 //! rmcp's refresh sends the token request, then awaits its scope bookkeeping and the store save
 //! before the rotated refresh token is kept. A caller that stops waiting in between drops that
 //! token after the identity provider has already spent the old one, and the next refresh fails
-//! with `invalid_grant`. A spawned task is not cancelled with its caller: the refresh runs to its
-//! save and holds the refresh lock until then.
+//! with `invalid_grant`. A code exchange is the same: the code is spent once sent, and the sign-in
+//! is lost unless its tokens are saved. A spawned task is not cancelled with its caller: the
+//! refresh or exchange runs to its save, a refresh holding its refresh lock until then.
 
 use std::sync::Arc;
 
