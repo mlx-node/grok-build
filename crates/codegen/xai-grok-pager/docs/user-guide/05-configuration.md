@@ -56,6 +56,8 @@ GROK_CONFIG='{"models": {"default_reasoning_effort": "high"}}' mlx-agent agent s
 
 Location: `~/.mlx-agent/config.toml` (or `$GROK_HOME/config.toml`). If the file is missing, `mlx-agent` uses its built-in defaults, so you only need to set the values you want to override.
 
+An error or warning about a config file names the key and what was expected, or the line and column of a syntax error. It never prints the line itself or a string value of eight characters or more, so a secret in the file does not reach the screen or a log: `` `ui.yolo`: invalid type: a string, expected a boolean ``, or ``TOML parse error at line 2, column 36: invalid basic string, expected `"` ``.
+
 ### General settings
 
 ```toml
@@ -728,7 +730,7 @@ The runtime binary preserves `GROK_*` and `XAI_API_KEY` environment variable nam
 |----------|-------------|
 | `GROK_DEBUG_LOG` | Set to `1` for per-session debug logs in `~/.mlx-agent/debug/`, or to a file path for a single flat file |
 | `GROK_LOG_FILE` | Write logs to this file path (used verbatim; respects `RUST_LOG` and overrides `GROK_DEBUG_LOG`) |
-| `RUST_LOG` | Log level filter (e.g. `debug`); controls `GROK_LOG_FILE` and headless stderr output |
+| `RUST_LOG` | Log level filter (e.g. `debug`); controls `GROK_LOG_FILE` and headless stderr output. TRACE output of the ACP SDK (`agent_client_protocol`) is never logged: it holds the messages a client sends, MCP env and header values included |
 | `GROK_HOOKS_LOG` | Set to `1` (`~/.mlx-agent/logs/hooks.log`) or a custom file path to log hooks and plugins |
 | `GROK_LOG_SAMPLING` | Set to `1` (or pass `--log-sampling`) to write JSONL sampling events to `~/.mlx-agent/logs/sampling.jsonl` |
 | `GROK_INSTRUMENTATION` | `log` (`~/.mlx-agent/logs/instrumentation.log`) or `chrome` (`~/.mlx-agent/logs/instrumentation.trace.json`) |

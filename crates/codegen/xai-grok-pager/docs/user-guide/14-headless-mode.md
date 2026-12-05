@@ -540,7 +540,7 @@ Key environment variables that affect headless mode:
 | `XAI_API_KEY`          | Shared Bearer API key for `/v1/models` discovery and fallback inference; always pair with explicit trusted `https://` values for both `GROK_XAI_API_BASE_URL` and `GROK_MODELS_BASE_URL` (and unset or set `GROK_MODELS_LIST_URL` to a trusted `https://` URL) |
 | `GROK_HOME`            | Override config directory (default: `$HOME/.mlx-agent`)                            |
 | `GROK_LOG_FILE`        | Path to a log file (used verbatim as the path; works in headless and TUI, honors `RUST_LOG`) |
-| `RUST_LOG`             | Log level filter (e.g. `debug`). Headless logs to stderr.                          |
+| `RUST_LOG`             | Log level filter (e.g. `debug`). Headless logs to stderr. TRACE output of the ACP SDK (`agent_client_protocol`) is never logged. |
 
 Example targeting a remote gateway in CI (check/remove any stale local `[endpoints]` keys in `config.toml` first — TOML `[endpoints]` overrides `GROK_*` env defaults — and verify effective discovery and inference URLs before exporting a shared `XAI_API_KEY`):
 
