@@ -308,9 +308,8 @@ fn refuse_in_flight_leader_lock(e: crate::leader::LockError) -> anyhow::Error {
     );
     anyhow::Error::new(e).context("refusing to start a second leader-lock acquirer")
 }
-/// Run the agent in leader mode, accepting IPC connections from multiple clients. When a grok.com session is present, the leader connects to the websocket relay after startup (post-auth, post-prefetch).
-/// BYOK / no-session leaders start serving clients over IPC only. A relay-eligible token hot-reloaded later arms the relay via [`DeferredRelayArm`]. IPC server started (`tokio::spawn`); socket bound HERE, before auth.
-/// Bounded non-interactive auth (no blocking model/settings prefetch; those stream in after readiness). `None` (BYOK / no session) is not an error: the relay stays off and a background cold-mint / re-login can start it later.
+/// Run the agent in leader mode, accepting IPC connections from multiple clients.
+/// The IPC socket is bound and reported ready before the agent boots; the model and settings refresh runs in the background after that.
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn run_leader(
     agent_config: &AgentConfig,
