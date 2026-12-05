@@ -44,7 +44,7 @@ impl Drop for MarkerGuard {
 #[serial]
 fn discover_hook_source_paths_skips_claude_when_marker_set() {
     let _g = MarkerGuard;
-    refresh_marker_cache(true);
+    set_marker_for_test(true);
     let dir = tempfile::tempdir().unwrap();
     let compat = xai_grok_tools::types::compat::CompatConfig::default();
     let paths = source_paths(dir.path(), &compat);
@@ -66,7 +66,7 @@ fn discover_hook_source_paths_skips_claude_when_marker_set() {
 #[serial]
 fn gate_load_claude_env_returns_empty_when_marker_set() {
     let _g = MarkerGuard;
-    refresh_marker_cache(true);
+    set_marker_for_test(true);
     let dir = tempfile::tempdir().unwrap();
     let env = xai_grok_workspace::permission::claude_settings::load_claude_env_with_project(
         dir.path(),
@@ -82,7 +82,7 @@ fn gate_load_claude_env_returns_empty_when_marker_set() {
 #[serial]
 fn discover_hook_source_paths_includes_claude_when_marker_unset() {
     let _g = MarkerGuard;
-    refresh_marker_cache(false);
+    set_marker_for_test(false);
     let dir = tempfile::tempdir().unwrap();
     let compat = xai_grok_tools::types::compat::CompatConfig::default();
     let paths = source_paths(dir.path(), &compat);
@@ -98,7 +98,7 @@ fn discover_hook_source_paths_includes_claude_when_marker_unset() {
 #[serial]
 fn discover_hook_source_paths_includes_cursor_hooks_json() {
     let _g = MarkerGuard;
-    refresh_marker_cache(false);
+    set_marker_for_test(false);
     let dir = tempfile::tempdir().unwrap();
     let compat = xai_grok_tools::types::compat::CompatConfig::default();
     let paths = source_paths(dir.path(), &compat);
@@ -124,7 +124,7 @@ fn discover_hook_source_paths_includes_cursor_hooks_json() {
 #[serial]
 fn discover_hook_source_paths_skips_cursor_when_disabled() {
     let _g = MarkerGuard;
-    refresh_marker_cache(false);
+    set_marker_for_test(false);
     let dir = tempfile::tempdir().unwrap();
     let mut compat = xai_grok_tools::types::compat::CompatConfig::default();
     compat.cursor.hooks = false;
@@ -147,7 +147,7 @@ fn discover_hook_source_paths_skips_cursor_when_disabled() {
 #[serial]
 fn discover_hook_source_paths_skips_claude_when_compat_disabled() {
     let _g = MarkerGuard;
-    refresh_marker_cache(false);
+    set_marker_for_test(false);
     let dir = tempfile::tempdir().unwrap();
     let mut compat = xai_grok_tools::types::compat::CompatConfig::default();
     compat.claude.hooks = false;
@@ -170,7 +170,7 @@ fn discover_hook_source_paths_skips_claude_when_compat_disabled() {
 #[serial]
 fn as_sources_gates_project_sources_on_trust() {
     let _g = MarkerGuard;
-    refresh_marker_cache(false);
+    set_marker_for_test(false);
     let dir = tempfile::tempdir().unwrap();
     let compat = xai_grok_tools::types::compat::CompatConfig::default();
     let paths = source_paths(dir.path(), &compat);
@@ -201,7 +201,7 @@ fn as_sources_gates_project_sources_on_trust() {
 #[serial]
 fn discover_hooks_honors_claude_compat_gate() {
     let _g = MarkerGuard;
-    refresh_marker_cache(false);
+    set_marker_for_test(false);
 
     let git_root = tempfile::tempdir().unwrap();
     let claude_dir = git_root.path().join(".claude");
@@ -273,7 +273,7 @@ fn paths_config_default_empty() {
 #[serial]
 fn gate_load_mcp_json_servers_returns_empty_when_marker_set() {
     let _g = MarkerGuard;
-    refresh_marker_cache(true);
+    set_marker_for_test(true);
     let dir = tempfile::tempdir().unwrap();
     let servers = crate::util::config::load_mcp_json_servers(dir.path());
     assert!(
@@ -286,7 +286,7 @@ fn gate_load_mcp_json_servers_returns_empty_when_marker_set() {
 #[serial]
 fn gate_mcp_server_sources_report_imported_when_marker_set() {
     let _g = MarkerGuard;
-    refresh_marker_cache(true);
+    set_marker_for_test(true);
     let dir = tempfile::tempdir().unwrap();
     let compat = xai_grok_tools::types::compat::CompatConfig::default();
 
@@ -302,7 +302,7 @@ fn gate_mcp_server_sources_report_imported_when_marker_set() {
 #[serial]
 async fn gate_resolve_permissions_with_provenance_skips_claude_when_marker_set() {
     let _g = MarkerGuard;
-    refresh_marker_cache(true);
+    set_marker_for_test(true);
     unsafe { std::env::set_var("_GROK_CLAUDE_MARKER_OVERRIDE", "1") };
     let dir = tempfile::tempdir().unwrap();
     let claude_dir = dir.path().join(".claude");
@@ -338,6 +338,17 @@ async fn gate_resolve_permissions_with_provenance_skips_claude_when_marker_set()
             leaked
         );
     }
+}
+
+/// Tests that run beside one another share the process: a marker one test sets must not cut
+/// `.mcp.json` and the other Claude sources off for the rest.
+#[test]
+#[serial]
+fn a_test_marker_is_seen_only_by_its_own_thread() {
+    let _g = MarkerGuard;
+    set_marker_for_test(true);
+    assert!(is_claude_import_marked());
+    assert!(!std::thread::spawn(is_claude_import_marked).join().unwrap());
 }
 
 #[test]

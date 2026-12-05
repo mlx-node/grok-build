@@ -1223,10 +1223,10 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn policy_subjects_judge_each_definition_once() {
-        // A real `[claude_compat] imported` marker would cut off `.mcp.json`, so pin the cache to
+        // A real `[claude_compat] imported` marker would cut off `.mcp.json`, so pin the marker to
         // "not imported"; the TOML seed is project-scoped since grok_home() is a OnceLock.
         let _reset = MarkerCacheReset;
-        crate::claude_import::refresh_marker_cache(false);
+        crate::claude_import::set_marker_for_test(false);
         let repo = tempfile::tempdir().unwrap();
         git2::Repository::init(repo.path()).unwrap();
         std::fs::create_dir_all(repo.path().join(".mlx-agent")).unwrap();
