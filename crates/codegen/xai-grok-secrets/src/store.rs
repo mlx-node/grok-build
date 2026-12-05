@@ -191,6 +191,7 @@ impl CredentialStore {
                 Ok(KeyDelete::Deleted) => KeyReset::Deleted,
                 Ok(KeyDelete::NotFound) => KeyReset::NotFound,
                 Ok(KeyDelete::Locked) => KeyReset::Failed(SecretsError::Locked),
+                Ok(KeyDelete::NoSession) => KeyReset::Failed(SecretsError::NoSession),
                 Ok(KeyDelete::Denied) => KeyReset::Failed(SecretsError::Denied),
                 Ok(KeyDelete::Failed { detail }) => {
                     KeyReset::Failed(SecretsError::KeyStore { detail })

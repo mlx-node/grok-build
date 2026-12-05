@@ -229,7 +229,12 @@ fn a_locked_denied_or_silent_keychain_is_an_error_and_never_creates_or_falls_bac
     put(&process(home.path(), &keys), "a", SECRET).unwrap();
     let sealed = std::fs::read(home.path().join(ENCRYPTED_FILE)).unwrap();
 
-    for answer in [KeyRead::Locked, KeyRead::Denied, KeyRead::TimedOut] {
+    for answer in [
+        KeyRead::Locked,
+        KeyRead::NoSession,
+        KeyRead::Denied,
+        KeyRead::TimedOut,
+    ] {
         keys.answer_reads(Some(answer));
         let store = process(home.path(), &keys);
         let err = store.load().unwrap_err();

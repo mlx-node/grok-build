@@ -204,8 +204,9 @@ fn auto_on_a_fresh_home_probes_once() {
         );
         assert_eq!(store.reads(), 1);
     }
-    let unreachable: [fn() -> KeyRead; 4] = [
+    let unreachable: [fn() -> KeyRead; 5] = [
         || KeyRead::Locked,
+        || KeyRead::NoSession,
         || KeyRead::Denied,
         || KeyRead::TimedOut,
         || KeyRead::Failed {

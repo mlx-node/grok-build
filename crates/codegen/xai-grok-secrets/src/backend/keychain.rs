@@ -36,10 +36,10 @@ mod tests;
 ///        key Found ─► decrypt (tag fails ─► corrupt, left as it is)
 ///        key NotFound ─► under the lock the file is set aside and the store starts empty;
 ///                        the store reports the reset once
-///        Locked / Denied / TimedOut ─► credentials_locked, never the file store
+///        Locked / NoSession / Denied / TimedOut ─► credentials_locked, never the file store
 /// write  file exists ─► its key as the OS holds it now; item gone ─► the held key added back
-///                       (another key there ─► credentials_reset, file left); Locked / TimedOut /
-///                       failed ─► the held key; Denied ─► error; never a new key
+///                       (another key there ─► credentials_reset, file left); Locked / NoSession /
+///                       TimedOut / failed ─► the held key; Denied ─► error; never a new key
 ///       no file ─► the key item as the OS holds it now (never a key held from before), or an
 ///                   add-only new one after an explicit NotFound
 /// ```
@@ -428,6 +428,7 @@ impl KeychainBackend {
             // A background refresh while the keychain is locked must not lose a rotated token.
             Err(
                 e @ (SecretsError::Locked
+                | SecretsError::NoSession
                 | SecretsError::TimedOut { .. }
                 | SecretsError::KeyStore { .. }),
             ) => held.ok_or(e),

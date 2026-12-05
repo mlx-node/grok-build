@@ -3,9 +3,7 @@
 
 use std::ffi::c_void;
 
-use ::windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_NO_SUCH_LOGON_SESSION, ERROR_NOT_FOUND, ERROR_TIMEOUT, WIN32_ERROR,
-};
+use ::windows::Win32::Foundation::WIN32_ERROR;
 use ::windows::Win32::Security::Credentials::{
     CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
     CredWriteW,
@@ -13,7 +11,12 @@ use ::windows::Win32::Security::Credentials::{
 use ::windows::core::{PCWSTR, PWSTR};
 use zeroize::Zeroizing;
 
+use super::credman;
 use super::{DataKey, KEY_SERVICE, KeyAdd, KeyDelete, KeyRead, OsKeyStore, Protection};
+
+#[cfg(test)]
+#[path = "windows_tests.rs"]
+mod tests;
 
 pub(crate) struct WindowsKeyStore;
 
@@ -26,18 +29,12 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// A failed call's state. `ERROR_NO_SUCH_LOGON_SESSION` is a logon with no credential set (a
-/// service or network logon): the store exists for the user but not for this session.
+fn code(error: &::windows::core::Error) -> Option<u32> {
+    WIN32_ERROR::from_error(error).map(|code| code.0)
+}
+
 fn failure(error: &::windows::core::Error) -> KeyRead {
-    match WIN32_ERROR::from_error(error) {
-        Some(ERROR_NOT_FOUND) => KeyRead::NotFound,
-        Some(ERROR_NO_SUCH_LOGON_SESSION) => KeyRead::Locked,
-        Some(ERROR_ACCESS_DENIED) => KeyRead::Denied,
-        Some(ERROR_TIMEOUT) => KeyRead::TimedOut,
-        _ => KeyRead::Failed {
-            detail: format!("{error}"),
-        },
-    }
+    credman::failure(code(error), format!("{error}"))
 }
 
 impl OsKeyStore for WindowsKeyStore {
@@ -95,6 +92,7 @@ impl OsKeyStore for WindowsKeyStore {
             KeyRead::NotFound => {}
             KeyRead::Found(_) => return KeyAdd::Duplicate,
             KeyRead::Locked => return KeyAdd::Locked,
+            KeyRead::NoSession => return KeyAdd::NoSession,
             KeyRead::Denied => return KeyAdd::Denied,
             KeyRead::TimedOut => {
                 return KeyAdd::Failed {
@@ -118,13 +116,7 @@ impl OsKeyStore for WindowsKeyStore {
         // SAFETY: every pointer in `credential` points into a buffer that outlives the call.
         match unsafe { CredWriteW(&credential, 0) } {
             Ok(()) => KeyAdd::Added,
-            Err(error) => match failure(&error) {
-                KeyRead::Locked => KeyAdd::Locked,
-                KeyRead::Denied => KeyAdd::Denied,
-                _ => KeyAdd::Failed {
-                    detail: format!("{error}"),
-                },
-            },
+            Err(error) => credman::add_failure(code(&error), format!("{error}")),
         }
     }
 
@@ -133,14 +125,7 @@ impl OsKeyStore for WindowsKeyStore {
         // SAFETY: `target` is NUL-terminated and outlives the call.
         match unsafe { CredDeleteW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None) } {
             Ok(()) => KeyDelete::Deleted,
-            Err(error) => match failure(&error) {
-                KeyRead::NotFound => KeyDelete::NotFound,
-                KeyRead::Locked => KeyDelete::Locked,
-                KeyRead::Denied => KeyDelete::Denied,
-                _ => KeyDelete::Failed {
-                    detail: format!("{error}"),
-                },
-            },
+            Err(error) => credman::delete_failure(code(&error), format!("{error}")),
         }
     }
 

@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 use zeroize::Zeroizing;
 
+#[cfg(any(test, all(feature = "os-keychain", windows)))]
+pub(crate) mod credman;
 #[cfg(test)]
 pub(crate) mod fake;
 #[cfg(all(feature = "os-keychain", target_os = "macos"))]
@@ -45,6 +47,8 @@ pub enum KeyRead {
     NotFound,
     /// The keychain exists but is locked and could not be unlocked.
     Locked,
+    /// This logon session has no credential store (Windows: a service or SSH key logon).
+    NoSession,
     /// The user or the system refused this binary access to the item.
     Denied,
     /// The store did not answer in time (an unanswered prompt, a hung service).
@@ -69,6 +73,7 @@ pub enum KeyAdd {
     /// Another process created the item first; read it again and use that key.
     Duplicate,
     Locked,
+    NoSession,
     Denied,
     Failed {
         detail: String,
@@ -82,6 +87,7 @@ pub enum KeyDelete {
     /// There was no item to delete.
     NotFound,
     Locked,
+    NoSession,
     Denied,
     Failed {
         detail: String,

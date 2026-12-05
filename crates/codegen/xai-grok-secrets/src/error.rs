@@ -23,6 +23,12 @@ pub enum SecretsError {
     KeychainUnavailable { reason: UnavailableReason },
     #[error("the system keychain is locked; unlock it and try again")]
     Locked,
+    /// Only Windows answers this (`ERROR_NO_SUCH_LOGON_SESSION`): unlocking cannot help.
+    #[error(
+        "Windows Credential Manager is not available in this logon session (for example an SSH \
+         key logon or a service); run mlx agent from the desktop session"
+    )]
+    NoSession,
     #[error("access to the system keychain was denied")]
     Denied,
     #[error("the system keychain did not answer within {}s", .after.as_secs())]
@@ -68,7 +74,9 @@ impl SecretsError {
     /// Stable code for status surfaces (auth status, ACP, doctor).
     pub fn status(&self) -> &'static str {
         match self {
-            Self::Locked | Self::Denied | Self::TimedOut { .. } => "credentials_locked",
+            Self::Locked | Self::NoSession | Self::Denied | Self::TimedOut { .. } => {
+                "credentials_locked"
+            }
             Self::Moved | Self::MovedKeyMissing { .. } => "credentials_moved",
             Self::Reset { .. } => "credentials_reset",
             Self::StoreChanged { .. } => "credentials_store_changed",

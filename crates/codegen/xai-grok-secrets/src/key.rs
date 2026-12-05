@@ -141,7 +141,7 @@ impl KeyFetcher {
             KeyRead::Found(key) => state.key = Some(key.clone()),
             KeyRead::NotFound => state.key = None,
             KeyRead::Denied => state.denied = true,
-            KeyRead::Locked | KeyRead::TimedOut | KeyRead::Failed { .. } => {}
+            KeyRead::Locked | KeyRead::NoSession | KeyRead::TimedOut | KeyRead::Failed { .. } => {}
         }
         state.last = Some(read);
         state.running = false;
@@ -194,6 +194,7 @@ impl KeyFetcher {
             // A duplicate means another process added the item first; its key is read below.
             KeyAdd::Added | KeyAdd::Duplicate => {}
             KeyAdd::Locked => return Err(SecretsError::Locked),
+            KeyAdd::NoSession => return Err(SecretsError::NoSession),
             KeyAdd::Denied => return Err(SecretsError::Denied),
             KeyAdd::Failed { detail } => return Err(SecretsError::KeyStore { detail }),
         }
@@ -234,6 +235,7 @@ impl KeyFetcher {
             KeyRead::Found(key) => Ok(Some(key)),
             KeyRead::NotFound => Ok(None),
             KeyRead::Locked => Err(SecretsError::Locked),
+            KeyRead::NoSession => Err(SecretsError::NoSession),
             KeyRead::Denied => Err(SecretsError::Denied),
             KeyRead::TimedOut => Err(SecretsError::TimedOut { after: self.wait }),
             KeyRead::Failed { detail } => Err(SecretsError::KeyStore { detail }),
