@@ -317,6 +317,47 @@ fn a_set_aside_store_reports_credentials_reset() {
     );
 }
 
+/// The sampler skips a bearer that is not a valid header value, so such a key would send the
+/// request with no credential at all.
+#[test]
+fn a_stored_value_that_is_not_a_header_value_is_refused() {
+    let slot = gw();
+    let target = || Target {
+        slot: &slot,
+        key_ref: gw_ref(),
+        dest: DEST.to_owned(),
+    };
+    let stored = |value: &str| StoredValue {
+        value: Zeroizing::new(value.to_owned()),
+        origin: "user".to_owned(),
+        server: "model_providers.gw".to_owned(),
+        dest: DEST.to_owned(),
+        created_at: 0,
+    };
+
+    for value in [
+        format!("{KEY}\n"),
+        format!("{KEY}\r\nX-Injected: 1"),
+        format!("sk\0{KEY}"),
+    ] {
+        let refused = refusal(target().value(Some(stored(&value)), false));
+        assert_eq!(
+            StoredKeyUnavailable {
+                status: "needs_secret",
+                detail: format!(
+                    "the stored key of [model_providers.gw] cannot be sent in an HTTP header{RUN_SET}"
+                ),
+            },
+            refused,
+            "{value:?}"
+        );
+    }
+    assert_eq!(
+        KEY,
+        target().value(Some(stored(KEY)), false).unwrap().as_str()
+    );
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn the_failure_and_the_resolver_debug_never_hold_the_value() {

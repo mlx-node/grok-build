@@ -9,6 +9,7 @@
 //! store read ──error──► credentials_locked / _moved / _reset / _store_changed / _error
 //! stored? ──no──► needs_secret (credentials_reset when the store was set aside)
 //! bound to origin user, this table and this base_url's host? ──no──► needs_secret
+//! a valid HTTP header value? ──no──► needs_secret
 //! the value, for this one request
 //! ```
 
@@ -173,6 +174,13 @@ impl<'a> Target<'a> {
                     shown_dest(&stored.dest),
                     shown_dest(&self.dest)
                 ),
+            ));
+        }
+        // The sampler skips a resolver bearer that is not a header value and sends no credential.
+        if reqwest::header::HeaderValue::from_str(&stored.value).is_err() {
+            return Err(needs_secret(
+                self.slot,
+                format!("the stored key of {table} cannot be sent in an HTTP header"),
             ));
         }
         Ok(stored.value)
