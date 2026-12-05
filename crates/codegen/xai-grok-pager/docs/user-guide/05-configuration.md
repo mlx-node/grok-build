@@ -309,14 +309,14 @@ tool_timeouts = { create_issue = 120 } # per-tool timeout overrides
 
 [mcp_servers.postgres]
 command = "npx"
-args = ["-y", "@modelcontextprotocol/server-postgres", "postgresql://user:pass@localhost/db"]
+args = ["-y", "@modelcontextprotocol/server-postgres", "secret:mcp.postgres.arg.3.5c2e91ab"] # written by `mlx-agent mcp add --secret-arg 3`
 
 [mcp_servers.my-streamable-server]
 url = "https://mcp.example.com/api/mcp" # HTTP/SSE transport
 headers = { "x-mcp-session-id" = "{{session_id}}" }
 ```
 
-`mlx-agent mcp add -e KEY` / `-H NAME` put the value in the credential store and write a `secret:` ref like the one above; `mlx-agent mcp secrets migrate` moves values already written as text. See [Secrets and the credential store](07-mcp-servers.md#secrets-and-the-credential-store).
+`mlx-agent mcp add -e KEY` / `-H NAME` / `--secret-arg N` / `--secret-query PARAM` put the value in the credential store and write a `secret:` ref like the ones above; `mlx-agent mcp secrets migrate` moves values already written as text (arguments and query values only when named with `--arg` / `--query`). See [Secrets and the credential store](07-mcp-servers.md#secrets-and-the-credential-store).
 
 Remote (HTTP/SSE) servers receive a default `User-Agent: grok-cli/<version>` header; a valid `User-Agent` entry in `headers` overrides it (Figma servers receive bare `grok-cli`). See [MCP servers](07-mcp-servers.md) for details.
 

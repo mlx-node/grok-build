@@ -71,7 +71,7 @@ url = "https://mcp.example.com/api"
 headers = { "Authorization" = "Bearer ${MCP_API_TOKEN}" }
 ```
 
-Keep API keys and tokens out of `env` and `headers` text: add them with `mlx-agent mcp add -e` / `-H` so they go to the credential store, or reference an environment variable. See [Secrets and the credential store](#secrets-and-the-credential-store).
+Keep API keys and tokens out of `env` and `headers` text: add them with `mlx-agent mcp add -e` / `-H` so they go to the credential store, or reference an environment variable. A key that the server takes only in the URL query can be stored with `--secret-query`. See [Secrets and the credential store](#secrets-and-the-credential-store).
 
 MCP data-plane requests (JSON-RPC and SSE) and the anonymous-access probe carry a
 default `User-Agent: grok-cli/<version>` header, where `<version>` is the `mlx-agent` binary
@@ -124,7 +124,14 @@ mlx-agent mcp add github -e GITHUB_TOKEN -- npx -y @modelcontextprotocol/server-
 printf %s "$TOKEN" | mlx-agent mcp add github -e GITHUB_TOKEN --secret-stdin -- npx -y @modelcontextprotocol/server-github
 
 # A value that is not secret goes into config.toml as it is
-mlx-agent mcp add postgres --env-plain DATABASE_URL=postgres://localhost/mydb -- npx -y @modelcontextprotocol/server-postgres
+mlx-agent mcp add postgres --env-plain PGAPPNAME=mlx-agent -- npx -y @modelcontextprotocol/server-postgres postgres://localhost/mydb
+
+# Store an argument in the credential store. N counts from 1 after the command;
+# an empty argument asks for the value without showing it
+mlx-agent mcp add postgres --secret-arg 3 -- npx -y @modelcontextprotocol/server-postgres ''
+
+# Store a URL query value; an empty ?api_key= asks for it the same way
+mlx-agent mcp add --transport http search 'https://mcp.example.com/mcp?api_key=' --secret-query api_key
 
 # Add a remote HTTP server
 mlx-agent mcp add --transport http context7 https://mcp.context7.com/mcp
@@ -150,15 +157,18 @@ mlx-agent mcp doctor --json        # Machine-readable output
 
 # Manage secret values and the credential store
 mlx-agent mcp secrets migrate      # Move env/header text in config.toml into the store
+mlx-agent mcp secrets migrate --arg postgres:3 --query search:api_key   # Also move these
 mlx-agent mcp secrets rekey        # Use a store copied from another agent home
 mlx-agent mcp secrets reset        # Delete the encrypted store and its key
 ```
 
 The transport defaults to `stdio`; pass `--transport http` or `--transport sse` for remote servers.
 
-By default `mlx-agent mcp add` writes to `~/.mlx-agent/config.toml` (`--scope user`). Use `--scope project` to write to `.mlx-agent/config.toml` in the current directory instead, which can be committed and shared with your team (see [Project-Scoped MCP Servers](#project-scoped-mcp-servers)). `-e` and `-H` values go to the credential store and `config.toml` gets a `secret:` ref in their place, so a committed project config never holds the value; `--env-plain` and `--header-plain` write the value into `config.toml` as it is. An empty value, a `secret:` ref, or a value made only of variables (`${VAR}`, `$VAR`, also after one auth scheme such as `Bearer `) is always written as it is. Any other value is stored as the server would get it, so `a$$b` is stored as `a$b`. A value with a `${VAR:-text}` fallback, or one that names a variable set in your shell, is refused: see [Dollar signs in values](#dollar-signs-in-values). A value typed on the command line (`-e KEY=VALUE`) can stay in your shell history: give only the name to type it unseen, or pass `--secret-stdin` to read the one valueless name from stdin. With no value, no terminal, and no `--secret-stdin`, `mcp add` fails. Error messages name the key, never the value. See [Secrets and the credential store](#secrets-and-the-credential-store). `mlx-agent mcp list` shows servers from both scopes, marking project-scoped ones with `(project)` and disabled ones with `(disabled)`.
+By default `mlx-agent mcp add` writes to `~/.mlx-agent/config.toml` (`--scope user`). Use `--scope project` to write to `.mlx-agent/config.toml` in the current directory instead, which can be committed and shared with your team (see [Project-Scoped MCP Servers](#project-scoped-mcp-servers)). `-e` and `-H` values go to the credential store and `config.toml` gets a `secret:` ref in their place, so a committed project config never holds the value; `--env-plain` and `--header-plain` write the value into `config.toml` as it is. An empty value, a `secret:` ref, or a value made only of variables (`${VAR}`, `$VAR`, also after one auth scheme such as `Bearer `) is always written as it is. Any other value is stored as the server would get it, so `a$$b` is stored as `a$b`. A value with a `${VAR:-text}` fallback, or one that names a variable set in your shell, is refused: see [Dollar signs in values](#dollar-signs-in-values). A value typed on the command line (`-e KEY=VALUE`) can stay in your shell history: give only the name to type it unseen, or pass `--secret-stdin` to read the one valueless name from stdin. With no value, no terminal, and no `--secret-stdin`, `mcp add` fails. Error messages name the key, never the value. See [Secrets and the credential store](#secrets-and-the-credential-store).
 
-`mlx-agent mcp list` warns when your `config.toml` files still hold env or header values as text. `mlx-agent mcp list --json` describes each env and header value (`kind`: `literal`, `env-ref`, or `secret-ref`, plus whether a ref is stored) without printing it; a value that mixes text and variables, such as `${HOME}/token`, is a `literal`; add `--show-values` to also print the `literal` values. Stored secrets and values taken from environment variables are never printed.
+`--secret-arg N` (stdio servers) and `--secret-query PARAM` (HTTP and SSE servers) store argument `N` of the command, counted from 1 after the command, or the value of the URL query parameter `PARAM` the same way, and write a ref in its place; both are repeatable. Leave the argument empty (`''`), or write the parameter as `PARAM=` or a bare `PARAM`, to type the value unseen or read it with `--secret-stdin`. A value given in the URL is stored decoded (`a%20b` is stored as `a b`); a value you type or pipe in is taken as it is. `mcp add` refuses, before it writes anything, a position past the last argument, a parameter the URL does not have exactly once, a parameter name with characters other than letters, digits, `-`, and `_`, an argument or query value with no text of its own (`${VAR}`, a `secret:` ref), and the `$` cases refused for `-e` values. A stdio server with a stored value runs in the folder of its config file, and a stored argument is visible in the process list while the server runs: see [Secret refs](#secret-refs). After writing the server, `mcp add` notes each argument or URL part that looks like a secret and is still written as text, with the flag that stores it. `mlx-agent mcp list` shows servers from both scopes, marking project-scoped ones with `(project)` and disabled ones with `(disabled)`.
+
+`mlx-agent mcp list` prints each server's command and arguments, or its URL, as the config file writes them (`${VAR}` unexpanded), with each argument that looks like a secret shown as `<redacted>` and each such URL password, path segment, or query value as `REDACTED`; `--json` does the same in `command`, `args`, and `url`, and `--json --show-values` prints them as written. It warns when your `config.toml` files still hold env or header values as text. `mlx-agent mcp list --json` describes each env and header value (`kind`: `literal`, `env-ref`, or `secret-ref`, plus whether a ref is stored) without printing it; a value that mixes text and variables, such as `${HOME}/token`, is a `literal`; add `--show-values` to also print the `literal` values. Stored secrets and values taken from environment variables are never printed.
 
 `mlx-agent mcp remove` searches both scopes and exits 0 after removing the server. It also deletes the server's stored secret values and the OAuth sign-in of its URL, unless another definition the current folder reads (another scope, `.mcp.json` and other tools' files, a plugin) still has that name and URL; sign-ins of the name at other URLs stay. It exits 1 when the name is not found, or when the name is defined in both user and project scope — pass `--scope` to say which one to remove.
 
@@ -374,15 +384,28 @@ env = { GITHUB_TOKEN = "secret:mcp.github.env.GITHUB_TOKEN.3f9a1c07" }
 [mcp_servers.api]
 url = "https://mcp.example.com/mcp"
 headers = { Authorization = "secret:mcp.api.header.Authorization.b41e0d92" }
+
+[mcp_servers.postgres]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-postgres", "secret:mcp.postgres.arg.3.5c2e91ab"]
+
+[mcp_servers.search]
+url = "https://mcp.example.com/mcp?api_key=secret:mcp.search.query.api_key.d07f3a62&region=eu"
 ```
 
-The form is `secret:mcp.<server>.<env|header>.<NAME>.<8 hex digits>`. `mlx-agent` replaces it with the stored value only when the server starts, and only when all of these match what the value was stored for:
+The form is `secret:mcp.<server>.<env|header|arg|query>.<NAME>.<8 hex digits>`, where `NAME` is the env or header key, the argument's position (counted from 1 after the command), or the query parameter. A ref is a whole value: the whole env or header value, the whole argument, or the whole query value. `mlx-agent` replaces it with the stored value only when the server starts, and only when all of these match what the value was stored for:
 
-- the server name and the `env` / `headers` key the ref sits in;
+- the server name and the place the ref sits in: the `env` / `headers` key, the argument's position, or the query parameter;
 - the config file: your user `config.toml`, the same project folder's `.mlx-agent/config.toml`, or the same installed plugin;
 - the destination: for HTTP and SSE servers the URL's scheme, host, and port; for stdio servers the command and its arguments.
 
-So a ref copied into another project, another server, or a `.mcp.json`, Claude, or Cursor file does not resolve, and changing a server's host or command needs the value set again (`mlx-agent mcp add ... -e KEY`). A ref is never resolved inside `${VAR}` expansion: a variable whose value looks like a ref stays text. Servers that an ACP client sends resolve refs only when the definition is identical to one `mlx-agent` loaded itself.
+So a ref copied into another project, another server, or a `.mcp.json`, Claude, or Cursor file does not resolve, and changing a server's host, command, or arguments needs the value set again (`mlx-agent mcp add ... -e KEY`). A ref is never resolved inside `${VAR}` expansion: a variable whose value looks like a ref stays text. Servers that an ACP client sends resolve refs only when the definition is identical to one `mlx-agent` loaded itself.
+
+A stored query value is sent percent-encoded, with only `A-Z a-z 0-9 - _ . ~` kept as they are, so a `+` that was written in the URL reaches the server as `%2B`. A server whose URL carries a stored query value never uses OAuth: when it answers 401, the handshake fails and no sign-in is offered.
+
+A stdio server that gets at least one stored value runs in the folder of the file that defines it: your home folder for the user `config.toml`, the project folder (the one that holds `.mlx-agent/`) for a project file, and the plugin's folder for a plugin. `PWD` is set to that folder unless the server's `env` sets it, and a bare `command` is looked up on `PATH` from there. A stdio server with no stored value runs in the folder `mlx-agent` runs in. So a server that works on the session's folder (a `.` argument, relative paths) should take its secret from an environment variable (`${VAR}`). When the folder does not exist, the server does not start and the error names the folder.
+
+A stored argument is not in `config.toml`, but other programs on the machine can read it in the process list (`ps`, Task Manager) while the server runs. When the server can read the value from an environment variable, store it with `-e` instead.
 
 A server whose ref cannot be resolved does not start and reports a status; other servers start normally:
 
@@ -395,7 +418,7 @@ A server whose ref cannot be resolved does not start and reports a status; other
 | `credentials_store_changed` | `credentials.enc` exists but this process uses the file store | Restart, or `mlx-agent mcp secrets reset` when you chose `file` |
 | `credentials_error` | Any other store failure (an invalid setting, an unreadable file, the keychain failed) | Read the message: it names the file or setting |
 
-Servers that use no stored value and offer no OAuth keep working while the store cannot be read. `mlx-agent mcp doctor` prints a **Credential store** section (store, protection, state, and how many values are still written as text) and warns when a server's arguments or URL look like they carry a secret, without printing it.
+Servers that use no stored value and offer no OAuth keep working while the store cannot be read. `mlx-agent mcp doctor` prints a **Credential store** section (store, protection, state, and how many values are still written as text). It shows each server's command and arguments, or its URL, as `mcp list` does, and warns about each argument or URL part that looks like a secret, without printing it, with the `migrate` flag that moves it.
 
 ### Dollar signs in values
 
@@ -426,11 +449,13 @@ A stored value is not expanded. So when a value of the last row names a variable
 
 ### `mlx-agent mcp secrets`
 
-- `migrate [--scope user|project]` moves env and header values that your own `config.toml` files hold as text (the user file and the project files from the current folder up to the repo root) into the store and writes refs in their place, each stored as the server got it (`$$` becomes `$`). Values made only of variables and existing refs stay. Values with a `${VAR:-text}` fallback, or that name a variable set where `migrate` runs, stay and are listed, and so do values it cannot bind (for example a server with no command or URL host, or a server or key name with characters other than letters, digits, `-`, and `_`). Running it twice changes nothing. Files other tools own (`.mcp.json`, `~/.claude.json`, Cursor, plugins) are listed but never changed; their literal values keep working and count as plaintext. If git tracks a migrated project file, the old values remain in its history: rotate them.
+- `migrate [--scope user|project]` moves env and header values that your own `config.toml` files hold as text (the user file and the project files from the current folder up to the repo root) into the store and writes refs in their place, each stored as the server got it (`$$` becomes `$`). Values made only of variables and existing refs stay. Values with a `${VAR:-text}` fallback, or that name a variable set where `migrate` runs, stay and are listed, and so do values it cannot bind (for example a server with no command or URL host, or a server or key name with characters other than letters, digits, `-`, and `_`). Running it twice changes nothing. Files other tools own (`.mcp.json`, `~/.claude.json`, Cursor, plugins) are listed but never changed; their literal values, and the arguments and URL parts in them that look like secrets, keep working and count as plaintext. If git tracks a migrated project file, the old values remain in its history: rotate them.
+  - Arguments and URL query values move only when you name them: `--arg SERVER:N` moves argument `N` (counted from 1 after the command) and `--query SERVER:PARAM` the value of the query parameter `PARAM`; both are repeatable. A run lists each argument or URL part that looks like a secret with the flag that moves it. A URL password or a token in the URL path cannot be stored: send it in a header instead. A named value stays and is listed when the server has no such argument, its URL does not have the parameter exactly once, the server has the other transport, or the value has no text of its own (empty, `${VAR}`, a ref, or a query value that does not decode), and for the `$` reasons above. When no file the run reads defines a named server, `migrate` exits 1 and changes nothing.
+  - Moving an argument changes the server's destination, so `migrate` binds the server's other stored values to the new one. The server then runs in the folder of its config file (see [Secret refs](#secret-refs)).
 - `rekey` opens a `credentials.enc` copied or moved from another agent home with that home's key and re-encrypts it with this home's key. The other home's key item is left in place.
 - `reset [-y]` deletes `credentials.enc`, the `credentials.enc.orphan-*` copies, and this home's keychain key, after a `y` answer at the terminal (or with `--yes`). Every MCP sign-in and stored value in them is lost. Without a terminal it needs `--yes`. It never deletes `credentials.json`: on the file store it says that file was kept, and it asks you to sign in again only when it deleted `credentials.enc`. With nothing to delete it prints `Nothing to reset`; when the keychain cannot be reached it says the key item could not be checked, and why.
 
-ACP clients see the same rules: `x.ai/mcp/list` describes env and header values (`kind`, `stored`, `plaintext`) without sending them, `x.ai/mcp/upsert` takes each env or header entry as `"keep"`, `{"set": "<value>"}` (stored), `{"set_plain": "<value>"}` (written as text), or `"delete"`, and `x.ai/credentials/status` returns `{store, reason, locked, protection, plaintextValues}`, plus `error` when the store cannot be read (with `errorReason: "no_session"` when `credentials_locked` comes from a Windows logon session with no Credential Manager, where unlocking cannot help) and `notices` when the store has something to tell (see above).
+ACP clients see the same rules: `x.ai/mcp/list` describes env and header values (`kind`, `stored`, `plaintext`) without sending them and sends each server's `command`, `args`, and `url` as the config file writes them (refs and `${VAR}` unexpanded); `x.ai/mcp/call` finds a server by that `url`, `x.ai/mcp/upsert` takes each env or header entry as `"keep"`, `{"set": "<value>"}` (stored), `{"set_plain": "<value>"}` (written as text), or `"delete"`, and `x.ai/credentials/status` returns `{store, reason, locked, protection, plaintextValues}`, plus `error` when the store cannot be read (with `errorReason: "no_session"` when `credentials_locked` comes from a Windows logon session with no Credential Manager, where unlocking cannot help) and `notices` when the store has something to tell (see above).
 
 ---
 
@@ -493,10 +518,11 @@ Use stdio for tools that must run locally (filesystem access, local databases, i
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/allowed/directory"]
 
-# Local Postgres
+# Local Postgres; the connection string, with its password, is stored by
+# `mlx-agent mcp add postgres --secret-arg 3 -- npx -y @modelcontextprotocol/server-postgres ''`
 [mcp_servers.postgres]
 command = "npx"
-args = ["-y", "@modelcontextprotocol/server-postgres", "postgresql://user:pass@localhost/db"]
+args = ["-y", "@modelcontextprotocol/server-postgres", "secret:mcp.postgres.arg.3.5c2e91ab"]
 
 # Custom server with a longer startup timeout and tuned per-tool timeouts
 [mcp_servers.my-tools]
