@@ -12,7 +12,6 @@ use xai_grok_sampling_types::{
     DoomLoopRecoveryPolicy, ReasoningEffort, ReasoningSummary,
 };
 
-use crate::attribution::SharedAttributionCallback;
 use crate::retry::{DEFAULT_MAX_RETRIES, RATE_LIMIT_RETRY_THRESHOLD};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -93,12 +92,6 @@ pub struct SamplerConfig {
     pub conversation_group_id: Option<ConversationGroupId>,
     pub client_version: Option<String>,
 
-    /// Hook invoked on every 401 response with the bearer that was actually sent on the wire.
-    /// Implementations typically compare it against a live credential source to tell a stale token from a server-rejected live one.
-    /// `None` (default) is a no-op; the 401 arm still returns `SamplingError::Auth`.
-    #[serde(skip)]
-    pub attribution_callback: Option<SharedAttributionCallback>,
-
     /// Resolves a fresh bearer for each request. `None` uses the construction-time `api_key`.
     #[serde(skip)]
     pub bearer_resolver: Option<SharedBearerResolver>,
@@ -162,7 +155,6 @@ impl Default for SamplerConfig {
             user_id: None,
             conversation_group_id: None,
             client_version: None,
-            attribution_callback: None,
             bearer_resolver: None,
             supports_backend_search: false,
             compactions_remaining: None,

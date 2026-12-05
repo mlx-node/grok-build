@@ -316,10 +316,6 @@ pub(crate) struct SubagentSpawnContext {
     pub image_description_model: String,
     pub workspace_ops: xai_grok_workspace::WorkspaceOps,
     pub auth_manager: std::sync::Arc<xai_grok_login::AuthManager>,
-    /// The parent SessionActor's live `Auth401AttributionCallback`, captured at spawn time. Subagents inherit this so the child's `OaiCompatClient` 401 sites emit attribution under the parent's session id.
-    /// It is joined with the parent's live `AuthManager`. Reading from `ctx.sampling_config.attribution_callback` would not work.
-    /// The baseline `MvpAgent.sampling_config` goes through `agent/config.rs::sampling_config_for_model`, which always sets that field to `None`.
-    pub attribution_callback: Option<xai_grok_sampler::SharedAttributionCallback>,
     /// Parent session's agent name (e.g. "grok-build").
     pub parent_agent_name: Option<String>,
     /// `agent_type` of the parent's current model: the harness-flavor fallback when `parent_agent_name` is not a recognized harness.
@@ -764,7 +760,6 @@ async fn read_parent_sampling_config(
                 deployment_id: ctx.sampling_config.deployment_id.clone(),
                 user_id: ctx.sampling_config.user_id.clone(),
                 origin_client: ctx.sampling_config.origin_client.clone(),
-                attribution_callback: ctx.attribution_callback.clone(),
                 bearer_resolver: None,
                 supports_backend_search,
                 compactions_remaining: ctx

@@ -752,10 +752,6 @@ pub(crate) struct SessionActor {
     /// Because a config edit can turn the selected model into a per-model BYOK model without changing its id, keying on the id alone is insufficient.
     /// Each model/credential chokepoint must clear this memo (`replace(None)`).
     pub(crate) model_auth_memo: std::cell::RefCell<Option<ModelAuthMemo>>,
-    /// The event fires at each of the six `OaiCompatClient` 401 arms in `xai-grok-sampler`.
-    /// Threaded into every `SamplerConfig` reconstructed by `reconstruct_full_config`.
-    /// `None` when the session was spawned without an `AuthManager` (BYOK direct mode, test fixtures).
-    pub(crate) attribution_callback: Option<xai_grok_sampler::SharedAttributionCallback>,
     /// `None` for tests and BYOK sessions.
     pub(crate) auth_manager: Option<Arc<AuthManager>>,
     /// Set from the `session/new` / `session/load` `_meta` chat kind and sticky for the session.

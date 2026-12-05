@@ -95,7 +95,6 @@ async fn persist_ack_waits_for_disk_flush_before_success() {
                 session_info,
                 auth_method_id: test_auth_method_id("test-auth"),
                 model_auth_memo: std::cell::RefCell::new(None),
-                attribution_callback: None,
                 auth_manager: None,
                 is_chat_kind: false,
                 state: TokioMutex::new(State {
@@ -468,7 +467,6 @@ async fn cancel_running_task_teardown_clears_running_and_pending_work() {
                 },
                 auth_method_id: test_auth_method_id("test-auth"),
                 model_auth_memo: std::cell::RefCell::new(None),
-                attribution_callback: None,
                 auth_manager: None,
                 is_chat_kind: false,
                 state,
@@ -1974,7 +1972,6 @@ async fn cancel_propagates_to_sampler_handle_so_no_further_emission() {
                 },
                 auth_method_id: test_auth_method_id("test-auth"),
                 model_auth_memo: std::cell::RefCell::new(None),
-                attribution_callback: None,
                 auth_manager: None,
                 is_chat_kind: false,
                 state,

@@ -156,7 +156,6 @@ pub struct SessionRegistryClient {
     client: reqwest_middleware::ClientWithMiddleware,
     base_url: String,
     credentials: crate::util::grok_auth_credentials::GrokAuthCredentials,
-    session_id: Option<String>,
 }
 
 impl SessionRegistryClient {
@@ -169,7 +168,6 @@ impl SessionRegistryClient {
             credentials: crate::util::grok_auth_credentials::GrokAuthCredentials::new(Some(
                 user_token.into(),
             )),
-            session_id: None,
         }
     }
 
@@ -180,11 +178,6 @@ impl SessionRegistryClient {
 
     pub fn with_alpha_test_key(mut self, key: Option<String>) -> Self {
         self.credentials.alpha_test_key = key;
-        self
-    }
-
-    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
-        self.session_id = Some(session_id.into());
         self
     }
 
@@ -204,23 +197,17 @@ impl SessionRegistryClient {
         self
     }
 
-    /// Execute with auth middleware, returning the response and the bearer suffix the middleware stamped.
-    /// [`Self::check_response`] uses that suffix to attribute a 401 to the token actually sent.
+    /// Execute with auth middleware.
     async fn send_authed(
         &self,
         builder: RequestBuilder,
         op: &'static str,
-    ) -> Result<(
-        reqwest::Response,
-        Option<xai_grok_auth::StampedBearerSuffix>,
-    )> {
+    ) -> Result<reqwest::Response> {
         let request = builder.build().context(op)?;
-        xai_grok_auth::execute_with_stamp(&self.client, request)
-            .await
-            .map_err(|e| match e {
-                reqwest_middleware::Error::Middleware(e) => e.context(op),
-                reqwest_middleware::Error::Reqwest(e) => anyhow::Error::from(e).context(op),
-            })
+        self.client.execute(request).await.map_err(|e| match e {
+            reqwest_middleware::Error::Middleware(e) => e.context(op),
+            reqwest_middleware::Error::Reqwest(e) => anyhow::Error::from(e).context(op),
+        })
     }
 
     /// Non-auth headers only; the `Authorization` header lives in `send_authed` so it picks up freshly refreshed tokens.
@@ -228,35 +215,14 @@ impl SessionRegistryClient {
         builder
     }
 
-    fn check_response(
-        &self,
-        response: reqwest::Response,
-        stamp: Option<&xai_grok_auth::StampedBearerSuffix>,
-        op: &'static str,
-    ) -> anyhow::Error {
+    fn check_response(&self, response: reqwest::Response, op: &'static str) -> anyhow::Error {
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            self.record_401_attribution(op, stamp);
             anyhow::anyhow!("{op}: {}", self.credentials.auth_error_hint())
         } else {
             anyhow::Error::new(RegistryStatusError {
                 op,
                 status: response.status(),
             })
-        }
-    }
-
-    /// Emit a single `auth 401 attribution` log entry tagged with `consumer = "SessionRegistryClient.<op>"`.
-    /// The op string is the operation name passed to `check_response`, e.g. `"session register"`.
-    /// `stamp` is what the middleware put on the wire; [`xai_grok_auth::StampedBearerSuffix`] explains why it is never re-resolved.
-    fn record_401_attribution(&self, op: &str, stamp: Option<&xai_grok_auth::StampedBearerSuffix>) {
-        if let Some(manager) = self.credentials.auth_manager() {
-            xai_grok_login::attribution::record_consumer_401(
-                manager.as_ref(),
-                self.session_id.as_deref(),
-                xai_grok_login::attribution::ConsumerKind::SessionRegistryClient,
-                op,
-                stamp.map(|s| s.0.as_str()),
-            );
         }
     }
 
@@ -271,11 +237,11 @@ impl SessionRegistryClient {
     /// POST /v1/sessions/register (idempotent via ON CONFLICT)
     pub async fn register(&self, req: &RegisterRequest) -> Result<()> {
         let url = format!("{}/sessions/register", self.base_url);
-        let (response, stamp) = self
+        let response = self
             .send_authed(self.post(&url).json(req), "session register")
             .await?;
         if !response.status().is_success() {
-            return Err(self.check_response(response, stamp.as_ref(), "session register"));
+            return Err(self.check_response(response, "session register"));
         }
         Ok(())
     }
@@ -283,11 +249,11 @@ impl SessionRegistryClient {
     /// POST /v1/sessions/{id}/replicas/update
     pub async fn update(&self, session_id: &str, req: &UpdateRequest) -> Result<()> {
         let url = format!("{}/sessions/{}/replicas/update", self.base_url, session_id);
-        let (response, stamp) = self
+        let response = self
             .send_authed(self.post(&url).json(req), "session update")
             .await?;
         if !response.status().is_success() {
-            return Err(self.check_response(response, stamp.as_ref(), "session update"));
+            return Err(self.check_response(response, "session update"));
         }
         Ok(())
     }
@@ -298,11 +264,11 @@ impl SessionRegistryClient {
             "{}/sessions/{}/replicas/finalize",
             self.base_url, session_id
         );
-        let (response, stamp) = self
+        let response = self
             .send_authed(self.post(&url), "session finalize")
             .await?;
         if !response.status().is_success() {
-            return Err(self.check_response(response, stamp.as_ref(), "session finalize"));
+            return Err(self.check_response(response, "session finalize"));
         }
         Ok(())
     }
@@ -314,9 +280,9 @@ impl SessionRegistryClient {
         if let Some(q) = query {
             builder = builder.query(&[("query", q)]);
         }
-        let (response, stamp) = self.send_authed(builder, "session search").await?;
+        let response = self.send_authed(builder, "session search").await?;
         if !response.status().is_success() {
-            return Err(self.check_response(response, stamp.as_ref(), "session search"));
+            return Err(self.check_response(response, "session search"));
         }
         let resp: SearchResponse = response.json().await.context("parse search response")?;
         Ok(resp.sessions)
@@ -325,9 +291,9 @@ impl SessionRegistryClient {
     /// GET /v1/sessions/{id}/replicas
     pub async fn get_session(&self, session_id: &str) -> Result<SessionRecord> {
         let url = format!("{}/sessions/{}/replicas", self.base_url, session_id);
-        let (response, stamp) = self.send_authed(self.get(&url), "session get").await?;
+        let response = self.send_authed(self.get(&url), "session get").await?;
         if !response.status().is_success() {
-            return Err(self.check_response(response, stamp.as_ref(), "session get"));
+            return Err(self.check_response(response, "session get"));
         }
         response.json().await.context("parse session response")
     }
@@ -343,9 +309,9 @@ impl SessionRegistryClient {
         let builder = self
             .get(&url)
             .query(&[("file", file), ("turn", &turn.to_string())]);
-        let (response, stamp) = self.send_authed(builder, "session download url").await?;
+        let response = self.send_authed(builder, "session download url").await?;
         if !response.status().is_success() {
-            return Err(self.check_response(response, stamp.as_ref(), "session download url"));
+            return Err(self.check_response(response, "session download url"));
         }
         let resp: DownloadResponse = response.json().await.context("parse download response")?;
         Ok(resp.download_url)
@@ -363,9 +329,9 @@ impl SessionRegistryClient {
         let builder = self
             .get(&url)
             .query(&[("file", file), ("turn", &turn.to_string())]);
-        let (response, stamp) = self.send_authed(builder, "session download").await?;
+        let response = self.send_authed(builder, "session download").await?;
         if !response.status().is_success() {
-            return Err(self.check_response(response, stamp.as_ref(), "session download"));
+            return Err(self.check_response(response, "session download"));
         }
         let resp: DownloadResponse = response.json().await.context("parse download response")?;
 

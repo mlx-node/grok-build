@@ -12,7 +12,6 @@
 #![deny(clippy::indexing_slicing)]
 
 pub mod actor;
-pub mod attribution;
 pub mod client;
 pub mod commands;
 pub mod config;
@@ -34,9 +33,6 @@ pub mod types;
 // Public re-exports: the API consumers see
 pub use actor::SamplerActor;
 pub use actor::request_task::CompletionResult;
-pub use attribution::{
-    Auth401AttributionCallback, BEARER_SUFFIX_LEN, SamplingConsumer, SharedAttributionCallback,
-};
 pub use client::{ApiBackend, SamplingClient, user_agent_string_for};
 pub use config::{
     AuthScheme, BearerResolver, ExtraBodyEffortGate, HeaderInjector, OriginClientInfo,

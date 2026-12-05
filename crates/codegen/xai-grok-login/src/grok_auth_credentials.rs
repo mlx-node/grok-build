@@ -51,10 +51,6 @@ impl GrokAuthCredentials {
         self
     }
 
-    pub fn auth_manager(&self) -> Option<&Arc<crate::AuthManager>> {
-        self.auth_manager.as_ref()
-    }
-
     /// Error hint for 401 responses.
     pub fn auth_error_hint(&self) -> &'static str {
         if self.deployment_key.is_some() {

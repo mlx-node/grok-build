@@ -95,7 +95,6 @@ pub(crate) fn ctx_with_toggle(toggle: HashMap<String, bool>) -> SubagentSpawnCon
             std::path::Path::new("/tmp/nonexistent-grok-test"),
             xai_grok_login::GrokComConfig::default(),
         )),
-        attribution_callback: None,
         parent_agent_name: None,
         parent_model_agent_type: None,
         allowed_subagent_types: None,

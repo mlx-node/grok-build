@@ -1338,8 +1338,6 @@ pub(crate) async fn run_shell_child(
             "context_window": effective_sampling_config.context_window,
         })),
     );
-    let attribution_callback: Option<xai_grok_sampler::SharedAttributionCallback> =
-        effective_sampling_config.attribution_callback.clone();
     let agent_memory_scope = definition.memory;
     let is_plugin_agent = definition.plugin_name.is_some();
     let yolo_policy_block = xai_grok_workspace::permission::resolution::yolo_disabled_by_policy();
@@ -1479,7 +1477,6 @@ pub(crate) async fn run_shell_child(
         credentials,
         crate::agent::auth_method::new_shared_auth_method_id(Some(ctx.auth_method_id.clone())),
         Some(ctx.auth_manager.clone()),
-        attribution_callback,
         tool_ctx,
         agent_mcp_servers,
         vec![],

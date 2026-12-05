@@ -598,9 +598,6 @@ impl SessionActor {
                 .filter(|a| a.is_xai_auth())
                 .map(|a| a.user_id),
             origin_client: self.origin_client.clone(),
-            // Attribute sampler 401s against the bearer sent on the wire.
-            // `None` for sessions spawned without an `AuthManager` (BYOK direct, certain test fixtures)
-            attribution_callback: self.attribution_callback.clone(),
             bearer_resolver: None,
             supports_backend_search: self.supports_backend_search.get(),
             compactions_remaining: self.compactions_remaining.get(),
@@ -796,7 +793,7 @@ impl SessionActor {
         })
     }
 
-    /// Resolve a dedicated sampler for the Auto-mode classifier model `slug`, stamping session-local auth/attribution like image-describe.
+    /// Resolve a dedicated sampler for the Auto-mode classifier model `slug`, stamping session-local auth like image-describe.
     /// Image-describe relies on the resolver, not a config override, for `base_url`/`api_backend` so credentials stay consistent.
     /// `None` means the caller falls back to the session client and model.
     async fn resolve_auto_classifier_sampler(

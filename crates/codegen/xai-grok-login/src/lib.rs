@@ -7,9 +7,8 @@
 )]
 //! Slimmed authentication subsystem for the local MLX build.
 //!
-//! Keeps BYOK `[auth_provider.<name>]`, static `XAI_API_KEY` env helpers, and
-//! minimal thin no-op stubs for Phase 4B call sites. All xAI OAuth/OIDC/JWT-crypto
-//! and `auth.json` flows are removed.
+//! Keeps BYOK `[auth_provider.<name>]` and static `XAI_API_KEY` env helpers.
+//! All xAI OAuth/OIDC/JWT-crypto and `auth.json` flows are removed.
 #![deny(clippy::indexing_slicing)]
 
 pub use xai_grok_telemetry::unified_log;
@@ -52,57 +51,3 @@ pub use model::{
 };
 pub use side_call_bearer::{SharedAuthKeyProvider, shared_api_key_provider};
 pub use xai_grok_config_types::AuthProviderConfig;
-
-// ---------------------------------------------------------------------------
-// Thin no-op stubs kept only for Phase 4B callers and downstream test targets
-// ---------------------------------------------------------------------------
-
-pub mod attribution {
-    use std::sync::Arc;
-
-    use crate::manager::AuthManager;
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum ConsumerKind {
-        SessionRegistryClient,
-        IdleResumeModelRefresh,
-    }
-
-    #[derive(Debug)]
-    pub struct ShellAttribution;
-
-    impl ShellAttribution {
-        pub fn new(
-            _auth_manager: Arc<AuthManager>,
-            _session_id: Option<String>,
-        ) -> xai_grok_sampler::SharedAttributionCallback {
-            Arc::new(Self)
-        }
-    }
-
-    impl xai_grok_sampler::Auth401AttributionCallback for ShellAttribution {
-        fn record_401(
-            &self,
-            _consumer: xai_grok_sampler::SamplingConsumer,
-            _sent_bearer_suffix: Option<&str>,
-        ) {
-        }
-    }
-
-    pub fn record_consumer_401(
-        _auth_manager: &AuthManager,
-        _session_id: Option<&str>,
-        _kind: ConsumerKind,
-        _op: &str,
-        _sent_bearer_suffix: Option<&str>,
-    ) {
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn reset_test_emit_count() {}
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn test_emit_count() -> usize {
-        0
-    }
-}

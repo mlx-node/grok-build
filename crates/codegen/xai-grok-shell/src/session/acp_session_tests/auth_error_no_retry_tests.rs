@@ -13,7 +13,7 @@ fn auth_manager() -> Arc<AuthManager> {
     ))
 }
 
-/// Build a `SamplingErrorInfo` of kind Auth, the same shape the inner `OaiCompatClient` reports after recording its own attribution.
+/// Build a `SamplingErrorInfo` of kind Auth, the same shape the inner `OaiCompatClient` reports for a 401.
 fn auth_error() -> xai_grok_sampler::SamplingErrorInfo {
     xai_grok_sampler::SamplingErrorInfo {
         kind: xai_grok_sampler::SamplingErrorKind::Auth,
@@ -119,31 +119,9 @@ async fn make_actor_parts_with_method_and_credentials(
     (actor, persistence_rx)
 }
 
-/// Sub-case 1: with no auth_manager the handler falls through and emits no attribution.
+/// With no AuthManager, auth recovery is skipped entirely and the 401 falls through to a terminal error.
+/// Covers BYOK / API-key users.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(attribution_emit_count)]
-async fn no_emit_when_auth_manager_is_none() {
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let (actor, _rx) = make_actor_with_auth_manager(None).await;
-            xai_grok_login::attribution::reset_test_emit_count();
-            let _ = actor
-                .handle_sampling_failure(auth_error(), 0, transient_state(0, true), false)
-                .await;
-            assert_eq!(
-                xai_grok_login::attribution::test_emit_count(),
-                0,
-                "auth arm must not emit attribution when no auth_manager is wired"
-            );
-        })
-        .await;
-}
-
-/// Sub-case 2: with no AuthManager, auth recovery is skipped entirely and the 401 falls through to a terminal error.
-/// Covers BYOK / API-key users where no OIDC refresh is possible.
-#[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(attribution_emit_count)]
 async fn no_recovery_without_auth_manager() {
     let local = tokio::task::LocalSet::new();
     local
@@ -154,18 +132,12 @@ async fn no_recovery_without_auth_manager() {
                 "xai-byok-key".to_string(),
             )
             .await;
-            xai_grok_login::attribution::reset_test_emit_count();
             let result = actor
                 .handle_sampling_failure(auth_error(), 0, transient_state(0, true), false)
                 .await;
             assert!(
                 result.is_err(),
                 "no auth manager must fall through to terminal error"
-            );
-            assert_eq!(
-                xai_grok_login::attribution::test_emit_count(),
-                0,
-                "auth arm must not emit attribution without auth manager"
             );
         })
         .await;
@@ -174,7 +146,6 @@ async fn no_recovery_without_auth_manager() {
 /// Rule: a credential-less 401 on a Length-salvage continuation fails as the 401 — the quiet
 /// truncated-complete arm excludes `Auth` kinds, so it never completes the turn truncated.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(attribution_emit_count)]
 async fn mid_salvage_credential_less_401_is_not_a_truncated_completion() {
     let local = tokio::task::LocalSet::new();
     local
@@ -214,7 +185,6 @@ async fn mid_salvage_credential_less_401_is_not_a_truncated_completion() {
 /// A sampler 401 with API-key auth (BYOK `env_key` / `XAI_API_KEY`) surfaces as a terminal error:
 /// a retry would re-send the same rejected key.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(attribution_emit_count)]
 async fn sampler_401_with_api_key_auth_skips_refresh_and_surfaces_error() {
     let local = tokio::task::LocalSet::new();
     local
@@ -242,7 +212,6 @@ async fn sampler_401_with_api_key_auth_skips_refresh_and_surfaces_error() {
 /// Per-turn pre-flight refresh must not fire when `creds.auth_type` is `ApiKey` (a BYOK model).
 /// The model's own API key must not be overwritten by the session JWT.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(attribution_emit_count)]
 async fn pre_flight_refresh_skips_api_key_auth_type() {
     let local = tokio::task::LocalSet::new();
     local

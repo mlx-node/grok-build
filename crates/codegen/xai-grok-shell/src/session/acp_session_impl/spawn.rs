@@ -180,7 +180,6 @@ pub(crate) async fn spawn_session_actor(
     credentials: xai_chat_state::Credentials,
     auth_method_id: crate::agent::auth_method::SharedAuthMethodId,
     auth_manager: Option<Arc<AuthManager>>,
-    attribution_callback: Option<xai_grok_sampler::SharedAttributionCallback>,
     mut tool_context: ToolContext,
     mcp_servers: Vec<acp::McpServer>,
     initial_client_mcp_servers: Vec<acp::McpServer>,
@@ -1059,7 +1058,6 @@ pub(crate) async fn spawn_session_actor(
         sampler_retry_policy,
         sampler_event_tx,
     );
-    let attribution_callback_for_handle = attribution_callback.clone();
     let agent_name_for_handle = initial_agent_type
         .as_deref()
         .unwrap_or(crate::agent::config::DEFAULT_AGENT_TYPE)
@@ -1303,7 +1301,6 @@ pub(crate) async fn spawn_session_actor(
         transient_episode_start: std::cell::Cell::new(None),
         auth_method_id,
         model_auth_memo: std::cell::RefCell::new(None),
-        attribution_callback,
         auth_manager,
         is_chat_kind,
         state,
@@ -1777,7 +1774,6 @@ pub(crate) async fn spawn_session_actor(
         plan_mode: plan_mode.clone(),
         force_compact,
         permission_handle: permissions_for_handle,
-        attribution_callback: attribution_callback_for_handle,
         agent_name: agent_name_for_handle,
         managed_mcp_proxy_base_url,
         session_default_agent_profile,
@@ -1865,7 +1861,6 @@ pub(crate) async fn spawn_session_on_thread(
     credentials: xai_chat_state::Credentials,
     auth_method_id: crate::agent::auth_method::SharedAuthMethodId,
     auth_manager: Option<Arc<AuthManager>>,
-    attribution_callback: Option<xai_grok_sampler::SharedAttributionCallback>,
     tool_context: ToolContext,
     mcp_servers: Vec<acp::McpServer>,
     initial_client_mcp_servers: Vec<acp::McpServer>,
@@ -2058,7 +2053,6 @@ pub(crate) async fn spawn_session_on_thread(
                     credentials,
                     auth_method_id,
                     auth_manager,
-                    attribution_callback,
                     tool_context,
                     mcp_servers,
                     initial_client_mcp_servers,

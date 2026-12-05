@@ -358,10 +358,6 @@ pub struct SamplingClient {
     default_headers: HeaderMap,
     base_url: String,
     defaults: ClientDefaults,
-    /// Optional 401-attribution hook.
-    /// The shell wires this to emit a structured event at every UNAUTHORIZED arm so 401s can be bucketed by stale-snapshot vs. live-token-rejected.
-    /// `None` for sampler-only callers and tests.
-    attribution_callback: Option<crate::attribution::SharedAttributionCallback>,
     /// Per-request bearer override. See `SamplerConfig::bearer_resolver`.
     bearer_resolver: Option<crate::config::SharedBearerResolver>,
     /// Per-request header injection (OTel traceparent).
@@ -378,10 +374,6 @@ impl std::fmt::Debug for SamplingClient {
         f.debug_struct("SamplingClient")
             .field("base_url", &self.base_url)
             .field("defaults", &self.defaults)
-            .field(
-                "has_attribution_callback",
-                &self.attribution_callback.is_some(),
-            )
             .field("has_bearer_resolver", &self.bearer_resolver.is_some())
             .finish()
     }
@@ -716,7 +708,6 @@ impl SamplingClient {
             default_headers: headers,
             base_url: config.base_url,
             defaults,
-            attribution_callback: config.attribution_callback,
             bearer_resolver: config.bearer_resolver,
             header_injector: config.header_injector,
             extra_body_effort_gate: config.extra_body_effort_gate,
@@ -817,7 +808,7 @@ impl SamplingClient {
     }
 
     /// Tail fragment of the credential in `headers`: `x-api-key` (Messages-API scheme) or `Authorization`.
-    /// The fragment length is [`crate::attribution::BEARER_SUFFIX_LEN`].
+    /// The fragment length is [`xai_grok_auth::BEARER_SUFFIX_LEN`].
     fn sent_fragment_from_headers(headers: &HeaderMap, scheme: &AuthScheme) -> Option<String> {
         let raw = match scheme {
             AuthScheme::XApiKey => headers
@@ -833,7 +824,7 @@ impl SamplingClient {
 
     /// Best-effort *build-time* view of what the next request would carry (resolver-authoritative).
     /// For request-start diagnostics ([`Self::auth_info`]) only.
-    /// 401 attribution must use the fragment captured by [`Self::post`], which cannot race a recovery.
+    /// A 401 is classified from the fragment captured by [`Self::post`], which cannot race a recovery.
     fn current_sent_bearer_suffix(&self) -> Option<String> {
         if self.bearer_resolver.is_some() {
             return self
@@ -843,19 +834,6 @@ impl SamplingClient {
                 .map(|s| bearer_suffix(&s).to_string());
         }
         Self::sent_fragment_from_headers(&self.default_headers, &self.defaults.auth_scheme)
-    }
-
-    /// Invoke the optional 401 attribution callback for one logical 401 response.
-    /// The emit happens at the lowest layer that saw the status, so higher layers that react to a 401 must not emit a duplicate event.
-    /// `sent_suffix` is the fragment [`Self::post`] captured for the rejected request.
-    fn record_401_attribution(
-        &self,
-        consumer: crate::attribution::SamplingConsumer,
-        sent_suffix: Option<&str>,
-    ) {
-        if let Some(cb) = self.attribution_callback.as_ref() {
-            cb.record_401(consumer, sent_suffix);
-        }
     }
 
     pub fn auth_info(&self) -> crate::sampling_log::AuthInfo {
@@ -926,7 +904,7 @@ impl SamplingClient {
         Ok(request)
     }
 
-    /// `sent_bearer` is the fragment [`Self::post`] captured for the request that produced `response` (401 attribution).
+    /// `sent_bearer` is the fragment [`Self::post`] captured for the request that produced `response`.
     async fn handle_response(
         &self,
         response: reqwest::Response,
@@ -940,10 +918,6 @@ impl SamplingClient {
 
         if !status.is_success() {
             if status == reqwest::StatusCode::UNAUTHORIZED {
-                self.record_401_attribution(
-                    crate::attribution::SamplingConsumer::ChatCompletions,
-                    sent_bearer,
-                );
                 let server_message = user_facing_api_error_message(status, bytes.as_ref());
                 return Err(auth_rejected(
                     format!("Unauthorized (401): {server_message}"),
@@ -1181,10 +1155,6 @@ impl SamplingClient {
         if !status.is_success() {
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 span_timing.span().record(ERROR, "unauthorized (401)");
-                self.record_401_attribution(
-                    crate::attribution::SamplingConsumer::ChatCompletionsStream,
-                    sent_bearer.as_deref(),
-                );
                 let endpoint = self.endpoint("chat/completions");
                 let body = response.bytes().await.unwrap_or_default();
                 let server_message = user_facing_api_error_message(status, body.as_ref());
@@ -1401,10 +1371,6 @@ impl SamplingClient {
 
         if !status.is_success() {
             if status == reqwest::StatusCode::UNAUTHORIZED {
-                self.record_401_attribution(
-                    crate::attribution::SamplingConsumer::Responses,
-                    sent_bearer.as_deref(),
-                );
                 let endpoint = self.endpoint("responses");
                 let server_message = user_facing_api_error_message(status, bytes.as_ref());
                 return Err(auth_rejected(
@@ -1565,10 +1531,6 @@ impl SamplingClient {
         if !status.is_success() {
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 span_timing.span().record(ERROR, "unauthorized (401)");
-                self.record_401_attribution(
-                    crate::attribution::SamplingConsumer::ResponsesStream,
-                    sent_bearer.as_deref(),
-                );
                 let endpoint = self.endpoint("responses");
                 let body = response.bytes().await.unwrap_or_default();
                 let server_message = user_facing_api_error_message(status, body.as_ref());
@@ -1758,10 +1720,6 @@ impl SamplingClient {
 
         if !status.is_success() {
             if status == reqwest::StatusCode::UNAUTHORIZED {
-                self.record_401_attribution(
-                    crate::attribution::SamplingConsumer::Messages,
-                    sent_bearer.as_deref(),
-                );
                 let endpoint = self.endpoint("messages");
                 let server_message = user_facing_api_error_message(status, bytes.as_ref());
                 return Err(auth_rejected(
@@ -1892,10 +1850,6 @@ impl SamplingClient {
         if !status.is_success() {
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 span_timing.span().record(ERROR, "unauthorized (401)");
-                self.record_401_attribution(
-                    crate::attribution::SamplingConsumer::MessagesStream,
-                    sent_bearer.as_deref(),
-                );
                 let endpoint = self.endpoint("messages");
                 let body = response.bytes().await.unwrap_or_default();
                 let server_message = user_facing_api_error_message(status, body.as_ref());
@@ -2305,12 +2259,6 @@ fn stream_collect_error(info: SamplingErrorInfo) -> SamplingError {
 mod tests {
     use super::*;
 
-    fn nth<T>(xs: &[T], i: usize) -> &T {
-        let Some(x) = xs.get(i) else {
-            panic!("expected item {i}, got {} items", xs.len());
-        };
-        x
-    }
     use axum::{Router, body::Bytes, routing::post};
     use indexmap::IndexMap;
     use tokio::net::TcpListener;
@@ -3240,31 +3188,12 @@ mod tests {
         assert!(ua.starts_with(&format!("{}/{}", AGENT_PRODUCT, agent_version)));
     }
 
-    /// Counts callbacks for assertions in the tests below.
-    #[derive(Default, Debug)]
-    struct CountingCallback {
-        invocations: std::sync::Mutex<Vec<(crate::attribution::SamplingConsumer, Option<String>)>>,
-    }
-
     #[derive(Debug)]
     struct StaticBearerResolver(&'static str);
 
     impl crate::config::BearerResolver for StaticBearerResolver {
         fn current_bearer(&self) -> Option<String> {
             Some(self.0.to_string())
-        }
-    }
-
-    impl crate::attribution::Auth401AttributionCallback for CountingCallback {
-        fn record_401(
-            &self,
-            consumer: crate::attribution::SamplingConsumer,
-            sent_bearer: Option<&str>,
-        ) {
-            self.invocations
-                .lock()
-                .unwrap()
-                .push((consumer, sent_bearer.map(|s| s.to_string())));
         }
     }
 
@@ -3284,7 +3213,7 @@ mod tests {
         assert_eq!(bearer.as_deref(), Some("r-1234567890"));
         assert_eq!(
             bearer.as_deref().map(str::len),
-            Some(crate::attribution::BEARER_SUFFIX_LEN),
+            Some(xai_grok_auth::BEARER_SUFFIX_LEN),
         );
     }
 
@@ -3305,7 +3234,7 @@ mod tests {
         assert_eq!(bearer.as_deref(), Some("c-key-abc123"));
         assert_eq!(
             bearer.as_deref().map(str::len),
-            Some(crate::attribution::BEARER_SUFFIX_LEN),
+            Some(xai_grok_auth::BEARER_SUFFIX_LEN),
         );
     }
 
@@ -3325,9 +3254,9 @@ mod tests {
         assert!(bearer.is_none());
     }
 
-    /// The race this design closes: a 401 triggers a recovery that rotates the resolver.
-    /// A record-time re-read would then attribute a bearer the rejected request never carried.
-    /// The attributed fragment must be the one captured when the request was built.
+    /// A 401 triggers a recovery that rotates the resolver.
+    /// A re-read after the response would then describe a bearer the rejected request never carried.
+    /// The 401 is classified from the fragment captured when the request was built.
     #[test]
     fn post_capture_is_immune_to_resolver_rotation_after_build() {
         #[derive(Debug)]
@@ -3353,15 +3282,15 @@ mod tests {
             sent_bearer: sent_at_build,
             ..
         } = client.post("https://example.test/v1/responses");
-        // The 401 kicks recovery; the resolver rotates before the callback runs.
+        // The 401 kicks recovery; the resolver rotates before the 401 is classified.
         *resolver.0.lock().unwrap() = "fresh-token-newtail99".to_string();
 
         assert_eq!(
             sent_at_build.as_deref(),
             Some("ken-oldtail1"),
-            "attribution must describe the bearer the rejected request carried"
+            "the capture must describe the bearer the rejected request carried"
         );
-        // A record-time re-read would report the rotated token, not the build-time capture.
+        // A re-read now would report the rotated token, not the build-time capture.
         assert_eq!(
             client.current_sent_bearer_suffix().as_deref(),
             Some("en-newtail99"),
@@ -3438,41 +3367,9 @@ mod tests {
         assert!(request.headers().get(AUTHORIZATION).is_none());
     }
 
-    /// The callback receives the `post()`-captured fragment only; the full bearer never crosses the crate boundary.
+    /// When a bearer_resolver is wired but returns `None`, `auth_info` must report no bearer (not the construction-time default header seed).
     #[test]
-    fn record_401_attribution_invokes_callback_with_captured_bearer() {
-        let cb = std::sync::Arc::new(CountingCallback::default());
-        let cb_dyn: crate::attribution::SharedAttributionCallback = cb.clone();
-        let cfg = SamplerConfig {
-            api_key: Some("the-bearer-1234567890-extra-tail".to_string()),
-            api_backend: ApiBackend::ChatCompletions,
-            attribution_callback: Some(cb_dyn),
-            bearer_resolver: None,
-            ..minimal_config()
-        };
-        let client = SamplingClient::new(cfg).expect("client should build");
-        let SentRequest { sent_bearer, .. } =
-            client.post("https://example.test/v1/chat/completions");
-        client.record_401_attribution(
-            crate::attribution::SamplingConsumer::ChatCompletionsStream,
-            sent_bearer.as_deref(),
-        );
-        let calls = cb.invocations.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(
-            nth(&calls, 0).0,
-            crate::attribution::SamplingConsumer::ChatCompletionsStream
-        );
-        assert_eq!(nth(&calls, 0).1.as_deref(), Some("0-extra-tail"));
-        assert_eq!(
-            nth(&calls, 0).1.as_deref().map(str::len),
-            Some(crate::attribution::BEARER_SUFFIX_LEN),
-        );
-    }
-
-    /// When a bearer_resolver is wired but returns `None`, attribution must report no sent bearer (not the construction-time default header seed).
-    #[test]
-    fn bearer_resolver_none_attribution_ignores_default_headers() {
+    fn bearer_resolver_none_auth_info_ignores_default_headers() {
         #[derive(Debug)]
         struct EmptyResolver;
         impl crate::config::BearerResolver for EmptyResolver {
@@ -3491,7 +3388,7 @@ mod tests {
         assert_eq!(
             client.current_sent_bearer_suffix(),
             None,
-            "resolver None must not attribute a stripped default seed"
+            "resolver None must not report a stripped default seed"
         );
     }
 

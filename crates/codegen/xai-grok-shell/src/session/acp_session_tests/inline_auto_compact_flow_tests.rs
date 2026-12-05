@@ -77,7 +77,6 @@ async fn create_test_actor(
         rebuild_spec: crate::session::agent_rebuild::test_rebuild_spec_default(),
         auth_method_id: test_auth_method_id("test-auth"),
         model_auth_memo: std::cell::RefCell::new(None),
-        attribution_callback: None,
         auth_manager: None,
         is_chat_kind: false,
         state,

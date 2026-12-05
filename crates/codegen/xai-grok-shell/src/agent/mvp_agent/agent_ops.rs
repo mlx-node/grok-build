@@ -3532,14 +3532,6 @@ impl MvpAgent {
                 alpha_test_key: self.alpha_test_key(),
                 client_version: sampling_config.client_version.clone(),
             };
-            let attribution_callback: Option<
-                xai_grok_sampler::SharedAttributionCallback,
-            > = Some(
-                xai_grok_login::attribution::ShellAttribution::new(
-                    self.auth_manager.clone(),
-                    Some(session_info.id.0.to_string()),
-                ),
-            );
             let agent_hook_registry_override = agent_definition
                 .hooks
                 .as_ref()
@@ -3631,7 +3623,6 @@ impl MvpAgent {
                     credentials,
                     auth_method_id,
                     auth_manager,
-                    attribution_callback,
                     tool_ctx,
                     mcp_servers,
                     initial_client_mcp_servers,

@@ -143,7 +143,6 @@ impl MvpAgent {
         let session_env = ps
             .map(|h| h.tool_context.session_env.clone())
             .unwrap_or_else(|| std::sync::Arc::new(std::collections::HashMap::new()));
-        let parent_attribution_callback = ps.and_then(|h| h.attribution_callback.clone());
         let parent_agent_name = ps.map(|h| h.agent_name.clone());
         let parent_managed_mcp_proxy_base_url = ps.map(|h| h.managed_mcp_proxy_base_url.clone());
         let (
@@ -313,7 +312,6 @@ impl MvpAgent {
             image_description_model: self.resolve_image_description_model(),
             workspace_ops: parent_workspace_ops.clone(),
             auth_manager: am.clone(),
-            attribution_callback: parent_attribution_callback,
             parent_agent_name,
             parent_model_agent_type,
             allowed_subagent_types: parent_handle

@@ -1004,7 +1004,6 @@ pub(crate) fn execute(
                     let registry = SessionRegistryClient::new(&proxy_base, String::new())
                         .with_deployment_key(deployment_key)
                         .with_alpha_test_key(alpha_test_key)
-                        .with_session_id(session_id.clone())
                         .with_auth(auth_manager.clone());
                     Some((auth_manager, registry))
                 });
