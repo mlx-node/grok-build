@@ -26,7 +26,6 @@ pub mod meta;
 pub mod model;
 pub mod side_call_bearer;
 pub mod token_output;
-pub mod token_type;
 
 pub use auth_provider::{
     AuthProviderRef, PROVIDER_TIMEOUT_CEILING_SECS, PROVIDER_TOKEN_EXPIRY_SKEW_SECS,

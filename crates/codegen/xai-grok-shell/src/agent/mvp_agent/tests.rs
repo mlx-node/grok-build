@@ -637,7 +637,9 @@ fn acp_meta_agent_profile_retired_builtin_fails_closed_unless_custom_file_exists
 
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
-        agent.set_auth_method(acp::AuthMethodId::new("cached_token"));
+        agent.set_auth_method(acp::AuthMethodId::new(
+            crate::agent::auth_method::XAI_API_KEY_METHOD_ID,
+        ));
         let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
             acp::ClientCapabilities::new()
                 .fs(acp::FileSystemCapabilities::new())
@@ -772,7 +774,9 @@ fn acp_meta_agent_profile_explore_ignores_project_override_and_stays_read_only()
 
         // End-to-end through session/new: the live workspace toolset must stay read-only.
         let agent = build_minimal_agent_for_tests();
-        agent.set_auth_method(acp::AuthMethodId::new("cached_token"));
+        agent.set_auth_method(acp::AuthMethodId::new(
+            crate::agent::auth_method::XAI_API_KEY_METHOD_ID,
+        ));
         let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
             acp::ClientCapabilities::new()
                 .fs(acp::FileSystemCapabilities::new())
@@ -1346,7 +1350,9 @@ fn untrusted_workspace_ignores_project_agent_for_grok_agent_and_config_name() {
         crate::agent::folder_trust::record_for_test(untrusted.path(), false);
 
         let agent = build_minimal_agent_for_tests();
-        agent.set_auth_method(acp::AuthMethodId::new("cached_token"));
+        agent.set_auth_method(acp::AuthMethodId::new(
+            crate::agent::auth_method::XAI_API_KEY_METHOD_ID,
+        ));
         let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
             acp::ClientCapabilities::new()
                 .fs(acp::FileSystemCapabilities::new())
@@ -1473,7 +1479,9 @@ fn file_toolset_hashline_parses_in_config_and_fails_closed_at_session_spawn() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
         agent.cfg.borrow_mut().toolset.file_toolset = parsed.toolset.file_toolset;
-        agent.set_auth_method(acp::AuthMethodId::new("cached_token"));
+        agent.set_auth_method(acp::AuthMethodId::new(
+            crate::agent::auth_method::XAI_API_KEY_METHOD_ID,
+        ));
         let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
             acp::ClientCapabilities::new()
                 .fs(acp::FileSystemCapabilities::new())
@@ -2819,6 +2827,22 @@ async fn workflows_stop_route_stops_the_run_through_the_sessions_request_service
         .expect_err("unknown session is a JSON-RPC error");
     assert_eq!(err.code, acp::Error::invalid_params().code);
 }
+/// The agent serves only `xai.api_key`, so another method id is an unsupported parameter, whatever `preferred_method` says.
+#[test]
+fn authenticate_rejects_other_methods_as_unsupported() {
+    run_local_for_bridge_test(|| async {
+        let agent = build_minimal_agent_for_tests();
+        agent.cfg.borrow_mut().grok_com_config.preferred_method =
+            Some(xai_grok_login::PreferredAuthMethod::ApiKey);
+        let err = acp::Agent::authenticate(
+            &agent,
+            acp::AuthenticateRequest::new(acp::AuthMethodId::new("cached_token")),
+        )
+        .await
+        .expect_err("cached_token is not served");
+        assert_eq!(err.code, acp::Error::invalid_params().code, "{err:?}");
+    });
+}
 /// Rehydration restored a session from the session registry, which this agent never has.
 #[test]
 fn rehydrate_is_not_an_agent_method() {
@@ -3625,31 +3649,6 @@ fn on_demand_enabled_from_remote_settings() {
     let rs: crate::util::config::RemoteSettings = serde_json::from_value(json).unwrap();
     assert_eq!(rs.on_demand_enabled, None);
 }
-/// Regression for a 401 sequence seen in production. After a long idle window, the auth manager may have no live token by the time `session/new` runs.
-/// For session-based auth methods we MUST still report `SessionToken` so chat_state credentials retain the session-token shape. `try_refresh_session_token` then runs on the next prompt instead of early-returning.
-#[tokio::test(flavor = "current_thread")]
-async fn auth_type_session_based_no_current_returns_session_token() {
-    for method_id in [
-        crate::agent::auth_method::CACHED_TOKEN_AUTH_METHOD_ID,
-        crate::agent::auth_method::GROK_COM_METHOD_ID,
-        crate::agent::auth_method::OIDC_METHOD_ID,
-    ] {
-        let agent = build_minimal_agent_for_tests();
-        agent.set_auth_method(acp::AuthMethodId::new(method_id));
-        assert!(
-            agent.auth_manager.current().is_none(),
-            "{method_id}: precondition: AuthManager has no current token",
-        );
-        assert_eq!(
-            agent.auth_type(),
-            xai_chat_state::AuthType::SessionToken,
-            "{method_id}: session-based auth must report SessionToken even \
-                 without a live token -- otherwise chat_state gets locked into \
-                 auth_type = ApiKey and try_refresh_session_token will skip \
-                 every subsequent refresh attempt.",
-        );
-    }
-}
 /// BYOK guard. Users with `xai.api_key` must continue to report `ApiKey` regardless of live-token state.
 /// BYOK sessions have nothing to refresh.
 /// Reporting `SessionToken` would route through cli-chat-proxy paths (image_gen / video_gen base_url) that don't apply to BYOK keys.
@@ -3675,80 +3674,6 @@ async fn auth_type_no_method_id_no_current_returns_api_key() {
     assert!(agent.auth_method_id.load().is_none());
     assert!(agent.auth_manager.current().is_none());
     assert_eq!(agent.auth_type(), xai_chat_state::AuthType::ApiKey,);
-}
-/// Minimal agent whose `grok_com_config` sets `disable_api_key_auth = true`.
-fn build_agent_with_api_key_auth_disabled() -> MvpAgent {
-    use crate::agent::config::Config as AgentConfig;
-    use xai_grok_login::{AuthManager, GrokComConfig};
-    let temp_dir = tempfile::tempdir().unwrap();
-    let auth_manager =
-        std::sync::Arc::new(AuthManager::new(temp_dir.path(), GrokComConfig::default()));
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let gateway = GatewaySender::new(tx);
-    let mut cfg = AgentConfig::default();
-    cfg.grok_com_config.disable_api_key_auth = Some(true);
-    MvpAgent::new(gateway, &cfg, auth_manager, None, None).expect("valid test config")
-}
-/// Deployment-key / managed-config user: `XAI_API_KEY` resolves and the kill switch is off.
-/// A dead `cached_token` MUST then fall through to `xai.api_key` (no browser).
-/// This is the exact regression the fallthrough fixes.
-#[tokio::test(flavor = "current_thread")]
-#[serial_test::serial]
-async fn cached_token_fallthrough_prefers_api_key_for_deployment_key() {
-    use crate::agent::auth_method::{XAI_API_KEY_ENV_VAR, XAI_API_KEY_METHOD_ID};
-    use xai_grok_test_support::EnvGuard;
-    let _lockdown = EnvGuard::unset("GROK_DISABLE_API_KEY_AUTH");
-    let _key = EnvGuard::set(XAI_API_KEY_ENV_VAR, "test-deployment-key");
-    let agent = build_minimal_agent_for_tests();
-    assert_eq!(
-        agent
-            .cached_token_fallthrough_method_id()
-            .as_ref()
-            .map(|id| id.0.as_ref()),
-        Some(XAI_API_KEY_METHOD_ID),
-        "deployment-key user (XAI_API_KEY set, no kill switch) must fall \
-         through to xai.api_key on a dead cached_token -- not interactive login",
-    );
-}
-/// In the local MLX build, `api_key_auth_disabled()` is always `false`, so `XAI_API_KEY`
-/// still falls through to `xai.api_key` even if `disable_api_key_auth = true` is present in config.
-#[tokio::test(flavor = "current_thread")]
-#[serial_test::serial]
-async fn cached_token_fallthrough_keeps_api_key_in_mlx_build() {
-    use crate::agent::auth_method::{XAI_API_KEY_ENV_VAR, XAI_API_KEY_METHOD_ID};
-    use xai_grok_test_support::EnvGuard;
-    let _lockdown = EnvGuard::unset("GROK_DISABLE_API_KEY_AUTH");
-    let _key = EnvGuard::set(XAI_API_KEY_ENV_VAR, "test-deployment-key");
-    let agent = build_agent_with_api_key_auth_disabled();
-    assert_eq!(
-        agent
-            .cached_token_fallthrough_method_id()
-            .as_ref()
-            .map(|id| id.0.as_ref()),
-        Some(XAI_API_KEY_METHOD_ID),
-    );
-}
-/// No advertiseable credentials at all (no env key, no kill switch): the user genuinely needs to log in.
-/// The fallthrough is interactive `grok.com`.
-#[tokio::test(flavor = "current_thread")]
-#[serial_test::serial]
-async fn cached_token_fallthrough_falls_to_grok_com_without_credentials() {
-    use crate::agent::auth_method::{
-        GROK_COM_METHOD_ID, LEGACY_XAI_API_KEY_ENV_VAR, XAI_API_KEY_ENV_VAR,
-    };
-    use xai_grok_test_support::EnvGuard;
-    let _lockdown = EnvGuard::unset("GROK_DISABLE_API_KEY_AUTH");
-    let _new = EnvGuard::unset(XAI_API_KEY_ENV_VAR);
-    let _legacy = EnvGuard::unset(LEGACY_XAI_API_KEY_ENV_VAR);
-    let agent = build_minimal_agent_for_tests();
-    assert_eq!(
-        agent
-            .cached_token_fallthrough_method_id()
-            .as_ref()
-            .map(|id| id.0.as_ref()),
-        Some(GROK_COM_METHOD_ID),
-        "no API-key creds and no kill switch -> interactive grok.com login",
-    );
 }
 #[tokio::test]
 async fn data_collection_and_analytics_disabled_in_mlx_build() {
@@ -4334,7 +4259,9 @@ fn chat_session_spawn_options_matches_thin_profile() {
 }
 /// Drives the real `session/new` path so a later `load_session_inner` is a genuine attach.
 async fn new_root_session(agent: &MvpAgent, cwd: &std::path::Path) -> acp::SessionId {
-    agent.set_auth_method(acp::AuthMethodId::new("cached_token"));
+    agent.set_auth_method(acp::AuthMethodId::new(
+        crate::agent::auth_method::XAI_API_KEY_METHOD_ID,
+    ));
     let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
         acp::ClientCapabilities::new()
             .fs(acp::FileSystemCapabilities::new())
@@ -5213,7 +5140,9 @@ async fn spawn_seeds_root_conversation_group_in_turn_config() {
     local
         .run_until(async {
             let agent = build_minimal_agent_for_tests();
-            agent.set_auth_method(acp::AuthMethodId::new("cached_token"));
+            agent.set_auth_method(acp::AuthMethodId::new(
+                crate::agent::auth_method::XAI_API_KEY_METHOD_ID,
+            ));
             let temp_dir = tempfile::tempdir().expect("temp session cwd");
             let cwd = xai_grok_paths::AbsPathBuf::new(temp_dir.path().to_path_buf())
                 .expect("absolute temp session cwd");
@@ -5271,7 +5200,9 @@ async fn active_session_lease_follows_actor_lifetime() {
     local
         .run_until(async {
             let agent = build_minimal_agent_for_tests();
-            agent.set_auth_method(acp::AuthMethodId::new("cached_token"));
+            agent.set_auth_method(acp::AuthMethodId::new(
+                crate::agent::auth_method::XAI_API_KEY_METHOD_ID,
+            ));
             let temp_dir = tempfile::tempdir().expect("temp session cwd");
             let cwd = xai_grok_paths::AbsPathBuf::new(temp_dir.path().to_path_buf())
                 .expect("absolute temp session cwd");
@@ -7568,7 +7499,9 @@ async fn spawn_and_register_session_releases_cfg_borrow_before_await() {
     local
         .run_until(async {
             let agent = build_minimal_agent_for_tests();
-            agent.set_auth_method(acp::AuthMethodId::new("cached_token"));
+            agent.set_auth_method(acp::AuthMethodId::new(
+                crate::agent::auth_method::XAI_API_KEY_METHOD_ID,
+            ));
             let temp_dir = tempfile::tempdir().expect("temp session cwd");
             let cwd = xai_grok_paths::AbsPathBuf::new(temp_dir.path().to_path_buf())
                 .expect("absolute temp session cwd");

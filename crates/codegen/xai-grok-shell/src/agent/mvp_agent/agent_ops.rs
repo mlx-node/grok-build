@@ -5,7 +5,6 @@
 use super::*;
 use crate::agent::config::TraceUploadEndpoints;
 use crate::sampling::EffortTarget;
-use xai_grok_login::PreferredAuthMethod;
 use xai_grok_tools::implementations::grok_build::task::backend::SubagentBackend;
 use xai_tty_utils::ProcessScope;
 struct SessionConfigInputs {
@@ -24,23 +23,6 @@ fn byok_from_models(
         .and_then(|m| m.own_credential())
         .or_else(|| models.get(current).and_then(|m| m.own_credential()))
         .or_else(|| models.values().find_map(|m| m.own_credential()))
-}
-struct MissingSessionCtx {
-    has_session_key: bool,
-    has_own_credentials: bool,
-    is_session_based_auth: bool,
-    preferred: Option<PreferredAuthMethod>,
-}
-/// Warn only when a missing session is a real failure, not on API-key hosts.
-fn should_warn_missing_session(ctx: MissingSessionCtx) -> bool {
-    if ctx.has_session_key || ctx.has_own_credentials {
-        return false;
-    }
-    match ctx.preferred {
-        Some(PreferredAuthMethod::Oidc) => true,
-        Some(PreferredAuthMethod::ApiKey) => false,
-        None => ctx.is_session_based_auth,
-    }
 }
 /// The stored fields a settings poll may replace. Snapshotted before the fetch so a full reapply landing mid-fetch makes the poll skip.
 type PolledFields = Vec<xai_grok_config_types::RemoteRequestEncoding>;
@@ -135,13 +117,6 @@ impl MvpAgent {
         self.cfg.borrow().endpoints.deployment_key.is_some()
             || self.auth_manager.current_or_expired().is_some_and(|a| a.is_xai_auth())
     }
-    /// `true` for session-based ACP auth methods.
-    fn is_session_based_auth(&self) -> bool {
-        self.auth_method_id
-            .load()
-            .as_deref()
-            .is_some_and(crate::agent::auth_method::is_session_based_method)
-    }
     /// Publish the current ACP auth method into the shared live handle so every running session's per-turn auth gate observes it on its next turn.
     pub(super) fn set_auth_method(&self, id: acp::AuthMethodId) {
         self.auth_method_id.store(Some(std::sync::Arc::new(id)));
@@ -159,26 +134,6 @@ impl MvpAgent {
             .set_process_static_api_key(
                 byok_from_models(&models, preferred_model_id, current.0.as_ref()),
             );
-    }
-    /// Return auth for sync config construction.
-    pub(super) fn current_or_buffered_auth(&self) -> Option<xai_grok_login::GrokAuth> {
-        self.auth_manager
-            .current()
-            .or_else(|| {
-                if self.is_session_based_auth() {
-                    let auth = self.auth_manager.expired_auth();
-                    if auth.is_some() {
-                        xai_grok_telemetry::unified_log::info(
-                            "auth buffered token fallback",
-                            None,
-                            None,
-                        );
-                    }
-                    auth
-                } else {
-                    None
-                }
-            })
     }
     fn has_managed_mcp_auth(&self) -> bool {
         self.auth_manager
@@ -1272,82 +1227,13 @@ impl MvpAgent {
         }
         Ok(ops)
     }
-    /// Derive the current `AuthType` from auth method and auth manager state. Conceptually, `AuthType` describes *which authentication mechanism this session uses*, not *whether we currently have a live bearer*.
-    /// Bearer liveness is tracked by the auth manager; the mechanism is fixed by `auth_method_id`.
-    /// Returns `ApiKey` only when the auth method is BYOK (`xai.api_key`) or no auth method has been selected yet AND no live credential exists. The session-based clause is load-bearing. Without it, chat_state can get locked into `auth_type = ApiKey` and skip token refresh on later prompts.
+    /// Derive the current `AuthType` from the auth manager: `SessionToken` only while it holds a live login.
     pub(crate) fn auth_type(&self) -> xai_chat_state::AuthType {
-        if self.auth_manager.current().is_some() || self.is_session_based_auth() {
+        if self.auth_manager.current().is_some() {
             xai_chat_state::AuthType::SessionToken
         } else {
             xai_chat_state::AuthType::ApiKey
         }
-    }
-    /// Fall through to `xai.api_key` if the startup probe still allows it, else `grok.com`.
-    /// `None` when `preferred_method` is pinned.
-    pub(super) fn cached_token_fallthrough_method_id(
-        &self,
-    ) -> Option<acp::AuthMethodId> {
-        let preferred = self
-            .cfg
-            .borrow()
-            .grok_com_config
-            .effective_preferred_method();
-        let id = auth_method::method_id_after_cached_token_unavailable(
-            auth_method::should_advertise_xai_api_key_with_env_ok(
-                self.cfg.borrow().grok_com_config.api_key_auth_disabled(),
-                self.models_manager.models().values(),
-                self.auth_manager.first_party_env_api_key_ok(),
-            ),
-            preferred,
-        )?;
-        Some(acp::AuthMethodId::new(id))
-    }
-    /// Shared exit for missing/expired/legacy `cached_token`: fall through with `use_oauth` only when the target is interactive `grok.com`.
-    /// When `preferred_method` is pinned, fail instead of falling through.
-    pub(super) async fn authenticate_after_cached_token_unavailable(
-        &self,
-        arguments: acp::AuthenticateRequest,
-    ) -> Result<AuthenticateResponse, acp::Error> {
-        let Some(method_id) = self.cached_token_fallthrough_method_id() else {
-            let preferred = self
-            .cfg
-            .borrow()
-            .grok_com_config
-            .effective_preferred_method();
-            let msg = match preferred {
-                Some(xai_grok_login::PreferredAuthMethod::ApiKey) => {
-                    auth_method::PREFERRED_API_KEY_UNAVAILABLE
-                }
-                _ => auth_method::PREFERRED_OIDC_UNAVAILABLE,
-            };
-            tracing::info!(%msg, "cached_token unavailable; preferred_method forbids fallthrough");
-            xai_grok_telemetry::unified_log::warn(
-                "auth cached_token fallthrough blocked by preferred_method",
-                None,
-                Some(
-                    serde_json::json!({
-                    "preferred_method": preferred.map(|p| format!("{p:?}")),
-                }),
-                ),
-            );
-            return Err(acp::Error::auth_required().data(msg));
-        };
-        let meta = if method_id.0.as_ref() == auth_method::GROK_COM_METHOD_ID {
-            serde_json::json!({ "use_oauth": true }).as_object().cloned()
-        } else {
-            arguments.meta
-        };
-        tracing::info!(fallback = %method_id.0, "cached_token fallthrough");
-        xai_grok_telemetry::unified_log::warn(
-            "auth cached_token fallthrough",
-            None,
-            Some(serde_json::json!({ "fallback": method_id.0.as_ref() })),
-        );
-        acp::Agent::authenticate(
-                self,
-                acp::AuthenticateRequest::new(method_id).meta(meta),
-            )
-            .await
     }
     pub(crate) fn deployment_key(&self) -> Option<String> {
         self.cfg.borrow().endpoints.deployment_key.clone()
@@ -1478,72 +1364,12 @@ impl MvpAgent {
         model: &ModelEntry,
         origin_client: Option<crate::http::OriginClientInfo>,
     ) -> SamplingConfig {
-        let preferred = self
-            .cfg
-            .borrow()
-            .grok_com_config
-            .effective_preferred_method();
-        let prefers_oidc = preferred == Some(PreferredAuthMethod::Oidc);
-        let is_session_based_auth = self.is_session_based_auth();
-        let session = match preferred {
-            Some(PreferredAuthMethod::ApiKey) => None,
-            _ if is_session_based_auth => self.auth_manager.current_or_expired(),
-            _ => None,
-        };
-        let has_session_key = session.is_some();
-        let mut credentials = resolve_credentials(
-            model,
-            session.as_ref().map(|a| a.key.as_str()),
-        );
-        if prefers_oidc && !model.has_own_credentials()
-            && credentials.auth_type == xai_chat_state::AuthType::ApiKey
-        {
-            credentials.api_key = None;
-            credentials.auth_type = xai_chat_state::AuthType::SessionToken;
-        }
+        let mut credentials = resolve_credentials(model, None);
         crate::agent::config::enforce_disable_api_key_auth(
             &mut credentials,
             self.cfg.borrow().grok_com_config.api_key_auth_disabled(),
-            session.as_ref().map(|a| a.key.as_str()),
+            None,
         );
-        if !has_session_key && credentials.auth_type == xai_chat_state::AuthType::ApiKey
-            && !model.has_own_credentials() && is_session_based_auth
-        {
-            tracing::info!(
-                model = model.info().model.as_str(),
-                "auth: overriding auth_type to SessionToken (session-based auth method)",
-            );
-            xai_grok_telemetry::unified_log::info(
-                "auth auth_type override to SessionToken",
-                None,
-                Some(serde_json::json!({ "model": model.info().model.as_str() })),
-            );
-            credentials.auth_type = xai_chat_state::AuthType::SessionToken;
-        }
-        if should_warn_missing_session(MissingSessionCtx {
-            has_session_key,
-            has_own_credentials: model.has_own_credentials(),
-            is_session_based_auth,
-            preferred,
-        }) {
-            tracing::warn!(
-                model = model.info().model.as_str(),
-                is_expired = self.auth_manager.is_expired(),
-                auth_type = ?credentials.auth_type,
-                "auth: prepare_sampling_config has no session key",
-            );
-            xai_grok_telemetry::unified_log::warn(
-                "auth: prepare_sampling_config has no session key",
-                None,
-                Some(
-                    serde_json::json!({
-                    "model": model.info().model.as_str(),
-                    "is_expired": self.auth_manager.is_expired(),
-                    "auth_type": format!("{:?}", credentials.auth_type),
-                }),
-                ),
-            );
-        }
         let cfg = self.cfg.borrow();
         let alpha_test_key = cfg.endpoints.alpha_test_key.clone();
         let client_version = cfg.client_version.clone();

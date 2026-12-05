@@ -222,7 +222,7 @@ impl MvpAgent {
                 .cloned()
                 .unwrap_or_else(|| acp::AuthMethodId::new("default")),
             model_id: parent_model_id,
-            auth: self.current_or_buffered_auth(),
+            auth: self.auth_manager.current(),
             parent_cwd: parent_cwd.clone(),
             parent_session_id: parent_session_id.to_string(),
             active_message_parent_prompt_index: parent_handle

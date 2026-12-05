@@ -823,21 +823,13 @@ mod tests {
         assert!(method_id.is_none());
         assert_eq!(mode, AuthStartMode::Pending);
     }
-    /// Enterprise/BYOK configs MUST. It calls the shell-side `build_auth_methods()` with the exact inputs
-    /// `MvpAgent::initialize()` would compute for an enterprise user. It fails because `startup_auth_metadata()`
+    /// Enterprise/BYOK configs MUST skip the login screen. It calls the shell-side `api_key_auth_methods()` with the input
+    /// `MvpAgent::initialize()` would compute for an enterprise user. It fails if `startup_auth_metadata()`
     /// returns `needs_login = true`.
     #[test]
     fn shell_built_auth_methods_for_byok_user_skip_login_screen() {
-        use xai_grok_shell::agent::auth_method::{AuthMethodsBuildInputs, build_auth_methods};
-        let built = build_auth_methods(AuthMethodsBuildInputs {
-            has_external_api_key: true,
-            has_cached_token: false,
-            has_enterprise_oidc: false,
-            enterprise_oidc_issuer: None,
-            login_label: None,
-            has_auth_provider_command: false,
-            preferred_method: None,
-        });
+        use xai_grok_shell::agent::auth_method::api_key_auth_methods;
+        let built = api_key_auth_methods(true);
         let (needs, label, method_id, mode) = startup_auth_metadata(&built.methods);
         assert!(
             !needs,

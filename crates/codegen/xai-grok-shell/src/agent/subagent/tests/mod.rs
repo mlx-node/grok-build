@@ -2423,42 +2423,6 @@ fn test_model_entry(model_id: &str) -> crate::agent::config::ModelEntry {
         api_base_url: None,
     }
 }
-fn byok_model_entry(model_id: &str) -> crate::agent::config::ModelEntry {
-    crate::agent::config::ModelEntry {
-        api_key: Some("byok-key".to_string()),
-        ..test_model_entry(model_id)
-    }
-}
-#[test]
-fn subagent_auth_type_rule() {
-    use crate::agent::auth_method::{CACHED_TOKEN_AUTH_METHOD_ID, XAI_API_KEY_METHOD_ID};
-    use xai_chat_state::AuthType;
-    let session = acp::AuthMethodId::new(CACHED_TOKEN_AUTH_METHOD_ID);
-    let api_key = acp::AuthMethodId::new(XAI_API_KEY_METHOD_ID);
-    let byok = byok_model_entry("grok-byok");
-    let plain = test_model_entry("grok-plain");
-    assert_eq!(
-            super::subagent_auth_type(Some(&byok), &session),
-            AuthType::ApiKey
-        );
-    assert_eq!(
-            super::subagent_auth_type(Some(&byok), &api_key),
-            AuthType::ApiKey
-        );
-    assert_eq!(
-            super::subagent_auth_type(Some(&plain), &session),
-            AuthType::SessionToken,
-        );
-    assert_eq!(
-            super::subagent_auth_type(Some(&plain), &api_key),
-            AuthType::ApiKey
-        );
-    assert_eq!(
-            super::subagent_auth_type(None, &session),
-            AuthType::SessionToken
-        );
-    assert_eq!(super::subagent_auth_type(None, &api_key), AuthType::ApiKey);
-}
 const SELECTABLE_TOOL: ModelOverrideProvenance = ModelOverrideProvenance::Tool {
     selection: TaskModelSelection::Selectable,
 };

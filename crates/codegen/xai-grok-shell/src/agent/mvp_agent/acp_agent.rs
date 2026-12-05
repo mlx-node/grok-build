@@ -118,7 +118,7 @@ fn resolve_switch_window(
 impl acp::Agent for MvpAgent {
     /// The response meta carries `model_state` so the client can display the available models and the default model. SINGLE-CALL INVARIANT: this method is the sole writer of `self.auth_method_id` during initialization.
     /// It is called exactly once per agent process by the ACP server before any session-creating requests. At that point `auth_method_id` is still `None` (initialized at `MvpAgent::new`).
-    /// The auth-method block below relies on that invariant when it unconditionally writes the default id from `auth_method::build_auth_methods`.
+    /// The auth-method block below relies on that invariant when it unconditionally writes the default id from `auth_method::api_key_auth_methods`.
     #[tracing::instrument(name = "agent.acp_initialize", skip_all)]
     async fn initialize(
         &self,
@@ -241,15 +241,7 @@ impl acp::Agent for MvpAgent {
                 "startup.acp_initialize.auth_methods",
             );
             let _s = region!("startup.acp_initialize.auth_methods", Parent::Inherit);
-            auth_method::build_auth_methods(auth_method::AuthMethodsBuildInputs {
-                has_external_api_key,
-                has_cached_token: false,
-                has_enterprise_oidc: false,
-                enterprise_oidc_issuer: None,
-                login_label: None,
-                has_auth_provider_command: false,
-                preferred_method: Some(xai_grok_login::PreferredAuthMethod::ApiKey),
-            })
+            auth_method::api_key_auth_methods(has_external_api_key)
         };
         let auth_methods = built.methods;
         xai_grok_telemetry::unified_log::info(
@@ -394,30 +386,6 @@ impl acp::Agent for MvpAgent {
             None,
             Some(serde_json::json!({"method": arguments.method_id.0.as_ref()})),
         );
-        if let Some(preferred) = self.cfg.borrow().grok_com_config.effective_preferred_method() {
-            let kind = auth_method::AuthMethodKind::from_id(&arguments.method_id);
-            let allowed = match preferred {
-                xai_grok_login::PreferredAuthMethod::ApiKey => kind.is_api_key(),
-                xai_grok_login::PreferredAuthMethod::Oidc => kind.is_session_based(),
-            };
-            if !allowed {
-                let msg = match preferred {
-                    xai_grok_login::PreferredAuthMethod::ApiKey => {
-                        auth_method::PREFERRED_API_KEY_UNAVAILABLE
-                    }
-                    xai_grok_login::PreferredAuthMethod::Oidc => {
-                        "preferred_method=oidc; API-key auth is not allowed."
-                    }
-                };
-                emit_login_span(
-                    false,
-                    arguments.method_id.0.as_ref(),
-                    None,
-                    Some("preferred_method_mismatch"),
-                );
-                return Err(acp::Error::auth_required().data(msg));
-            }
-        }
         match arguments.method_id.0.as_ref() {
             auth_method::XAI_API_KEY_METHOD_ID => {
                 if self.cfg.borrow().grok_com_config.api_key_auth_disabled() {
