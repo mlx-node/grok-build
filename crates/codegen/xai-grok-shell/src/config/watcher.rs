@@ -1877,7 +1877,7 @@ mod tests {
         assert!(found, "a write must still be detected after read filtering");
     }
 
-    /// Linux only, like the other OS-delivery tests here: while the rest of the suite churns temp files, fseventsd delivers a watched write to every FSEvents client (notify 8 and 9 alike) seconds to over a minute late, or not at all; ~15 ms when the machine is idle. [`config_writes_in_one_debounce_window_coalesce`] covers the coalescing on every OS.
+    /// Linux only, like the other OS-delivery tests here: while the rest of the suite churns temp files, fseventsd delivers a watched write to every FSEvents client (notify 8 and 9 alike) seconds to over a minute late, or not at all; ~15 ms when the machine is idle. [`config_writes_in_one_debounce_window_coalesce`] covers the coalescing on every OS, and `tests/config_watcher_os_delivery.rs` the OS delivery, in a binary of its own.
     #[test]
     #[cfg(target_os = "linux")]
     fn watcher_debounces_rapid_writes() {
