@@ -2281,131 +2281,40 @@ async fn read_parent_sampling_config_ignores_global_default() {
             ctx.models_manager.current_model_id().0.as_ref(),
         );
 }
-/// Every subagent config path must carry the live bearer resolver.
-/// A config frozen at spawn 401s for the rest of the subagent's life once the parent rotates its token (the wake-from-sleep failure mode).
-/// The test uses a first-party base URL so the assertion holds whether the catalog memo reports `NotByok` or `Unknown`.
+/// The inherit-live path carries the parent's chat-state key.
 #[tokio::test]
-async fn read_parent_sampling_config_fallback_wires_bearer_resolver() {
+async fn read_parent_sampling_config_live_carries_the_parents_key() {
     let mut ctx = ctx_with_toggle(HashMap::new());
-    ctx.parent_chat_state = None;
-    ctx.auth_method_id = acp::AuthMethodId::new(
-        crate::agent::auth_method::CACHED_TOKEN_AUTH_METHOD_ID,
-    );
-    ctx.sampling_config.model = "grok-4.5".to_string();
-    ctx.sampling_config.base_url = "https://api.x.ai/v1".to_string();
-    let (config, _) = read_parent_sampling_config(&ctx).await;
-    assert!(config.bearer_resolver.is_some());
-}
-/// The inherit-live path honors `would_strip_fallback_key` like the other two paths.
-/// It used to install the resolver unconditionally, stripping a no-session parent's env-key fallback.
-#[tokio::test]
-async fn read_parent_sampling_config_live_never_strips_a_fallback_key() {
-    let mut ctx = ctx_with_toggle(HashMap::new());
-    ctx.auth_method_id = acp::AuthMethodId::new(
-        crate::agent::auth_method::CACHED_TOKEN_AUTH_METHOD_ID,
-    );
-    ctx.auth = None;
     let chat = spawn_test_parent_chat_state("grok-4.5");
     chat.update_credentials(xai_chat_state::Credentials {
         api_key: Some("xai-env-fallback".to_string()),
-        auth_type: xai_chat_state::AuthType::SessionToken,
+        auth_type: xai_chat_state::AuthType::ApiKey,
         alpha_test_key: None,
         client_version: None,
     });
     ctx.parent_chat_state = Some(chat);
     let (config, _) = read_parent_sampling_config(&ctx).await;
-    assert!(
-            config.bearer_resolver.is_none(),
-            "with no session, the live path must not displace a fallback key"
-        );
     assert_eq!(config.api_key.as_deref(), Some("xai-env-fallback"));
 }
-/// `would_strip_fallback_key` on the inherit-fallback path.
-/// The baseline keeps the env `XAI_API_KEY` even while `auth_type` flips to `SessionToken`, and no resolver may displace it.
+/// The inherit-fallback path carries the spawn baseline's key.
 #[tokio::test]
-async fn read_parent_sampling_config_fallback_never_strips_a_fallback_key() {
+async fn read_parent_sampling_config_fallback_carries_the_baseline_key() {
     let mut ctx = ctx_with_toggle(HashMap::new());
     ctx.parent_chat_state = None;
-    ctx.auth_method_id = acp::AuthMethodId::new(
-        crate::agent::auth_method::CACHED_TOKEN_AUTH_METHOD_ID,
-    );
-    ctx.auth = None;
     ctx.sampling_config.model = "grok-4.5".to_string();
     ctx.sampling_config.base_url = "https://api.x.ai/v1".to_string();
     ctx.sampling_config.api_key = Some("xai-env-fallback".to_string());
     let (config, _) = read_parent_sampling_config(&ctx).await;
-    assert!(config.bearer_resolver.is_none());
     assert_eq!(config.api_key.as_deref(), Some("xai-env-fallback"));
 }
-#[tokio::test]
-async fn read_parent_sampling_config_fallback_no_resolver_for_api_key_method() {
-    let mut ctx = ctx_with_toggle(HashMap::new());
-    ctx.parent_chat_state = None;
-    ctx.auth_method_id = acp::AuthMethodId::new(
-        crate::agent::auth_method::XAI_API_KEY_METHOD_ID,
-    );
-    ctx.sampling_config.model = "grok-4.5".to_string();
-    ctx.sampling_config.base_url = "https://api.x.ai/v1".to_string();
-    let (config, _) = read_parent_sampling_config(&ctx).await;
-    assert!(config.bearer_resolver.is_none());
-}
-/// The override path wires the resolver for a session key regardless of freshness. Hard-expired (the post-sleep 401 window) is the case that matters.
-/// Gating on whether the key is still valid would freeze the subagent for life. The sampler strips the dead seeded key at request time instead.
+/// The override path sends a per-model key, never the session's.
 #[test]
-fn resolve_model_override_wires_resolver_for_fresh_and_hard_expired_session_keys() {
-    for auth in [
-        xai_grok_login::GrokAuth {
-            key: "session-jwt".into(),
-            ..xai_grok_login::GrokAuth::test_default()
-        },
-        xai_grok_login::GrokAuth {
-            key: "hard-expired-session-jwt".into(),
-            create_time: chrono::Utc::now() - chrono::Duration::hours(2),
-            expires_at: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
-            ..xai_grok_login::GrokAuth::test_default()
-        },
-    ] {
-        let key = auth.key.clone();
-        let mut ctx = ctx_with_toggle(HashMap::new());
-        ctx.auth_method_id = acp::AuthMethodId::new(
-            crate::agent::auth_method::CACHED_TOKEN_AUTH_METHOD_ID,
-        );
-        ctx.auth = Some(auth);
-        ctx.available_models
-            .insert("grok-4.5".to_string(), test_model_entry("grok-4.5"));
-        let (config, _) = resolve_model_override_to_config("grok-4.5", &ctx).unwrap();
-        assert!(config.bearer_resolver.is_some(), "key={key}");
-    }
-}
-/// `would_strip_fallback_key` on the override path.
-/// `XAI_API_KEY`'s presence varies by environment, so assert the rule itself rather than one branch of it.
-#[test]
-fn resolve_model_override_to_config_never_strips_a_fallback_key() {
+fn resolve_model_override_to_config_uses_a_byok_models_own_key() {
     let mut ctx = ctx_with_toggle(HashMap::new());
-    ctx.auth_method_id = acp::AuthMethodId::new(
-        crate::agent::auth_method::CACHED_TOKEN_AUTH_METHOD_ID,
-    );
-    ctx.auth = None;
-    ctx.available_models.insert("grok-4.5".to_string(), test_model_entry("grok-4.5"));
-    let (config, _) = resolve_model_override_to_config("grok-4.5", &ctx).unwrap();
-    assert_eq!(
-            config.bearer_resolver.is_some(),
-            config.api_key.is_none(),
-            "with no session, a resolver is installed only when it displaces nothing"
-        );
-}
-/// A wired resolver is the sampler's sole auth source, so it must never displace a per-model key.
-#[test]
-fn resolve_model_override_to_config_no_resolver_for_byok_model() {
-    let mut ctx = ctx_with_toggle(HashMap::new());
-    ctx.auth_method_id = acp::AuthMethodId::new(
-        crate::agent::auth_method::CACHED_TOKEN_AUTH_METHOD_ID,
-    );
     let mut byok = test_model_entry("byok-model");
     byok.api_key = Some("sk-byok".to_string());
     ctx.available_models.insert("byok-model".to_string(), byok);
     let (config, _) = resolve_model_override_to_config("byok-model", &ctx).unwrap();
-    assert!(config.bearer_resolver.is_none());
     assert_eq!(config.api_key.as_deref(), Some("sk-byok"));
 }
 #[tokio::test]

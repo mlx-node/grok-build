@@ -365,12 +365,6 @@ const _: () = {
     assert_send::<SubagentSpawnContext>()
 };
 impl SubagentSpawnContext {
-    /// Would installing a live bearer resolver strip this subagent's only credential? A wired resolver is the sampler's sole auth source, so with no session key at spawn it must not displace a fallback key (env `XAI_API_KEY`).
-    /// Keyed on the resolved config key, not the session cache alone. The cache is empty in exactly the post-wake / mid-refresh states the resolver targets, and gating on it would freeze the subagent for life.
-    /// Shared by all three resolver-wiring paths so they cannot drift.
-    fn would_strip_fallback_key(&self, resolved_api_key: Option<&str>) -> bool {
-        self.auth.is_none() && resolved_api_key.is_some()
-    }
     /// Resolve `auto_compact_threshold_percent` for the subagent's actual model id, picked by `resolve_subagent_sampling_config`, not the parent's.
     /// Walks the same precedence as the main session's resolver: env > user [model.<id>] > user [session] > GB per-model > GB global > 85.
     /// The GB per-model tier is read from `available_models` (the same catalog used to pick the subagent's `SamplerConfig`). User TOML and GB global tiers are sourced from the parent's snapshot captured at spawn-context build time.
@@ -704,37 +698,6 @@ fn log_subagent_model_resolution(
         })),
     );
 }
-/// Session-token bearer resolver for a subagent config, over the parent's `AuthManager` (wire-valid only).
-/// Without it the subagent runs forever on the `api_key` frozen at spawn and 401s once the parent rotates the token.
-/// Gated exactly like the parent session's resolver (`auth_method::session_token_auth_gate`); all three subagent config paths go through this.
-fn session_bearer_resolver(
-    ctx: &SubagentSpawnContext,
-    byok: crate::agent::auth_method::ModelByok,
-    base_url: &str,
-) -> Option<xai_grok_sampler::SharedBearerResolver> {
-    use crate::agent::auth_method;
-    auth_method::session_token_auth_gate(
-        auth_method::is_session_based_method(&ctx.auth_method_id),
-        byok,
-        crate::util::is_xai_api_url(base_url),
-    )
-    .then(|| {
-        xai_grok_login::credential_provider::WireValidBearerResolver::shared(
-            ctx.auth_manager.clone(),
-        )
-    })
-}
-/// [`session_bearer_resolver`] for an inherited config, where only the model string is known: BYOK comes from the catalog memo.
-fn inherited_bearer_resolver(
-    ctx: &SubagentSpawnContext,
-    model: &str,
-    base_url: &str,
-) -> Option<xai_grok_sampler::SharedBearerResolver> {
-    let byok = crate::agent::config::resolve_model_auth_facts_and_provider(model)
-        .0
-        .byok;
-    session_bearer_resolver(ctx, byok, base_url)
-}
 fn parent_catalog_model_id(ctx: &SubagentSpawnContext, routing_model: &str) -> acp::ModelId {
     let models = ctx.models_manager.models();
     resolve_catalog_key(&models, &ctx.model_id)
@@ -760,7 +723,6 @@ async fn read_parent_sampling_config(
                 .map(|r| r.auth_scheme)
                 .unwrap_or_default();
             let inherited_base_url = cfg.base_url.clone();
-            let strip_guard = ctx.would_strip_fallback_key(creds.api_key.as_deref());
             let catalog_model_id = parent_catalog_model_id(ctx, &cfg.model);
             let supports_backend_search = ctx
                 .models_manager
@@ -803,11 +765,7 @@ async fn read_parent_sampling_config(
                 user_id: ctx.sampling_config.user_id.clone(),
                 origin_client: ctx.sampling_config.origin_client.clone(),
                 attribution_callback: ctx.attribution_callback.clone(),
-                bearer_resolver: if strip_guard {
-                    None
-                } else {
-                    inherited_bearer_resolver(ctx, &cfg.model, &inherited_base_url)
-                },
+                bearer_resolver: None,
                 supports_backend_search,
                 compactions_remaining: ctx
                     .models_manager
@@ -852,11 +810,6 @@ async fn read_parent_sampling_config(
         })),
     );
     let mut fallback = ctx.sampling_config.clone();
-    fallback.bearer_resolver = if ctx.would_strip_fallback_key(fallback.api_key.as_deref()) {
-        None
-    } else {
-        inherited_bearer_resolver(ctx, &fallback.model, &fallback.base_url)
-    };
     let catalog_model_id = parent_catalog_model_id(ctx, &fallback.model);
     fallback.supports_backend_search = ctx
         .models_manager
@@ -923,21 +876,6 @@ fn resolve_model_override_to_config(
         ctx.sampling_config.user_id.clone(),
     );
     config.extra_body_effort_gate = Some(ctx.models_manager.extra_body_effort_gate());
-    config.bearer_resolver = if !ctx.would_strip_fallback_key(config.api_key.as_deref())
-        && resolved_auth_type == xai_chat_state::AuthType::SessionToken
-    {
-        session_bearer_resolver(
-            ctx,
-            if entry.has_own_credentials() {
-                crate::agent::auth_method::ModelByok::Byok
-            } else {
-                crate::agent::auth_method::ModelByok::NotByok
-            },
-            &config.base_url,
-        )
-    } else {
-        None
-    };
     xai_grok_telemetry::unified_log::debug(
         "subagent resolve_model_override_to_config",
         None,

@@ -282,21 +282,6 @@ pub(crate) enum ModelByok {
     /// Config couldn't be loaded/parsed; BYOK status indeterminate.
     Unknown,
 }
-/// Whether this session and model combination uses a refreshable session token. Gates on stable inputs, not `Credentials.auth_type`. `model_byok` still excludes genuine per-model BYOK, whose keys are not refreshable.
-/// It must **not** demote a live session to non-refreshable api-key mode. Instead, `Unknown` refreshes only when `endpoint_is_first_party`.
-/// On a first-party host (cli-chat-proxy / first-party API) the session token cannot leak to a third-party BYOK endpoint. A definite `NotByok` always refreshes (it only ever routes to the session endpoint); a definite `Byok` never does.
-pub(crate) fn session_token_auth_gate(
-    is_session_based_method: bool,
-    model_byok: ModelByok,
-    endpoint_is_first_party: bool,
-) -> bool {
-    is_session_based_method
-        && match model_byok {
-            ModelByok::NotByok => true,
-            ModelByok::Byok => false,
-            ModelByok::Unknown => endpoint_is_first_party,
-        }
-}
 
 pub const AUTH_ERROR_SESSION_EXPIRED: &str =
     "Session expired. Run `grok login` to re-authenticate.";

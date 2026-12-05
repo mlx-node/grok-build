@@ -11,18 +11,8 @@ pub(crate) enum McpReminderMode {
     Full,
 }
 
-/// Which credential store the resubmit should wait on. Waiting on the session token for a
-/// provider-key 401 would hold the full pace for a refresh irrelevant to the rejected credential.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RecoveredStore {
-    /// `AuthManager` session token (devbox re-mint, OIDC refresh); `wait_for_token_refresh` is meaningful.
-    SessionToken,
-    /// Auth-provider key minted into chat-state credentials; nothing to wait on in the `AuthManager`, so floor-pace instead.
-    AuthProvider,
-}
-
-/// Whether a turn iteration is a parked uncharged-401 resubmit — see the re-park arm in
-/// `SessionActor::handle_sampling_failure`.
+/// Whether a turn iteration is a parked uncharged-401 resubmit: a provider-backed model's 401 on a
+/// request that carried no key (the cold mint had failed), resubmitted after the 401 arm minted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TurnParkState {
     /// No park in effect: full prepare/preflight cadence.
@@ -42,12 +32,11 @@ pub(crate) enum SamplerFailureRecovery {
     /// Compaction ran.
     /// The turn loop should rebuild the request from the compacted conversation and resubmit.
     CompactAndResubmit,
-    /// Resubmit through the auth-retry schedule: recovery succeeded, or the parked
-    /// credential-less case. `credential` is the rejected request's wire provenance;
-    /// credential-less sends are never charged against the per-incident budget.
+    /// Resubmit through the auth-retry schedule after the provider re-mint. `credential` is the
+    /// rejected request's wire provenance; credential-less sends are never charged against the
+    /// per-incident budget.
     RefreshAuthAndResubmit {
         credential: xai_grok_sampling_types::SentCredential,
-        store: RecoveredStore,
     },
     /// Transient failure: back off and resubmit instead of killing the turn.
     /// Retries are bounded.
@@ -70,7 +59,6 @@ pub(crate) enum SamplerTurnOutcome {
     /// [`SamplerFailureRecovery::RefreshAuthAndResubmit`].
     RefreshAuthAndResubmit {
         credential: xai_grok_sampling_types::SentCredential,
-        store: RecoveredStore,
     },
     /// Mirrors [`SamplerFailureRecovery::RetryTransient`].
     RetryTransient {

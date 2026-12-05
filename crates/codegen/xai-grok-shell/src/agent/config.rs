@@ -4380,8 +4380,7 @@ pub(crate) fn resolve_aux_model_sampling_config(
     None
 }
 /// Stamp the session-local identity, attribution, bearer resolver, and retries from the active session onto a routed aux `SamplerConfig`. A helper model then keeps the session's auth/attribution.
-/// Shared by image-describe and the auto-mode classifier so the two can't drift. The resolver gate is host-based, stricter than `session_token_auth_gate`.
-/// A session-token deployment on a custom `models_base_url` loses aux-sampler refresh, rather than risk the session bearer on a third-party endpoint.
+/// Shared by image-describe and the auto-mode classifier so the two can't drift. The resolver is stamped only onto an xAI API bearer URL, never a third-party endpoint.
 pub(crate) fn stamp_session_local_sampler_fields(
     cfg: &mut SamplerConfig,
     active_session_config: &SamplerConfig,

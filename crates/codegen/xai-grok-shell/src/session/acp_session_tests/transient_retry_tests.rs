@@ -161,7 +161,6 @@ async fn idle_timeout_first_failure_requests_resubmit() {
                     0,
                     transient_state(0, true),
                     false,
-                    TurnParkState::Fresh,
                 )
                 .await;
             match result {
@@ -188,7 +187,6 @@ async fn server_error_first_failure_requests_resubmit() {
                     0,
                     transient_state(0, true),
                     false,
-                    TurnParkState::Fresh,
                 )
                 .await;
             match result {
@@ -214,7 +212,6 @@ async fn exhausted_budget_falls_through_to_terminal() {
                     0,
                     transient_state(MAX_TRANSIENT_TURN_RETRIES, true),
                     false,
-                    TurnParkState::Fresh,
                 )
                 .await;
             assert!(
@@ -238,7 +235,6 @@ async fn kill_switch_disables_the_arm() {
                     0,
                     transient_state(0, false),
                     false,
-                    TurnParkState::Fresh,
                 )
                 .await;
             assert!(
@@ -269,7 +265,6 @@ async fn budgeted_workflow_child_stays_terminal() {
                     0,
                     transient_state(0, true),
                     false,
-                    TurnParkState::Fresh,
                 )
                 .await;
             assert!(
@@ -293,7 +288,6 @@ async fn empty_response_stays_terminal_with_full_budget() {
                     0,
                     transient_state(0, true),
                     false,
-                    TurnParkState::Fresh,
                 )
                 .await;
             assert!(
@@ -321,7 +315,6 @@ async fn prompt_total_cap_vetoes_even_with_fresh_step_budget() {
                     0,
                     state,
                     false,
-                    TurnParkState::Fresh,
                 )
                 .await;
             assert!(
@@ -357,7 +350,7 @@ async fn episode_window_vetoes_after_wall_clock_budget() {
                 ..transient_state(0, true)
             };
             let result = actor
-                .handle_sampling_failure(idle_failure(), 0, state, false, TurnParkState::Fresh)
+                .handle_sampling_failure(idle_failure(), 0, state, false)
                 .await;
             assert!(
                 matches!(result, Ok(SamplerFailureRecovery::RetryTransient { .. })),
@@ -368,7 +361,7 @@ async fn episode_window_vetoes_after_wall_clock_budget() {
             )
             .await;
             let result = actor
-                .handle_sampling_failure(idle_failure(), 0, state, false, TurnParkState::Fresh)
+                .handle_sampling_failure(idle_failure(), 0, state, false)
                 .await;
             assert!(
                 result.is_err(),
@@ -388,13 +381,7 @@ async fn invalid_image_code_is_never_transient_retried() {
             let mut error = error_of_kind(xai_grok_sampler::SamplingErrorKind::Api, Some(500));
             error.error_code = Some(xai_grok_sampling_types::ApiErrorCode::InvalidImage);
             let result = actor
-                .handle_sampling_failure(
-                    error,
-                    0,
-                    transient_state(0, true),
-                    false,
-                    TurnParkState::Fresh,
-                )
+                .handle_sampling_failure(error, 0, transient_state(0, true), false)
                 .await;
             assert!(
                 result.is_err(),

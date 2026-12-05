@@ -101,9 +101,7 @@ mod tool_layer_images;
 use tool_layer_images::*;
 #[path = "acp_session_impl/auth_retry.rs"]
 mod auth_retry;
-pub(crate) use auth_retry::{
-    AuthRetryDecision, AuthRetrySchedule, human_duration, pace_uncharged_resubmit,
-};
+pub(crate) use auth_retry::{AuthRetryDecision, AuthRetrySchedule, human_duration};
 #[path = "acp_session_impl/rate_limit_waits.rs"]
 mod rate_limit_waits;
 pub(crate) use rate_limit_waits::{
@@ -1914,8 +1912,6 @@ impl Drop for TurnMetrics {
         self.span.record("turn_model_calls", self.turn_model_calls);
     }
 }
-/// Token rotation on the sampler/inference path is owned by the proactive refresh loop and the per-turn `refresh_token_if_expired`.
-/// `handle_sampling_failure` passes auth errors to the caller and never invokes the refresher itself.
 #[cfg(test)]
 #[path = "acp_session_tests/auth_error_no_retry_tests.rs"]
 mod auth_error_no_retry_tests;
@@ -1978,9 +1974,6 @@ mod mcp_failed_reminder_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/mcp_secret_refs_tests.rs"]
 mod mcp_secret_refs_tests;
-#[cfg(test)]
-#[path = "acp_session_tests/media_gen_auth_retry_tests.rs"]
-mod media_gen_auth_retry_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/parallel_dispatch_tests.rs"]
 mod parallel_dispatch_tests;

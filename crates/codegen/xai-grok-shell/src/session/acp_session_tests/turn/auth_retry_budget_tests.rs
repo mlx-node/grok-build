@@ -1,31 +1,11 @@
 //! These tests run the real turn loop against a mock server that 401s requests without the bearer it accepts.
-//! The local build's `AuthManager` has no session login to recover with, so a 401 ends the turn.
+//! A static api key cannot be refreshed, so a 401 on a model with no auth provider ends the turn.
 
 use super::support::*;
 use super::*;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
-use xai_grok_login::{AuthManager, AuthMode, GrokAuth, GrokComConfig};
 use xai_grok_test_support::{MockInferenceServer, MockModelEntry, ScriptedResponse};
-
-/// `(tempdir, manager)` with a hard-expired OIDC token, so the wire-valid resolver has nothing to stamp until the refresher succeeds.
-/// The tempdir must outlive the manager (auth.json path).
-fn expired_auth_manager(
-    refresher: Arc<dyn xai_grok_login::refresh::TokenRefresher>,
-) -> (tempfile::TempDir, Arc<AuthManager>) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let am = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
-    am.hot_swap(GrokAuth {
-        key: "initial-test-key".into(),
-        auth_mode: AuthMode::Oidc,
-        refresh_token: Some("rt".into()),
-        expires_at: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
-        ..GrokAuth::test_default()
-    });
-    am.set_refresher(refresher);
-    (dir, am)
-}
 
 /// `x.ai/session_notification` payloads the client was sent.
 type XaiUpdates = Arc<parking_lot::Mutex<Vec<serde_json::Value>>>;
@@ -97,7 +77,7 @@ fn drain_persistence(mut rx: tokio::sync::mpsc::UnboundedReceiver<PersistenceMsg
     });
 }
 
-/// Shape options for [`session_token_actor`].
+/// Shape options for [`loopback_actor`].
 #[derive(Default)]
 struct ActorShape {
     /// Shape the actor like a spawned subagent turn — the only shape that
@@ -105,13 +85,14 @@ struct ActorShape {
     is_subagent: bool,
     /// Budgeted workflow child (`task_output_token_budget` grant) — excluded from the park.
     task_output_budget: Option<u64>,
+    /// `[auth_provider.*]` behind the model; `None` is a plain api-key model.
+    provider: Option<xai_grok_login::AuthProviderRef>,
 }
 
-/// Actor wired for session-token auth against the mock server: a real sampler, the `cached_token` method, and the supplied auth manager.
-/// `NotByok` model facts keep the session-token gate active against the loopback URL.
-async fn session_token_actor(
+/// Actor on the `xai.api_key` method against the mock server, with a real sampler and no key in chat state.
+/// The model's auth facts are seeded, so no config file is read.
+async fn loopback_actor(
     server: &MockInferenceServer,
-    auth_manager: Arc<AuthManager>,
     shape: ActorShape,
 ) -> (Arc<SessionActor>, XaiUpdates) {
     let sampling_cfg = xai_grok_sampler::SamplerConfig {
@@ -141,8 +122,7 @@ async fn session_token_actor(
 
     let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
     actor.sampler_handle = sampler_handle;
-    actor.auth_manager = Some(auth_manager);
-    actor.auth_method_id = test_auth_method_id("cached_token");
+    actor.auth_method_id = test_auth_method_id("xai.api_key");
     if shape.is_subagent {
         let mut hints = actor.startup_hints.clone();
         hints.is_subagent = true;
@@ -165,19 +145,22 @@ async fn session_token_actor(
     actor.chat_state_handle.update_sampling_config(cfg);
     let mut creds = actor.chat_state_handle.get_credentials().await;
     creds.api_key = None;
-    creds.auth_type = xai_chat_state::AuthType::SessionToken;
+    creds.auth_type = xai_chat_state::AuthType::ApiKey;
     actor.chat_state_handle.update_credentials(creds);
 
-    // Definite NotByok: the session-token gate must stay active against the loopback mock URL (an `Unknown` would demand a first-party host)
     actor
         .model_auth_memo
         .replace(Some(crate::session::acp_session::ModelAuthMemo {
             model_id: "test".to_string(),
             facts: crate::agent::config::ModelAuthFacts {
-                byok: crate::agent::auth_method::ModelByok::NotByok,
+                byok: if shape.provider.is_some() {
+                    crate::agent::auth_method::ModelByok::Byok
+                } else {
+                    crate::agent::auth_method::ModelByok::NotByok
+                },
                 auth_scheme: Default::default(),
             },
-            provider: None,
+            provider: shape.provider,
         }));
 
     actor
@@ -268,9 +251,7 @@ fn credential_less_401_fails_the_turn_on_the_first_send() {
             )
             .await
             .expect("mock inference server");
-            let dir = tempfile::tempdir().expect("tempdir");
-            let am = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
-            let (actor, updates) = session_token_actor(&server, am, ActorShape::default()).await;
+            let (actor, updates) = loopback_actor(&server, ActorShape::default()).await;
 
             let outcome = run_prompt_with_cap(&actor, "credential-less-401", 86_400).await;
             let err = outcome.expect_err("a credential-less 401 must fail the turn");
@@ -299,35 +280,6 @@ fn credential_less_401_fails_the_turn_on_the_first_send() {
     });
 }
 
-/// Refresh-outage refresher: every refresh fails transiently, counting `ServerRejected` and
-/// `PreRequest` attempts so tests pin that parked cycles dispatch neither. Recovery arrives
-/// out-of-band (hot_swap + notify), the way production recovers.
-#[derive(Default)]
-struct DeferredRefreshNeverLands {
-    server_rejected_calls: Arc<AtomicU32>,
-    pre_request_calls: Arc<AtomicU32>,
-}
-
-#[async_trait::async_trait]
-impl xai_grok_login::refresh::TokenRefresher for DeferredRefreshNeverLands {
-    async fn refresh(
-        &self,
-        reason: xai_grok_login::refresh::RefreshReason,
-    ) -> xai_grok_login::refresh::RefreshOutcome {
-        match reason {
-            xai_grok_login::refresh::RefreshReason::ServerRejected => {
-                self.server_rejected_calls.fetch_add(1, Ordering::SeqCst);
-            }
-            xai_grok_login::refresh::RefreshReason::PreRequest => {
-                self.pre_request_calls.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-        xai_grok_login::refresh::RefreshOutcome::TransientFailure {
-            message: "refresh deferred: system sleep imminent".to_string(),
-        }
-    }
-}
-
 /// Rule: budgeted workflow children are excluded from the park — the output-budget gate
 /// fails the turn closed before the auth arms run.
 #[test]
@@ -341,12 +293,8 @@ fn budgeted_workflow_child_credential_less_401_stays_terminal() {
             .await
             .expect("mock inference server");
 
-            let refresher = Arc::new(DeferredRefreshNeverLands::default());
-            let server_rejected_calls = refresher.server_rejected_calls.clone();
-            let (_dir, am) = expired_auth_manager(refresher);
-            let (actor, _updates) = session_token_actor(
+            let (actor, _updates) = loopback_actor(
                 &server,
-                am,
                 ActorShape {
                     task_output_budget: Some(100_000),
                     ..Default::default()
@@ -372,45 +320,58 @@ fn budgeted_workflow_child_credential_less_401_stays_terminal() {
                 1,
                 "budgeted children fail on the first 401: no parked resubmits"
             );
-            assert_eq!(
-                server_rejected_calls.load(Ordering::SeqCst),
-                0,
-                "the output-budget gate runs before any recovery dispatch"
-            );
         });
     });
 }
 
-/// Rule: a parked resubmit's 429 waits never re-prepare — the mid-wait
-/// re-prepare is park-gated, else each wait drives one refresh through the
-/// shared budget. Subagent-shaped: only subagent turns get a wait budget.
-#[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn parked_429_wait_does_not_drive_refreshes() {
+/// Rule: a parked resubmit's 429 waits never re-prepare — the mid-wait re-prepare is park-gated,
+/// else each wait re-mints the provider token. Subagent-shaped: only subagent turns get a wait budget.
+/// Real clock: the mint runs a helper process, which a paused clock would time out.
+#[tokio::test(flavor = "current_thread")]
+async fn parked_429_wait_does_not_re_mint_the_provider_token() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
             let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
                 .await
                 .expect("mock inference server");
-            // One 429 rung, then the default 200: exactly one paced wait.
-            server.enqueue_response(
-                "/v1/responses",
-                ScriptedResponse::json(429, serde_json::json!({ "error": "rate limited" })),
-            );
+            // One 429 rung, then the default 200: exactly one paced wait of about a second.
+            let mut rate_limited =
+                ScriptedResponse::json(429, serde_json::json!({ "error": "rate limited" }));
+            rate_limited
+                .headers
+                .push(("retry-after".to_owned(), "1".to_owned()));
+            server.enqueue_response("/v1/responses", rate_limited);
 
-            let refresher = Arc::new(DeferredRefreshNeverLands::default());
-            let pre_request_calls = refresher.pre_request_calls.clone();
-            let server_rejected_calls = refresher.server_rejected_calls.clone();
-            let (_dir, am) = expired_auth_manager(refresher);
-            let (actor, _updates) = session_token_actor(
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mint_count = || {
+                std::fs::read_to_string(dir.path().join("count"))
+                    .expect("mint count")
+                    .lines()
+                    .count()
+            };
+            let mut provider =
+                xai_grok_login::test_counting_provider("parked-429-no-remint", dir.path());
+            // Inside the expiry skew: every pre-turn refresh re-mints, so a re-prepare shows in the count.
+            provider.config.token_ttl_secs = Some(1);
+            let token = provider
+                .ensure_fresh_token(None)
+                .await
+                .rotated()
+                .expect("first mint");
+            assert_eq!(mint_count(), 1);
+            let (actor, _updates) = loopback_actor(
                 &server,
-                am,
                 ActorShape {
                     is_subagent: true,
+                    provider: Some(provider),
                     ..Default::default()
                 },
             )
             .await;
+            let mut creds = actor.chat_state_handle.get_credentials().await;
+            creds.api_key = Some(token);
+            actor.chat_state_handle.update_credentials(creds);
 
             let request = super::rate_limit_backoff_tests::conversation_request(&actor).await;
             let mut budget = actor.rate_limit_wait_budget(None);
@@ -431,17 +392,10 @@ async fn parked_429_wait_does_not_drive_refreshes() {
                 "the parked resubmit must recover after the paced wait"
             );
             assert_eq!(budget.attempts_used(), 1, "the pacer must own the 429 wait");
-            // The expired token makes every prepare observable: a re-prepare
-            // during the wait would dispatch at least one preflight refresh.
             assert_eq!(
-                pre_request_calls.load(Ordering::SeqCst),
-                0,
-                "a parked iteration's 429 waits must not drive preflight refreshes"
-            );
-            assert_eq!(
-                server_rejected_calls.load(Ordering::SeqCst),
-                0,
-                "no recovery dispatch may run inside the rate-limit wait loop"
+                mint_count(),
+                1,
+                "a parked iteration's 429 wait must not re-mint"
             );
         })
         .await;
