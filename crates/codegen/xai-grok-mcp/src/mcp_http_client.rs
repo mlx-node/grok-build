@@ -17,6 +17,7 @@ use rmcp::transport::streamable_http_client::{
     StreamableHttpClient, StreamableHttpError, StreamableHttpPostResponse,
 };
 use sse_stream::{Error as SseError, Sse};
+use xai_grok_config::mcp_servers::redact_url;
 
 use crate::bearer_token_file::BearerTokenFile;
 
@@ -195,7 +196,7 @@ impl<C: StreamableHttpClient + Sync> StreamableHttpClient for McpHttpClient<C> {
                 ReconnectLog::Warn => {
                     tracing::warn!(
                         server = %self.server_name,
-                        uri = %uri,
+                        uri = %redact_url(&uri),
                         attempt = plan.attempt,
                         delay_ms = plan.delay.as_millis() as u64,
                         max_delay_ms = MAX_DELAY.as_millis() as u64,
@@ -207,7 +208,7 @@ impl<C: StreamableHttpClient + Sync> StreamableHttpClient for McpHttpClient<C> {
                 ReconnectLog::SuppressedWarn | ReconnectLog::Debug => {
                     tracing::debug!(
                         server = %self.server_name,
-                        uri = %uri,
+                        uri = %redact_url(&uri),
                         attempt = plan.attempt,
                         delay_ms = plan.delay.as_millis() as u64,
                         suppressed_warn = plan.log == ReconnectLog::SuppressedWarn,
@@ -498,5 +499,67 @@ mod tests {
             vec![Some(false), Some(true)],
             "suppressed entry logs at debug with suppressed_warn set"
         );
+    }
+
+    /// Records the `uri` field of every event of this module.
+    #[derive(Clone, Default)]
+    struct UriCapture(Arc<parking_lot::Mutex<Vec<String>>>);
+
+    struct UriField(Option<String>);
+    impl tracing::field::Visit for UriField {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "uri" {
+                self.0 = Some(format!("{value:?}"));
+            }
+        }
+    }
+
+    impl tracing::Subscriber for UriCapture {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata
+                .target()
+                .starts_with("xai_grok_mcp::mcp_http_client")
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut uri = UriField(None);
+            event.record(&mut uri);
+            self.0.lock().extend(uri.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_logs_never_hold_query_values() {
+        const QUERY_KEY: &str = "sk-reconnect-sentinel-2c7e";
+        let capture = UriCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let client = McpHttpClient::new(MockInner, "mock-server", WarnBudget::default());
+
+        // Attempt 2 warns and attempt 3 logs at debug, both with the URI.
+        for _ in 0..4 {
+            let stream = client
+                .get_stream(
+                    format!("http://mock/mcp?key={QUERY_KEY}").into(),
+                    Some("session".into()),
+                    None,
+                    None,
+                    HashMap::new(),
+                )
+                .await
+                .expect("mock stream");
+            drop(stream);
+        }
+
+        let uris = capture.0.lock().clone();
+        assert_eq!(2, uris.len(), "{uris:?}");
+        for uri in uris {
+            assert_eq!("http://mock/mcp?key=REDACTED", uri);
+        }
     }
 }

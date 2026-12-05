@@ -665,3 +665,356 @@ async fn a_stored_value_printed_on_stdout_never_reaches_the_log_or_the_session_e
     assert!(written.contains("using key [REDACTED]"), "{written}");
     assert_no_value_logged();
 }
+
+const ARG_REF: &str = "secret:mcp.argwriter.arg.4.0badc0de";
+const QUERY_REF: &str = "secret:mcp.queried.query.key.c0ffee02";
+
+/// Wait for `path` to hold text, and return it.
+async fn written_by_child(path: &std::path::Path) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && !text.is_empty()
+        {
+            return text;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the child never wrote {}",
+            path.display()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+fn binding_at(
+    server: &acp::McpServer,
+    origin: SecretOrigin,
+    places: impl IntoIterator<Item = RefPlace>,
+) -> SecretBindings {
+    SecretBindings::new([SessionMcpServer {
+        server: server.clone(),
+        tier: SessionMcpTier::Native,
+        secrets: SecretBinding {
+            origin,
+            ref_places: places.into_iter().collect(),
+        },
+    }])
+}
+
+/// A stdio server whose `TOKEN` is a stored value and whose command writes its working folder to
+/// `out`; returns the server and the store origin key for `origin`.
+fn pwd_writer(out: &std::path::Path, origin: &SecretOrigin) -> acp::McpServer {
+    let args = vec!["-c".to_owned(), format!("pwd -P > '{}'", out.display())];
+    store_value(
+        TOKEN_REF,
+        "writer",
+        &origin
+            .store_key()
+            .expect("an origin that may use stored values"),
+        &stdio_secret_dest(std::path::Path::new("sh"), &args),
+    );
+    acp::McpServer::Stdio(
+        acp::McpServerStdio::new("writer", "sh")
+            .args(args)
+            .env(vec![acp::EnvVariable::new("TOKEN", TOKEN_REF)]),
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_stored_arg_reaches_the_child_and_never_the_log() {
+    captured_logs();
+    let dir = tempfile::tempdir().expect("out dir");
+    let out = dir.path().join("arg");
+    let args = vec![
+        "-c".to_owned(),
+        format!("printf %s \"$1\" > '{}'", out.display()),
+        "sh".to_owned(),
+        ARG_REF.to_owned(),
+    ];
+    store_value(
+        ARG_REF,
+        "argwriter",
+        "user",
+        &stdio_secret_dest(std::path::Path::new("sh"), &args),
+    );
+    let server = acp::McpServer::Stdio(acp::McpServerStdio::new("argwriter", "sh").args(args));
+    let user = binding_at(&server, SecretOrigin::UserToml, [RefPlace::Arg(4)]);
+
+    let client = start(server, &user).await.expect("resolves");
+    let written = written_by_child(&out).await;
+    drop(client);
+
+    assert!(written == SENTINEL, "the child did not get the stored arg");
+    assert_no_value_logged();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_child_with_stored_values_runs_in_its_origin_folder() {
+    captured_logs();
+    let agent_cwd = tempfile::tempdir().expect("agent cwd");
+    let root = tempfile::tempdir().expect("project root");
+    let root = dunce::canonicalize(root.path()).expect("canonical root");
+    let out_dir = tempfile::tempdir().expect("out dir");
+    let _cwd = CwdGuard::enter(agent_cwd.path());
+
+    let project = SecretOrigin::ProjectToml { root: root.clone() };
+    let out = out_dir.path().join("project");
+    let server = pwd_writer(&out, &project);
+    let client = start(
+        server.clone(),
+        &binding_at(&server, project, [RefPlace::Value("TOKEN".to_owned())]),
+    )
+    .await
+    .expect("resolves");
+    let project_cwd = written_by_child(&out).await;
+    drop(client);
+
+    let home = dunce::canonicalize(xai_dirs::home_dir().expect("a home folder")).expect("home");
+    let out = out_dir.path().join("user");
+    let server = pwd_writer(&out, &SecretOrigin::UserToml);
+    let client = start(
+        server.clone(),
+        &binding_at(
+            &server,
+            SecretOrigin::UserToml,
+            [RefPlace::Value("TOKEN".to_owned())],
+        ),
+    )
+    .await
+    .expect("resolves");
+    let user_cwd = written_by_child(&out).await;
+    drop(client);
+
+    assert_eq!(
+        (
+            format!("{}\n", root.display()),
+            format!("{}\n", home.display())
+        ),
+        (project_cwd, user_cwd)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_server_without_stored_values_keeps_the_agent_cwd() {
+    let agent_cwd = tempfile::tempdir().expect("agent cwd");
+    let agent_cwd_path = dunce::canonicalize(agent_cwd.path()).expect("canonical cwd");
+    let out_dir = tempfile::tempdir().expect("out dir");
+    let out = out_dir.path().join("pwd");
+    let _cwd = CwdGuard::enter(agent_cwd.path());
+    let server = acp::McpServer::Stdio(acp::McpServerStdio::new("plain", "sh").args(vec![
+        "-c".to_owned(),
+        format!("pwd -P > '{}'", out.display()),
+    ]));
+
+    let client = start(server, &SecretBindings::default())
+        .await
+        .expect("starts");
+    let written = written_by_child(&out).await;
+    drop(client);
+
+    assert_eq!(format!("{}\n", agent_cwd_path.display()), written);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_relative_path_entry_resolves_in_the_working_folder() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let agent_cwd = tempfile::tempdir().expect("agent cwd");
+    let root = tempfile::tempdir().expect("project root");
+    let root_path = dunce::canonicalize(root.path()).expect("canonical root");
+    let out_dir = tempfile::tempdir().expect("out dir");
+    let out = out_dir.path().join("which");
+    for (dir, marker) in [
+        (agent_cwd.path(), "agent cwd"),
+        (root.path(), "project root"),
+    ] {
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).expect("bin dir");
+        let tool = bin.join("tool");
+        std::fs::write(
+            &tool,
+            format!("#!/bin/sh\nprintf %s '{marker}' > '{}'\n", out.display()),
+        )
+        .expect("tool");
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let project = SecretOrigin::ProjectToml {
+        root: root_path.clone(),
+    };
+    store_value(
+        TOKEN_REF,
+        "writer",
+        &project.store_key().expect("project key"),
+        &stdio_secret_dest(std::path::Path::new("tool"), &[]),
+    );
+    let server = acp::McpServer::Stdio(acp::McpServerStdio::new("writer", "tool").env(vec![
+        acp::EnvVariable::new("TOKEN", TOKEN_REF),
+        acp::EnvVariable::new("PATH", "bin:/usr/bin:/bin"),
+    ]));
+    let bindings = binding_at(&server, project, [RefPlace::Value("TOKEN".to_owned())]);
+
+    let _cwd = CwdGuard::enter(agent_cwd.path());
+    let client = start(server, &bindings).await.expect("resolves");
+    let written = written_by_child(&out).await;
+    drop(client);
+
+    assert_eq!("project root", written);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_missing_working_folder_is_a_spawn_failure_naming_it() {
+    let out_dir = tempfile::tempdir().expect("out dir");
+    let gone = out_dir.path().join("removed-project");
+    let project = SecretOrigin::ProjectToml { root: gone.clone() };
+    let out = out_dir.path().join("pwd");
+    let server = pwd_writer(&out, &project);
+
+    let result = start(
+        server.clone(),
+        &binding_at(&server, project, [RefPlace::Value("TOKEN".to_owned())]),
+    )
+    .await;
+
+    let Err(McpError::SpawnFailed { source, .. }) = result else {
+        panic!("a spawn failure: {:?}", result.err());
+    };
+    assert_eq!(std::io::ErrorKind::NotFound, source.kind());
+    assert!(
+        source.to_string().contains(&gone.display().to_string()),
+        "{source}"
+    );
+    assert!(!out.exists(), "nothing was spawned");
+}
+
+/// An MCP endpoint that answers only when the `key` query value is [`SENTINEL`] and otherwise
+/// challenges with OAuth metadata, recording `(path, query)` of each request.
+async fn spawn_query_keyed_server() -> (String, Arc<Mutex<Vec<(String, String)>>>) {
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let record = Arc::clone(&seen);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let app = axum::Router::new().fallback(
+        move |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| {
+            let record = Arc::clone(&record);
+            let base = base.clone();
+            async move {
+                let query = uri.query().unwrap_or_default().to_owned();
+                record
+                    .lock()
+                    .expect("seen")
+                    .push((uri.path().to_owned(), query.clone()));
+                if uri.path().starts_with("/.well-known/") {
+                    return axum::Json(json!({
+                        "resource": format!("{base}/mcp"),
+                        "authorization_servers": [base],
+                        "issuer": base,
+                        "authorization_endpoint": format!("{base}/authorize"),
+                        "token_endpoint": format!("{base}/token"),
+                        "response_types_supported": ["code"],
+                    }))
+                    .into_response();
+                }
+                let keyed = query
+                    .split('&')
+                    .any(|pair| pair == format!("key={SENTINEL}"));
+                if !keyed {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        [(
+                            header::WWW_AUTHENTICATE,
+                            format!(
+                                "Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource\""
+                            ),
+                        )],
+                    )
+                        .into_response();
+                }
+                if method != axum::http::Method::POST {
+                    return StatusCode::METHOD_NOT_ALLOWED.into_response();
+                }
+                let msg: Value = serde_json::from_slice(&body).unwrap_or_default();
+                match msg["method"].as_str() {
+                    Some("initialize") => axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {
+                            "protocolVersion": msg["params"]["protocolVersion"],
+                            "capabilities": {},
+                            "serverInfo": {"name": "queried", "version": "0.0.0"},
+                        },
+                    }))
+                    .into_response(),
+                    Some(_) if msg.get("id").is_some() => axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "error": {"code": -32601, "message": "Method not found"},
+                    }))
+                    .into_response(),
+                    _ => StatusCode::ACCEPTED.into_response(),
+                }
+            }
+        },
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}/mcp"), seen)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_query_secret_server_never_starts_oauth() {
+    captured_logs();
+    let (base, seen) = spawn_query_keyed_server().await;
+    let url = format!("{base}?key={QUERY_REF}&region=eu");
+    store_value(
+        QUERY_REF,
+        "queried",
+        "user",
+        &http_secret_dest(&url).expect("dest"),
+    );
+    let server = acp::McpServer::Http(acp::McpServerHttp::new("queried", url));
+    let bindings = binding_at(
+        &server,
+        SecretOrigin::UserToml,
+        [RefPlace::Query("key".to_owned())],
+    );
+    let events = xai_grok_session_events::EventWriter::noop();
+    let ctx = McpSpawnCtx::standalone(&events)
+        .with_oauth_discovery(McpOauthDiscovery::Network)
+        .with_secret_bindings(&bindings);
+
+    let client = start_mcp_server(server, None, None, None, &ctx)
+        .await
+        .expect("starts without OAuth");
+    client
+        .ensure_initialized()
+        .await
+        .expect("the endpoint accepted the stored query value");
+    drop(client);
+
+    let seen = seen.lock().expect("seen").clone();
+    assert!(
+        seen.iter()
+            .all(|(path, _)| !path.starts_with("/.well-known/")),
+        "OAuth discovery ran: {seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|(path, query)| path == "/mcp" && query == &format!("key={SENTINEL}&region=eu")),
+        "{seen:?}"
+    );
+    assert_no_value_logged();
+}

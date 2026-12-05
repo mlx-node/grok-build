@@ -58,6 +58,8 @@ xai-tool-types = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+# Canonical folders the spawn tests compare a child's working folder with.
+dunce = { workspace = true }
 # Serializes the integration tests that share the process-global $GROK_HOME.
 serial_test = { workspace = true }
 # `fmt`: the secret ref spawn test captures every log line of a spawn to check no value leaks.
@@ -65,6 +67,9 @@ tracing-subscriber = { workspace = true, features = ["fmt"] }
 # `test-util` enables `tokio::time::pause` / `advance`, required by
 # the deterministic timing tests in `liveness.rs`.
 tokio = { workspace = true, features = ["test-util"] }
+
+# The home folder a user-config server with stored values runs in.
+xai-dirs = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 # FIFOs stand in for a hung network mount in the bearer_token_file tests.

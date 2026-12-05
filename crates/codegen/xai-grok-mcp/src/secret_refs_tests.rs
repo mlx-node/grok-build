@@ -57,20 +57,50 @@ fn stdio_dest(args: &[&str]) -> String {
 }
 
 fn stored(id_ref: &str, server: &str, origin: &str, dest: &str) -> StoreRead {
-    let id = SecretRef::parse(id_ref).expect("ref").id();
+    stored_values(&[(id_ref, SENTINEL)], server, origin, dest)
+}
+
+/// `(ref, value)` pairs stored for one server, origin and destination.
+fn stored_values(refs: &[(&str, &str)], server: &str, origin: &str, dest: &str) -> StoreRead {
     StoreRead {
-        values: BTreeMap::from([(
-            id,
-            StoredValue {
-                value: Zeroizing::new(SENTINEL.to_owned()),
-                origin: origin.to_owned(),
-                server: server.to_owned(),
-                dest: dest.to_owned(),
-                created_at: 1,
-            },
-        )]),
+        values: refs
+            .iter()
+            .map(|&(id_ref, value)| {
+                (
+                    SecretRef::parse(id_ref).expect("ref").id(),
+                    StoredValue {
+                        value: Zeroizing::new(value.to_owned()),
+                        origin: origin.to_owned(),
+                        server: server.to_owned(),
+                        dest: dest.to_owned(),
+                        created_at: 1,
+                    },
+                )
+            })
+            .collect(),
         reset: false,
     }
+}
+
+fn at_places(origin: SecretOrigin, places: impl IntoIterator<Item = RefPlace>) -> SecretBinding {
+    SecretBinding {
+        origin,
+        ref_places: places.into_iter().collect(),
+    }
+}
+
+fn args_of(server: &acp::McpServer) -> Vec<String> {
+    let acp::McpServer::Stdio(stdio) = server else {
+        panic!("stdio");
+    };
+    stdio.args.clone()
+}
+
+fn url_of(server: &acp::McpServer) -> String {
+    let acp::McpServer::Http(http) = server else {
+        panic!("http");
+    };
+    http.url.clone()
 }
 
 fn env_of(server: &acp::McpServer) -> Vec<(String, String)> {
@@ -123,7 +153,7 @@ fn resolve(
     store: &StoreRead,
 ) -> Result<acp::McpServer, McpError> {
     let plan = plan(&server, Some(binding))?.expect("a ref to resolve");
-    apply(server, &plan, store).map(|(server, _)| server)
+    apply(server, &plan, store).map(|resolved| resolved.server)
 }
 
 #[test]
@@ -182,9 +212,9 @@ fn the_values_resolved_from_refs_come_back_beside_the_server() {
         .expect("plans")
         .expect("a ref to resolve");
 
-    let (_, values) = apply(server, &plan, &store).expect("resolves");
+    let resolved = apply(server, &plan, &store).expect("resolves");
 
-    let values: Vec<&str> = values.iter().map(|value| value.as_str()).collect();
+    let values: Vec<&str> = resolved.values.iter().map(|value| value.as_str()).collect();
     assert_eq!(vec![SENTINEL], values);
 }
 
@@ -434,5 +464,138 @@ fn the_store_view_and_plan_never_show_the_value() {
 
     for text in [format!("{plan:?}"), format!("{:?}", store.values)] {
         assert!(!text.contains(SENTINEL), "{text}");
+    }
+}
+
+const ARG_REF: &str = "secret:mcp.github.arg.2.0badc0de";
+const QUERY_REF: &str = "secret:mcp.linear.query.key.c0ffee02";
+
+#[test]
+fn an_arg_ref_resolves_into_its_argument() {
+    let args = ["--k", ARG_REF, "--mode", "read"];
+    let store = stored(ARG_REF, "github", "user", &stdio_dest(&args));
+
+    let plan = plan(
+        &stdio(&[], &args),
+        Some(&at_places(SecretOrigin::UserToml, [RefPlace::Arg(2)])),
+    )
+    .expect("plans")
+    .expect("a ref to resolve");
+    let resolved = apply(stdio(&[], &args), &plan, &store).expect("resolves");
+
+    assert_eq!(
+        vec!["--k", SENTINEL, "--mode", "read"],
+        args_of(&resolved.server)
+    );
+    let values: Vec<&str> = resolved.values.iter().map(|value| value.as_str()).collect();
+    assert_eq!(vec![SENTINEL], values);
+}
+
+#[test]
+fn a_ref_moved_to_another_argument_does_not_resolve() {
+    let args = ["--k", "--v", ARG_REF];
+    let store = stored(ARG_REF, "github", "user", &stdio_dest(&args));
+
+    let result = resolve(
+        stdio(&[], &args),
+        &at_places(SecretOrigin::UserToml, [RefPlace::Arg(3)]),
+        &store,
+    );
+
+    let detail = match &result {
+        Err(McpError::Credentials { detail, .. }) => detail.clone(),
+        _ => String::new(),
+    };
+    assert_eq!(NEEDS_SECRET, refused(result));
+    assert!(detail.contains("argument 3"), "{detail}");
+}
+
+#[test]
+fn a_query_ref_resolves_percent_encoded_and_the_rest_is_byte_identical() {
+    let url = format!("{URL}?a=1&key={QUERY_REF}&b=%20#f");
+    let dest = http_secret_dest(&url).expect("dest");
+    let store = stored_values(&[(QUERY_REF, "v&x")], "linear", "user", &dest);
+    let binding = at_places(SecretOrigin::UserToml, [RefPlace::Query("key".to_owned())]);
+    let server = http(&url, &[]);
+    let plan = plan(&server, Some(&binding))
+        .expect("plans")
+        .expect("a ref to resolve");
+
+    let resolved = apply(server, &plan, &store).expect("resolves");
+
+    assert_eq!(
+        format!("{URL}?a=1&key=v%26x&b=%20#f"),
+        url_of(&resolved.server)
+    );
+    assert!(resolved.url_carries_secret);
+    assert_eq!(None, resolved.working_dir);
+}
+
+#[test]
+fn a_query_parameter_written_twice_gets_each_its_own_value() {
+    const SECOND_REF: &str = "secret:mcp.linear.query.key.c0ffee03";
+    let url = format!("{URL}?key={QUERY_REF}&key={SECOND_REF}");
+    let dest = http_secret_dest(&url).expect("dest");
+    let store = stored_values(
+        &[(QUERY_REF, "first"), (SECOND_REF, "second")],
+        "linear",
+        "user",
+        &dest,
+    );
+
+    let resolved = resolve(
+        http(&url, &[]),
+        &at_places(SecretOrigin::UserToml, [RefPlace::Query("key".to_owned())]),
+        &store,
+    )
+    .expect("resolves");
+
+    assert_eq!(format!("{URL}?key=first&key=second"), url_of(&resolved));
+}
+
+#[test]
+fn a_header_only_server_is_not_authenticated_by_its_url() {
+    let dest = http_secret_dest(URL).expect("dest");
+    let server = http(URL, &[("X-Api-Key", KEY_REF)]);
+    let plan = plan(
+        &server,
+        Some(&binding(SecretOrigin::UserToml, &["X-Api-Key"])),
+    )
+    .expect("plans")
+    .expect("a ref to resolve");
+
+    let resolved =
+        apply(server, &plan, &stored(KEY_REF, "linear", "user", &dest)).expect("resolves");
+
+    assert!(!resolved.url_carries_secret);
+}
+
+#[test]
+fn a_stdio_server_with_stored_values_runs_in_its_origins_folder() {
+    let home = xai_dirs::home_dir().expect("the test HOME");
+    let cases = [
+        (SecretOrigin::UserToml, home),
+        (
+            SecretOrigin::ProjectToml {
+                root: PathBuf::from("/work/repo"),
+            },
+            PathBuf::from("/work/repo"),
+        ),
+        (
+            SecretOrigin::Plugin {
+                id: "user/0a1b2c3d/github".to_owned(),
+                root: PathBuf::from("/plugins/github"),
+            },
+            PathBuf::from("/plugins/github"),
+        ),
+    ];
+    for (origin, folder) in cases {
+        let server = stdio(&[("GITHUB_TOKEN", TOKEN_REF)], &[]);
+
+        let plan = plan(&server, Some(&binding(origin.clone(), &["GITHUB_TOKEN"])))
+            .expect("plans")
+            .expect("a ref to resolve");
+
+        assert_eq!(Some(folder), plan.working_dir, "{origin:?}");
     }
 }

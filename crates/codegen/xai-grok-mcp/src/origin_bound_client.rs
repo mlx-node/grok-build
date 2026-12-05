@@ -14,7 +14,8 @@
 //!               │   a POST answered 301/302/303 ──► not sent again (those make it a GET
 //!               │   or leaving after a hop on its       without its body, and an earlier hop
 //!               ▼   own origin                          may have); the call fails
-//!            response
+//!            response, or an error whose URL has its query values, userinfo and fragment
+//!            redacted: the URL may hold a stored secret query value
 //! ```
 
 use std::collections::HashMap;
@@ -30,6 +31,7 @@ use rmcp::transport::streamable_http_client::{
 };
 use sse_stream::{Error as SseError, Sse};
 use url::Url;
+use xai_grok_config::mcp_servers::redact_url;
 
 /// One client per server definition; clones share both connection pools.
 #[derive(Clone)]
@@ -50,12 +52,23 @@ pub enum RedirectMode {
 
 /// The redirect left the configured origin. Carried out of reqwest as the source of its redirect
 /// error, so the call can go again on the unbound client.
-#[derive(Debug)]
 struct LeftOrigin {
     to: Url,
     status: StatusCode,
     /// A redirect on the configured origin was followed first.
     after_a_hop: bool,
+}
+
+/// Prints `to` redacted: a server may echo the configured URL, query values and all, into the
+/// redirect target.
+impl std::fmt::Debug for LeftOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeftOrigin")
+            .field("to", &redact_url(self.to.as_str()))
+            .field("status", &self.status)
+            .field("after_a_hop", &self.after_a_hop)
+            .finish()
+    }
 }
 
 impl std::fmt::Display for LeftOrigin {
@@ -205,14 +218,15 @@ impl StreamableHttpClient for OriginBoundClient {
             .bound
             .post_message(uri, message, session_id, auth_token, custom_headers)
             .await;
-        match (self.reroute(&result, keeps_method_and_body), replay) {
+        let result = match (self.reroute(&result, keeps_method_and_body), replay) {
             (Some((unbound, to)), Some((message, session_id, custom_headers))) => {
                 unbound
                     .post_message(to, message, session_id, None, custom_headers)
                     .await
             }
             _ => result,
-        }
+        };
+        result.map_err(without_secret_url)
     }
 
     async fn delete_session(
@@ -231,14 +245,15 @@ impl StreamableHttpClient for OriginBoundClient {
                 custom_headers.clone(),
             )
             .await;
-        match self.reroute(&result, |_| true) {
+        let result = match self.reroute(&result, |_| true) {
             Some((unbound, to)) => {
                 unbound
                     .delete_session(to, session_id, None, custom_headers)
                     .await
             }
             None => result,
-        }
+        };
+        result.map_err(without_secret_url)
     }
 
     async fn get_stream(
@@ -259,15 +274,38 @@ impl StreamableHttpClient for OriginBoundClient {
                 custom_headers.clone(),
             )
             .await;
-        match self.reroute(&result, |_| true) {
+        let result = match self.reroute(&result, |_| true) {
             Some((unbound, to)) => {
                 unbound
                     .get_stream(to, session_id, last_event_id, None, custom_headers)
                     .await
             }
             None => result,
-        }
+        };
+        result.map_err(without_secret_url)
     }
+}
+
+/// `error` with the URL a reqwest error names passed through [`redact_url`], or dropped when the
+/// redacted text is no URL. Runs after [`OriginBoundClient::reroute`], which reads the error's
+/// source chain.
+fn without_secret_url(
+    error: StreamableHttpError<reqwest::Error>,
+) -> StreamableHttpError<reqwest::Error> {
+    let StreamableHttpError::Client(mut error) = error else {
+        return error;
+    };
+    let redacted = error
+        .url()
+        .and_then(|url| Url::parse(&redact_url(url.as_str())).ok());
+    StreamableHttpError::Client(match (error.url_mut(), redacted) {
+        (Some(url), Some(redacted)) => {
+            *url = redacted;
+            error
+        }
+        (Some(_), None) => error.without_url(),
+        (None, _) => error,
+    })
 }
 
 #[cfg(test)]

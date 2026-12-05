@@ -10057,6 +10057,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "dunce",
  "futures",
  "http",
  "libc",
@@ -10079,6 +10080,7 @@ dependencies = [
  "webbrowser",
  "which",
  "xai-acp-lib",
+ "xai-dirs",
  "xai-grok-config",
  "xai-grok-extra-ca",
  "xai-grok-secrets",

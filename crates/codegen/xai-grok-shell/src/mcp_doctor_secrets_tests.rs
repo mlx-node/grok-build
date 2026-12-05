@@ -154,17 +154,23 @@ fn a_url_arg_is_scanned_like_a_url() {
 
 #[test]
 fn a_clean_target_is_shown_as_it_is() {
-    for server in [
-        stdio(&[
-            "-y",
-            "@modelcontextprotocol/server-github",
-            "--port",
-            "8080",
-        ]),
-        http("https://mcp.example.test/mcp?team=grok"),
+    for (server, shown) in [
+        (
+            stdio(&[
+                "-y",
+                "@modelcontextprotocol/server-github",
+                "--port",
+                "8080",
+            ]),
+            "npx -y @modelcontextprotocol/server-github --port 8080",
+        ),
+        (
+            http("https://mcp.example.test/mcp?team=grok"),
+            "https://mcp.example.test/mcp?team=grok",
+        ),
     ] {
         let scan = scan_target(&server);
         assert!(scan.warnings.is_empty(), "{:?}", scan.warnings);
-        assert_eq!(xai_grok_mcp::servers::mcp_target_str(&server), scan.target);
+        assert_eq!(shown, scan.target);
     }
 }

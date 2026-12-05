@@ -103,7 +103,7 @@ fn make_http_server(name: &str, url: &str) -> acp::McpServer {
 #[test]
 fn plan_stdio_spawn_windows_resolves_bare_launcher_to_cmd_shim() {
     let args = vec!["-y".to_string(), "@scope/pkg".to_string()];
-    let (program, spawn_args) = plan_stdio_spawn("npx", &args, true, |c| {
+    let (program, spawn_args) = plan_stdio_spawn("npx", &args, true, false, |c| {
         assert_eq!(c, "npx");
         Some(PathBuf::from(r"C:\path\npx.cmd"))
     });
@@ -114,7 +114,7 @@ fn plan_stdio_spawn_windows_resolves_bare_launcher_to_cmd_shim() {
 #[test]
 fn plan_stdio_spawn_windows_unresolved_falls_back_to_raw_command() {
     let args = vec!["-y".to_string(), "@scope/pkg".to_string()];
-    let (program, spawn_args) = plan_stdio_spawn("npx", &args, true, |_| None);
+    let (program, spawn_args) = plan_stdio_spawn("npx", &args, true, false, |_| None);
     assert_eq!(program, OsString::from("npx"));
     assert_eq!(spawn_args, args);
 }
@@ -122,9 +122,10 @@ fn plan_stdio_spawn_windows_unresolved_falls_back_to_raw_command() {
 #[test]
 fn plan_stdio_spawn_windows_backslash_path_command_used_as_is_without_resolving() {
     let args = vec!["--config".to_string(), "x.json".to_string()];
-    let (program, spawn_args) = plan_stdio_spawn(r"C:\tools\server.exe", &args, true, |_| {
-        panic!("resolver must not be consulted for a command with a backslash separator")
-    });
+    let (program, spawn_args) =
+        plan_stdio_spawn(r"C:\tools\server.exe", &args, true, false, |_| {
+            panic!("resolver must not be consulted for a command with a backslash separator")
+        });
     assert_eq!(program, OsString::from(r"C:\tools\server.exe"));
     assert_eq!(spawn_args, args);
 }
@@ -132,7 +133,7 @@ fn plan_stdio_spawn_windows_backslash_path_command_used_as_is_without_resolving(
 #[test]
 fn plan_stdio_spawn_windows_forward_slash_path_command_used_as_is_without_resolving() {
     let args = vec!["--port".to_string(), "8080".to_string()];
-    let (program, spawn_args) = plan_stdio_spawn("C:/tools/server.exe", &args, true, |_| {
+    let (program, spawn_args) = plan_stdio_spawn("C:/tools/server.exe", &args, true, false, |_| {
         panic!("resolver must not be consulted for a command with a forward-slash separator")
     });
     assert_eq!(program, OsString::from("C:/tools/server.exe"));
@@ -142,11 +143,27 @@ fn plan_stdio_spawn_windows_forward_slash_path_command_used_as_is_without_resolv
 #[test]
 fn plan_stdio_spawn_non_windows_never_resolves() {
     let args = vec!["-y".to_string(), "pkg".to_string()];
-    let (program, spawn_args) = plan_stdio_spawn("npx", &args, false, |_| {
+    let (program, spawn_args) = plan_stdio_spawn("npx", &args, false, false, |_| {
         panic!("resolver must not be consulted on non-Windows")
     });
     assert_eq!(program, OsString::from("npx"));
     assert_eq!(spawn_args, args);
+}
+
+#[test]
+fn plan_stdio_spawn_resolves_bare_commands_in_the_working_folder() {
+    let args = vec!["--stdio".to_string()];
+    let (program, spawn_args) = plan_stdio_spawn("tool", &args, false, true, |c| {
+        assert_eq!(c, "tool");
+        Some(PathBuf::from("/work/repo/bin/tool"))
+    });
+    assert_eq!(program, OsString::from("/work/repo/bin/tool"));
+    assert_eq!(spawn_args, args);
+
+    let (program, _) = plan_stdio_spawn("./tool", &args, false, true, |_| {
+        panic!("a command with a path separator is never resolved")
+    });
+    assert_eq!(program, OsString::from("./tool"));
 }
 
 #[test]
@@ -6048,4 +6065,17 @@ async fn an_unreadable_store_keeps_its_error_when_discovery_cannot_finish() {
         decision,
         HttpAuthDecision::CredentialsUnavailable(ref e) if e.status() == "credentials_locked"
     ));
+}
+
+#[test]
+fn mcp_target_str_redacts_query_values() {
+    let server = acp::McpServer::Http(acp::McpServerHttp::new(
+        "search",
+        "https://u:pw@api.example.test/mcp?api_key=sk-target-sentinel-6b1d&region=eu",
+    ));
+
+    assert_eq!(
+        "https://REDACTED@api.example.test/mcp?api_key=REDACTED&region=REDACTED",
+        mcp_target_str(&server)
+    );
 }

@@ -316,3 +316,41 @@ fn an_origin_is_scheme_host_and_port() {
         );
     }
 }
+
+/// A port nothing listens on: bound and dropped at once.
+fn closed_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    listener.local_addr().expect("addr").port()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_request_names_its_url_without_query_values() {
+    const QUERY_KEY: &str = "sk-query-sentinel-4d2e8f10";
+    let url = format!("http://127.0.0.1:{}/mcp?key={QUERY_KEY}&n", closed_port());
+    let client = client(RedirectMode::Follow);
+
+    let post = client
+        .post_message(Arc::from(url.clone()), ping(), None, None, HashMap::new())
+        .await
+        .expect_err("nothing listens");
+    let stream = client
+        .get_stream(Arc::from(url.clone()), None, None, None, HashMap::new())
+        .await
+        .err()
+        .expect("nothing listens");
+    let delete = client
+        .delete_session(Arc::from(url), Arc::from("session-1"), None, HashMap::new())
+        .await
+        .expect_err("nothing listens");
+
+    for error in [post, stream, delete] {
+        let StreamableHttpError::Client(inner) = &error else {
+            panic!("a client error: {error}");
+        };
+        let shown = inner.url().map(Url::as_str).unwrap_or_default().to_owned();
+        assert!(shown.ends_with("/mcp?key=REDACTED&n"), "{shown}");
+        for text in [error.to_string(), format!("{error:?}")] {
+            assert!(!text.contains(QUERY_KEY), "{text}");
+        }
+    }
+}

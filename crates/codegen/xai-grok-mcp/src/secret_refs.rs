@@ -1,27 +1,29 @@
-//! Replace the `secret:` refs in a server's env or header values with their stored values, at the
-//! start of the spawn and nowhere else, so config, lists and status surfaces only ever hold refs.
+//! Replace the `secret:` refs in a server's env or header values, args and URL query values with
+//! their stored values, at the start of the spawn and nowhere else, so config, lists and status
+//! surfaces only ever hold refs.
 //!
 //! ```text
 //! server ──no ref──────────────────────────────────────────────► unchanged (store never read)
 //!   │ refs
 //! agent's own definition, equal in every field? ──no──► needs_secret
-//!   │ yes: its origin + the keys that hold a ref before ${VAR} expansion
+//!   │ yes: its origin + the places that hold a ref before ${VAR} expansion
 //! origin is user / project / plugin? ──no──► needs_secret
-//!   │ yes
+//!   │ yes: dest computed with the ref text in place; stdio: the origin's folder
 //! store read ──error──► credentials_locked / _moved / _reset / _store_changed / _error
 //!   │
 //! each ref: stored, same server, same origin, same destination? ──no──► needs_secret
 //!   │ yes                                                              (credentials_reset when
 //!   ▼                                                                   the store was set aside)
-//! server with values
+//! server with values; a stdio child runs in the origin's folder
 //! ```
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use xai_acp_lib::acp;
 use xai_grok_config::mcp_servers::{
-    RefPlace, SecretBinding, SecretBindings, SecretRef, SecretRefKind, has_secret_refs,
-    mcp_server_name, secret_dest,
+    RefPlace, SecretBinding, SecretBindings, SecretRef, SecretRefKind, encode_query_value,
+    has_secret_refs, mcp_server_name, place_values, replace_query_values, secret_dest,
 };
 use xai_grok_secrets::StoredValue;
 use zeroize::Zeroizing;
@@ -36,16 +38,32 @@ mod tests;
 /// The status of a server whose refs cannot be resolved from what is stored.
 const NEEDS_SECRET: &str = "needs_secret";
 
+/// A server ready to start: its refs replaced by their values.
+pub(crate) struct ResolvedServer {
+    pub(crate) server: acp::McpServer,
+    /// The stored values that went into `server`.
+    pub(crate) values: Vec<Zeroizing<String>>,
+    /// The folder a stdio server that got stored values runs in; `None` keeps the agent's cwd.
+    pub(crate) working_dir: Option<PathBuf>,
+    /// The URL holds a stored query value: the server is authenticated by its config.
+    pub(crate) url_carries_secret: bool,
+}
+
 /// `server` with every ref it may use replaced by its stored value, and those values. A server
 /// without refs comes back unchanged and the store is not read. `bindings` are the definitions
 /// the agent loaded itself; without one equal to `server`, no ref resolves.
 pub(crate) async fn resolve_secret_refs(
     server: acp::McpServer,
     bindings: Option<&SecretBindings>,
-) -> Result<(acp::McpServer, Vec<Zeroizing<String>>), McpError> {
+) -> Result<ResolvedServer, McpError> {
     let binding = bindings.and_then(|bindings| bindings.binding_for(&server));
     let Some(plan) = plan(&server, binding)? else {
-        return Ok((server, Vec::new()));
+        return Ok(ResolvedServer {
+            server,
+            values: Vec::new(),
+            working_dir: None,
+            url_carries_secret: false,
+        });
     };
     let name = mcp_server_name(&server).to_owned();
     let ids = plan
@@ -66,8 +84,10 @@ pub(crate) async fn resolve_secret_refs(
 struct Plan {
     origin: String,
     dest: String,
-    /// `(key, ref)` for each env or header the agent's config wrote as a ref.
-    refs: Vec<(String, SecretRef)>,
+    /// `(place, ref)` for each place the agent's config wrote as a ref.
+    refs: Vec<(RefPlace, SecretRef)>,
+    /// Where a stdio server runs: the folder of the origin its values are bound to.
+    working_dir: Option<PathBuf>,
 }
 
 /// The stored values a spawn asked for, and whether this process set an unreadable store aside.
@@ -93,13 +113,10 @@ fn plan(
                 .to_owned(),
         ));
     };
-    let refs: Vec<(String, SecretRef)> = values(server)
-        .filter(|(key, _)| {
-            binding
-                .ref_places
-                .contains(&RefPlace::Value((*key).to_owned()))
-        })
-        .filter_map(|(key, value)| Some((key.to_owned(), SecretRef::parse(value)?)))
+    let refs: Vec<(RefPlace, SecretRef)> = place_values(server)
+        .into_iter()
+        .filter(|(place, _)| binding.ref_places.contains(place))
+        .filter_map(|(place, value)| Some((place, SecretRef::parse(value)?)))
         .collect();
     if refs.is_empty() {
         return Ok(None);
@@ -122,7 +139,26 @@ fn plan(
                 .to_owned(),
         ));
     };
-    Ok(Some(Plan { origin, dest, refs }))
+    let working_dir = match server {
+        acp::McpServer::Stdio(_) => match binding.origin.working_dir() {
+            Some(dir) => Some(dir),
+            None => {
+                return Err(needs_secret(
+                    server,
+                    "it uses stored secret values from the user config, which run in the home \
+                     folder, but there is no home folder to run it in"
+                        .to_owned(),
+                ));
+            }
+        },
+        _ => None,
+    };
+    Ok(Some(Plan {
+        origin,
+        dest,
+        refs,
+        working_dir,
+    }))
 }
 
 fn read_store(ids: Vec<String>) -> Result<StoreRead, McpCredentialError> {
@@ -144,27 +180,24 @@ fn apply(
     mut server: acp::McpServer,
     plan: &Plan,
     stored: &StoreRead,
-) -> Result<(acp::McpServer, Vec<Zeroizing<String>>), McpError> {
+) -> Result<ResolvedServer, McpError> {
     let name = mcp_server_name(&server).to_owned();
-    let kind = match &server {
-        acp::McpServer::Stdio(_) => SecretRefKind::Env,
-        _ => SecretRefKind::Header,
-    };
-    let mut resolved: BTreeMap<&str, &StoredValue> = BTreeMap::new();
-    let mut unmatched: Vec<&str> = Vec::new();
-    for (key, secret_ref) in &plan.refs {
+    let is_stdio = matches!(server, acp::McpServer::Stdio(_));
+    let mut resolved: Vec<(&RefPlace, &SecretRef, &StoredValue)> = Vec::new();
+    let mut unmatched: Vec<String> = Vec::new();
+    for (place, secret_ref) in &plan.refs {
         let binding = RefBinding {
-            kind,
-            key,
+            kind: place_kind(place, is_stdio),
+            key: &place.ref_name(),
             server: &name,
             origin: &plan.origin,
             dest: &plan.dest,
         };
         match stored.values.get(&secret_ref.id()) {
             Some(value) if ref_resolves(secret_ref, binding, value) => {
-                resolved.insert(key, value);
+                resolved.push((place, secret_ref, value));
             }
-            _ => unmatched.push(key),
+            _ => unmatched.push(place.label()),
         }
     }
     if !unmatched.is_empty() {
@@ -187,38 +220,75 @@ fn apply(
             ),
         ));
     }
-    let replace = |key: &str, value: &mut String| {
-        if let Some(stored) = resolved.get(key) {
-            *value = stored.value.as_str().to_owned();
-        }
+    // The value for the ref written as `text` at `place`; a place may be written twice (a query
+    // parameter), so the ref text picks the entry.
+    let value_at = |place: RefPlace, text: &str| {
+        let written = SecretRef::parse(text)?;
+        resolved
+            .iter()
+            .find(|(at, secret_ref, _)| **at == place && **secret_ref == written)
+            .map(|(_, _, stored)| stored.value.as_str())
     };
+    let mut url_carries_secret = false;
     match &mut server {
         acp::McpServer::Stdio(stdio) => {
             for variable in &mut stdio.env {
-                replace(&variable.name, &mut variable.value);
+                if let Some(value) =
+                    value_at(RefPlace::Value(variable.name.clone()), &variable.value)
+                {
+                    value.clone_into(&mut variable.value);
+                }
+            }
+            for (index, arg) in stdio.args.iter_mut().enumerate() {
+                if let Some(value) = value_at(RefPlace::Arg(index + 1), arg) {
+                    value.clone_into(arg);
+                }
             }
         }
-        acp::McpServer::Http(acp::McpServerHttp { headers, .. })
-        | acp::McpServer::Sse(acp::McpServerSse { headers, .. }) => {
+        acp::McpServer::Http(acp::McpServerHttp { url, headers, .. })
+        | acp::McpServer::Sse(acp::McpServerSse { url, headers, .. }) => {
             for header in headers {
-                replace(&header.name, &mut header.value);
+                if let Some(value) = value_at(RefPlace::Value(header.name.clone()), &header.value) {
+                    value.clone_into(&mut header.value);
+                }
             }
+            *url = replace_query_values(url, |name, raw| {
+                let value = value_at(RefPlace::Query(name.to_owned()), raw)?;
+                url_carries_secret = true;
+                Some(encode_query_value(value))
+            });
         }
         // `McpServer` is #[non_exhaustive]; `secret_dest` already refused an unknown transport.
         _ => {}
     }
     let values = resolved
-        .into_values()
-        .map(|stored| stored.value.clone())
+        .into_iter()
+        .map(|(_, _, stored)| stored.value.clone())
         .collect();
-    Ok((server, values))
+    Ok(ResolvedServer {
+        server,
+        values,
+        working_dir: plan.working_dir.clone(),
+        url_carries_secret,
+    })
+}
+
+/// The kind a ref configured at `place` must have.
+fn place_kind(place: &RefPlace, is_stdio: bool) -> SecretRefKind {
+    match place {
+        RefPlace::Value(_) if is_stdio => SecretRefKind::Env,
+        RefPlace::Value(_) => SecretRefKind::Header,
+        RefPlace::Arg(_) => SecretRefKind::Arg,
+        RefPlace::Query(_) => SecretRefKind::Query,
+    }
 }
 
 /// Where a ref is configured and what its stored value must be bound to.
 #[derive(Clone, Copy, Debug)]
 struct RefBinding<'a> {
     kind: SecretRefKind,
-    /// The env variable or header name the ref is configured under.
+    /// The env variable or header name, argument position or query parameter the ref is
+    /// configured at.
     key: &'a str,
     server: &'a str,
     origin: &'a str,
@@ -280,7 +350,8 @@ pub async fn stored_secret_refs(slots: Vec<RefSlot>) -> Result<Vec<bool>, McpCre
     .map_err(|e| McpCredentialError::Task(e.to_string()))?
 }
 
-/// A ref names the env variable (exactly) or header (any case) it was written for.
+/// A ref names the header it was written for in any case, and the env variable, argument
+/// position or query parameter exactly.
 fn ref_names_key(kind: SecretRefKind, ref_name: &str, key: &str) -> bool {
     match kind {
         SecretRefKind::Header => ref_name.eq_ignore_ascii_case(key),
@@ -290,29 +361,9 @@ fn ref_names_key(kind: SecretRefKind, ref_name: &str, key: &str) -> bool {
     }
 }
 
-/// `(name, value)` of every env variable or header.
-fn values(server: &acp::McpServer) -> Box<dyn Iterator<Item = (&str, &str)> + '_> {
-    match server {
-        acp::McpServer::Stdio(stdio) => Box::new(
-            stdio
-                .env
-                .iter()
-                .map(|variable| (variable.name.as_str(), variable.value.as_str())),
-        ),
-        acp::McpServer::Http(acp::McpServerHttp { headers, .. })
-        | acp::McpServer::Sse(acp::McpServerSse { headers, .. }) => Box::new(
-            headers
-                .iter()
-                .map(|header| (header.name.as_str(), header.value.as_str())),
-        ),
-        // `McpServer` is #[non_exhaustive]; an unknown transport carries no values.
-        _ => Box::new(std::iter::empty()),
-    }
-}
-
-fn key_list(refs: &[(String, SecretRef)]) -> String {
+fn key_list(refs: &[(RefPlace, SecretRef)]) -> String {
     refs.iter()
-        .map(|(key, _)| key.as_str())
+        .map(|(place, _)| place.label())
         .collect::<Vec<_>>()
         .join(", ")
 }

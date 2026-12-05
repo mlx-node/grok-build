@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use tokio::sync::{Mutex, oneshot, watch};
+use xai_grok_config::mcp_servers::redact_url;
 
 use crate::credentials::stored_access_token;
 use crate::oauth_config::McpOAuthConfig;
@@ -460,7 +461,7 @@ async fn wait_for_disk_token(
     if url::Url::parse(&server_url).is_err() {
         tracing::warn!(
             server = server_name,
-            url = server_url,
+            url = %redact_url(&server_url),
             "could not parse server URL for credential-store poll; falling back to callback-only auth-completion detection"
         );
         std::future::pending::<()>().await;

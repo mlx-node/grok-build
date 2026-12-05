@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::future::Future;
 use std::sync::{Arc, LazyLock};
 use xai_grok_config::BearerTokenPath;
-use xai_grok_config::mcp_servers::SecretBindings;
+use xai_grok_config::mcp_servers::{SecretBindings, redact_url, redact_urls_in_text};
 use xai_grok_telemetry::region;
 use xai_grok_telemetry::region::Parent;
 
@@ -2303,7 +2303,7 @@ async fn stored_token_disk_gate(
                 Err(e) => {
                     tracing::info!(
                         server = server_name,
-                        error = %e,
+                        error = %redact_urls_in_text(&e.to_string()),
                         "Stored token not usable without hydration; continuing to the network probe"
                     );
                     None
@@ -2332,7 +2332,7 @@ async fn discover_and_prepare_auth(
     let mut manager = match rmcp::transport::auth::AuthorizationManager::new(server_url).await {
         Ok(m) => m,
         Err(e) => {
-            tracing::warn!(server = server_name, %e, "Failed to create OAuth manager");
+            tracing::warn!(server = server_name, error = %redact_urls_in_text(&e.to_string()), "Failed to create OAuth manager");
             return OauthProbeOutcome::on_probe_failure(mode);
         }
     };
@@ -2346,7 +2346,7 @@ async fn discover_and_prepare_auth(
         {
             tracing::warn!(
                 server = server_name,
-                error = %e,
+                error = %redact_urls_in_text(&e.to_string()),
                 "Skipping OAuth MCP in non-interactive mode (stored credentials unusable); re-authenticate in TUI"
             );
             return OauthProbeOutcome::Resolved(HttpAuthDecision::NeedsInteractiveLogin);
@@ -2378,7 +2378,7 @@ async fn discover_and_prepare_auth(
             OauthProbeOutcome::Resolved(HttpAuthDecision::NoOauthSupport)
         }
         Err(e) => {
-            tracing::warn!(server = server_name, %e, "OAuth discovery failed");
+            tracing::warn!(server = server_name, error = %redact_urls_in_text(&e.to_string()), "OAuth discovery failed");
             OauthProbeOutcome::on_probe_failure(mode)
         }
     }
@@ -2451,7 +2451,7 @@ async fn probe_anonymous_access(
             }
         }
         Err(e) => {
-            tracing::warn!(server = server_name, error = %e, "anonymous-access probe failed");
+            tracing::warn!(server = server_name, error = %redact_urls_in_text(&e.to_string()), "anonymous-access probe failed");
             AnonymousAccess::Unreachable
         }
     }
@@ -2510,7 +2510,7 @@ async fn oauth_offered(server_name: &str, url: &str) -> OauthOffer {
     let manager = match rmcp::transport::auth::AuthorizationManager::new(url).await {
         Ok(manager) => manager,
         Err(e) => {
-            tracing::warn!(server = server_name, %e, "OAuth manager for discovery failed");
+            tracing::warn!(server = server_name, error = %redact_urls_in_text(&e.to_string()), "OAuth manager for discovery failed");
             return OauthOffer::Unknown;
         }
     };
@@ -2518,7 +2518,7 @@ async fn oauth_offered(server_name: &str, url: &str) -> OauthOffer {
         Ok(_) => OauthOffer::Offered,
         Err(AuthError::NoAuthorizationSupport) => OauthOffer::NotOffered,
         Err(e) => {
-            tracing::warn!(server = server_name, %e, "OAuth discovery failed");
+            tracing::warn!(server = server_name, error = %redact_urls_in_text(&e.to_string()), "OAuth discovery failed");
             let transport = match &e {
                 AuthError::HttpError(_) => true,
                 AuthError::DiscoveryRequestFailed { source, .. } => {
@@ -2556,7 +2556,7 @@ async fn decide_http_auth_over_network(
             Err(_) => {
                 tracing::warn!(
                     server = server_name,
-                    url = %url,
+                    url = %redact_url(url),
                     mode = ?ctx.mode,
                     timeout_secs = discovery_timeout.as_secs(),
                     "OAuth discovery timed out"
@@ -2564,7 +2564,7 @@ async fn decide_http_auth_over_network(
                 ctx.event_writer
                     .emit(xai_grok_session_events::Event::McpOAuthDiscoveryTimeout {
                         server_name: server_name.to_string(),
-                        url: url.to_string(),
+                        url: redact_url(url),
                     });
                 OauthProbeOutcome::on_probe_failure(ctx.mode)
             }
@@ -2616,12 +2616,16 @@ pub struct HttpConfig {
     pub local_agent_endpoint: bool,
     /// `bearer_token_file` from config; it replaces any configured `Authorization` header.
     pub bearer_token_file: Option<BearerTokenFile>,
+    /// `url` holds a stored secret query value, so the URL itself is the credential.
+    pub url_carries_secret: bool,
 }
 
 impl HttpConfig {
-    /// Config supplies the credential: an `Authorization` header or a bearer token file.
+    /// Config supplies the credential: an `Authorization` header, a bearer token file or a stored
+    /// query value in the URL.
     fn has_configured_auth(&self) -> bool {
         self.bearer_token_file.is_some()
+            || self.url_carries_secret
             || self
                 .headers
                 .iter()
@@ -3540,7 +3544,7 @@ impl McpClient {
                 Err(ref e) if !force && mcp_refresh_failure_is_transient(e) => {
                     tracing::warn!(
                         server = self.server_name.as_str(),
-                        error = %e,
+                        error = %redact_urls_in_text(&e.to_string()),
                         "Token refresh failed transiently (network); skipping browser escalation"
                     );
                     return false;
@@ -3550,7 +3554,7 @@ impl McpClient {
                 {
                     tracing::warn!(
                         server = self.server_name.as_str(),
-                        error = %e,
+                        error = %redact_urls_in_text(&e.to_string()),
                         "Credential store unavailable; a browser sign-in could not be saved either"
                     );
                     return false;
@@ -3558,7 +3562,7 @@ impl McpClient {
                 Err(e) => {
                     tracing::info!(
                         server = self.server_name.as_str(),
-                        error = %e,
+                        error = %redact_urls_in_text(&e.to_string()),
                         "Token refresh failed terminally; falling back to browser auth"
                     );
                 }
@@ -3588,7 +3592,7 @@ impl McpClient {
             {
                 tracing::warn!(
                     server = self.server_name.as_str(),
-                    %e,
+                    error = %redact_urls_in_text(&e.to_string()),
                     "Full re-authentication failed"
                 );
                 return false;
@@ -3624,7 +3628,7 @@ impl McpClient {
         self.http_config.is_some()
     }
 
-    /// `true` when config supplies the transport's credential: an `Authorization` header or a `bearer_token_file`.
+    /// `true` when config supplies the transport's credential: an `Authorization` header, a `bearer_token_file` or a stored query value in the URL.
     /// Its 401s are a config problem OAuth login cannot fix (spawn and the login rebuild both skip discovery for such servers).
     pub fn has_configured_auth(&self) -> bool {
         self.http_config
@@ -4736,14 +4740,15 @@ fn expand_session_id_headers(
 
 /// Decide the actual (program, args) to spawn for a stdio MCP server.
 /// `CreateProcessW` only appends `.exe` and ignores `PATHEXT`, so `Command::new("npx")` fails with "file not found".
-/// On non-Windows we never touch the command. A command containing a path separator is used as-is.
+/// A child given a working folder has its bare command resolved on every OS, so relative `PATH` entries name that folder whatever the OS does after the chdir; otherwise non-Windows never touches the command. A command containing a path separator is used as-is.
 fn plan_stdio_spawn(
     command: &str,
     args: &[String],
     is_windows: bool,
+    has_working_dir: bool,
     resolve: impl Fn(&str) -> Option<std::path::PathBuf>,
 ) -> (OsString, Vec<String>) {
-    if is_windows
+    if (is_windows || has_working_dir)
         && !command.contains('/')
         && !command.contains('\\')
         && let Some(resolved) = resolve(command)
@@ -4928,8 +4933,12 @@ pub async fn start_mcp_server(
 ) -> Result<McpClient, McpError> {
     // No whole-start timer here: `InstrumentationTimer` holds a Chrome-mode span guard that must not cross an await (it is `!Send` and tracing's span stack is per-thread), and this fn awaits on every transport. Durations are carried by the per-transport telemetry events instead.
     // The only place a stored secret value enters a server definition; never log `mcp_server` below.
-    let (mcp_server, secret_values) =
-        crate::secret_refs::resolve_secret_refs(mcp_server, ctx.secret_bindings).await?;
+    let crate::secret_refs::ResolvedServer {
+        server: mcp_server,
+        values: secret_values,
+        working_dir,
+        url_carries_secret,
+    } = crate::secret_refs::resolve_secret_refs(mcp_server, ctx.secret_bindings).await?;
     match mcp_server {
         acp::McpServer::Stdio(acp::McpServerStdio {
             name,
@@ -4941,6 +4950,20 @@ pub async fn start_mcp_server(
             if let Some(mc) = meta_config {
                 tracing::info!(server = %name, ?mc, "MCP stdio: meta config override");
             }
+            if let Some(dir) = &working_dir
+                && !dir.is_dir()
+            {
+                return Err(McpError::SpawnFailed {
+                    server: name,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!(
+                            "the folder {} this server runs in does not exist",
+                            dir.display()
+                        ),
+                    ),
+                });
+            }
 
             let command_str = command.to_string_lossy().into_owned();
             // Scoped to the sync spawn-planning prologue: the timer's
@@ -4950,19 +4973,35 @@ pub async fn start_mcp_server(
                     xai_grok_telemetry::instrumentation::timer("mcp_stdio_spawn");
                 stdio_spawn_timer.with_server(name.as_str());
                 let path_override = stdio_path_override(&env);
-                let (program, spawn_args) =
-                    plan_stdio_spawn(&command_str, &args, cfg!(windows), |c| {
-                        if let Some(path) = path_override
+                let (program, spawn_args) = plan_stdio_spawn(
+                    &command_str,
+                    &args,
+                    cfg!(windows),
+                    working_dir.is_some(),
+                    |c| {
+                        if let Some(dir) = &working_dir {
+                            let path = path_override
+                                .map(OsString::from)
+                                .or_else(|| std::env::var_os("PATH"));
+                            which::which_in(c, path, dir).ok()
+                        } else if let Some(path) = path_override
                             && let Ok(cwd) = std::env::current_dir()
                         {
                             which::which_in(c, Some(path), cwd).ok()
                         } else {
                             which::which(c).ok()
                         }
-                    });
+                    },
+                );
                 let mut cmd = Command::new(&program);
                 cmd.kill_on_drop(true).args(&spawn_args);
                 apply_stdio_env(&mut cmd, &env, ctx.session_id);
+                if let Some(dir) = &working_dir {
+                    cmd.current_dir(dir);
+                    if !env.iter().any(|variable| variable.name == "PWD") {
+                        cmd.env("PWD", dir);
+                    }
+                }
                 xai_grok_tools::util::detach_command(&mut cmd);
                 cmd
             };
@@ -5025,7 +5064,7 @@ pub async fn start_mcp_server(
             ..
         }) => {
             if let Some(mc) = meta_config {
-                tracing::info!(server = %name, %url, ?mc, "MCP http: meta config override");
+                tracing::info!(server = %name, url = %redact_url(&url), ?mc, "MCP http: meta config override");
             }
 
             let mut headers = expand_session_id_headers(headers, ctx.session_id);
@@ -5047,12 +5086,13 @@ pub async fn start_mcp_server(
                 headers,
                 local_agent_endpoint,
                 bearer_token_file,
+                url_carries_secret,
             };
 
             let auth_decision = if http_config.has_configured_auth() {
                 tracing::debug!(
                     server = %name,
-                    "Skipping OAuth discovery: config supplies an Authorization header or bearer_token_file"
+                    "Skipping OAuth discovery: config supplies an Authorization header, bearer_token_file or stored URL query value"
                 );
                 HttpAuthDecision::NoOauthSupport
             } else if http_config.local_agent_endpoint {
@@ -5183,7 +5223,7 @@ pub fn mcp_target_str(server: &acp::McpServer) -> String {
             }
         }
         acp::McpServer::Http(acp::McpServerHttp { url, .. })
-        | acp::McpServer::Sse(acp::McpServerSse { url, .. }) => url.clone(),
+        | acp::McpServer::Sse(acp::McpServerSse { url, .. }) => redact_url(url),
         // TODO(acp-0.10): `McpServer` is #[non_exhaustive].
         _ => String::new(),
     }
