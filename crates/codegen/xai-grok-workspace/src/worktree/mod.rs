@@ -2,8 +2,8 @@
 //!
 //! Lives in the workspace crate so the remote workspace-server can run these operations without pulling in the full shell.
 //!
-//! Session-aware operations (`resume_session_in_worktree`, `rehydrate_session_in_worktree`, `resolve_session_repo_wide`) stay in the shell.
-//! Persistence, auth, and the session registry are client-side; those operations call into this module for the worktree and git parts.
+//! Session-aware operations (`resume_session_in_worktree`, `resolve_session_repo_wide`) stay in the shell.
+//! Persistence and auth are client-side; those operations call into this module for the worktree and git parts.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
