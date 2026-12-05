@@ -803,6 +803,8 @@ async fn a_child_with_stored_values_runs_in_its_origin_folder() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn a_server_without_stored_values_keeps_the_agent_cwd() {
+    // The spawn writes its stderr log under the agent home, which every later test isolates.
+    xai_grok_mcp::isolate_grok_home_for_tests();
     let agent_cwd = tempfile::tempdir().expect("agent cwd");
     let agent_cwd_path = dunce::canonicalize(agent_cwd.path()).expect("canonical cwd");
     let out_dir = tempfile::tempdir().expect("out dir");
@@ -868,6 +870,100 @@ async fn a_relative_path_entry_resolves_in_the_working_folder() {
     drop(client);
 
     assert_eq!("project root", written);
+}
+
+/// The agent's `PATH` finds a real `sh`; the server's own `PATH` finds the one in its folder.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_bare_command_is_looked_up_in_the_servers_own_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().expect("project root");
+    let root_path = dunce::canonicalize(root.path()).expect("canonical root");
+    let out_dir = tempfile::tempdir().expect("out dir");
+    let out = out_dir.path().join("which");
+    let bin = root_path.join("bin");
+    std::fs::create_dir_all(&bin).expect("bin dir");
+    let shell = bin.join("sh");
+    std::fs::write(
+        &shell,
+        format!("#!/bin/sh\nprintf %s 'server PATH' > '{}'\n", out.display()),
+    )
+    .expect("sh");
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let args = vec![
+        "-c".to_owned(),
+        format!("printf %s 'agent PATH' > '{}'", out.display()),
+    ];
+    let project = SecretOrigin::ProjectToml { root: root_path };
+    store_value(
+        TOKEN_REF,
+        "writer",
+        &project.store_key().expect("project key"),
+        &stdio_secret_dest(std::path::Path::new("sh"), &args),
+    );
+    let server = acp::McpServer::Stdio(acp::McpServerStdio::new("writer", "sh").args(args).env(
+        vec![
+            acp::EnvVariable::new("TOKEN", TOKEN_REF),
+            acp::EnvVariable::new("PATH", "bin"),
+        ],
+    ));
+    let bindings = binding_at(&server, project, [RefPlace::Value("TOKEN".to_owned())]);
+
+    let client = start(server, &bindings).await.expect("resolves");
+    let written = written_by_child(&out).await;
+    drop(client);
+
+    assert_eq!("server PATH", written);
+}
+
+/// `PWD` names the working folder as written, so a shell keeps a path through a symlink; a `PWD`
+/// the server sets itself is kept.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn pwd_names_the_working_folder_unless_the_server_sets_it() {
+    let dir = tempfile::tempdir().expect("dir");
+    let real = dunce::canonicalize(dir.path())
+        .expect("canonical dir")
+        .join("real");
+    std::fs::create_dir(&real).expect("real dir");
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink");
+    let project = SecretOrigin::ProjectToml { root: link.clone() };
+
+    let mut shown = Vec::new();
+    for (file, pwd) in [("given", None), ("set", Some(real.display().to_string()))] {
+        let out = dir.path().join(file);
+        let args = vec![
+            "-c".to_owned(),
+            format!("printf %s \"$PWD\" > '{}'", out.display()),
+        ];
+        store_value(
+            TOKEN_REF,
+            "writer",
+            &project.store_key().expect("project key"),
+            &stdio_secret_dest(std::path::Path::new("sh"), &args),
+        );
+        let mut env = vec![acp::EnvVariable::new("TOKEN", TOKEN_REF)];
+        env.extend(pwd.map(|pwd| acp::EnvVariable::new("PWD", pwd)));
+        let server =
+            acp::McpServer::Stdio(acp::McpServerStdio::new("writer", "sh").args(args).env(env));
+        let bindings = binding_at(
+            &server,
+            project.clone(),
+            [RefPlace::Value("TOKEN".to_owned())],
+        );
+        let client = start(server, &bindings).await.expect("resolves");
+        shown.push(written_by_child(&out).await);
+        drop(client);
+    }
+
+    assert_eq!(
+        vec![link.display().to_string(), real.display().to_string()],
+        shown
+    );
 }
 
 #[cfg(unix)]

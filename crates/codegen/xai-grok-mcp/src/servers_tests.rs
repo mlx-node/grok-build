@@ -4840,7 +4840,9 @@ async fn inconclusive_oauth_probe_connects_plain_interactively() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn inconclusive_oauth_probe_emits_timeout_and_verdict_events() {
+    const QUERY_KEY: &str = "sk-discovery-sentinel-9a7c11d4";
     let (url, _handles) = spawn_fake_streamable_http(axum::http::StatusCode::OK).await;
+    let url = format!("{url}?key={QUERY_KEY}");
     let tmp = tempfile::tempdir().unwrap();
     let event_writer = xai_grok_session_events::EventWriter::open(tmp.path());
     let ctx = probe_ctx(&event_writer, OauthInteractivity::NonInteractive);
@@ -4863,6 +4865,7 @@ async fn inconclusive_oauth_probe_emits_timeout_and_verdict_events() {
         types.iter().any(|t| t == "mcp_oauth_probe_resolved"),
         "missing verdict event; got {types:?}"
     );
+    assert!(!jsonl.contains(QUERY_KEY), "{jsonl}");
 }
 
 async fn spawn_counting_http_server() -> (String, Arc<std::sync::atomic::AtomicUsize>) {

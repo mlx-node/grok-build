@@ -354,3 +354,28 @@ async fn a_failed_request_names_its_url_without_query_values() {
         }
     }
 }
+
+/// A server may echo the configured URL into its redirect target; the error that stops a POST at
+/// the other origin never shows that target's query values.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_off_origin_never_shows_the_targets_query_values() {
+    const QUERY_KEY: &str = "sk-hop-sentinel-71c0e2aa";
+    let (b, b_seen) = spawn_server(None, StatusCode::OK).await;
+    let (a, _) = spawn_server(Some(format!("{b}/mcp?key={QUERY_KEY}")), StatusCode::FOUND).await;
+
+    let error = client(RedirectMode::Follow)
+        .post_message(
+            Arc::from(format!("{a}/hop")),
+            ping(),
+            None,
+            None,
+            HashMap::new(),
+        )
+        .await
+        .expect_err("a POST turned into a GET is not sent again");
+
+    assert!(b_seen.lock().is_empty());
+    for text in [error.to_string(), format!("{error:?}")] {
+        assert!(!text.contains(QUERY_KEY), "{text}");
+    }
+}
