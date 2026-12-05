@@ -118,6 +118,7 @@ fn plaintext_api_keys_count_literals_and_fallback_text_only() {
         (PROVIDER_REF, false),
         ("secret:not-a-ref", false),
         ("", false),
+        ("  ", false),
     ] {
         assert_eq!(plaintext, api_key_is_plaintext(value), "{value:?}");
     }

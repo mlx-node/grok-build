@@ -1810,8 +1810,8 @@ struct McpAuthStatusResponse {
     /// a store change, a plaintext copy left behind), each once per agent process.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     notices: Vec<String>,
-    /// Non-empty literal env and header values in the user and the session's project
-    /// `config.toml` files. Counted from the files; the credential store is not read.
+    /// Secret values written as text in the user and the session's project `config.toml` files
+    /// (MCP values and model API keys). Counted from the files; the credential store is not read.
     plaintext_values: usize,
 }
 

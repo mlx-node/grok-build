@@ -65,7 +65,7 @@ fn migrate_moves_a_written_value_once_and_asks_to_rotate_it() {
     let listed = printed(&output);
     assert!(output.status.success(), "{listed}");
     assert!(
-        listed.contains("1 MCP env or header value is written in config.toml as text"),
+        listed.contains("1 secret value is written in config.toml as text"),
         "{listed}"
     );
     assert!(!listed.contains(TOKEN), "{listed}");
@@ -92,7 +92,7 @@ fn migrate_moves_a_written_value_once_and_asks_to_rotate_it() {
     let second = printed(&output);
     assert!(output.status.success(), "{second}");
     assert!(
-        second.contains("No env or header value is written as text"),
+        second.contains("No secret value is written as text"),
         "{second}"
     );
     assert!(!second.contains("rotate"), "{second}");
@@ -440,4 +440,183 @@ fn migrate_with_an_unknown_selection_exits_1_and_writes_nothing() {
             .expect("store")
             .contains(TOKEN)
     );
+}
+
+const API_KEY: &str = "sk-gw-cli-SENTINEL-5e3b";
+const GATEWAY: &str = "# gateway\n[model_providers.gw]\nbase_url = \"https://api.example.com/v1\"\n\n[model.gw-model]\nmodel_provider = \"gw\"\n";
+
+fn mlx_agent_with_stdin(home: &Path, args: &[&str], stdin: &str) -> Output {
+    let input = home.join("stdin.txt");
+    std::fs::write(&input, stdin).expect("stdin file");
+    let mut cmd = xai_grok_test_support::agent_command_at(env!("CARGO_BIN_EXE_mlx-agent"));
+    cmd.args(args)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("GROK_HOME", agent_home(home))
+        .current_dir(home)
+        .stdin(Stdio::from(std::fs::File::open(&input).expect("stdin")));
+    xai_tty_utils::detach_std_command(&mut cmd);
+    cmd.output().expect("run mlx-agent")
+}
+
+fn stored_file(home: &Path) -> String {
+    std::fs::read_to_string(agent_home(home).join("credentials.json")).expect("store")
+}
+
+#[test]
+fn set_api_key_from_stdin_stores_the_key_and_prints_only_the_ref() {
+    let home = tempfile::tempdir().expect("home");
+    let config = write_config(home.path(), GATEWAY);
+
+    let output = mlx_agent_with_stdin(
+        home.path(),
+        &[
+            "secrets",
+            "set-api-key",
+            "--provider",
+            "gw",
+            "--secret-stdin",
+        ],
+        &format!("{API_KEY}\n"),
+    );
+
+    let said = printed(&output);
+    assert!(output.status.success(), "{said}");
+    assert!(
+        said.contains(
+            "Stored the API key of [model_providers.gw] in the credential store, bound to \
+             https://api.example.com:443."
+        ),
+        "{said}"
+    );
+    assert!(
+        said.contains("secret:model_providers.gw.api_key."),
+        "{said}"
+    );
+    assert!(!said.contains(API_KEY), "{said}");
+    let text = std::fs::read_to_string(&config).expect("config");
+    assert!(text.contains("# gateway"), "{text}");
+    assert!(
+        text.contains("api_key = \"secret:model_providers.gw.api_key."),
+        "{text}"
+    );
+    assert!(!text.contains(API_KEY), "{text}");
+    assert!(stored_file(home.path()).contains(API_KEY));
+
+    let output = mlx_agent(
+        home.path(),
+        &["secrets", "remove-api-key", "--provider", "gw"],
+    );
+    let said = printed(&output);
+    assert!(output.status.success(), "{said}");
+    assert!(
+        said.contains("Its key was deleted from the credential store."),
+        "{said}"
+    );
+    assert!(
+        !std::fs::read_to_string(&config)
+            .expect("config")
+            .contains("api_key")
+    );
+    assert!(!stored_file(home.path()).contains(API_KEY));
+}
+
+#[test]
+fn set_api_key_without_a_terminal_or_secret_stdin_changes_nothing() {
+    let home = tempfile::tempdir().expect("home");
+    let config = write_config(home.path(), GATEWAY);
+
+    let output = mlx_agent(home.path(), &["secrets", "set-api-key", "--provider", "gw"]);
+
+    let said = printed(&output);
+    assert_eq!(Some(1), output.status.code(), "{said}");
+    assert!(
+        said.contains("No value: run in a terminal or pass --secret-stdin"),
+        "{said}"
+    );
+    assert_eq!(GATEWAY, std::fs::read_to_string(&config).expect("config"));
+}
+
+#[test]
+fn migrate_moves_a_provider_api_key_written_as_text() {
+    let home = tempfile::tempdir().expect("home");
+    let config = write_config(
+        home.path(),
+        &format!(
+            "{}[mcp_servers.gh]\ncommand = \"npx\"\nenv = {{ TOKEN = \"${{GH_TOKEN}}\" }}\n",
+            GATEWAY.replace(
+                "base_url = \"https://api.example.com/v1\"\n",
+                &format!("base_url = \"https://api.example.com/v1\"\napi_key = \"{API_KEY}\"\n"),
+            )
+        ),
+    );
+
+    // The count `mcp list` prints under its servers is the MCP values plus the API keys.
+    let output = mlx_agent(home.path(), &["mcp", "list"]);
+    let listed = printed(&output);
+    assert!(
+        listed.contains("1 secret value is written in config.toml as text"),
+        "{listed}"
+    );
+
+    // API keys live in the user config only, so a project-scoped run leaves them.
+    let output = mlx_agent(home.path(), &["secrets", "migrate", "--scope", "project"]);
+    assert!(output.status.success(), "{}", printed(&output));
+    assert!(
+        std::fs::read_to_string(&config)
+            .expect("config")
+            .contains(API_KEY)
+    );
+
+    let output = mlx_agent(home.path(), &["secrets", "migrate"]);
+    let said = printed(&output);
+    assert!(output.status.success(), "{said}");
+    assert!(
+        said.contains(
+            "moved the API key of [model_providers.gw] into the credential store, bound to \
+             https://api.example.com:443"
+        ),
+        "{said}"
+    );
+    assert!(said.contains("rotate them"), "{said}");
+    assert!(!said.contains(API_KEY), "{said}");
+    let text = std::fs::read_to_string(&config).expect("config");
+    assert!(
+        text.contains("api_key = \"secret:model_providers.gw.api_key."),
+        "{text}"
+    );
+    assert!(!text.contains(API_KEY), "{text}");
+    assert!(stored_file(home.path()).contains(API_KEY));
+
+    let output = mlx_agent(home.path(), &["mcp", "list"]);
+    assert!(!printed(&output).contains("written in config.toml as text"));
+}
+
+#[test]
+fn migrate_lists_the_mcp_values_it_moved_when_the_api_keys_cannot_move() {
+    let home = tempfile::tempdir().expect("home");
+    let config = write_config(
+        home.path(),
+        &format!(
+            "[mcp_servers.gh]\ncommand = \"npx\"\nenv = {{ GITHUB_TOKEN = \"{TOKEN}\" }}\n\n\
+             [model.m]\nmodel = \"m\"\napi_key = \"{API_KEY}\"\nmtls_cert_dir = \"/no-such-dir\"\n"
+        ),
+    );
+
+    let output = mlx_agent(home.path(), &["secrets", "migrate"]);
+
+    let said = printed(&output);
+    assert_eq!(Some(1), output.status.code(), "{said}");
+    assert!(
+        said.contains("moved 1 value into the credential store: gh.GITHUB_TOKEN"),
+        "{said}"
+    );
+    assert!(said.contains("rotate them"), "{said}");
+    assert!(
+        said.contains("model.m.mtls_cert_dir requires base_url"),
+        "{said}"
+    );
+    let text = std::fs::read_to_string(&config).expect("config");
+    assert!(!text.contains(TOKEN), "{text}");
+    assert!(text.contains(API_KEY), "{text}");
 }

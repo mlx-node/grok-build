@@ -19,6 +19,31 @@ fn project_with_values() -> tempfile::TempDir {
     project
 }
 
+/// Model API keys written as text in the user `config.toml` count with the MCP values; `${VAR}`,
+/// refs and blank keys do not.
+#[test]
+#[serial_test::serial]
+fn plaintext_values_count_model_api_keys() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = EnvGuard::set("GROK_HOME", home.path());
+    let _store = EnvGuard::set(xai_grok_secrets::STORE_ENV, "file");
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            "[model_providers.gw]\nbase_url = \"https://gw.example/v1\"\napi_key = \"{SENTINEL}\"\n\n\
+             [model.a]\napi_key = \"${{A_KEY}}\"\n\n[model.b]\napi_key = \
+             \"secret:model.b.api_key.0a0b0c0d\"\n\n[model.c]\napi_key = \" \"\n"
+        ),
+    )
+    .unwrap();
+    let project = project_with_values();
+
+    let status = credentials_status(project.path());
+
+    assert_eq!(2, status.plaintext_values, "{status:?}");
+    assert!(!serde_json::to_string(&status).unwrap().contains(SENTINEL));
+}
+
 #[test]
 #[serial_test::serial]
 fn a_readable_store_reports_its_kind_and_protection_and_counts_literals() {

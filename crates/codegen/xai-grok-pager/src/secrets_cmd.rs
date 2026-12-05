@@ -1,16 +1,22 @@
-//! `mlx agent secrets`: move written values into the credential store, and repair or reset the
-//! store itself.
+//! `mlx agent secrets`: store model API keys, move written values into the credential store,
+//! and repair or reset the store itself.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use clap::Subcommand;
 use xai_grok_config::mcp_servers::{RefPlace, SecretOrigin};
-use xai_grok_secrets::{CredentialStore, KeyReset, Rekeyed, ResetReport, UnavailableReason};
+use xai_grok_config::model_keys::ModelKeySlot;
+use xai_grok_secrets::{
+    CredentialStore, KeyReset, Rekeyed, ResetReport, UnavailableReason, Zeroizing,
+};
 use xai_grok_shell::mcp_doctor::{TargetFinding, TargetPlace};
-use xai_grok_shell::util::config::{McpSecretsMigration, McpValueName};
+use xai_grok_shell::util::config::{
+    ApiKeyKind, McpSecretsMigration, McpValueName, ModelKeyRemoved, ModelKeySet, ModelKeysMigration,
+};
 
 use crate::mcp_cmd::{McpScope, current_dir_or_exit, print_store_notices};
+use crate::secret_input::{Terminal, ValueInput};
 
 #[derive(Debug, clap::Args, Clone)]
 pub struct SecretsArgs {
@@ -18,11 +24,51 @@ pub struct SecretsArgs {
     pub command: SecretsCommand,
 }
 
+/// The table whose `api_key` a command changes: exactly one of --provider and --model.
+#[derive(Debug, clap::Args, Clone)]
+#[group(required = true, multiple = false)]
+pub struct ApiKeyTable {
+    /// The [model_providers.ID] table of the user config.toml
+    #[arg(long, value_name = "ID")]
+    provider: Option<String>,
+    /// The [model.KEY] table of the user config.toml
+    #[arg(long, value_name = "KEY")]
+    model: Option<String>,
+}
+
+impl ApiKeyTable {
+    fn slot(self) -> ModelKeySlot {
+        match (self.provider, self.model) {
+            (Some(id), _) => ModelKeySlot::provider(id),
+            (None, model) => {
+                ModelKeySlot::model(model.expect("clap requires one of --provider and --model"))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Subcommand, Clone)]
 pub enum SecretsCommand {
-    /// Move env and header values written as text in config.toml into the credential store, and
-    /// the arguments and URL query values named with --arg and --query. Files other tools own
-    /// (.mcp.json, ~/.claude.json, Cursor, plugins) are listed, never changed.
+    /// Store the API key of a model provider or a model in the credential store; config.toml gets
+    /// a secret: ref as its api_key. The key is typed unseen at a terminal or read from stdin,
+    /// never taken from the command line, and is sent only to the host of the table's base_url.
+    SetApiKey {
+        #[command(flatten)]
+        table: ApiKeyTable,
+        /// Read the key from stdin
+        #[arg(long)]
+        secret_stdin: bool,
+    },
+    /// Delete the api_key of a model provider or a model from config.toml, and the stored key its
+    /// ref names
+    RemoveApiKey {
+        #[command(flatten)]
+        table: ApiKeyTable,
+    },
+    /// Move env and header values written as text in config.toml into the credential store, the
+    /// arguments and URL query values named with --arg and --query, and the api_key of model
+    /// providers and models in the user config.toml. Files other tools own (.mcp.json,
+    /// ~/.claude.json, Cursor, plugins) are listed, never changed.
     Migrate {
         /// Only the user config or only the project config files; both when omitted
         #[arg(short = 's', long, value_enum)]
@@ -40,7 +86,7 @@ pub enum SecretsCommand {
     /// home's keychain key
     Rekey,
     /// Delete the encrypted credential store, the copies set aside beside it, and its keychain
-    /// key. Every MCP sign-in and secret value in them is lost.
+    /// key. Every MCP sign-in, secret value and model API key in them is lost.
     Reset {
         /// Do not ask for confirmation
         #[arg(short = 'y', long)]
@@ -50,6 +96,11 @@ pub enum SecretsCommand {
 
 pub async fn run(args: SecretsArgs) -> Result<()> {
     let result = match args.command {
+        SecretsCommand::SetApiKey {
+            table,
+            secret_stdin,
+        } => run_set_api_key(table.slot(), secret_stdin, &mut Terminal).await,
+        SecretsCommand::RemoveApiKey { table } => run_remove_api_key(table.slot()).await,
         SecretsCommand::Migrate { scope, arg, query } => {
             run_migrate(scope, &[arg, query].concat()).await
         }
@@ -62,6 +113,107 @@ pub async fn run(args: SecretsArgs) -> Result<()> {
 
 async fn open_store() -> Result<CredentialStore> {
     Ok(tokio::task::spawn_blocking(xai_grok_secrets::open_default).await??)
+}
+
+// ── set-api-key / remove-api-key ────────────────────────────────────
+
+async fn run_set_api_key(
+    slot: ModelKeySlot,
+    secret_stdin: bool,
+    input: &mut dyn ValueInput,
+) -> Result<()> {
+    let key = read_api_key(&slot, secret_stdin, input)?;
+    let set = xai_grok_shell::util::config::set_model_api_key(slot.clone(), key).await?;
+    print!("{}", set_summary(&slot, &set));
+    Ok(())
+}
+
+/// The key, from stdin with `--secret-stdin`, else from a no-echo prompt at a terminal. Errors
+/// name the table, never the key.
+fn read_api_key(
+    slot: &ModelKeySlot,
+    secret_stdin: bool,
+    input: &mut dyn ValueInput,
+) -> Result<Zeroizing<String>> {
+    let table = slot.display();
+    let key = if secret_stdin {
+        input
+            .read_stdin()
+            .map_err(|e| anyhow::anyhow!("could not read the API key of {table} from stdin: {e}"))?
+    } else if input.is_terminal() {
+        input
+            .prompt(&format!("the API key of {table}"))
+            .map_err(|e| anyhow::anyhow!("no API key read for {table}: {e}"))?
+    } else {
+        bail!("No value: run in a terminal or pass --secret-stdin");
+    };
+    if key.trim().is_empty() {
+        bail!("No API key given for {table}; nothing was changed");
+    }
+    Ok(key)
+}
+
+fn set_summary(slot: &ModelKeySlot, set: &ModelKeySet) -> String {
+    let table = slot.display();
+    let mut out = format!(
+        "Stored the API key of {table} in the credential store, bound to {}. {} now has api_key = \
+         \"{}\".\n",
+        set.bound_to,
+        set.path.display(),
+        set.key_ref
+    );
+    if set.replaced == Some(ApiKeyKind::Text) {
+        out.push_str(
+            "The old key was written in config.toml as text, and may still be in backups and \
+             copies of it: rotate it (issue a new one and revoke the old one).\n",
+        );
+    }
+    if !set.shadowed.is_empty() {
+        out.push_str(&format!(
+            "{table} also sets {}; api_key comes first, so {} not used while api_key is set.\n",
+            set.shadowed.join(" and "),
+            if set.shadowed.len() == 1 {
+                "it is"
+            } else {
+                "they are"
+            }
+        ));
+    }
+    if let Some(Err(e)) = &set.old_key_deleted {
+        out.push_str(&format!(
+            "The key the old ref named stays in the credential store, unused: {e}\n"
+        ));
+    }
+    out
+}
+
+async fn run_remove_api_key(slot: ModelKeySlot) -> Result<()> {
+    let removed = xai_grok_shell::util::config::remove_model_api_key(slot.clone()).await?;
+    print!("{}", remove_summary(&slot, &removed));
+    Ok(())
+}
+
+fn remove_summary(slot: &ModelKeySlot, removed: &ModelKeyRemoved) -> String {
+    let table = slot.display();
+    let path = removed.path.display();
+    let Some(kind) = removed.removed else {
+        return format!("{table} in {path} has no api_key; nothing was changed.\n");
+    };
+    let mut out = format!(
+        "Removed the api_key of {table} ({}) from {path}.\n",
+        kind.describe()
+    );
+    match &removed.stored_key_deleted {
+        Some(Ok(true)) => out.push_str("Its key was deleted from the credential store.\n"),
+        Some(Ok(false)) => {
+            out.push_str("The credential store held no key of this table under that ref.\n");
+        }
+        Some(Err(e)) => out.push_str(&format!(
+            "Its key stays in the credential store, unused: {e}\n"
+        )),
+        None => {}
+    }
+    out
 }
 
 // ── migrate ──────────────────────────────────────────────────────────
@@ -151,12 +303,36 @@ async fn run_migrate(scope: Option<McpScope>, selections: &[McpValueName]) -> Re
             tracked_by_git,
         });
     }
+    let model_keys = if scope == Some(McpScope::Project) {
+        Ok(None)
+    } else {
+        xai_grok_shell::util::config::migrate_model_keys()
+            .await
+            .map(Some)
+    };
     let foreign = {
         let cwd = cwd.clone();
         tokio::task::spawn_blocking(move || foreign_plaintext(&cwd)).await?
     };
-    print!("{}", migrate_summary(&migrated, &foreign));
-    Ok(())
+    match model_keys {
+        Ok(model_keys) => {
+            print!(
+                "{}",
+                migrate_summary(&migrated, model_keys.as_ref(), &foreign)
+            );
+            Ok(())
+        }
+        Err(e) => {
+            // The MCP values moved before the failure are still listed: each must be rotated.
+            if migrated.iter().any(|file| !file.migration.moved.is_empty()) {
+                print!("{}", migrate_summary(&migrated, None, &foreign));
+            }
+            bail!(
+                "{}: {e}",
+                xai_grok_shell::util::config::user_config_path().display()
+            )
+        }
+    }
 }
 
 fn scope_of(path: &Path) -> McpScope {
@@ -245,6 +421,25 @@ fn migrate_hint(server: &str, finding: &TargetFinding) -> String {
     }
 }
 
+fn model_keys_summary(keys: &ModelKeysMigration) -> String {
+    let path = keys.path.display();
+    let mut out = String::new();
+    for (slot, bound_to) in &keys.moved {
+        out.push_str(&format!(
+            "{path}: moved the API key of {} into the credential store, bound to {bound_to}\n",
+            slot.display()
+        ));
+    }
+    for (slot, skip) in &keys.skipped {
+        out.push_str(&format!(
+            "{path}: left the api_key of {} as text: {}\n",
+            slot.display(),
+            skip.describe()
+        ));
+    }
+    out
+}
+
 fn plural(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
@@ -253,6 +448,7 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 /// was on disk in plain text and must be rotated.
 fn migrate_summary(
     files: &[MigratedFile],
+    model_keys: Option<&ModelKeysMigration>,
     foreign: &[(String, &'static str, Vec<String>)],
 ) -> String {
     let mut out = String::new();
@@ -289,12 +485,17 @@ fn migrate_summary(
             ));
         }
     }
+    if let Some(keys) = model_keys {
+        moved_total += keys.moved.len();
+        out.push_str(&model_keys_summary(keys));
+    }
     if moved_total == 0
         && files
             .iter()
             .all(|file| file.migration.skipped.is_empty() && file.migration.flagged.is_empty())
+        && model_keys.is_none_or(|keys| keys.skipped.is_empty())
     {
-        out.push_str("No env or header value is written as text in the agent's config files.\n");
+        out.push_str("No secret value is written as text in the agent's config files.\n");
     }
     for (server, owner, names) in foreign {
         out.push_str(&format!(
@@ -358,12 +559,9 @@ trait Confirm {
     fn ask(&mut self, question: &str) -> std::io::Result<String>;
 }
 
-struct Terminal;
-
 impl Confirm for Terminal {
     fn is_terminal(&self) -> bool {
-        use std::io::IsTerminal as _;
-        std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+        ValueInput::is_terminal(self)
     }
 
     fn ask(&mut self, question: &str) -> std::io::Result<String> {
@@ -385,13 +583,14 @@ fn reset_confirmed(yes: bool, home: &Path, input: &mut dyn Confirm) -> Result<bo
     }
     if !input.is_terminal() {
         bail!(
-            "`mlx agent secrets reset` deletes every MCP sign-in and secret value in the \
-             encrypted credential store; pass --yes to confirm"
+            "`mlx agent secrets reset` deletes every MCP sign-in, secret value and model API key \
+             in the encrypted credential store; pass --yes to confirm"
         );
     }
     let answer = input.ask(&format!(
         "Delete the encrypted credential store of {} (credentials.enc, the copies set aside \
-         beside it, and its keychain key)? Every MCP sign-in and secret value in it is lost.",
+         beside it, and its keychain key)? Every MCP sign-in, secret value and model API key in \
+         it is lost.",
         home.display()
     ))?;
     Ok(matches!(
@@ -458,8 +657,8 @@ fn reset_summary(report: &ResetReport, home: &Path) -> String {
     }
     if let Some(kept) = &report.kept {
         out.push_str(&format!(
-            "Kept {}, the file store this process uses: its MCP sign-ins and secret values are \
-             unchanged.\n",
+            "Kept {}, the file store this process uses: its MCP sign-ins, secret values and \
+             model API keys are unchanged.\n",
             kept.display()
         ));
     }
@@ -468,7 +667,8 @@ fn reset_summary(report: &ResetReport, home: &Path) -> String {
     });
     if store_deleted {
         out.push_str(
-            "Sign in to MCP servers again and set their secret values again (mlx agent mcp add).\n",
+            "Sign in to MCP servers again and set their secret values again (mlx agent mcp add), \
+             and the model API keys (mlx agent secrets set-api-key).\n",
         );
     }
     out

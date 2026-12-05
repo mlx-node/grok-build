@@ -142,12 +142,12 @@ pub fn configured_toml_mcp_server_values(
     )
 }
 
-/// How many env and header values the user `config.toml` and the project `config.toml` files of
-/// `cwd` hold as written text.
+/// How many secret values the user `config.toml` and the project `config.toml` files of `cwd`
+/// hold as written text: MCP values, and the model API keys of the user `config.toml`.
 pub fn own_config_plaintext_values(cwd: &std::path::Path) -> usize {
     xai_grok_config::mcp_servers::own_config_plaintext_values(&crate::config::find_project_configs(
         cwd,
-    ))
+    )) + xai_grok_config::model_keys::plaintext_api_keys(&user_config_path())
 }
 
 pub(crate) fn mcp_server_sources(

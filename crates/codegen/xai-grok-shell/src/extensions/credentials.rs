@@ -41,7 +41,8 @@ pub struct CredentialsStatus {
     /// `user-readable`: encrypted at rest, but any program of the same user can read the key
     /// (Windows Credential Manager), or nothing is on disk (memory). `file`: a 0600 file.
     pub protection: Option<&'static str>,
-    /// Non-empty literal env and header values in the user and project `config.toml` files.
+    /// Secret values written as text in the user and project `config.toml` files: MCP values and
+    /// model API keys.
     pub plaintext_values: usize,
     /// The status code of a store that cannot be opened or read (`credentials_locked`,
     /// `credentials_moved`, `credentials_reset`, `credentials_store_changed`,

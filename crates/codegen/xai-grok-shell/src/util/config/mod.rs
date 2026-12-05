@@ -6,6 +6,7 @@ mod hints;
 mod load;
 mod mcp;
 mod mcp_reenable;
+mod model_keys;
 mod permissions;
 mod persist;
 mod resolve;
@@ -22,6 +23,10 @@ pub use hints::*;
 pub use load::*;
 pub use mcp::*;
 pub(crate) use mcp_reenable::{McpDefinitionIndex, needs_definition_scan};
+pub use model_keys::{
+    ApiKeyKind, ModelKeyRemoved, ModelKeySet, ModelKeySkip, ModelKeyWriteError,
+    ModelKeysMigration, migrate_model_keys, remove_model_api_key, set_model_api_key,
+};
 pub use permissions::*;
 pub use persist::*;
 pub use resolve::*;

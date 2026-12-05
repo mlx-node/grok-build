@@ -89,7 +89,7 @@ async fn each_credential_notice_of_the_session_is_one_line() {
         lines[1]
     );
     assert!(
-        lines[2].starts_with("1 MCP env or header value is written in config.toml as text"),
+        lines[2].starts_with("1 secret value is written in config.toml as text"),
         "{printed}"
     );
     let asked = asked.lock().clone();

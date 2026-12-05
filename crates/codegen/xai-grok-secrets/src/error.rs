@@ -48,8 +48,9 @@ pub enum SecretsError {
     )]
     Moved,
     #[error(
-        "the system keychain no longer holds the key of {}; the MCP sign-ins and secret values in \
-         it cannot be read and are set aside on the next try: sign in and set them again",
+        "the system keychain no longer holds the key of {}; the MCP sign-ins, secret values and \
+         model API keys in it cannot be read and are set aside on the next try: sign in and set \
+         them again",
         .enc.display()
     )]
     Reset { enc: PathBuf },

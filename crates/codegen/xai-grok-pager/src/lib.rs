@@ -43,6 +43,7 @@ pub mod plugin_cmd;
 pub mod pty_wrap;
 pub mod recent_dirs;
 pub mod scrollback;
+mod secret_input;
 pub mod secrets_cmd;
 pub mod sessions_cmd;
 pub mod settings;

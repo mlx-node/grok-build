@@ -28,7 +28,7 @@ const NEEDS_SECRET: &str = "needs_secret";
 const CREDENTIALS_RESET: &str = "credentials_reset";
 const CREDENTIALS_ERROR: &str = "credentials_error";
 /// The origin of every stored model key: only the user config may name one.
-const USER_ORIGIN: &str = "user";
+pub(crate) const USER_ORIGIN: &str = "user";
 
 /// A `secret:` api_key of a model entry and the table it was written in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,7 +189,8 @@ fn needs_secret(slot: &ModelKeySlot, detail: String) -> StoredKeyUnavailable {
     }
 }
 
-fn shown_dest(dest: &str) -> &str {
+/// `scheme://host:port` of a stored destination.
+pub(crate) fn shown_dest(dest: &str) -> &str {
     dest.strip_prefix("url:").unwrap_or(dest)
 }
 

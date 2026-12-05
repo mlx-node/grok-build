@@ -241,9 +241,12 @@ fn read_toml(path: &Path) -> Option<toml::Value> {
 }
 
 /// Whether a written `api_key` puts a key on disk as text: a literal, or a `${VAR:-text}` fallback
-/// (the same rule as MCP values). A `secret:` value, `${VAR}` and "" do not.
+/// (the same rule as MCP values). A `secret:` value, `${VAR}`, and a blank value (no key at all)
+/// do not.
 pub fn api_key_is_plaintext(value: &str) -> bool {
-    !is_secret_text(value) && ConfiguredValue::describe(FIELD, value).plaintext
+    !value.trim().is_empty()
+        && !is_secret_text(value)
+        && ConfiguredValue::describe(FIELD, value).plaintext
 }
 
 /// How many `api_key` values of `path` are written as text (see [`api_key_is_plaintext`]).

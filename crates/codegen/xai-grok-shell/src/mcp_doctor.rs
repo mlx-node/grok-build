@@ -1060,8 +1060,8 @@ fn credentials_lines(status: &CredentialsStatus) -> Vec<String> {
     );
     if status.plaintext_values > 0 {
         lines.push(format!(
-            "{:<12} ! {} env or header value{} written in config.toml as text: run `mlx agent \
-             secrets migrate` to move them into the store",
+            "{:<12} ! {} secret value{} written in config.toml as text: run `mlx agent secrets \
+             migrate` to move them into the store",
             "plaintext",
             status.plaintext_values,
             if status.plaintext_values == 1 {
@@ -1139,7 +1139,7 @@ mod tests {
         assert!(
             locked
                 .iter()
-                .any(|line| line.starts_with("plaintext    ! 2 env or header values written")),
+                .any(|line| line.starts_with("plaintext    ! 2 secret values written")),
             "{locked:?}"
         );
         let told = credentials_lines(&CredentialsStatus {
@@ -1159,8 +1159,8 @@ mod tests {
             vec![
                 "store        cannot be opened".to_owned(),
                 "state        unreadable (credentials_error)".to_owned(),
-                "plaintext    ! 1 env or header value written in config.toml as text: run `mlx \
-                 agent secrets migrate` to move them into the store"
+                "plaintext    ! 1 secret value written in config.toml as text: run `mlx agent \
+                 secrets migrate` to move them into the store"
                     .to_owned(),
             ],
             closed

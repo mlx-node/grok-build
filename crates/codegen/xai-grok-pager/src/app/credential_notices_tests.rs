@@ -104,7 +104,7 @@ fn store_notices_and_written_values_become_notices() {
     assert_eq!(COPY, found[1].text);
     assert_ne!(found[0].key, found[1].key, "each is shown once on its own");
     assert_eq!("plaintext_values", found[2].key);
-    assert!(found[2].text.starts_with("2 MCP env or header values are"));
+    assert!(found[2].text.starts_with("2 secret values are"));
     assert!(found[2].text.contains("mlx agent secrets migrate"));
 }
 
