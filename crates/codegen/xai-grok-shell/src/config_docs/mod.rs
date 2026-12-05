@@ -49,13 +49,6 @@ pub const TELEMETRY_OTEL_KEYS: &[&str] = &[
 /// Keys that the pager and `load_from_disk()` read from the user `config.toml` only.
 const USER_ONLY_KEYS: &[&str] = &["privacy.privacy_banner_acked"];
 
-/// The `GrokComConfig` fields (`xai-grok-login/src/config.rs`).
-const GROK_COM_CONFIG_LEAVES: &[&str] = &[
-    "grok_com_config.grok_ws_origin",
-    "grok_com_config.grok_ws_url",
-    "grok_com_config.token_header",
-];
-
 #[derive(Clone, Debug)]
 struct Row {
     key: String,
@@ -338,20 +331,24 @@ mod tests {
     #[test]
     fn grok_com_config_rows_are_exactly_its_fields() {
         let (config, _, _) = page();
-        let rows: BTreeSet<&str> = config
+        let rows: BTreeSet<String> = config
             .iter()
-            .map(|row| row.key.as_str())
+            .map(|row| row.key.clone())
             .filter(|key| {
-                key.starts_with("grok_com_config.") || *key == "auth" || key.starts_with("auth.")
+                key.starts_with("grok_com_config.") || key == "auth" || key.starts_with("auth.")
             })
             .collect();
-        assert_eq!(
-            GROK_COM_CONFIG_LEAVES
-                .iter()
-                .copied()
-                .collect::<BTreeSet<_>>(),
-            rows
-        );
+        let serde_json::Value::Object(fields) =
+            serde_json::to_value(xai_grok_login::GrokComConfig::default())
+                .expect("GrokComConfig serializes")
+        else {
+            panic!("GrokComConfig serializes as a table");
+        };
+        let fields: BTreeSet<String> = fields
+            .keys()
+            .map(|field| format!("grok_com_config.{field}"))
+            .collect();
+        assert_eq!(fields, rows);
     }
 
     #[test]
