@@ -145,7 +145,7 @@ The table must already be in the user `config.toml`. The stored key belongs to t
 
 - A ref works only where `set-api-key` wrote it: in that table of the user `config.toml`. A ref copied into another table or a project config, or one that comes from an environment variable or another config layer, is refused.
 - A model that inherits a provider's stored key gets it only when its `base_url` has the same scheme, host, and port. After you change a `base_url`, run `set-api-key` again.
-- When the store has no key for the ref, the key is bound to another host, or the store cannot be read, the turn stops with an error before any request is sent; the error says what to do (for a missing or rebound key, the `set-api-key` command to run).
+- When the store has no key for the ref, the key is bound to another host, the key holds a character an HTTP header cannot carry (such as a line break), or the store cannot be read, the turn stops with an error before any request is sent; the error says what to do (for a missing or rebound key, the `set-api-key` command to run).
 - Setting a key again writes a new ref, and deletes the old stored key once `config.toml` is written. A key that was written as text is reported, so you can rotate it.
 - `env_key` and `auth_provider` in the same table, and a provider's inline `auth`, are not used while `api_key` is set; `set-api-key` says so.
 
@@ -314,7 +314,7 @@ env_http_headers = { "x-api-key" = "ANTHROPIC_API_KEY" }
 extra_headers = { "anthropic-version" = "2023-06-01" }
 ```
 
-The `messages` backend uses the Anthropic Messages protocol. Anthropic authenticates with an `x-api-key` header rather than `Authorization: Bearer`, so pass your key through `env_http_headers` (or `extra_headers`), which `mlx-agent` sends verbatim. Keep `base_url` pointed at a trusted `https://` endpoint that does not redirect cross-origin (non-standard headers like `x-api-key`, `env_http_headers`, and `extra_headers` are not stripped on HTTP redirects).
+The `messages` backend uses the Anthropic Messages protocol. Anthropic authenticates with an `x-api-key` header rather than `Authorization: Bearer`, so pass your key through `env_http_headers` (or `extra_headers`), which `mlx-agent` sends verbatim, or store it with `mlx-agent secrets set-api-key --model <key>` and set `auth_scheme = "x_api_key"`. Keep `base_url` pointed at a trusted `https://` endpoint; a redirect to another origin is not followed (see the security note under [Environment-Variable Headers](#environment-variable-headers)).
 
 ### OpenAI (Chat Completions)
 
