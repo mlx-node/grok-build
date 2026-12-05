@@ -126,6 +126,10 @@ fn a_variable_counts_only_when_it_changes_what_the_server_gets() {
         variable_set_here(&format!("a${EMPTY}"))
     );
     assert_eq!(None, variable_set_here(&format!("a${{{EMPTY}:-}}")));
+    assert_eq!(
+        Some(SET.to_owned()),
+        variable_set_here(&format!("a${{{EMPTY}:-}}p${SET}"))
+    );
     assert_eq!(None, variable_set_here(&format!("p${UNSET}")));
     assert_eq!(None, variable_set_here(&format!("p$${SET}")));
     assert_eq!(None, variable_set_here("no variables"));

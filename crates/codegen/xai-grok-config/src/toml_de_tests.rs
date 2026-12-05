@@ -94,6 +94,10 @@ fn a_type_error_keeps_the_path_and_the_expected_type_but_not_the_value() {
             format!("echoed = \"{SENTINEL}\""),
             "`echoed`: invalid value",
         ),
+        (
+            format!("echoed = '{SENTINEL}\"'"),
+            "`echoed`: invalid value",
+        ),
     ] {
         let message = error_text::<Root>(&text);
         assert_eq!(expected, message, "{text}");
@@ -190,15 +194,20 @@ fn unknown_keys_are_collected_with_their_path() {
 
 #[test]
 fn a_syntax_error_names_its_place_but_not_the_line() {
-    let src = format!("[server]\nname = \"ok\"\napi_key = \"{SENTINEL}\n");
+    let src = format!("[server]\nname = \"ok\"\napi_key = \"é{SENTINEL}\n");
+    let toml_s_own = toml::from_str::<toml::Value>(&src)
+        .expect_err("unterminated")
+        .to_string();
+    let place = toml_s_own.lines().next().expect("a first line");
+    assert!(
+        place.starts_with("TOML parse error at line 3, column "),
+        "{place}"
+    );
     for message in [
         parse_value(&src).expect_err("unterminated").to_string(),
         parse_document(&src).expect_err("unterminated").to_string(),
     ] {
-        assert!(
-            message.starts_with("TOML parse error at line 3, column "),
-            "{message}"
-        );
+        assert!(message.starts_with(&format!("{place}: ")), "{message}");
         assert!(!message.contains(SENTINEL), "{message}");
         assert!(!message.contains('\n'), "{message}");
     }
@@ -221,4 +230,8 @@ fn a_toml_error_is_kept_without_toml_s_own_path() {
         error_text::<Pair>("_pair = [1]")
     );
     assert_eq!("missing field `_needed`", error_text::<Needs>("other = 1"));
+    assert_eq!(
+        "`server.mode`: invalid type: unit variant, expected string only",
+        error_text::<Root>("[server]\nmode = 5")
+    );
 }
