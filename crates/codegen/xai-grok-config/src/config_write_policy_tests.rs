@@ -40,15 +40,9 @@ const ALLOWED_WRITERS: &[(&str, usize, &str)] = &[
         "pager.toml",
     ),
     (
-        "xai-grok-secrets/src/backend/file.rs",
+        "xai-grok-secrets/src/linked.rs",
         1,
-        "credentials.json",
-    ),
-    (
-        "xai-grok-secrets/src/backend/keychain.rs",
-        2,
-        "credentials.enc, by a writer passed to the seal: link-following, or link-replacing for \
-         rekey",
+        "credentials.json and credentials.enc, under the credential store lock",
     ),
     (
         "xai-grok-shell/src/util/config/mcp.rs",

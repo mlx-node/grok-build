@@ -5,6 +5,7 @@ use zeroize::Zeroizing;
 
 use super::{Backend, sync_parent_dir};
 use crate::error::{Result, SecretsError};
+use crate::linked::{Links, write_store_file};
 use crate::lock::StoreLock;
 use crate::model::Credentials;
 use crate::select::StoreKind;
@@ -14,6 +15,7 @@ use crate::{ENCRYPTED_FILE, PLAINTEXT_FILE};
 /// `$GROK_HOME/credentials.json`, mode 0600, replaced atomically.
 #[derive(Debug)]
 pub(crate) struct FileBackend {
+    home: PathBuf,
     path: PathBuf,
     encrypted: PathBuf,
     /// The file store was asked for rather than picked by `auto`.
@@ -23,6 +25,7 @@ pub(crate) struct FileBackend {
 impl FileBackend {
     pub(crate) fn new(home: &Path, explicit: bool) -> Self {
         Self {
+            home: home.to_path_buf(),
             path: home.join(PLAINTEXT_FILE),
             encrypted: home.join(ENCRYPTED_FILE),
             explicit,
@@ -68,8 +71,7 @@ impl Backend for FileBackend {
         let text = std::str::from_utf8(&bytes).map_err(|e| {
             SecretsError::io(&self.path, std::io::Error::new(ErrorKind::InvalidData, e))
         })?;
-        xai_grok_config::fs_atomic::write_user_file_atomically(&self.path, text, Some(0o600))
-            .map_err(|e| SecretsError::io(&self.path, e))?;
+        write_store_file(&self.home, &self.path, text, Links::FollowInsideHome)?;
         sync_parent_dir(&self.path);
         Ok(())
     }

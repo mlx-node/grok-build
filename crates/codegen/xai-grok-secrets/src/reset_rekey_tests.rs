@@ -348,8 +348,8 @@ fn rekey_seals_a_moved_store_with_this_homes_key_and_keeps_every_value() {
     assert_eq!(envelope(new_home.path()).generation, old_generation + 1);
 }
 
-/// `GROK_HOME` pointed at a test home while held; tests that set it run one at a time. A store
-/// writes through a link under the live agent home, so link tests need their home to be it.
+/// `GROK_HOME` pointed at a test home while held; tests that set it run one at a time. The live
+/// store's home is `GROK_HOME`, so link tests run with their home as it.
 #[cfg(unix)]
 struct LiveHome {
     previous: Option<std::ffi::OsString>,
@@ -474,6 +474,113 @@ fn a_write_follows_a_link_to_this_homes_own_store() {
     let doc = keychain_process(here.path(), &keys).load().unwrap();
     assert_eq!(doc.values["b"].value.as_str(), "second");
     assert_eq!(envelope(&managed).generation, 2);
+}
+
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .file_type()
+        .is_symlink()
+}
+
+/// `credentials.json` here is a link to another home's file store. A write under this home's lock
+/// gives this home its own file in place of the link, keeps what the link showed, and leaves the
+/// other home's store byte for byte as it was.
+#[cfg(unix)]
+#[test]
+fn a_file_store_write_never_goes_through_a_link_to_another_homes_store() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use crate::test_logs::warnings_of;
+
+    let other = tempfile::tempdir().unwrap();
+    let here = tempfile::tempdir().unwrap();
+    put(&file_process(other.path(), None), "a", SECRET).unwrap();
+    let other_file = canonical_home(other.path()).unwrap().join(PLAINTEXT_FILE);
+    let before = std::fs::read(&other_file).unwrap();
+    let link = here.path().join(PLAINTEXT_FILE);
+    std::os::unix::fs::symlink(&other_file, &link).unwrap();
+
+    let (written, warnings) = {
+        let _live = LiveHome::set(here.path());
+        warnings_of(|| put(&file_process(here.path(), None), "b", "second"))
+    };
+
+    written.unwrap();
+    assert!(
+        std::fs::read(&other_file).unwrap() == before,
+        "the other home's store is untouched"
+    );
+    assert!(!is_link(&link));
+    let mode = std::fs::metadata(&link).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let doc = file_process(here.path(), None).load().unwrap();
+    assert_eq!(doc.values["a"].value.as_str(), SECRET);
+    assert_eq!(doc.values["b"].value.as_str(), "second");
+    assert!(
+        warnings.contains(&other_file.display().to_string()),
+        "the warning names the file left alone: {warnings}"
+    );
+    assert!(!warnings.contains(SECRET), "{warnings}");
+}
+
+/// `credentials.enc` here is a link to a file outside the agent home. A write replaces the link
+/// with this home's own file and leaves the file outside as it was.
+#[cfg(unix)]
+#[test]
+fn a_keychain_store_write_never_goes_through_a_link_out_of_this_home() {
+    use crate::test_logs::warnings_of;
+
+    let here = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    put(&keychain_process(here.path(), &keys), "a", SECRET).unwrap();
+    let outside_file = canonical_home(outside.path()).unwrap().join(ENCRYPTED_FILE);
+    let link = here.path().join(ENCRYPTED_FILE);
+    std::fs::rename(&link, &outside_file).unwrap();
+    std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+    let before = std::fs::read(&outside_file).unwrap();
+
+    let (written, warnings) = {
+        let _live = LiveHome::set(here.path());
+        warnings_of(|| put(&keychain_process(here.path(), &keys), "b", "second"))
+    };
+
+    written.unwrap();
+    assert!(
+        std::fs::read(&outside_file).unwrap() == before,
+        "the file outside the home is untouched"
+    );
+    assert!(!is_link(&link));
+    let doc = keychain_process(here.path(), &keys).load().unwrap();
+    assert_eq!(doc.values["a"].value.as_str(), SECRET);
+    assert_eq!(doc.values["b"].value.as_str(), "second");
+    assert!(
+        warnings.contains(&outside_file.display().to_string()),
+        "the warning names the file left alone: {warnings}"
+    );
+}
+
+/// A file-store link to a file inside this home is written through: the link stays.
+#[cfg(unix)]
+#[test]
+fn a_file_store_write_follows_a_link_to_a_file_in_this_home() {
+    let here = tempfile::tempdir().unwrap();
+    let _live = LiveHome::set(here.path());
+    let store = file_process(here.path(), None);
+    put(&store, "a", SECRET).unwrap();
+    let managed = canonical_home(here.path()).unwrap().join("managed");
+    std::fs::create_dir(&managed).unwrap();
+    let target = managed.join(PLAINTEXT_FILE);
+    let link = here.path().join(PLAINTEXT_FILE);
+    std::fs::rename(&link, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    put(&store, "b", "second").unwrap();
+
+    assert!(is_link(&link));
+    let doc = crate::model::Credentials::from_json(&std::fs::read(&target).unwrap()).unwrap();
+    assert_eq!(doc.values["b"].value.as_str(), "second");
 }
 
 #[test]
