@@ -608,6 +608,102 @@ async fn a_clear_keeps_a_sign_in_made_after_its_load() {
     );
 }
 
+/// A client ID that is a metadata URL (CIMD) is portable across authorization servers.
+const PORTABLE_CLIENT_ID: &str = "https://client.example/metadata.json";
+
+fn with_client_id(mut credentials: StoredCredentials, client_id: &str) -> StoredCredentials {
+    credentials.client_id = client_id.to_string();
+    credentials
+}
+
+/// rmcp's issuer-change step for a portable client ID: it saves the client ID alone, with no
+/// tokens, over the sign-in it loaded.
+fn tokens_dropped() -> StoredCredentials {
+    StoredCredentials::new(PORTABLE_CLIENT_ID.to_string(), None, Vec::new(), None)
+        .with_issuer(Some("https://new.example".to_string()))
+}
+
+/// rmcp keeps a portable client ID across an issuer change and drops the tokens of the sign-in it
+/// loaded.
+#[tokio::test]
+async fn an_issuer_change_drops_the_tokens_it_loaded_and_keeps_a_portable_client_id() {
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    let stale = with_issuer(creds("at-1", Some("rt-1"), Some(10)), "https://old.example");
+    sign_in(
+        &store,
+        "gh",
+        &server_url(),
+        &with_client_id(stale, PORTABLE_CLIENT_ID),
+    )
+    .unwrap();
+    let mut manager = AuthorizationManager::new(server_url().as_str())
+        .await
+        .unwrap();
+    let mut metadata = AuthorizationMetadata::default();
+    metadata.authorization_endpoint = "https://new.example/authorize".to_string();
+    metadata.token_endpoint = "https://new.example/token".to_string();
+    metadata.issuer = Some("https://new.example".to_string());
+    manager.set_metadata(metadata);
+    manager.set_credential_store(adapter(&store, "gh"));
+
+    assert!(!manager.initialize_from_store().await.unwrap());
+
+    let stored = load_sign_in_in(&store, "gh", &server_url())
+        .unwrap()
+        .expect("the client ID stays");
+    assert_eq!(stored.client_id, PORTABLE_CLIENT_ID);
+    assert!(stored.token_response.is_none(), "the stale tokens are gone");
+    assert_eq!(stored.issuer.as_deref(), Some("https://new.example"));
+}
+
+/// The save that drops the tokens of a portable client ID after an issuer change comes after its
+/// load, like the clear: a sign-in saved in between stays, and a sign-in removed in between is not
+/// written back as a client ID alone.
+#[tokio::test]
+async fn an_issuer_change_keeps_a_sign_in_made_after_its_load() {
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    let loaded = with_client_id(creds("at-1", Some("rt-1"), Some(10)), PORTABLE_CLIENT_ID);
+    for newer in [
+        creds("at-2", Some("rt-2"), Some(10)),
+        creds("at-2", Some("rt-1"), Some(20)),
+        creds("at-2", None, Some(10)),
+    ] {
+        sign_in(&store, "gh", &server_url(), &loaded).unwrap();
+        let dropping = adapter(&store, "gh");
+        assert!(dropping.load().await.unwrap().is_some());
+        store
+            .update(|document| {
+                document.oauth.insert(
+                    oauth_key("gh", &server_url()),
+                    OAuthEntry::from_value(&newer).unwrap(),
+                );
+                Ok::<_, SecretsError>(())
+            })
+            .unwrap();
+
+        dropping.save(tokens_dropped()).await.unwrap();
+
+        let stored = load_sign_in_in(&store, "gh", &server_url())
+            .unwrap()
+            .expect("the newer sign-in stays");
+        assert_eq!(access(&stored), "at-2");
+    }
+
+    sign_in(&store, "gh", &server_url(), &loaded).unwrap();
+    let dropping = adapter(&store, "gh");
+    assert!(dropping.load().await.unwrap().is_some());
+    remove(&store, "gh").unwrap();
+    dropping.save(tokens_dropped()).await.unwrap();
+    assert!(
+        load_sign_in_in(&store, "gh", &server_url())
+            .unwrap()
+            .is_none(),
+        "a removed sign-in stays removed"
+    );
+}
+
 /// An entry that turned unreadable while a refresh was in flight was written by someone else
 /// meanwhile: the refresh's save leaves it as it is.
 #[tokio::test(flavor = "multi_thread")]

@@ -159,7 +159,6 @@ fn load_sign_in_in(
 }
 
 /// What a save ends.
-#[derive(Debug)]
 enum SaveOf {
     /// A sign-in or token exchange: the entry is created or replaced.
     SignIn,
@@ -169,6 +168,10 @@ enum SaveOf {
     Refresh {
         loaded_refresh_token: Option<Zeroizing<String>>,
     },
+    /// rmcp drops the tokens of the sign-in a load found bound to another issuer and keeps its
+    /// portable client ID: like a clear, it replaces the entry only while it still is the one
+    /// `loaded` describes, so a sign-in saved or removed in between stays as it is.
+    TokensDropped { loaded: Option<LoadedSignIn> },
 }
 
 /// A save older than the stored entry (by `token_received_at`) is skipped: a slow writer must not
@@ -205,6 +208,16 @@ fn save_sign_in_in(
                 return Ok(());
             }
         }
+        if let SaveOf::TokensDropped { loaded } = &save_of
+            && !holds_loaded(document, &key, server_name, loaded.as_ref())
+        {
+            tracing::info!(
+                server = server_name,
+                "mcp credentials: keeping a sign-in saved or removed after the load that found its \
+                 issuer changed"
+            );
+            return Ok(());
+        }
         let stored = match document.oauth.get(&key).map(|e| decode(server_name, e)) {
             Some(Ok(stored)) => Some(stored),
             Some(Err(e)) => {
@@ -235,14 +248,7 @@ fn clear_sign_in_in(
 ) -> Result<()> {
     let key = oauth_key(server_name, server_url);
     store.update(|document| {
-        let still_loaded = loaded.is_some_and(|loaded| {
-            document
-                .oauth
-                .get(&key)
-                .and_then(|entry| decode(server_name, entry).ok())
-                .is_some_and(|stored| loaded.is(&stored))
-        });
-        if still_loaded {
+        if holds_loaded(document, &key, server_name, loaded) {
             document.oauth.remove(&key);
         } else if document.oauth.contains_key(&key) {
             tracing::info!(
@@ -251,6 +257,23 @@ fn clear_sign_in_in(
             );
         }
         Ok(())
+    })
+}
+
+/// Whether the entry under `key` is still the sign-in `loaded` describes; `false` with nothing
+/// loaded.
+fn holds_loaded(
+    document: &xai_grok_secrets::Credentials,
+    key: &str,
+    server_name: &str,
+    loaded: Option<&LoadedSignIn>,
+) -> bool {
+    loaded.is_some_and(|loaded| {
+        document
+            .oauth
+            .get(key)
+            .and_then(|entry| decode(server_name, entry).ok())
+            .is_some_and(|stored| loaded.is(&stored))
     })
 }
 
@@ -548,7 +571,8 @@ impl rmcp::transport::auth::CredentialStore for McpCredentialStoreAdapter {
     }
 
     async fn save(&self, credentials: StoredCredentials) -> std::result::Result<(), AuthError> {
-        // rmcp saves once per refresh guard; any other save is a sign-in.
+        // rmcp saves once per refresh guard; any other save is a sign-in, or the drop of stale
+        // tokens.
         let RefreshInFlight {
             lock,
             loaded_refresh_token,
@@ -557,6 +581,11 @@ impl rmcp::transport::auth::CredentialStore for McpCredentialStoreAdapter {
         let save_of = if refresh_lock.is_some() {
             SaveOf::Refresh {
                 loaded_refresh_token,
+            }
+        } else if credentials.token_response.is_none() {
+            // rmcp saves no tokens only to drop those of the sign-in its load found.
+            SaveOf::TokensDropped {
+                loaded: self.loaded.lock().take(),
             }
         } else {
             SaveOf::SignIn
