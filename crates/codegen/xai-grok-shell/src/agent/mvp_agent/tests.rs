@@ -2827,13 +2827,11 @@ async fn workflows_stop_route_stops_the_run_through_the_sessions_request_service
         .expect_err("unknown session is a JSON-RPC error");
     assert_eq!(err.code, acp::Error::invalid_params().code);
 }
-/// The agent serves only `xai.api_key`, so another method id is an unsupported parameter, whatever `preferred_method` says.
+/// The agent serves only `xai.api_key`, so another method id is an unsupported parameter.
 #[test]
 fn authenticate_rejects_other_methods_as_unsupported() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
-        agent.cfg.borrow_mut().grok_com_config.preferred_method =
-            Some(xai_grok_login::PreferredAuthMethod::ApiKey);
         let err = acp::Agent::authenticate(
             &agent,
             acp::AuthenticateRequest::new(acp::AuthMethodId::new("cached_token")),

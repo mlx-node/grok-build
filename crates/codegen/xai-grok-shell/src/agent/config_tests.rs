@@ -437,7 +437,6 @@ fn hidden_default_web_search_resolution_is_explicit_and_messages_only() {
         crate::models::default_web_search_model(),
         &IndexMap::new(),
         Some("session-token"),
-        false,
         None,
         None,
         &endpoints,
@@ -494,16 +493,9 @@ fn resolve_aux_model_honors_grok_build_override() {
             None,
         ),
     );
-    let resolved = resolve_aux_model_sampling_config(
-        "grok-build",
-        &catalog,
-        &endpoints,
-        None,
-        false,
-        None,
-        None,
-    )
-    .expect("override entry has an API key, so resolution succeeds");
+    let resolved =
+        resolve_aux_model_sampling_config("grok-build", &catalog, &endpoints, None, None, None)
+            .expect("override entry has an API key, so resolution succeeds");
     assert_eq!(resolved.model, "v9m-rl-learnability-tp8");
     assert_eq!(resolved.base_url, "https://vendor.example/v1");
     assert_eq!(resolved.api_key.as_deref(), Some("vendor-key"));
@@ -532,7 +524,6 @@ async fn aux_model_with_auth_provider_never_reroutes() {
             &catalog,
             &endpoints,
             Some("session-jwt"),
-            false,
             None,
             None,
         )
@@ -545,7 +536,6 @@ async fn aux_model_with_auth_provider_never_reroutes() {
         &catalog,
         &endpoints,
         Some("session-jwt"),
-        false,
         None,
         None,
     )
@@ -624,7 +614,6 @@ async fn web_search_with_auth_provider_requires_warm_cache() {
             "proxied-search",
             &catalog,
             Some("session-jwt"),
-            false,
             None,
             None,
             &endpoints,
@@ -637,7 +626,6 @@ async fn web_search_with_auth_provider_requires_warm_cache() {
         "proxied-search",
         &catalog,
         Some("session-jwt"),
-        false,
         None,
         None,
         &endpoints,
@@ -836,36 +824,6 @@ fn shell_environment_policy_known_keys_track_the_policy_struct() {
         set: _,
         include_only: _,
     } = ShellEnvironmentPolicyKnownKeys::default();
-}
-#[test]
-fn web_search_disable_api_key_auth_swaps_first_party_key_for_session() {
-    let endpoints = EndpointsConfig::default();
-    let mut models = IndexMap::new();
-    models.insert(
-        "ws-model".to_string(),
-        test_model_entry(
-            "ws-model",
-            "https://api.x.ai/v1",
-            Some("first-party-key"),
-            None,
-            None,
-        ),
-    );
-    let resolved = resolve_web_search_sampling_config(
-        "ws-model",
-        &models,
-        Some("session-token"),
-        true,
-        None,
-        None,
-        &endpoints,
-    )
-    .expect("web search model should resolve");
-    assert_eq!(
-        resolved.api_key.as_deref(),
-        Some("session-token"),
-        "first-party API key must be swapped for the session token when disabled"
-    );
 }
 #[test]
 fn parses_model_api_key() {
@@ -1539,80 +1497,6 @@ fn resolve_credentials_no_session_key_returns_api_key() {
     let model = test_model_entry("m", "https://example.com/v1", None, None, None);
     let creds = resolve_credentials(&model, None);
     assert_eq!(creds.auth_type, xai_chat_state::AuthType::ApiKey);
-}
-fn api_key_creds(base_url: &str) -> ResolvedCredentials {
-    ResolvedCredentials {
-        api_key: Some("xai-secret".to_string()),
-        base_url: base_url.to_string(),
-        auth_type: xai_chat_state::AuthType::ApiKey,
-        auth_scheme: Default::default(),
-    }
-}
-/// `disable_api_key_auth` kill switch (Claude `forceLoginMethod` parity).
-#[test]
-fn enforce_disable_api_key_auth_blocks_first_party_only() {
-    use xai_chat_state::AuthType;
-    let mut creds = api_key_creds("https://api.x.ai/v1");
-    enforce_disable_api_key_auth(&mut creds, false, Some("session-jwt"));
-    assert_eq!(creds.auth_type, AuthType::ApiKey);
-    assert_eq!(creds.api_key.as_deref(), Some("xai-secret"));
-    let mut creds = api_key_creds("https://api.x.ai/v1");
-    enforce_disable_api_key_auth(&mut creds, true, Some("session-jwt"));
-    assert_eq!(creds.auth_type, AuthType::SessionToken);
-    assert_eq!(creds.api_key.as_deref(), Some("session-jwt"));
-    let mut creds = api_key_creds("https://api.x.ai/v1");
-    enforce_disable_api_key_auth(&mut creds, true, None);
-    assert_eq!(creds.auth_type, AuthType::SessionToken);
-    assert_eq!(creds.api_key, None);
-    let mut creds = api_key_creds("https://api.example.com/v1");
-    enforce_disable_api_key_auth(&mut creds, true, Some("session-jwt"));
-    assert_eq!(creds.auth_type, AuthType::ApiKey);
-    assert_eq!(creds.api_key.as_deref(), Some("xai-secret"));
-    let mut creds = ResolvedCredentials {
-        auth_type: AuthType::SessionToken,
-        ..api_key_creds("https://api.x.ai/v1")
-    };
-    enforce_disable_api_key_auth(&mut creds, true, Some("session-jwt"));
-    assert_eq!(creds.auth_type, AuthType::SessionToken);
-}
-/// Regression for the OVERRIDE_MODEL kill-switch bypass. A first-party model with its own api_key resolves to `ApiKey` (priority 1, beating the session).
-/// The kill switch, now applied inside `try_resolve_model_credentials`, swaps it for the session token. BYOK (non-x.ai) own keys are preserved.
-/// (`try_resolve_model_credentials` loads global config, so this exercises its resolve and enforce core.)
-#[test]
-fn try_resolve_model_credentials_swaps_first_party_own_key_under_kill_switch() {
-    use xai_chat_state::AuthType;
-    let entry = test_model_entry(
-        "m",
-        "https://api.x.ai/v1",
-        Some("xai-model-key"),
-        None,
-        None,
-    );
-    let mut creds = resolve_credentials(&entry, Some("session-jwt"));
-    assert_eq!(
-        creds.auth_type,
-        AuthType::ApiKey,
-        "own key wins over session"
-    );
-    assert_eq!(creds.api_key.as_deref(), Some("xai-model-key"));
-    enforce_disable_api_key_auth(&mut creds, true, Some("session-jwt"));
-    assert_eq!(
-        creds.auth_type,
-        AuthType::SessionToken,
-        "swapped under switch"
-    );
-    assert_eq!(creds.api_key.as_deref(), Some("session-jwt"));
-    let byok = test_model_entry(
-        "b",
-        "https://api.example.com/v1",
-        Some("sk-byok"),
-        None,
-        None,
-    );
-    let mut byok_creds = resolve_credentials(&byok, Some("session-jwt"));
-    enforce_disable_api_key_auth(&mut byok_creds, true, Some("session-jwt"));
-    assert_eq!(byok_creds.auth_type, AuthType::ApiKey);
-    assert_eq!(byok_creds.api_key.as_deref(), Some("sk-byok"));
 }
 #[test]
 fn x_api_key_auth_scheme_flows_from_config_to_sampler() {
@@ -3166,199 +3050,6 @@ fn telemetry_partial_override_retains_defaults() {
     assert_eq!(cfg.telemetry.events_api_key, defaults.events_api_key);
     assert_eq!(cfg.telemetry.mixpanel_token, defaults.mixpanel_token);
     assert_eq!(cfg.telemetry.mixpanel_enabled, defaults.mixpanel_enabled);
-}
-#[test]
-fn auth_alias_maps_to_grok_com_config() {
-    let raw: toml::Value = toml::from_str(
-        r#"
-            [auth.oidc]
-            issuer = "https://example.okta.com"
-            client_id = "test-id"
-            "#,
-    )
-    .unwrap();
-    let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
-    let oidc = cfg.grok_com_config.oidc.expect("oidc should be set");
-    assert_eq!(oidc.issuer, "https://example.okta.com");
-    assert_eq!(oidc.client_id, "test-id");
-}
-#[test]
-fn grok_com_config_still_works() {
-    let raw: toml::Value = toml::from_str(
-        r#"
-            [grok_com_config.oidc]
-            issuer = "https://example.okta.com"
-            client_id = "test-id"
-            "#,
-    )
-    .unwrap();
-    let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
-    let oidc = cfg.grok_com_config.oidc.expect("oidc should be set");
-    assert_eq!(oidc.issuer, "https://example.okta.com");
-}
-/// `disable_api_key_auth` parses through the `[auth]` alias, and absent means None (opt-in knob, zero impact by default).
-#[test]
-fn disable_api_key_auth_parses_from_auth_alias() {
-    let absent = Config::new_from_toml_cfg(&toml::from_str("").unwrap()).unwrap();
-    assert_eq!(absent.grok_com_config.disable_api_key_auth, None);
-    let raw: toml::Value = toml::from_str(
-        r#"
-            [auth]
-            disable_api_key_auth = true
-            "#,
-    )
-    .unwrap();
-    let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
-    assert_eq!(cfg.grok_com_config.disable_api_key_auth, Some(true));
-}
-/// `login_device_flow` reaches `Config::login_device_flow` via both `[grok_com_config]` and the `[auth]` alias, without warning as unrecognized.
-#[test]
-fn login_device_flow_reads_from_config() {
-    let absent = Config::new_from_toml_cfg(&toml::from_str("").unwrap()).unwrap();
-    assert_eq!(absent.login_device_flow, None);
-    for section in ["grok_com_config", "auth"] {
-        let raw: toml::Value =
-            toml::from_str(&format!("[{section}]\nlogin_device_flow = true\n")).unwrap();
-        let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
-        assert_eq!(
-            cfg.login_device_flow,
-            Some(true),
-            "`[{section}] login_device_flow` must reach Config::login_device_flow"
-        );
-        assert!(
-            !cfg.config_warnings
-                .iter()
-                .any(|w| w.target.label().contains("login_device_flow")),
-            "`[{section}] login_device_flow` must not warn as unrecognized: {:?}",
-            cfg.config_warnings
-        );
-    }
-}
-/// `force_login_team_uuid` parses a string (pin), array (any-of), or `[]` (fail closed); absent means None.
-#[test]
-fn force_login_team_uuid_parses_string_and_array() {
-    use xai_grok_login::ForceLoginTeam;
-    let _g = crate::env::EnvVarGuard::remove("GROK_FORCE_LOGIN_TEAM_ID");
-    assert!(
-        xai_grok_login::force_login_team_from_requirements().is_none(),
-        "clear the force_login_team_uuid pin in requirements.toml to run this test",
-    );
-    let absent = Config::new_from_toml_cfg(&toml::from_str("").unwrap()).unwrap();
-    assert_eq!(absent.grok_com_config.force_login_team_uuid, None);
-    let raw: toml::Value = toml::from_str(
-        r#"
-            [auth]
-            force_login_team_uuid = "team-abc"
-            "#,
-    )
-    .unwrap();
-    let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
-    assert_eq!(
-        cfg.grok_com_config.force_login_team_uuid,
-        Some(ForceLoginTeam::Single("team-abc".into())),
-    );
-    let raw: toml::Value = toml::from_str(
-        r#"
-            [grok_com_config]
-            force_login_team_uuid = ["team-a", "team-b"]
-            "#,
-    )
-    .unwrap();
-    let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
-    assert_eq!(
-        cfg.grok_com_config.force_login_team_uuid,
-        Some(ForceLoginTeam::AnyOf(vec![
-            "team-a".into(),
-            "team-b".into()
-        ])),
-    );
-    let raw: toml::Value = toml::from_str(
-        r#"
-            [auth]
-            force_login_team_uuid = []
-            "#,
-    )
-    .unwrap();
-    let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
-    assert_eq!(
-        cfg.grok_com_config.force_login_team_uuid,
-        Some(ForceLoginTeam::AnyOf(vec![])),
-    );
-}
-/// The env override applies when config is empty and wins over a user/managed `config.toml` value.
-/// Requirements clamping is covered in `auth::config`.
-#[test]
-fn force_login_team_id_env_overrides_user_config() {
-    use xai_grok_login::ForceLoginTeam;
-    let _guard = crate::env::EnvVarGuard::set("GROK_FORCE_LOGIN_TEAM_ID", "env-team");
-    assert!(
-        xai_grok_login::force_login_team_from_requirements().is_none(),
-        "clear the force_login_team_uuid pin in requirements.toml to run this test",
-    );
-    let from_env = Config::new_from_toml_cfg(&toml::from_str("").unwrap()).unwrap();
-    assert_eq!(
-        from_env.grok_com_config.force_login_team_uuid,
-        Some(ForceLoginTeam::Single("env-team".into())),
-    );
-    let raw: toml::Value = toml::from_str(
-        r#"
-            [grok_com_config]
-            force_login_team_uuid = "admin-team"
-            "#,
-    )
-    .unwrap();
-    let overridden = Config::new_from_toml_cfg(&raw).expect("config should parse");
-    assert_eq!(
-        overridden.grok_com_config.force_login_team_uuid,
-        Some(ForceLoginTeam::Single("env-team".into())),
-    );
-}
-/// Env unset: `force_login_team_uuid` is taken from `config.toml` unchanged (the env override tier never clobbers the merged config value).
-#[test]
-fn force_login_team_id_env_unset_keeps_config_value() {
-    use xai_grok_login::ForceLoginTeam;
-    let _guard = crate::env::EnvVarGuard::remove("GROK_FORCE_LOGIN_TEAM_ID");
-    assert!(
-        xai_grok_login::force_login_team_from_requirements().is_none(),
-        "clear the force_login_team_uuid pin in requirements.toml to run this test",
-    );
-    let raw: toml::Value = toml::from_str(
-        r#"
-            [grok_com_config]
-            force_login_team_uuid = "admin-team"
-            "#,
-    )
-    .unwrap();
-    let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
-    assert_eq!(
-        cfg.grok_com_config.force_login_team_uuid,
-        Some(ForceLoginTeam::Single("admin-team".into())),
-    );
-}
-/// In the local MLX build, API-key auth is never disabled (there is no xAI IdP login).
-#[test]
-fn api_key_auth_is_never_disabled_in_mlx_build() {
-    use xai_grok_login::{ForceLoginTeam, GrokComConfig};
-    let base = GrokComConfig {
-        disable_api_key_auth: None,
-        force_login_team_uuid: None,
-        ..GrokComConfig::default()
-    };
-    assert!(!base.api_key_auth_disabled());
-    assert!(
-        !GrokComConfig {
-            disable_api_key_auth: Some(true),
-            ..base.clone()
-        }
-        .api_key_auth_disabled()
-    );
-    assert!(
-        !GrokComConfig {
-            force_login_team_uuid: Some(ForceLoginTeam::Single("team-x".into())),
-            ..base
-        }
-        .api_key_auth_disabled()
-    );
 }
 fn resolve_models_from_toml(
     toml_str: &str,
@@ -6047,9 +5738,6 @@ fn config_accepts_all_known_sections() {
             login_shell_capture = true
             [grok_com_config]
             token_header = "test"
-            [auth.oidc]
-            issuer = "https://sso.corp.com"
-            client_id = "abc123"
             [storage]
             cleanup_ttl_days = 7
             [[marketplace.sources]]
@@ -7961,39 +7649,6 @@ async fn process_key_from_model_env_key() {
             .await
             .as_deref(),
         Some(TOKEN)
-    );
-}
-#[test]
-fn external_auth_with_a_models_endpoint_ignores_model_tables_and_allowed_models() {
-    let parse = |auth: &str| {
-        let raw: toml::Value = toml::from_str(&format!(
-            r#"
-            {auth}
-            [models]
-            default = "corp-build"
-            allowed_models = ["corp-build"]
-
-            [endpoints]
-            models_base_url = "https://proxy.example.com/v1"
-
-            [model.corp-build]
-            model = "corp-build"
-            base_url = "https://proxy.example.com/v1/"
-            context_window = 500000
-            "#
-        ))
-        .expect("parse test toml");
-        Config::new_from_toml_cfg(&raw).expect("config should parse")
-    };
-    let external = parse("[auth]\nauth_provider_command = \"/usr/local/bin/provider\"");
-    let standard = parse("");
-    assert!(external.config_models.is_empty());
-    assert_eq!(None, external.models.allowed_models);
-    assert!(!resolve_model_list(&external, None).contains_key("corp-build"));
-    assert!(standard.config_models.contains_key("corp-build"));
-    assert_eq!(
-        Some(vec!["corp-build".to_owned()]),
-        standard.models.allowed_models
     );
 }
 fn test_model_entry(

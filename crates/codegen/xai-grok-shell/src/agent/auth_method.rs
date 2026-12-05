@@ -23,27 +23,23 @@ pub use xai_grok_login::auth_method::{
 
 /// Whether `xai.api_key` should be advertised (and pushed FIRST) when building the `auth_methods` list at `initialize()` time.
 /// Regression: `xai.api_key` must stay first when only per-model credentials exist (no global `XAI_API_KEY`).
-/// Deferring it made BYOK users hit the login screen because the pager uses `auth_methods.first()` for startup metadata. Both inputs can change between calls, so the result is not cached. When true the method is never advertised, regardless of available credentials, so `XAI_API_KEY` can't bypass a deployment's forced IdP login. Presence-only for the first-party env key (treats it as usable).
-pub(crate) fn should_advertise_xai_api_key<'a, I>(disable_api_key_auth: bool, models: I) -> bool
+/// Deferring it made BYOK users hit the login screen because the pager uses `auth_methods.first()` for startup metadata. Both inputs can change between calls, so the result is not cached. Presence-only for the first-party env key (treats it as usable).
+pub(crate) fn should_advertise_xai_api_key<'a, I>(models: I) -> bool
 where
     I: IntoIterator<Item = &'a ModelEntry>,
 {
-    should_advertise_xai_api_key_with_env_ok(disable_api_key_auth, models, true)
+    should_advertise_xai_api_key_with_env_ok(models, true)
 }
 
-/// Single advertise policy for `xai.api_key`: the kill switch, BYOK, and the first-party env key.
+/// Single advertise policy for `xai.api_key`: BYOK and the first-party env key.
 /// The env key is gated by `first_party_env_ok` (probe result, or `true` for presence-only); BYOK still advertises without a probe.
 pub(crate) fn should_advertise_xai_api_key_with_env_ok<'a, I>(
-    disable_api_key_auth: bool,
     models: I,
     first_party_env_ok: bool,
 ) -> bool
 where
     I: IntoIterator<Item = &'a ModelEntry>,
 {
-    if disable_api_key_auth {
-        return false;
-    }
     let has_byok = models.into_iter().any(ModelEntry::has_own_credentials);
     has_byok || (has_xai_api_key_env() && first_party_env_ok)
 }
@@ -223,7 +219,7 @@ mod tests {
         // Confirms the predicate isn't trivially true
         {
             let _unset = EnvGuard::unset(TEST_ENV_VAR);
-            let has_external_api_key = should_advertise_xai_api_key(false, models.values());
+            let has_external_api_key = should_advertise_xai_api_key(models.values());
             assert!(!has_external_api_key);
             let built = api_key_auth_methods(has_external_api_key);
             assert_ne!(
@@ -237,7 +233,7 @@ mod tests {
         // The builder MUST put `xai.api_key` first so the pager's `startup_auth_metadata()` returns `needs_login = false`
         {
             let _set = EnvGuard::set(TEST_ENV_VAR, "enterprise-secret-token");
-            let has_external_api_key = should_advertise_xai_api_key(false, models.values());
+            let has_external_api_key = should_advertise_xai_api_key(models.values());
             assert!(has_external_api_key);
             let built = api_key_auth_methods(has_external_api_key);
             assert_eq!(
@@ -266,34 +262,10 @@ mod tests {
         let _set = EnvGuard::set(XAI_API_KEY_ENV_VAR, "xai-external-key");
         let cfg = Config::default();
         let models = resolve_model_list(&cfg, None);
-        let has_external_api_key = should_advertise_xai_api_key(false, models.values());
+        let has_external_api_key = should_advertise_xai_api_key(models.values());
         assert!(has_external_api_key);
         let built = api_key_auth_methods(has_external_api_key);
         assert_eq!(first_kind(&built.methods), Some(AuthMethodKind::XaiApiKey));
-    }
-
-    /// Admin kill switch (`disable_api_key_auth`): the predicate must return false even when credentials are available everywhere.
-    /// That includes both the global env var and a per-model env_key.
-    /// The builder then advertises nothing.
-    #[test]
-    #[serial]
-    fn disable_api_key_auth_suppresses_xai_api_key_method() {
-        let _set = EnvGuard::set(XAI_API_KEY_ENV_VAR, "xai-external-key");
-        let cfg = Config::default();
-        let models = resolve_model_list(&cfg, None);
-
-        // Flag off: today's behavior (advertised first).
-        assert!(should_advertise_xai_api_key(false, models.values()));
-
-        // Flag on: never advertised, regardless of credentials.
-        let has_external_api_key = should_advertise_xai_api_key(true, models.values());
-        assert!(!has_external_api_key);
-        let built = api_key_auth_methods(has_external_api_key);
-        assert!(
-            built.methods.is_empty(),
-            "xai.api_key must not be advertised when disable_api_key_auth is set",
-        );
-        assert!(built.default_auth_method_id.is_none());
     }
 
     #[test]
@@ -304,11 +276,11 @@ mod tests {
         let cfg = Config::default();
         let models = resolve_model_list(&cfg, None);
         assert!(
-            should_advertise_xai_api_key(false, models.values()),
+            should_advertise_xai_api_key(models.values()),
             "presence-only helper still sees the env key"
         );
         assert!(
-            !should_advertise_xai_api_key_with_env_ok(false, models.values(), false),
+            !should_advertise_xai_api_key_with_env_ok(models.values(), false),
             "probe-unusable env key alone must not advertise"
         );
         assert!(api_key_auth_methods(false).methods.is_empty());
@@ -321,7 +293,6 @@ mod tests {
         let cfg = Config::default();
         let models = resolve_model_list(&cfg, None);
         assert!(should_advertise_xai_api_key_with_env_ok(
-            false,
             models.values(),
             true
         ));
@@ -349,7 +320,7 @@ mod tests {
         let cfg = Config::new_from_toml_cfg(&toml).expect("config should parse");
         let models = resolve_model_list(&cfg, None);
         assert!(
-            should_advertise_xai_api_key_with_env_ok(false, models.values(), false),
+            should_advertise_xai_api_key_with_env_ok(models.values(), false),
             "BYOK must not depend on the first-party env probe"
         );
     }
@@ -365,7 +336,7 @@ mod tests {
 
         let cfg = Config::default();
         let models = resolve_model_list(&cfg, None);
-        let has_external_api_key = should_advertise_xai_api_key(false, models.values());
+        let has_external_api_key = should_advertise_xai_api_key(models.values());
         assert!(has_external_api_key);
     }
 

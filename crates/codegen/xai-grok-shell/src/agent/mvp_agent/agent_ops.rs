@@ -76,10 +76,9 @@ impl MvpAgent {
         let session_key = self.auth_manager.current_or_expired().map(|a| a.key.clone());
         let models = self.models_manager.models();
         let endpoints = self.models_manager.endpoints();
-        let (disable_api_key_auth, alpha_test_key, client_version) = {
+        let (alpha_test_key, client_version) = {
             let cfg = self.cfg.borrow();
             (
-                cfg.grok_com_config.api_key_auth_disabled(),
                 cfg.endpoints.alpha_test_key.clone(),
                 cfg.client_version.clone(),
             )
@@ -89,7 +88,6 @@ impl MvpAgent {
             &models,
             &endpoints,
             session_key.as_deref(),
-            disable_api_key_auth,
             alpha_test_key,
             client_version,
         ) {
@@ -124,10 +122,6 @@ impl MvpAgent {
     /// Publish model-owned credentials for voice/tools static fallthrough.
     /// Only [`ModelEntry::own_credential`], not `sampling_config.api_key` (which may be a session JWT).
     pub(crate) fn sync_process_static_api_key(&self, preferred_model_id: Option<&str>) {
-        if self.cfg.borrow().grok_com_config.api_key_auth_disabled() {
-            self.auth_manager.set_process_static_api_key(None);
-            return;
-        }
         let models = self.models_manager.models();
         let current = self.models_manager.current_model_id();
         self.auth_manager
@@ -1364,12 +1358,7 @@ impl MvpAgent {
         model: &ModelEntry,
         origin_client: Option<crate::http::OriginClientInfo>,
     ) -> SamplingConfig {
-        let mut credentials = resolve_credentials(model, None);
-        crate::agent::config::enforce_disable_api_key_auth(
-            &mut credentials,
-            self.cfg.borrow().grok_com_config.api_key_auth_disabled(),
-            None,
-        );
+        let credentials = resolve_credentials(model, None);
         let cfg = self.cfg.borrow();
         let alpha_test_key = cfg.endpoints.alpha_test_key.clone();
         let client_version = cfg.client_version.clone();
@@ -1464,14 +1453,10 @@ impl MvpAgent {
     ) -> Self {
         models_manager.set_gateway(gateway.clone());
         let sampling_config = models_manager.sampling_config();
-        if !cfg.grok_com_config.api_key_auth_disabled() {
-            let models = models_manager.models();
-            let current = models_manager.current_model_id();
-            auth_manager
-                .set_process_static_api_key(
-                    byok_from_models(&models, None, current.0.as_ref()),
-                );
-        }
+        let models = models_manager.models();
+        let current = models_manager.current_model_id();
+        auth_manager
+            .set_process_static_api_key(byok_from_models(&models, None, current.0.as_ref()));
         let storage_mode = cfg.storage_mode;
         let default_yolo_mode = cfg.default_yolo_mode;
         let default_auto_mode = cfg.default_auto_mode;

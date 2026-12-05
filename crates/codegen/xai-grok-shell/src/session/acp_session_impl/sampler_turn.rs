@@ -773,17 +773,11 @@ impl SessionActor {
             .and_then(|am| am.current_or_expired().map(|a| a.key.clone()));
         let models = self.models_manager.models();
         let endpoints = self.models_manager.endpoints();
-        let disable_api_key_auth = self
-            .auth_manager
-            .as_ref()
-            .map(|am| am.grok_com_config().api_key_auth_disabled())
-            .unwrap_or(false);
         crate::agent::config::resolve_aux_model_sampling_config(
             slug,
             &models,
             &endpoints,
             session_key.as_deref(),
-            disable_api_key_auth,
             creds.alpha_test_key.clone(),
             creds.client_version.clone(),
         )

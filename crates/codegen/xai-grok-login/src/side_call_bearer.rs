@@ -5,7 +5,6 @@ use std::sync::Arc;
 use xai_grok_tools::types::api_key_provider::SideCallBearerError;
 
 use crate::AuthManager;
-use crate::config::PreferredAuthMethod;
 use crate::model::{AuthMode, GrokAuth};
 
 impl AuthManager {
@@ -60,15 +59,6 @@ impl xai_grok_tools::types::ApiKeyProvider for SharedAuthKeyProvider {
 
 /// Precedence: env (`XAI_API_KEY`), then process model key. Never reads `auth.json`.
 pub(crate) fn resolve_static_api_key(am: &AuthManager) -> Option<String> {
-    if am.grok_com_config().api_key_auth_disabled() {
-        return None;
-    }
-    if matches!(
-        am.grok_com_config().effective_preferred_method(),
-        Some(PreferredAuthMethod::Oidc)
-    ) {
-        return None;
-    }
     non_empty_key(crate::auth_method::read_xai_api_key_env().ok())
         .or_else(|| am.process_static_api_key())
 }

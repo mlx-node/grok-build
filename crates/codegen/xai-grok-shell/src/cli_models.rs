@@ -14,18 +14,15 @@ pub enum AuthStatus {
 }
 impl AuthStatus {
     /// Banner status precedence: env key, then BYOK, then deployment, then none.
-    /// BYOK uses [`crate::agent::auth_method::should_advertise_xai_api_key`] so `disable_api_key_auth` is honored.
     pub fn resolve(agent_config: &AgentConfig) -> Self {
         if crate::agent::auth_method::has_xai_api_key_env() {
             return Self::ApiKey;
         }
         let models = crate::agent::config::resolve_model_list(agent_config, None);
-        if crate::agent::auth_method::should_advertise_xai_api_key(
-            agent_config.grok_com_config.api_key_auth_disabled(),
-            models.values(),
-        ) && let Some(name) = models
-            .iter()
-            .find_map(|(name, entry)| entry.has_own_credentials().then(|| name.clone()))
+        if crate::agent::auth_method::should_advertise_xai_api_key(models.values())
+            && let Some(name) = models
+                .iter()
+                .find_map(|(name, entry)| entry.has_own_credentials().then(|| name.clone()))
         {
             return Self::ModelCredentials(name);
         }
@@ -91,7 +88,7 @@ mod tests {
     use xai_grok_test_support::EnvGuard;
     /// Isolate process-global auth sources that `AuthStatus::resolve` consults.
     /// Uses `GROK_AUTH_PATH` (not `GROK_HOME`) so a OnceLock-cached real home with `auth.json` cannot leak into these tests.
-    fn isolate_auth_sources() -> (tempfile::TempDir, [EnvGuard; 7]) {
+    fn isolate_auth_sources() -> (tempfile::TempDir, [EnvGuard; 6]) {
         let dir = tempfile::tempdir().unwrap();
         let auth_path = dir.path().join("no-auth.json");
         let guards = [
@@ -101,7 +98,6 @@ mod tests {
             EnvGuard::set("GROK_AUTH_PATH", auth_path.to_str().unwrap()),
             EnvGuard::unset("GROK_DEPLOYMENT_KEY"),
             EnvGuard::unset("GROK_WS_ORIGIN"),
-            EnvGuard::unset("GROK_DISABLE_API_KEY_AUTH"),
         ];
         (dir, guards)
     }
@@ -229,28 +225,6 @@ mod tests {
         let (_dir, _g) = isolate_auth_sources();
         let dm = crate::models::default_model();
         let cfg = config_from_toml(&byok_and_deployment_toml(dm));
-        assert_eq!(
-            AuthStatus::resolve(&cfg),
-            AuthStatus::ModelCredentials(dm.to_owned())
-        );
-    }
-    /// The local build has no IdP login to fall back to, so `disable_api_key_auth` is ignored and
-    /// per-model credentials still count.
-    #[test]
-    #[serial]
-    fn resolve_ignores_disable_api_key_auth() {
-        let (_dir, _g) = isolate_auth_sources();
-        let dm = crate::models::default_model();
-        let cfg = config_from_toml(&format!(
-            r#"
-            [grok_com_config]
-            disable_api_key_auth = true
-
-            [model."{dm}"]
-            model = "{dm}"
-            api_key = "sk-byok"
-            "#
-        ));
         assert_eq!(
             AuthStatus::resolve(&cfg),
             AuthStatus::ModelCredentials(dm.to_owned())

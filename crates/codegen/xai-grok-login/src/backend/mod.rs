@@ -3,11 +3,9 @@
 //! In the MLX build there is no xAI account login authority: `is_xai_authority`
 //! and `may_receive_session` are unconditionally `false`.
 
-use crate::{GrokAuth, GrokComConfig};
+use crate::GrokAuth;
 
 pub trait AuthBackend {
-    /// Key under which this backend owns its entry in auth.json.
-    fn scope_key(&self, config: &GrokComConfig) -> String;
     /// Older scope keys this backend minted.
     fn inherited_scopes(&self) -> &'static [&'static str];
     /// Whether this backend minted the credential.
@@ -22,10 +20,6 @@ pub trait AuthBackend {
 pub struct GrokAuthBackend;
 
 impl AuthBackend for GrokAuthBackend {
-    fn scope_key(&self, config: &GrokComConfig) -> String {
-        config.auth_scope()
-    }
-
     fn inherited_scopes(&self) -> &'static [&'static str] {
         &[crate::model::LEGACY_SCOPE]
     }

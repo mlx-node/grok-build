@@ -425,7 +425,7 @@ fn client_capabilities_meta(flags: &ConnectFlags) -> serde_json::Value {
     meta
 }
 /// Parse `defaultAuthMethodId` from `InitializeResponse.meta`.
-/// The agent is the source of truth for preferred-method selection (including `[auth] preferred_method`).
+/// The agent is the source of truth for preferred-method selection.
 /// Clients must not re-derive api_key vs session.
 pub fn parse_default_auth_method_id(meta: Option<&acp::Meta>) -> Option<acp::AuthMethodId> {
     meta.and_then(|m| m.get("defaultAuthMethodId"))

@@ -20,15 +20,6 @@ pub enum AuthError {
     #[error("Auth recovery exhausted; re-authentication required.")]
     RecoveryExhausted,
 
-    /// A session's team principal violates the `force_login_team_uuid` pin.
-    /// `message` states which team is required and which was returned.
-    #[error("{message} Run `grok login` to sign in with the required team.")]
-    PinnedTeamMismatch { message: String },
-
-    /// The cached API-key session was rejected because API-key auth is disabled.
-    #[error("API-key auth is disabled by your administrator. Run `grok login` to authenticate.")]
-    ApiKeyAuthDisabled,
-
     /// Outcome of a refresh-authority attempt.
     /// Recoverability (and, for permanent failures, the reason) lives in [`RefreshTokenError`].
     #[error(transparent)]

@@ -49,28 +49,11 @@ pub const TELEMETRY_OTEL_KEYS: &[&str] = &[
 /// Keys that the pager and `load_from_disk()` read from the user `config.toml` only.
 const USER_ONLY_KEYS: &[&str] = &["privacy.privacy_banner_acked"];
 
-/// The nested GrokComConfig, OAuth2, and OIDC leaf keys that enterprise deployments write today.
-/// Keep in sync with `src/auth/config.rs`.
+/// The `GrokComConfig` fields (`xai-grok-login/src/config.rs`).
 const GROK_COM_CONFIG_LEAVES: &[&str] = &[
     "grok_com_config.grok_ws_origin",
     "grok_com_config.grok_ws_url",
     "grok_com_config.token_header",
-    "grok_com_config.auth_provider_label",
-    "grok_com_config.auth_token_ttl",
-    "grok_com_config.auth_provider_command",
-    "grok_com_config.preferred_method",
-    "grok_com_config.disable_api_key_auth",
-    "grok_com_config.force_login_team_uuid",
-    "grok_com_config.oauth2.issuer",
-    "grok_com_config.oauth2.client_id",
-    "grok_com_config.oauth2.scopes",
-    "grok_com_config.oauth2.principal_type",
-    "grok_com_config.oauth2.principal_id",
-    "grok_com_config.oauth2.referrer",
-    "grok_com_config.oidc.issuer",
-    "grok_com_config.oidc.client_id",
-    "grok_com_config.oidc.scopes",
-    "grok_com_config.oidc.audience",
 ];
 
 #[derive(Clone, Debug)]
@@ -353,33 +336,22 @@ mod tests {
     }
 
     #[test]
-    fn grok_com_config_nested_fields_and_auth_aliases() {
+    fn grok_com_config_rows_are_exactly_its_fields() {
         let (config, _, _) = page();
-        let map = by_key(&config);
-        for leaf in GROK_COM_CONFIG_LEAVES {
-            let row = map.get(*leaf).unwrap_or_else(|| panic!("missing {leaf}"));
-            let alias = leaf.replacen("grok_com_config.", "auth.", 1);
-            let alias_row = map
-                .get(alias.as_str())
-                .unwrap_or_else(|| panic!("missing alias {alias}"));
-            assert_eq!(row.requirements, alias_row.requirements);
-            assert!(
-                !alias_row.details.starts_with("Same as"),
-                "{alias} must state what the key does, then note the alias"
-            );
-            assert!(
-                alias_row.details.contains(leaf),
-                "{alias} should name `{leaf}`"
-            );
-        }
-        let Some(disable_auth) = map.get("grok_com_config.disable_api_key_auth") else {
-            panic!("missing grok_com_config.disable_api_key_auth: {map:?}");
-        };
-        assert_eq!(disable_auth.requirements, "pin");
-        let Some(force_team) = map.get("grok_com_config.force_login_team_uuid") else {
-            panic!("missing grok_com_config.force_login_team_uuid: {map:?}");
-        };
-        assert_eq!(force_team.requirements, "pin");
+        let rows: BTreeSet<&str> = config
+            .iter()
+            .map(|row| row.key.as_str())
+            .filter(|key| {
+                key.starts_with("grok_com_config.") || *key == "auth" || key.starts_with("auth.")
+            })
+            .collect();
+        assert_eq!(
+            GROK_COM_CONFIG_LEAVES
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            rows
+        );
     }
 
     #[test]

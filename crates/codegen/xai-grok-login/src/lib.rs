@@ -34,10 +34,7 @@ pub use auth_provider::{
 #[cfg(any(test, feature = "test-support"))]
 pub use auth_provider::{test_backdate_provider_mint, test_counting_provider};
 pub use config::{
-    CLI_CHAT_PROXY_BASE_URL_DEFAULT, ForceLoginTeam, GrokComConfig, LEGACY_AUTH_SCOPE,
-    OAuth2ProviderConfig, OidcAuthConfig, PreferredAuthMethod, XAI_OAUTH2_ISSUER,
-    expand_auth_alias, force_login_team_from_env, force_login_team_from_requirements,
-    force_login_team_from_requirements_value, is_xai_oauth2_issuer, resolve_force_login_team,
+    CLI_CHAT_PROXY_BASE_URL_DEFAULT, GrokComConfig, XAI_OAUTH2_ISSUER, is_xai_oauth2_issuer,
     xai_oauth2_issuer,
 };
 pub use error::{AuthError, RefreshTokenError, RefreshTokenFailedReason};

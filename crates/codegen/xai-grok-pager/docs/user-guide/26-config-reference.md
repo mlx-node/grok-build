@@ -41,33 +41,6 @@ User-level configuration lives in `$GROK_HOME/config.toml` (default `$HOME/.mlx-
 | `agent.name` | `string` | `yes` | `user` | Built-in or discovered agent definition name. Also GROK_AGENT and `--agent-profile`. |
 | `agent.system_prompt_label` | `string` | `yes` | `user` | Global system-prompt identity; per-model override wins. |
 
-### `auth`
-
-| Key | Type / Values | Requirements | Managed | Details |
-| --- | --- | --- | --- | --- |
-| `auth` | `table` | `yes` | `user` | Compatibility alias of `[grok_com_config]`; every `grok_com_config.*` key also parses under `auth.*` (inactive at runtime in `mlx-agent`; use local endpoints, `XAI_API_KEY`, or `[auth_provider.<name>]`). |
-| `auth.auth_provider_command` | `string` | `yes` | `user` | Legacy external auth command (ignored in `mlx-agent`; use per-model `[auth_provider.<name>]`). Also valid as `grok_com_config.auth_provider_command`. |
-| `auth.auth_provider_label` | `string` | `yes` | `user` | Legacy external auth button label (ignored in `mlx-agent`). Also valid as `grok_com_config.auth_provider_label`. |
-| `auth.auth_token_ttl` | `number` | `yes` | `user` | Legacy token TTL in seconds (ignored in `mlx-agent`; configure `token_ttl_secs` on `[auth_provider.<name>]`). Also valid as `grok_com_config.auth_token_ttl`. |
-| `auth.disable_api_key_auth` | `boolean` | `pin` | `user` | Legacy policy flag to disable API-key auth (ignored in `mlx-agent`). Also valid as `grok_com_config.disable_api_key_auth`. |
-| `auth.force_login_team_uuid` | `string / string[]` | `pin` | `user` | Legacy team UUID login pin (ignored in `mlx-agent`). Also valid as `grok_com_config.force_login_team_uuid`. |
-| `auth.grok_ws_origin` | `string` | `yes` | `user` | Legacy websocket origin setting (ignored in `mlx-agent`). Also valid as `grok_com_config.grok_ws_origin`. |
-| `auth.grok_ws_url` | `string` | `yes` | `user` | Legacy relay websocket URL (ignored in `mlx-agent`). Also valid as `grok_com_config.grok_ws_url`. |
-| `auth.oauth2` | `table` | `yes` | `user` | Legacy OAuth2 configuration table (ignored in `mlx-agent`); also valid as `grok_com_config.oauth2`. |
-| `auth.oauth2.client_id` | `string` | `yes` | `user` | Legacy OAuth2 client id (ignored in `mlx-agent`); also valid as `grok_com_config.oauth2.client_id`. |
-| `auth.oauth2.issuer` | `string` | `yes` | `user` | Legacy OAuth2 issuer URL (ignored in `mlx-agent`); also valid as `grok_com_config.oauth2.issuer`. |
-| `auth.oauth2.principal_id` | `string` | `yes` | `user` | Legacy OAuth2 principal id (ignored in `mlx-agent`); also valid as `grok_com_config.oauth2.principal_id`. |
-| `auth.oauth2.principal_type` | `string` | `yes` | `user` | Legacy OAuth2 principal type (ignored in `mlx-agent`); also valid as `grok_com_config.oauth2.principal_type`. |
-| `auth.oauth2.referrer` | `string` | `yes` | `user` | Legacy OAuth2 referrer (ignored in `mlx-agent`); also valid as `grok_com_config.oauth2.referrer`. |
-| `auth.oauth2.scopes` | `string[]` | `yes` | `user` | Legacy OAuth2 scopes (ignored in `mlx-agent`); also valid as `grok_com_config.oauth2.scopes`. |
-| `auth.oidc` | `table` | `yes` | `user` | Legacy OIDC identity-provider table (ignored in `mlx-agent`); also valid as `grok_com_config.oidc`. |
-| `auth.oidc.audience` | `string` | `yes` | `user` | Legacy OIDC audience (ignored in `mlx-agent`); also valid as `grok_com_config.oidc.audience`. |
-| `auth.oidc.client_id` | `string` | `yes` | `user` | Legacy OIDC client id (ignored in `mlx-agent`); also valid as `grok_com_config.oidc.client_id`. |
-| `auth.oidc.issuer` | `string` | `yes` | `user` | Legacy OIDC issuer URL (ignored in `mlx-agent`); also valid as `grok_com_config.oidc.issuer`. |
-| `auth.oidc.scopes` | `string[]` | `yes` | `user` | Legacy OIDC scopes (ignored in `mlx-agent`); also valid as `grok_com_config.oidc.scopes`. |
-| `auth.preferred_method` | `api_key / oidc` | `yes` | `user` | Legacy preferred auth method (`mlx-agent` always uses API-key / local bearer mode); also valid as `grok_com_config.preferred_method`. |
-| `auth.token_header` | `string` | `yes` | `user` | Legacy CLI auth token header name (ignored in `mlx-agent`); also valid as `grok_com_config.token_header`. |
-
 ### `auth_provider`
 
 | Key | Type / Values | Requirements | Managed | Details |
@@ -219,27 +192,9 @@ User-level configuration lives in `$GROK_HOME/config.toml` (default `$HOME/.mlx-
 
 | Key | Type / Values | Requirements | Managed | Details |
 | --- | --- | --- | --- | --- |
-| `grok_com_config` | `table` | `yes` | `user` | Legacy compatibility table for websocket and OAuth/OIDC settings (ignored at runtime in `mlx-agent`). `[auth]` is an alias. |
-| `grok_com_config.auth_provider_command` | `string` | `yes` | `user` | Legacy external auth binary path (ignored in `mlx-agent`; use `[auth_provider.<name>]`). |
-| `grok_com_config.auth_provider_label` | `string` | `yes` | `user` | Legacy external auth button label (ignored in `mlx-agent`). |
-| `grok_com_config.auth_token_ttl` | `number` | `yes` | `user` | Legacy token TTL in seconds (ignored in `mlx-agent`). |
-| `grok_com_config.disable_api_key_auth` | `boolean` | `pin` | `user` | Legacy API-key auth policy flag (ignored in `mlx-agent`). |
-| `grok_com_config.force_login_team_uuid` | `string / string[]` | `pin` | `user` | Legacy team UUID login pin (ignored in `mlx-agent`). |
+| `grok_com_config` | `table` | `yes` | `user` | Legacy compatibility table for websocket settings (ignored at runtime in `mlx-agent`). |
 | `grok_com_config.grok_ws_origin` | `string` | `yes` | `user` | Legacy websocket origin setting (ignored in `mlx-agent`). |
 | `grok_com_config.grok_ws_url` | `string` | `yes` | `user` | Legacy relay websocket URL (ignored in `mlx-agent`). |
-| `grok_com_config.oauth2` | `table` | `yes` | `user` | Legacy OAuth2 configuration table (ignored in `mlx-agent`). |
-| `grok_com_config.oauth2.client_id` | `string` | `yes` | `user` | Legacy OAuth2 client id (ignored in `mlx-agent`). |
-| `grok_com_config.oauth2.issuer` | `string` | `yes` | `user` | Legacy OAuth2 issuer URL (ignored in `mlx-agent`). |
-| `grok_com_config.oauth2.principal_id` | `string` | `yes` | `user` | Legacy OAuth2 principal id (ignored in `mlx-agent`). |
-| `grok_com_config.oauth2.principal_type` | `string` | `yes` | `user` | Legacy OAuth2 principal type (ignored in `mlx-agent`). |
-| `grok_com_config.oauth2.referrer` | `string` | `yes` | `user` | Legacy OAuth2 referrer (ignored in `mlx-agent`). |
-| `grok_com_config.oauth2.scopes` | `string[]` | `yes` | `user` | Legacy OAuth2 scopes (ignored in `mlx-agent`). |
-| `grok_com_config.oidc` | `table` | `yes` | `user` | Legacy OIDC identity-provider table (ignored in `mlx-agent`). |
-| `grok_com_config.oidc.audience` | `string` | `yes` | `user` | Legacy OIDC audience (ignored in `mlx-agent`). |
-| `grok_com_config.oidc.client_id` | `string` | `yes` | `user` | Legacy OIDC client id (ignored in `mlx-agent`). |
-| `grok_com_config.oidc.issuer` | `string` | `yes` | `user` | Legacy OIDC issuer URL (ignored in `mlx-agent`). |
-| `grok_com_config.oidc.scopes` | `string[]` | `yes` | `user` | Legacy OIDC scopes (ignored in `mlx-agent`). |
-| `grok_com_config.preferred_method` | `api_key / oidc` | `yes` | `user` | Legacy preferred auth method (`mlx-agent` always uses API-key / local bearer mode). |
 | `grok_com_config.token_header` | `string` | `yes` | `user` | Legacy CLI auth token header name (ignored in `mlx-agent`). |
 
 ### `hints`

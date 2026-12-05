@@ -218,11 +218,6 @@ impl acp::Agent for MvpAgent {
         if self.initialize_request.set(arguments).is_err() {
             tracing::info!("Initialize called on reconnect (already initialized)");
         }
-        let disable_api_key_auth = self
-            .cfg
-            .borrow()
-            .grok_com_config
-            .api_key_auth_disabled();
         let xai_api_base_url = self.cfg.borrow().endpoints.xai_api_base_url.clone();
         let first_party_env_ok = true;
         self.auth_manager.set_first_party_env_api_key_ok(first_party_env_ok);
@@ -232,7 +227,6 @@ impl acp::Agent for MvpAgent {
         let non_xai_endpoint = !xai_grok_shell_base::util::is_xai_api_url(&xai_api_base_url);
         let has_external_api_key = non_xai_endpoint
             || auth_method::should_advertise_xai_api_key_with_env_ok(
-                disable_api_key_auth,
                 self.models_manager.models().values(),
                 first_party_env_ok,
             );
@@ -253,7 +247,6 @@ impl acp::Agent for MvpAgent {
                 "HOME": std::env::var("HOME").unwrap_or_else(|_| "(unset)".into()),
                 "has_external_api_key": has_external_api_key,
                 "first_party_env_api_key_ok": first_party_env_ok,
-                "disable_api_key_auth": disable_api_key_auth,
                 "methods": auth_methods.iter().map(|m| m.id().0.as_ref()).collect::<Vec<_>>(),
                 "default_auth_method_id": built.default_auth_method_id.as_ref().map(|id| id.0.as_ref()),
             }),
@@ -388,13 +381,6 @@ impl acp::Agent for MvpAgent {
         );
         match arguments.method_id.0.as_ref() {
             auth_method::XAI_API_KEY_METHOD_ID => {
-                if self.cfg.borrow().grok_com_config.api_key_auth_disabled() {
-                    emit_login_span(false, "api_key", None, Some("disabled_by_admin"));
-                    return Err(
-                        acp::Error::auth_required()
-                            .data("API-key auth is disabled by your administrator."),
-                    );
-                }
                 let mut sampling_config = self.sampling_config.borrow_mut();
                 if sampling_config.api_key.is_none() {
                     if let Ok(api_key) = auth_method::read_xai_api_key_env() {
@@ -497,7 +483,7 @@ impl acp::Agent for MvpAgent {
             .session_handle_waiting_for_load(&arguments.session_id)
             .await
             .ok_or_else(|| acp::Error::invalid_params().data("unknown session id"))?;
-        if let Some(deny) = self.models_manager.prompt_block_message().await {
+        if let Some(deny) = self.models_manager.prompt_block_message() {
             self.send_model_auto_switched(
                     &arguments.session_id,
                     &acp::ModelId::new(String::new()),

@@ -9,11 +9,11 @@ use parking_lot::RwLock;
 use xai_acp_lib::acp;
 
 use super::{
-    CatalogSource, HttpModelsEndpoint, ModelFetchAuth, ModelsCacheManager, ModelsCacheScope,
-    ModelsEndpoint, allowlist_excludes_all_message, allowlist_matches_nothing, available_models,
-    fallback_model_id, is_campaign_only_flip, models_endpoint_empty_message, models_fetch_enabled,
-    resolve_catalog_key, resolve_default_model, resolve_model_catalog, resolve_models_cache_scope,
-    task_model_error_for_catalog, validate_selectable,
+    HttpModelsEndpoint, ModelFetchAuth, ModelsCacheManager, ModelsCacheScope, ModelsEndpoint,
+    allowlist_excludes_all_message, allowlist_matches_nothing, available_models,
+    is_campaign_only_flip, models_fetch_enabled, resolve_catalog_key, resolve_default_model,
+    resolve_model_catalog, resolve_models_cache_scope, task_model_error_for_catalog,
+    validate_selectable,
 };
 use crate::agent::config::{self, ModelEntry, resolve_credentials, sampling_config_for_model};
 use crate::agent::remote_config::task_model_policy::{
@@ -241,7 +241,7 @@ impl ModelsManager {
         *self.inner.model_switch_watch.borrow()
     }
 
-    /// With no models available, the current model is [`fallback_model_id`].
+    /// With no models available, the current model is the built-in default.
     pub(crate) fn from_config(
         cfg: &config::Config,
         prefetched_models: Option<IndexMap<String, ModelEntry>>,
@@ -894,8 +894,7 @@ impl ModelsManager {
         {
             Some(m) => m,
             None => {
-                let current = Some(current_model_id.0.as_ref()).filter(|id| !id.is_empty());
-                let default_id = fallback_model_id(&config, current);
+                let default_id = crate::models::default_model().to_owned();
                 tracing::warn!(model = %default_id, "no models available in catalog; using the fallback model id");
                 fallback = ModelEntry::fallback(&default_id, &config.endpoints);
                 &fallback
@@ -1160,34 +1159,10 @@ impl ModelsManager {
         self.inner.catalog.read().allowlist_excludes_all
     }
 
-    /// The message that stops a prompt because no model can serve it, or `None`.
-    pub(crate) async fn prompt_block_message(&self) -> Option<String> {
-        if CatalogSource::for_config(&self.inner.cfg.read()) == CatalogSource::Standard {
-            return self
-                .allowlist_excludes_all()
-                .then(|| allowlist_excludes_all_message(&self.inner.cfg.read()));
-        }
-        self.models_endpoint_block_message(|| self.is_models_fetch_enabled())
-            .await
-    }
-
-    /// External auth with a models endpoint fails closed.
-    /// It waits for a first fetch that is still running, then blocks an empty catalog or one `allowed_models` excludes entirely.
-    /// `remote_fetch_enabled` loads config, so it runs only while a fetch is pending or the catalog is empty.
-    async fn models_endpoint_block_message(
-        &self,
-        remote_fetch_enabled: impl Fn() -> bool,
-    ) -> Option<String> {
-        if *self.inner.catalog_progress.borrow() == CatalogProgress::Pending {
-            self.wait_for_first_catalog(remote_fetch_enabled()).await;
-        }
-        let empty = self.inner.catalog.read().models.is_empty();
-        let cfg = self.inner.cfg.read();
-        if empty {
-            return Some(models_endpoint_empty_message(&cfg, remote_fetch_enabled()));
-        }
-        allowlist_matches_nothing(&cfg, &self.inner.catalog.read().models)
-            .then(|| allowlist_excludes_all_message(&cfg))
+    /// The message that stops a prompt because `allowed_models` excludes every model, or `None`.
+    pub(crate) fn prompt_block_message(&self) -> Option<String> {
+        self.allowlist_excludes_all()
+            .then(|| allowlist_excludes_all_message(&self.inner.cfg.read()))
     }
 
     /// Re-pick the default when the current model is gone or unselectable; auth visibility never evicts an explicit user pick.

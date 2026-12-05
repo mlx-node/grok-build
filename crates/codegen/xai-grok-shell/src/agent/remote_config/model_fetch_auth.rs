@@ -8,7 +8,7 @@ use crate::agent::config::{self, ModelEntry};
 use crate::remote::{ModelSource, active_model_source};
 use xai_grok_login::{AuthMode, GrokAuth, GrokComConfig};
 
-/// Returns a login minted by an `auth_provider_command`, which issues it for the operator's own endpoints.
+/// Returns an external-provider login (`AuthMode::External`), which the provider issues for the operator's own endpoints.
 /// The provider controls the issuer it declares, so the issuer does not change the answer.
 pub(crate) fn external_provider_auth(auth: Option<&GrokAuth>) -> Option<&GrokAuth> {
     auth.filter(|a| a.auth_mode == AuthMode::External)
