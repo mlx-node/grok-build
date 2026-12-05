@@ -14,6 +14,7 @@ mod secret_ref;
 mod server_details;
 mod server_list;
 mod session_merge;
+mod value_text;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -35,7 +36,7 @@ pub use config_toml::{
 };
 pub use configured_values::{
     ConfiguredValue, ConfiguredValueKind, McpServerValues, configured_mcp_server_values,
-    has_literal_fallback, own_config_plaintext_values,
+    own_config_plaintext_values,
 };
 pub use json_config::{
     load_claude_json_mcp_servers_as_configs, load_claude_json_mcp_servers_as_configs_unfiltered,
@@ -59,6 +60,7 @@ pub use session_merge::{
     SessionMcpServer, SessionMcpTier, canonicalize_mcp_maps, mcp_server_definitions_equal,
     resolve_session_mcp_servers,
 };
+pub use value_text::{ValueClass, literal_value, variable_set_here};
 
 #[derive(Debug, Clone)]
 pub struct McpServerSources {

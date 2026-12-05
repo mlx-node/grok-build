@@ -1,10 +1,11 @@
-//! What each env or header value of a server definition is, read before `${VAR}` expansion, so
-//! lists and status surfaces can describe a value without ever holding it.
+//! What each env or header value of a server definition is, read before `${VAR}` expansion (see
+//! [`ValueClass`]), so lists and status surfaces can describe a value without ever holding it.
 //!
 //! ```text
 //! "secret:mcp.gh.env.TOKEN.3f9a1c07"  secret-ref  (value in the credential store)
 //! "${GITHUB_TOKEN}" / "Bearer $TOKEN"  env-ref     (envVar = the first variable named)
-//! "ghp_..."                            literal     (plaintext: the file holds it)
+//! "${TOKEN:-sk-live}"                  env-ref     (plaintext: the file holds the fallback)
+//! "ghp_..." / "${HOME}/x"              literal     (plaintext: the file holds it)
 //! ```
 
 use std::collections::HashMap;
@@ -14,7 +15,7 @@ use xai_acp_lib::acp;
 
 use crate::mcp_servers::{
     McpServerSources, McpServerTransport, PluginMcpServers, SecretOrigin, SecretRef, SecretRefKind,
-    config_toml, secret_dest, server_list,
+    ValueClass, config_toml, secret_dest, server_list,
 };
 use crate::{McpPreferencesFile, McpServerConfig, McpServerTransportConfig, McpSetupResolution};
 
@@ -23,8 +24,8 @@ use crate::{McpPreferencesFile, McpServerConfig, McpServerTransportConfig, McpSe
 pub enum ConfiguredValueKind {
     /// Text written in the file as it is.
     Literal,
-    /// Names an environment variable (`${VAR}`, `${VAR:-default}` or `$VAR`), expanded when the
-    /// server starts.
+    /// Expanded from the environment when the server starts: only variables after at most one
+    /// auth scheme (`${VAR}`, `Bearer $VAR`), or a value with a `${VAR:-text}` fallback.
     EnvRef,
     /// A whole `secret:` ref to a value in the credential store.
     SecretRef,
@@ -57,100 +58,22 @@ pub struct ConfiguredValue {
 impl ConfiguredValue {
     /// Describe the configured `value` of `name`. The value itself is not kept.
     pub fn describe(name: &str, value: &str) -> ConfiguredValue {
-        let (kind, env_var, secret_ref) = if let Some(secret_ref) = SecretRef::parse(value) {
-            (ConfiguredValueKind::SecretRef, None, Some(secret_ref))
-        } else if let Some(variable) = first_env_variable(value) {
-            (ConfiguredValueKind::EnvRef, Some(variable.to_owned()), None)
-        } else {
-            (ConfiguredValueKind::Literal, None, None)
+        use ConfiguredValueKind::{EnvRef, Literal, SecretRef};
+        let (kind, env_var, secret_ref, plaintext) = match ValueClass::of(value) {
+            ValueClass::Empty => (Literal, None, None, false),
+            ValueClass::SecretRef(secret_ref) => (SecretRef, None, Some(secret_ref), false),
+            ValueClass::EnvRef { variable } => (EnvRef, Some(variable.to_owned()), None, false),
+            ValueClass::EnvFallback { variable } => (EnvRef, Some(variable.to_owned()), None, true),
+            ValueClass::Literal => (Literal, None, None, true),
         };
         ConfiguredValue {
             name: name.to_owned(),
             kind,
             env_var,
             secret_ref,
-            plaintext: match kind {
-                ConfiguredValueKind::Literal => !value.is_empty(),
-                ConfiguredValueKind::EnvRef => has_literal_fallback(value),
-                ConfiguredValueKind::SecretRef => false,
-            },
+            plaintext,
         }
     }
-}
-
-/// The first variable `value` names the way `${VAR}` expansion reads it (`shellexpand`): `${NAME}`,
-/// `${NAME:-default}`, or `$NAME` with NAME made of letters, digits and `_`; `$$` is an escaped `$`.
-fn first_env_variable(value: &str) -> Option<&str> {
-    EnvReferences { rest: value }.find_map(|reference| match reference {
-        EnvReference::Braced { name, .. } => {
-            (!name.is_empty() && name.chars().all(is_variable_char)).then_some(name)
-        }
-        EnvReference::Bare(name) => Some(name),
-    })
-}
-
-/// Whether some `${NAME:-text}` in `value` has a non-empty `text`: expansion writes that text when
-/// NAME is unset or empty, so the file holds a value of its own. `${NAME}` and `${NAME:-}` do not.
-pub fn has_literal_fallback(value: &str) -> bool {
-    EnvReferences { rest: value }.any(|reference| {
-        matches!(reference, EnvReference::Braced { default: Some(text), .. } if !text.is_empty())
-    })
-}
-
-/// One `$` reference, as `${VAR}` expansion (`shellexpand`) reads it.
-enum EnvReference<'a> {
-    /// `${inner}`, closed at the first `}`: `name` is `inner` before its first `:-` when that
-    /// leaves a name, else all of `inner`; `default` is the text after that `:-`.
-    Braced {
-        name: &'a str,
-        default: Option<&'a str>,
-    },
-    /// `$NAME`.
-    Bare(&'a str),
-}
-
-/// The references in a value, in order. An unclosed `${` and an escaped `$$` are none.
-struct EnvReferences<'a> {
-    rest: &'a str,
-}
-
-impl<'a> Iterator for EnvReferences<'a> {
-    type Item = EnvReference<'a>;
-
-    fn next(&mut self) -> Option<EnvReference<'a>> {
-        while let Some(dollar) = self.rest.find('$') {
-            let after = self.rest.get(dollar + 1..).unwrap_or_default();
-            if let Some(braced) = after.strip_prefix('{') {
-                let Some(close) = braced.find('}') else {
-                    self.rest = braced;
-                    continue;
-                };
-                let inner = braced.get(..close).unwrap_or_default();
-                self.rest = braced.get(close + 1..).unwrap_or_default();
-                let (name, default) = match inner.find(":-") {
-                    Some(split) if split > 0 => (
-                        inner.get(..split).unwrap_or_default(),
-                        inner.get(split + 2..),
-                    ),
-                    _ => (inner, None),
-                };
-                return Some(EnvReference::Braced { name, default });
-            }
-            if after.starts_with(is_variable_char) {
-                let end = after
-                    .find(|c: char| !is_variable_char(c))
-                    .unwrap_or(after.len());
-                self.rest = after.get(end..).unwrap_or_default();
-                return Some(EnvReference::Bare(after.get(..end).unwrap_or_default()));
-            }
-            self.rest = after.strip_prefix('$').unwrap_or(after);
-        }
-        None
-    }
-}
-
-fn is_variable_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
 }
 
 impl McpServerConfig {

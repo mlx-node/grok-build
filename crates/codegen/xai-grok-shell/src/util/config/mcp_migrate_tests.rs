@@ -309,6 +309,62 @@ headers = { Authorization = "Bearer ${API_TOKEN:-sk-fallback-SENTINEL}", X-Mode 
     assert!(!home.store_file().exists());
 }
 
+/// The single `${VAR}` pass of a server build is what the file meant: a `$` that names an unset
+/// variable is part of the value, and `$$` is one `$`.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_value_with_a_bare_dollar_is_moved() {
+    let home = Home::new();
+    let _unset = xai_grok_test_support::EnvGuard::unset("MLX_AGENT_TEST_UNSET_WORD");
+    home.write(
+        "[mcp_servers.gh]\ncommand = \"npx\"\nenv = { PASSWORD = \"p@ss$MLX_AGENT_TEST_UNSET_WORD\" }\n",
+    );
+
+    let migration = migrate_mcp_secrets_at(&home.config()).await.unwrap();
+
+    assert_eq!(vec![moved("gh", "PASSWORD")], migration.moved);
+    let secret_ref = SecretRef::parse(&value_of(&home.text(), "gh", "env", "PASSWORD")).unwrap();
+    assert_eq!(
+        "p@ss$MLX_AGENT_TEST_UNSET_WORD",
+        home.store().values[&secret_ref.id()].value.as_str()
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn an_escaped_dollar_is_moved_as_one_dollar() {
+    let home = Home::new();
+    home.write("[mcp_servers.gh]\ncommand = \"npx\"\nenv = { PASSWORD = \"a$$b\" }\n");
+
+    let migration = migrate_mcp_secrets_at(&home.config()).await.unwrap();
+
+    assert_eq!(vec![moved("gh", "PASSWORD")], migration.moved);
+    let secret_ref = SecretRef::parse(&value_of(&home.text(), "gh", "env", "PASSWORD")).unwrap();
+    assert_eq!("a$b", home.store().values[&secret_ref.id()].value.as_str());
+}
+
+/// With the variable set, the server gets its value in the text; a stored value would not.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_value_naming_a_set_variable_stays_and_is_reported() {
+    let home = Home::new();
+    let _set = xai_grok_test_support::EnvGuard::set("MLX_AGENT_TEST_SET_WORD", "1");
+    let config = format!(
+        "[mcp_servers.gh]\ncommand = \"npx\"\nenv = {{ PASSWORD = \"{TOKEN}$MLX_AGENT_TEST_SET_WORD\" }}\n"
+    );
+    home.write(&config);
+
+    let migration = migrate_mcp_secrets_at(&home.config()).await.unwrap();
+
+    assert!(migration.moved.is_empty(), "{:?}", migration.moved);
+    assert_eq!(
+        vec![(moved("gh", "PASSWORD"), McpMigrateSkip::NamesSetVariable)],
+        migration.skipped
+    );
+    assert_eq!(config, home.text());
+    assert!(!home.store_file().exists());
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn a_project_file_binds_its_values_to_the_project() {

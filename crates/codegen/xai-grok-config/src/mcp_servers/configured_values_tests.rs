@@ -23,7 +23,15 @@ fn each_value_is_a_ref_a_variable_or_a_literal() {
         ("Bearer ${TOKEN:-sk-live}", (EnvRef, var("TOKEN"), true)),
         ("${TOKEN:-}", (EnvRef, var("TOKEN"), false)),
         ("${HOME}/${TOKEN:-sk-live}", (EnvRef, var("HOME"), true)),
-        ("${HOME}/a and ${OTHER}", (EnvRef, var("HOME"), false)),
+        ("bearer $T", (EnvRef, var("T"), false)),
+        ("Token ${X}", (EnvRef, var("X"), false)),
+        ("${A}${B}", (EnvRef, var("A"), false)),
+        // Text other than one auth scheme and a space is part of the value.
+        ("${HOME}/a and ${OTHER}", (Literal, None, true)),
+        ("p@ss$word", (Literal, None, true)),
+        ("Splunk ${X}", (Literal, None, true)),
+        ("Bearer  $T", (Literal, None, true)),
+        ("$1", (Literal, None, true)),
         ("$$TOKEN", (Literal, None, true)),
         ("${}", (Literal, None, true)),
         ("${UNCLOSED", (Literal, None, true)),
@@ -38,8 +46,42 @@ fn each_value_is_a_ref_a_variable_or_a_literal() {
     }
 }
 
+/// A value is written as it is exactly when it holds no plain text of its own.
+#[test]
+fn value_stays_literal_is_the_opposite_of_plaintext() {
+    for value in [
+        REF,
+        "",
+        "${GITHUB_TOKEN}",
+        "Bearer $TOKEN",
+        "bearer $T",
+        "${TOKEN:-}",
+        "${A}${B}",
+        "${TOKEN:-fallback}",
+        "Bearer ${TOKEN:-sk-live}",
+        "${HOME}/a and ${OTHER}",
+        "p@ss$word",
+        "pa${ss",
+        "Splunk ${X}",
+        "Bearer  $T",
+        "$1",
+        "$$TOKEN",
+        "${}",
+        "costs $ 5",
+        SENTINEL,
+    ] {
+        assert_eq!(
+            !ConfiguredValue::describe("K", value).plaintext,
+            crate::mcp_servers::value_stays_literal(value),
+            "{value:?}"
+        );
+    }
+}
+
 #[test]
 fn a_fallback_is_literal_text_only_when_it_is_not_empty() {
+    let has_fallback =
+        |value: &str| matches!(ValueClass::of(value), ValueClass::EnvFallback { .. });
     for value in [
         "${TOKEN:-x}",
         "Bearer ${TOKEN:-sk-live}",
@@ -48,7 +90,7 @@ fn a_fallback_is_literal_text_only_when_it_is_not_empty() {
         // Expansion reads any name before `:-`, and an unset one takes the fallback.
         "${A.B:-sk-live}",
     ] {
-        assert!(has_literal_fallback(value), "{value:?}");
+        assert!(has_fallback(value), "{value:?}");
     }
     for value in [
         "",
@@ -60,7 +102,7 @@ fn a_fallback_is_literal_text_only_when_it_is_not_empty() {
         "${UNCLOSED:-sk-live",
         "sk-live",
     ] {
-        assert!(!has_literal_fallback(value), "{value:?}");
+        assert!(!has_fallback(value), "{value:?}");
     }
 }
 

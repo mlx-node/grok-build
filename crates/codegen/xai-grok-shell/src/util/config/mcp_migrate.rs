@@ -14,7 +14,7 @@
 use std::path::Path;
 
 use xai_grok_config::mcp_servers::{
-    ConfiguredValue, SecretRef, SecretRefKind, has_literal_fallback,
+    ConfiguredValue, SecretRef, SecretRefKind, ValueClass, literal_value, variable_set_here,
 };
 use xai_grok_mcp::credentials::{McpCredentialError, open_store};
 use xai_grok_secrets::{CredentialStore, SecretsError, ValueBinding, Zeroizing, new_ref};
@@ -50,6 +50,9 @@ pub enum McpMigrateSkip {
     /// The value has a `${VAR:-text}` fallback; a stored value is not expanded, so moving it
     /// would change what the server gets.
     EnvFallback,
+    /// The value names an environment variable set where migrate runs; a stored value is not
+    /// expanded, so moving it would change what the server gets.
+    NamesSetVariable,
 }
 
 impl McpMigrateSkip {
@@ -67,6 +70,10 @@ impl McpMigrateSkip {
             McpMigrateSkip::UnusedField => "this server's transport does not send it",
             McpMigrateSkip::EnvFallback => {
                 "the value has a ${VAR:-text} fallback; move the fallback text out first"
+            }
+            McpMigrateSkip::NamesSetVariable => {
+                "the value names an environment variable that is set here, so the stored value \
+                 would differ from what the server gets; write each $ that belongs to the value as $$"
             }
         }
     }
@@ -110,7 +117,8 @@ pub fn plaintext_values_warning(count: usize) -> Option<String> {
 }
 
 /// Move the literal env and header values of `path` (the user or a project `config.toml`) into
-/// the credential store. A file with none is not written and the store is not opened.
+/// the credential store, each as the server gets it ([`literal_value`]: `$$` is one `$`). A file
+/// with none is not written and the store is not opened.
 pub async fn migrate_mcp_secrets_at(path: &Path) -> Result<McpSecretsMigration, McpUpsertError> {
     let is_user = super::is_user_config_path(path);
     let path = path.to_path_buf();
@@ -259,8 +267,12 @@ fn plan(path: &Path, original: &str) -> Result<Plan, McpUpsertError> {
                     server: server.clone(),
                     name: name.clone(),
                 };
-                if has_literal_fallback(&value) {
+                if matches!(ValueClass::of(&value), ValueClass::EnvFallback { .. }) {
                     report.skipped.push((id, McpMigrateSkip::EnvFallback));
+                    continue;
+                }
+                if variable_set_here(&value).is_some() {
+                    report.skipped.push((id, McpMigrateSkip::NamesSetVariable));
                     continue;
                 }
                 let target = match target(&server, config, field) {
@@ -284,7 +296,7 @@ fn plan(path: &Path, original: &str) -> Result<Plan, McpUpsertError> {
                 }
                 staged.push(Staged {
                     secret_ref,
-                    value,
+                    value: Zeroizing::new(literal_value(&value)),
                     server: server.clone(),
                     dest: target.dest,
                 });

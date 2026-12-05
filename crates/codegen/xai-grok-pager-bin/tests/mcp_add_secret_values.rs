@@ -113,6 +113,89 @@ fn a_refused_add_does_not_echo_the_value() {
     assert!(!printed.contains(SENTINEL), "{printed}");
 }
 
+/// The config file and the store, as `mcp add` left them under `home` ("" when absent).
+fn written(home: &Path) -> (String, String) {
+    let agent_home = home.join(".mlx-agent");
+    let read = |name: &str| std::fs::read_to_string(agent_home.join(name)).unwrap_or_default();
+    (read("config.toml"), read("credentials.json"))
+}
+
+#[test]
+fn a_bare_variable_header_is_written_as_text() {
+    let home = tempfile::tempdir().expect("home");
+    let output = mcp_add(
+        home.path(),
+        &[
+            "--transport",
+            "http",
+            "api",
+            "https://mcp.example.com/mcp",
+            "-H",
+            "Authorization: Bearer $TOKEN",
+        ],
+        None,
+    );
+    assert!(output.status.success(), "{}", all_output(&output));
+    let (config, store) = written(home.path());
+    assert!(
+        config.contains("Authorization = \"Bearer $TOKEN\""),
+        "{config}"
+    );
+    assert!(!store.contains("Bearer"), "{store}");
+}
+
+/// A `-e` value is read with the one `$VAR` pass the server build runs: an unclosed `${` is text,
+/// and `$$` is one `$`.
+#[test]
+fn an_unclosed_brace_value_is_stored() {
+    let home = tempfile::tempdir().expect("home");
+    let pair = format!("TOKEN={SENTINEL}${{ss");
+    let output = mcp_add(home.path(), &["gh", "-e", &pair, "--", "npx"], None);
+    assert!(output.status.success(), "{}", all_output(&output));
+    let (config, store) = written(home.path());
+    assert!(config.contains("secret:mcp.gh.env.TOKEN."), "{config}");
+    assert!(!config.contains(SENTINEL), "{config}");
+    assert!(store.contains(&format!("{SENTINEL}${{ss")), "{store}");
+}
+
+#[test]
+fn a_dollar_escape_is_stored_as_one_dollar() {
+    let home = tempfile::tempdir().expect("home");
+    let pair = format!("TOKEN=a$${SENTINEL}");
+    let output = mcp_add(home.path(), &["gh", "-e", &pair, "--", "npx"], None);
+    assert!(output.status.success(), "{}", all_output(&output));
+    let (config, store) = written(home.path());
+    assert!(config.contains("secret:mcp.gh.env.TOKEN."), "{config}");
+    assert!(store.contains(&format!("\"a${SENTINEL}\"")), "{store}");
+}
+
+/// With the variable set, the server would get its value in the text, and a stored value would
+/// not have it: the add is refused, naming the key and the variable but not the value.
+#[test]
+fn a_value_naming_a_set_variable_is_refused() {
+    const SET: &str = "MLX_AGENT_TEST_ADD_SET_VARIABLE";
+    let home = tempfile::tempdir().expect("home");
+    let pair = format!("TOKEN={SENTINEL}${SET}");
+    let mut cmd = xai_grok_test_support::agent_command_at(env!("CARGO_BIN_EXE_mlx-agent"));
+    cmd.args(["mcp", "add", "gh", "-e", &pair, "--", "npx"])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("GROK_HOME", home.path().join(".mlx-agent"))
+        .env(SET, "1")
+        .current_dir(home.path())
+        .stdin(Stdio::null());
+    xai_tty_utils::detach_std_command(&mut cmd);
+    let output = cmd.output().expect("run mlx-agent mcp add");
+    let printed = all_output(&output);
+    assert!(!output.status.success(), "{printed}");
+    assert!(printed.contains("TOKEN"), "{printed}");
+    assert!(printed.contains(SET), "{printed}");
+    assert!(!printed.contains(SENTINEL), "{printed}");
+    let agent_home = home.path().join(".mlx-agent");
+    assert!(!agent_home.join("config.toml").exists());
+    assert!(!agent_home.join("credentials.json").exists());
+}
+
 #[test]
 fn mcp_list_json_describes_values_and_prints_only_literals_when_asked() {
     const PLAIN: &str = "plain-sentinel-0e41";

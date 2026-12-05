@@ -4,7 +4,7 @@ use toml::Value as TomlValue;
 use toml::map::Map as TomlMap;
 use tracing::warn;
 use xai_grok_config::mcp_servers::{
-    SecretRef, SecretRefKind, has_literal_fallback, value_stays_literal,
+    SecretRef, SecretRefKind, ValueClass, literal_value, value_stays_literal, variable_set_here,
 };
 use xai_grok_config::{McpServerConfig, McpServerTransportConfig};
 use xai_grok_secrets::{Zeroizing, new_ref};
@@ -19,8 +19,9 @@ pub(super) struct StagedValue {
 }
 
 /// Add the servers `table` lacks. Their env (stdio) or header (HTTP) values are written as refs
-/// and returned to be stored, unless they hold nothing secret (see [`value_stays_literal`]).
-/// `origin` is the store key of the config being written.
+/// and returned to be stored as the server gets them ([`literal_value`]: `$$` is one `$`), unless
+/// they hold nothing secret (see [`value_stays_literal`]). `origin` is the store key of the config
+/// being written.
 pub(super) fn merge_mcp_servers(
     table: &mut TomlMap<String, TomlValue>,
     servers: &[(&str, &McpServerConfig)],
@@ -70,26 +71,27 @@ fn stage_secret_values(
             continue;
         }
         let secret_ref = new_ref(name, kind, key);
-        // A stored value is not expanded, so a `${VAR:-text}` value stays as it is written.
-        let (false, Some(secret_ref), Some(_), Some(dest)) = (
-            has_literal_fallback(value),
-            secret_ref,
-            origin,
-            dest.as_ref(),
-        ) else {
+        // A stored value is not expanded: a `${VAR:-text}` value, or one naming a variable set
+        // here, stays as it is written.
+        let expands = matches!(ValueClass::of(value), ValueClass::EnvFallback { .. })
+            || variable_set_here(value).is_some();
+        let (false, Some(secret_ref), Some(_), Some(dest)) =
+            (expands, secret_ref, origin, dest.as_ref())
+        else {
             // Claude's own file holds this value as text too; the import keeps it so.
             warn!(
                 server = name,
                 key = key.as_str(),
-                "imported MCP value kept as text: it has a ${{VAR:-text}} fallback, the server or \
-                 value name cannot form a secret ref, or the server has no destination"
+                "imported MCP value kept as text: it has a ${{VAR:-text}} fallback or names an \
+                 environment variable set here, the server or value name cannot form a secret \
+                 ref, or the server has no destination"
             );
             continue;
         };
-        let literal = std::mem::replace(value, secret_ref.to_string());
+        let written = Zeroizing::new(std::mem::replace(value, secret_ref.to_string()));
         staged.push(StagedValue {
             secret_ref,
-            value: Zeroizing::new(literal),
+            value: Zeroizing::new(literal_value(&written)),
             server: name.to_owned(),
             dest: dest.clone(),
         });

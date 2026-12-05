@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use clap::{Subcommand, ValueEnum};
 use xai_grok_config::mcp_servers::{
-    ConfiguredValueKind, has_literal_fallback, value_stays_literal,
+    ConfiguredValueKind, ValueClass, literal_value, value_stays_literal, variable_set_here,
 };
 use xai_grok_secrets::Zeroizing;
 use xai_grok_shell::util::config::{
@@ -860,9 +860,11 @@ impl ValueSyntax {
 }
 
 /// Parse secret (`-e` / `-H`) and plain (`--env-plain` / `--header-plain`) values. A secret value
-/// that holds nothing secret (empty, `${VAR}`, a `secret:` ref) is written as it is; one with a
-/// `${VAR:-text}` fallback is refused (a stored value is not expanded, and the text is a value of
-/// its own). Errors name keys or flags, never a value.
+/// that holds nothing secret (see [`value_stays_literal`]) is written as it is. A stored value is
+/// not expanded, so a secret value is stored as the server would get it with no variable set
+/// ([`literal_value`]: `$$` is one `$`), and refused when that is not what the server gets: a
+/// `${VAR:-text}` fallback, or a variable set here. Errors name keys, variables or flags, never a
+/// value.
 fn parse_values(
     secret: &[String],
     plain: &[String],
@@ -881,14 +883,28 @@ fn parse_values(
             Some(("", _)) => bail!(
                 "A {secret_flag} value has no name before its separator. Use {secret_flag} {shape}."
             ),
-            Some((key, value)) if has_literal_fallback(value) => bail!(
-                "{key} has a ${{VAR:-text}} fallback, which the config file would hold as text. \
-                 Pass it with {plain_flag} to write it so, or drop the fallback."
-            ),
             Some((key, value)) if value_stays_literal(value) => {
                 add(key, CliValue::Plain(value.to_owned()))?;
             }
-            Some((key, value)) => add(key, CliValue::Secret(Zeroizing::new(value.to_owned())))?,
+            Some((key, value))
+                if matches!(ValueClass::of(value), ValueClass::EnvFallback { .. }) =>
+            {
+                bail!(
+                    "{key} has a ${{VAR:-text}} fallback, which the config file would hold as \
+                     text. Pass it with {plain_flag} to write it so, or drop the fallback."
+                )
+            }
+            Some((key, value)) => {
+                if let Some(variable) = variable_set_here(value) {
+                    bail!(
+                        "{key} names an environment variable that is set here (${variable}), so \
+                         the stored value would differ from what the server gets. Write each $ \
+                         that belongs to the value as $$, or pass it with {plain_flag} to keep it \
+                         expanding."
+                    );
+                }
+                add(key, CliValue::Secret(Zeroizing::new(literal_value(value))))?;
+            }
             None if syntax.name(item).is_empty() => {
                 bail!("A {secret_flag} value has no name. Use {secret_flag} {shape}.")
             }

@@ -18,8 +18,7 @@ use std::path::{Path, PathBuf};
 use xai_acp_lib::acp;
 
 use crate::mcp_servers::{
-    McpServerSource, SessionMcpServer, has_literal_fallback, mcp_server_definitions_equal,
-    mcp_server_name,
+    McpServerSource, SessionMcpServer, ValueClass, mcp_server_definitions_equal, mcp_server_name,
 };
 
 const PREFIX: &str = "secret:";
@@ -147,13 +146,14 @@ fn is_nonce(segment: &str) -> bool {
 }
 
 /// Whether a configured env or header `value` holds no secret of its own and is written as it is
-/// even where values are stored as secrets by default: an empty value, one that names `${VAR}`
-/// (it is expanded from the environment when the server starts) with no `${VAR:-text}` fallback
-/// text, or a whole `secret:` ref.
+/// even where values are stored as secrets by default: an empty value, a whole `secret:` ref, or
+/// only variables after at most one auth scheme ([`ValueClass::EnvRef`]: they are expanded from
+/// the environment when the server starts).
 pub fn value_stays_literal(value: &str) -> bool {
-    value.is_empty()
-        || (value.contains("${") && !has_literal_fallback(value))
-        || SecretRef::parse(value).is_some()
+    matches!(
+        ValueClass::of(value),
+        ValueClass::Empty | ValueClass::SecretRef(_) | ValueClass::EnvRef { .. }
+    )
 }
 
 /// Where a server definition came from. Only the agent's own config files and installed plugins

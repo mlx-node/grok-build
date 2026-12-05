@@ -485,6 +485,43 @@ fn an_imported_value_with_a_fallback_is_kept_as_text() {
     );
 }
 
+/// An imported value is read with one `$VAR` pass, as the server reads it: `Bearer $TOKEN` names a
+/// variable and stays text, and `$$` is one `$` in the stored value.
+#[test]
+fn an_imported_bearer_variable_stays_text_and_an_escape_is_stored_once() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.toml");
+    let items = vec![mcp_item(
+        "api",
+        &format!(
+            "url = \"https://mcp.example.com/mcp\"\n[headers]\nAuthorization = \"Bearer $TOKEN\"\nX-Key = \"a$${SENTINEL}\"\n"
+        ),
+    )];
+    let store_home = tempfile::tempdir().unwrap();
+    let open = || Ok(file_store(store_home.path()));
+    apply_items_to_config(home.path(), &path, &items, ImportScope::Global, &open).unwrap();
+
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        entry_value(&content, "api", "headers", "Authorization"),
+        "Bearer $TOKEN"
+    );
+    let key = entry_value(&content, "api", "headers", "X-Key");
+    let credentials = file_store(store_home.path()).load().unwrap();
+    let stored: Vec<&str> = credentials
+        .values
+        .values()
+        .map(|value| value.value.as_str())
+        .collect();
+    assert_eq!(vec![format!("a${SENTINEL}").as_str()], stored);
+    assert!(
+        credentials
+            .values
+            .contains_key(key.trim_start_matches("secret:")),
+        "{key}"
+    );
+}
+
 #[test]
 fn a_project_import_binds_values_to_the_project_root() {
     let root = tempfile::tempdir().unwrap();
