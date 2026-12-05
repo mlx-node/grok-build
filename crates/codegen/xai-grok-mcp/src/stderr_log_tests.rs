@@ -1,0 +1,190 @@
+use super::*;
+
+const SECRET: &str = "sk-stderr-sentinel-4b7d2e19";
+const PEM: &str = "-----BEGIN KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END KEY-----";
+
+fn run(secrets: &[&str], chunks: &[&[u8]]) -> String {
+    let mut scrubber = StderrScrubber::new(secrets.iter().copied());
+    let mut out = Vec::new();
+    for chunk in chunks {
+        out.extend(scrubber.feed(chunk));
+    }
+    out.extend(scrubber.finish());
+    String::from_utf8(out).expect("utf-8")
+}
+
+/// The output of `text` in one chunk, after checking that every two-chunk split and a
+/// byte-at-a-time feed give the same output.
+fn scrubbed(secrets: &[&str], text: &str) -> String {
+    let bytes = text.as_bytes();
+    let whole = run(secrets, &[bytes]);
+    for at in 0..=bytes.len() {
+        let (head, tail) = bytes.split_at(at);
+        assert_eq!(whole, run(secrets, &[head, tail]), "split at {at}");
+    }
+    let bytes: Vec<&[u8]> = bytes.chunks(1).collect();
+    assert_eq!(whole, run(secrets, &bytes), "byte at a time");
+    whole
+}
+
+#[test]
+fn a_stored_value_is_redacted_wherever_the_chunks_split_it() {
+    let text = format!("starting\ntoken={SECRET}; again {SECRET}{SECRET}\ndone\n");
+    assert_eq!(
+        "starting\ntoken=[REDACTED]; again [REDACTED]\ndone\n",
+        scrubbed(&[SECRET], &text)
+    );
+}
+
+#[test]
+fn a_value_that_spans_lines_is_redacted_whole() {
+    let text = format!("key:\n{PEM}\nloaded\n");
+    assert_eq!("key:\n[REDACTED]\nloaded\n", scrubbed(&[PEM], &text));
+}
+
+#[test]
+fn authorization_values_and_bearer_tokens_are_redacted() {
+    let cases = [
+        (
+            "> Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.e30.abc\n",
+            "> Authorization: Bearer [REDACTED]\n",
+        ),
+        (
+            "{\"authorization\":\"Basic dXNlcjpwYXNz\",\"x\":1}\n",
+            "{\"authorization\":\"Basic [REDACTED]\",\"x\":1}\n",
+        ),
+        (
+            "headers: {'Authorization': 'token ghp_abcdef123456'}\n",
+            "headers: {'Authorization': 'token [REDACTED]'}\n",
+        ),
+        (
+            "authorization=raw-credential-value\r\n",
+            "authorization=[REDACTED]\r\n",
+        ),
+        (
+            "retry with bearer ghp_0123456789abcdef now\n",
+            "retry with bearer [REDACTED] now\n",
+        ),
+    ];
+    for (text, expected) in cases {
+        assert_eq!(expected, scrubbed(&[], text), "{text}");
+    }
+}
+
+#[test]
+fn ordinary_text_is_left_alone() {
+    for text in [
+        "Authorization required for this tool\n",
+        "missing authorization header\n",
+        "the bearer of news\n",
+        "server listening on 127.0.0.1:8080\n",
+    ] {
+        assert_eq!(text, scrubbed(&[], text));
+    }
+}
+
+#[test]
+fn a_short_value_is_not_scrubbed() {
+    let short = "a".repeat(MIN_SCRUBBED_LEN - 1);
+    let text = format!("mode={short} debug=1\n");
+    assert_eq!(text, scrubbed(&[short.as_str(), "1"], &text));
+}
+
+#[test]
+fn a_complete_line_is_written_at_once_and_a_partial_one_at_its_newline() {
+    let mut scrubber = StderrScrubber::new([SECRET]);
+    assert_eq!(b"ready\n".to_vec(), scrubber.feed(b"ready\nwaiting for"));
+    assert!(scrubber.feed(b" input").is_empty());
+    assert_eq!(b"waiting for input\n".to_vec(), scrubber.feed(b"\n"));
+    assert_eq!(b"tail".to_vec(), {
+        assert!(scrubber.feed(b"tail").is_empty());
+        scrubber.finish()
+    });
+}
+
+#[test]
+fn the_start_of_a_value_at_the_end_of_the_stream_is_redacted() {
+    let start = SECRET.get(..MIN_SCRUBBED_LEN + 2).unwrap();
+    assert_eq!(
+        "cut: [REDACTED]",
+        run(&[SECRET], &[format!("cut: {start}").as_bytes()])
+    );
+    let short = SECRET.get(..MIN_SCRUBBED_LEN - 1).unwrap();
+    assert_eq!(
+        format!("cut: {short}"),
+        run(&[SECRET], &[format!("cut: {short}").as_bytes()])
+    );
+}
+
+#[test]
+fn a_long_line_is_written_in_parts_without_splitting_a_value() {
+    for offset in [MAX_LINE - 10, MAX_LINE - 1, MAX_LINE, MAX_LINE + 3] {
+        let mut text = "x".repeat(offset);
+        text.push_str(SECRET);
+        text.push_str(&"y".repeat(MAX_LINE));
+        text.push('\n');
+        let mut scrubber = StderrScrubber::new([SECRET]);
+        let mut out = Vec::new();
+        let mut written_before_newline = false;
+        for chunk in text.as_bytes().chunks(READ_CHUNK) {
+            let part = scrubber.feed(chunk);
+            written_before_newline |= !part.is_empty() && !part.ends_with(b"\n");
+            out.extend(part);
+        }
+        out.extend(scrubber.finish());
+        let out = String::from_utf8(out).unwrap();
+        assert!(written_before_newline, "a long line is not held whole");
+        assert!(!out.contains(SECRET), "offset {offset}");
+        assert_eq!(text.replace(SECRET, "[REDACTED]"), out, "offset {offset}");
+    }
+}
+
+#[test]
+fn a_long_line_cut_inside_a_token_drops_the_rest_of_that_line() {
+    let token = "A".repeat(2 * MAX_LINE);
+    let text = format!("Authorization: Bearer {token}\nnext line\n");
+    let out = run(&[], &text.as_bytes().chunks(READ_CHUNK).collect::<Vec<_>>());
+    assert_eq!("Authorization: Bearer [REDACTED]\nnext line\n", out);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_log_file_is_private_and_truncated_even_when_it_existed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server.stderr.log");
+    std::fs::write(&path, "old output with a token").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    drop(open_private(&path).unwrap());
+
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(0o600, mode);
+    assert_eq!("", std::fs::read_to_string(&path).unwrap());
+
+    std::fs::remove_file(&path).unwrap();
+    drop(open_private(&path).unwrap());
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(0o600, mode);
+}
+
+#[tokio::test]
+async fn the_copy_scrubs_what_it_writes() {
+    let text = format!("Authorization: Bearer {SECRET}\nvalue {SECRET}\n");
+    let mut written = Vec::new();
+    copy_scrubbed(text.as_bytes(), &mut written, StderrScrubber::new([SECRET]))
+        .await
+        .unwrap();
+    assert_eq!(
+        "Authorization: Bearer [REDACTED]\nvalue [REDACTED]\n",
+        String::from_utf8(written).unwrap()
+    );
+}
+
+#[test]
+fn a_server_name_becomes_a_safe_file_name() {
+    assert_eq!("my_server_.v2", log_file_stem("my server/.v2"));
+    assert_eq!("server", log_file_stem(""));
+    assert_eq!(96, log_file_stem(&"n".repeat(200)).len());
+}

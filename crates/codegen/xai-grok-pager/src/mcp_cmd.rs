@@ -1,30 +1,47 @@
-//! `grok mcp`: manage MCP server configurations from the command line.
+//! `mlx agent mcp`: manage MCP server configurations from the command line.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use clap::{Subcommand, ValueEnum};
-use xai_grok_shell::util::config::{McpServerConfig, McpServerTransportConfig};
+use xai_grok_config::mcp_servers::{
+    ConfiguredValueKind, has_literal_fallback, value_stays_literal,
+};
+use xai_grok_secrets::Zeroizing;
+use xai_grok_shell::util::config::{
+    McpServerConfig, McpServerTransportConfig, McpServerUpsert, McpValueEdit,
+};
 
 use crate::util::display_user_grok_path;
+
+#[path = "mcp_secrets_cmd.rs"]
+mod secrets;
 
 const ADD_AFTER_HELP: &str = "\
 Examples:
   # Add a stdio server (everything after -- is the server command)
-  grok mcp add xcode -- xcrun mcpbridge
+  mlx agent mcp add xcode -- xcrun mcpbridge
 
-  # Add a stdio server with environment variables
-  grok mcp add postgres -e DATABASE_URL=postgres://localhost/mydb -- npx -y @modelcontextprotocol/server-postgres
+  # Add a stdio server with a secret; -e KEY with no value asks for it without showing it,
+  # and the value goes to the credential store (config.toml gets a secret: ref)
+  mlx agent mcp add github -e GITHUB_TOKEN -- npx -y @modelcontextprotocol/server-github
+
+  # The same, with the value read from stdin
+  printf %s \"$TOKEN\" | mlx agent mcp add github -e GITHUB_TOKEN --secret-stdin -- npx -y @modelcontextprotocol/server-github
+
+  # A value that is not secret goes into config.toml as it is
+  mlx agent mcp add postgres --env-plain DATABASE_URL=postgres://localhost/mydb -- npx -y @modelcontextprotocol/server-postgres
 
   # Add a remote HTTP server
-  grok mcp add --transport http sentry https://mcp.sentry.dev/mcp
+  mlx agent mcp add --transport http sentry https://mcp.sentry.dev/mcp
 
-  # Add a remote server with an authentication header
-  grok mcp add --transport http api https://mcp.example.com/mcp --header \"Authorization: Bearer YOUR_TOKEN\"
+  # Add a remote server with an authentication header (stored like -e values; prompted when
+  # only the name is given)
+  mlx agent mcp add --transport http api https://mcp.example.com/mcp --header Authorization
 
   # Add to the project config (./.mlx-agent/config.toml, local to this folder) instead of the user config
-  grok mcp add --scope project github -- npx -y @modelcontextprotocol/server-github";
+  mlx agent mcp add --scope project github -- npx -y @modelcontextprotocol/server-github";
 
 #[derive(Debug, clap::Args, Clone)]
 pub struct McpArgs {
@@ -65,12 +82,16 @@ impl McpScope {
 pub enum McpCommand {
     /// List configured MCP servers
     List {
-        /// Emit machine-readable JSON output
+        /// Emit machine-readable JSON output. Env and header values are described, not printed.
         #[arg(long)]
         json: bool,
+        /// With --json, also print the env and header values config.toml holds as text. Stored
+        /// secrets and values taken from environment variables are never printed.
+        #[arg(long, requires = "json")]
+        show_values: bool,
     },
     /// Add or update an MCP server
-    Add(AddArgs),
+    Add(Box<AddArgs>),
     /// Remove an MCP server
     Remove {
         /// Server name to remove
@@ -79,6 +100,11 @@ pub enum McpCommand {
         /// Config to remove from. When omitted, all scopes are searched.
         #[arg(short = 's', long, value_enum)]
         scope: Option<McpScope>,
+
+        /// Remove only the sign-ins a removed server left in the credential store (its config
+        /// entry is already gone). Refused while any config of this folder defines the name.
+        #[arg(long, conflicts_with = "scope")]
+        leftover_sign_ins: bool,
     },
     /// Enable an MCP server
     Enable {
@@ -89,6 +115,11 @@ pub enum McpCommand {
     Disable {
         /// Server name
         name: String,
+    },
+    /// Manage the MCP secret values in the credential store
+    Secrets {
+        #[command(subcommand)]
+        command: secrets::SecretsCommand,
     },
     /// Diagnose MCP server configuration and connectivity
     Doctor {
@@ -112,7 +143,7 @@ pub struct AddArgs {
     command_or_url: Option<String>,
 
     /// Arguments passed to the server command.
-    /// Place them after `--` so flags such as `-y` are passed to the server instead of grok.
+    /// Place them after `--` so flags such as `-y` are passed to the server instead of mlx-agent.
     #[arg(value_name = "ARGS")]
     args: Vec<String>,
 
@@ -120,17 +151,31 @@ pub struct AddArgs {
     #[arg(short = 't', long, value_enum)]
     transport: Option<McpTransport>,
 
-    /// Config to write to: user (~/.grok/config.toml) or project (./.mlx-agent/config.toml)
+    /// Config to write to: user (~/.mlx-agent/config.toml) or project (./.mlx-agent/config.toml)
     #[arg(short = 's', long, value_enum, default_value = "user")]
     scope: McpScope,
 
-    /// Environment variable for the server process (repeatable)
-    #[arg(short = 'e', long = "env", value_name = "KEY=value")]
+    /// Environment variable for the server process, stored in the credential store (repeatable).
+    /// KEY alone asks for the value without showing it.
+    #[arg(short = 'e', long = "env", value_name = "KEY[=VALUE]")]
     env: Vec<String>,
 
-    /// HTTP header for remote servers (repeatable)
-    #[arg(short = 'H', long = "header", value_name = "NAME: VALUE")]
+    /// Environment variable written into config.toml as it is (repeatable)
+    #[arg(long = "env-plain", value_name = "KEY=VALUE")]
+    env_plain: Vec<String>,
+
+    /// HTTP header for remote servers, stored in the credential store (repeatable).
+    /// NAME alone asks for the value without showing it.
+    #[arg(short = 'H', long = "header", value_name = "NAME[: VALUE]")]
     header: Vec<String>,
+
+    /// HTTP header written into config.toml as it is (repeatable)
+    #[arg(long = "header-plain", value_name = "NAME: VALUE")]
+    header_plain: Vec<String>,
+
+    /// Read the value of the one -e KEY or -H NAME given without a value from stdin
+    #[arg(long)]
+    secret_stdin: bool,
 
     /// Legacy alias for the positional command argument
     #[arg(long, hide = true, group = "source")]
@@ -148,16 +193,22 @@ pub struct AddArgs {
 
 pub async fn run(mcp_args: McpArgs) -> Result<()> {
     match mcp_args.command {
-        McpCommand::List { json } => run_list(json),
-        McpCommand::Add(args) => run_add(args).await,
-        McpCommand::Remove { name, scope } => run_remove(&name, scope).await,
+        McpCommand::List { json, show_values } => run_list(json, show_values).await,
+        McpCommand::Add(args) => run_add(*args).await,
+        McpCommand::Remove {
+            name,
+            leftover_sign_ins: true,
+            ..
+        } => run_remove_leftover_sign_ins(&name).await,
+        McpCommand::Remove { name, scope, .. } => run_remove(&name, scope).await,
         McpCommand::Enable { name } => run_set_enabled(&name, true).await,
         McpCommand::Disable { name } => run_set_enabled(&name, false).await,
+        McpCommand::Secrets { command } => secrets::run(command).await,
         McpCommand::Doctor { json, name } => run_doctor(json, name).await,
     }
 }
 
-fn run_list(json: bool) -> Result<()> {
+async fn run_list(json: bool, show_values: bool) -> Result<()> {
     // Include project-scoped servers (nearest definition wins), matching what a session started in this directory would load from config.toml files
     let cwd = current_dir_or_exit();
     let servers = xai_grok_shell::util::config::load_mcp_server_configs_with_project(&cwd);
@@ -167,10 +218,22 @@ fn run_list(json: bool) -> Result<()> {
     let blocked = xai_grok_shell::mcp_doctor::policy_blocked_servers(&cwd);
 
     if json {
+        let described = {
+            let cwd = cwd.clone();
+            tokio::task::spawn_blocking(move || {
+                xai_grok_shell::util::config::configured_toml_mcp_server_values(&cwd)
+            })
+            .await?
+        };
+        let rows = xai_grok_shell::extensions::mcp::value_rows(&described).await;
         let payload: serde_json::Value = servers
             .iter()
             .map(|(name, (config, scope))| {
-                let mut entry = serde_json::to_value(config).unwrap_or_default();
+                let mut entry = list_json_config(
+                    config,
+                    rows.get(name).map(Vec::as_slice).unwrap_or_default(),
+                    show_values,
+                );
                 if let Some(obj) = entry.as_object_mut() {
                     obj.insert("name".into(), serde_json::Value::String(name.clone()));
                     obj.insert("scope".into(), serde_json::Value::String(scope.to_string()));
@@ -190,7 +253,7 @@ fn run_list(json: bool) -> Result<()> {
             .collect();
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else if servers.is_empty() {
-        println!("No MCP servers configured. Run `grok mcp add --help` to get started.");
+        println!("No MCP servers configured. Run `mlx agent mcp add --help` to get started.");
     } else {
         for (name, (config, scope)) in &servers {
             let transport = match &config.transport {
@@ -220,23 +283,242 @@ fn run_list(json: bool) -> Result<()> {
             };
             println!("  {name}: {transport}{suffix}");
         }
+        let written = {
+            let cwd = cwd.clone();
+            tokio::task::spawn_blocking(move || {
+                xai_grok_shell::util::config::own_config_plaintext_values(&cwd)
+            })
+            .await?
+        };
+        if let Some(warning) = xai_grok_shell::util::config::plaintext_values_warning(written) {
+            eprintln!("\n{warning}");
+        }
     }
     Ok(())
+}
+
+/// `config` for `mcp list --json`: its env (stdio) or headers (HTTP) are `rows`, which say what
+/// each value is. With `show_values`, a literal row also carries the text config.toml holds; a
+/// stored secret or a value from an environment variable is never printed.
+fn list_json_config(
+    config: &McpServerConfig,
+    rows: &[xai_grok_shell::extensions::mcp::McpValueEntry],
+    show_values: bool,
+) -> serde_json::Value {
+    let mut entry = serde_json::to_value(config).unwrap_or_default();
+    let Some(obj) = entry.as_object_mut() else {
+        return entry;
+    };
+    obj.remove("env");
+    obj.remove("headers");
+    let (field, values) = match &config.transport {
+        McpServerTransportConfig::Stdio { env, .. } => ("env", env),
+        McpServerTransportConfig::StreamableHttp { headers, .. } => ("headers", headers),
+    };
+    if rows.is_empty() {
+        return entry;
+    }
+    let described = rows
+        .iter()
+        .map(|row| {
+            let mut described = serde_json::to_value(row).unwrap_or_default();
+            if show_values
+                && row.kind == ConfiguredValueKind::Literal.as_str()
+                && let Some(value) = values.as_ref().and_then(|values| values.get(&row.name))
+                && let Some(described) = described.as_object_mut()
+            {
+                described.insert("value".into(), serde_json::Value::String(value.clone()));
+            }
+            described
+        })
+        .collect();
+    obj.insert(field.into(), serde_json::Value::Array(described));
+    entry
+}
+
+/// One env or header value as `mcp add` got it.
+enum CliValue {
+    /// Given on the command line; stored in the credential store.
+    Secret(Zeroizing<String>),
+    /// Written into config.toml as it is.
+    Plain(String),
+    /// Named without a value: read without echo, or from stdin with `--secret-stdin`.
+    Missing,
+}
+
+impl std::fmt::Debug for CliValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            CliValue::Secret(_) => "Secret(<redacted>)",
+            CliValue::Plain(_) => "Plain(<redacted>)",
+            CliValue::Missing => "Missing",
+        })
+    }
 }
 
 #[derive(Debug)]
 struct ResolvedAdd {
     /// Transport the request resolved to; drives the summary wording.
     kind: McpTransport,
+    /// Without env or headers: those are in `values`.
     transport: McpServerTransportConfig,
+    /// Env (stdio) or header (HTTP) values by name.
+    values: BTreeMap<String, CliValue>,
     warnings: Vec<String>,
 }
 
+/// Where values named without one come from.
+trait ValueInput {
+    /// Whether a person is at the terminal to type a value.
+    fn is_terminal(&self) -> bool;
+    /// Ask for `name`'s value without echoing it.
+    fn prompt(&mut self, name: &str) -> std::io::Result<Zeroizing<String>>;
+    /// All of stdin, less one trailing newline.
+    fn read_stdin(&mut self) -> std::io::Result<Zeroizing<String>>;
+}
+
+struct Terminal;
+
+impl ValueInput for Terminal {
+    fn is_terminal(&self) -> bool {
+        use std::io::IsTerminal as _;
+        std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+    }
+
+    fn prompt(&mut self, name: &str) -> std::io::Result<Zeroizing<String>> {
+        read_hidden_line(&format!("Value for {name} (not shown)"))
+    }
+
+    fn read_stdin(&mut self) -> std::io::Result<Zeroizing<String>> {
+        use std::io::Read as _;
+        let mut bytes = Zeroizing::new(Vec::with_capacity(4096));
+        std::io::stdin().read_to_end(&mut bytes)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "stdin is not UTF-8 text")
+        })?;
+        let text = text
+            .strip_suffix("\r\n")
+            .or_else(|| text.strip_suffix('\n'))
+            .unwrap_or(text);
+        Ok(Zeroizing::new(text.to_owned()))
+    }
+}
+
+/// Read one line from the terminal in raw mode, echoing nothing.
+fn read_hidden_line(label: &str) -> std::io::Result<Zeroizing<String>> {
+    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+    use std::io::Write as _;
+
+    struct RawMode;
+    impl Drop for RawMode {
+        fn drop(&mut self) {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
+
+    let cancelled = || std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled");
+    let mut stderr = std::io::stderr();
+    write!(stderr, "{label}: ")?;
+    stderr.flush()?;
+    crossterm::terminal::enable_raw_mode()?;
+    let raw = RawMode;
+    // Sized up front so typing does not leave grown-and-freed copies of the value behind.
+    let mut value = Zeroizing::new(String::with_capacity(4096));
+    loop {
+        match crossterm::event::read()? {
+            Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
+                KeyCode::Enter => break,
+                KeyCode::Esc => return Err(cancelled()),
+                KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Err(cancelled());
+                }
+                KeyCode::Backspace => {
+                    value.pop();
+                }
+                KeyCode::Char(c) => value.push(c),
+                _ => {}
+            },
+            Event::Paste(text) => value.push_str(&text),
+            _ => {}
+        }
+    }
+    drop(raw);
+    writeln!(stderr)?;
+    Ok(value)
+}
+
+/// Fill every [`CliValue::Missing`]: one from stdin with `--secret-stdin`, else each from a no-echo
+/// prompt at a terminal. Errors name keys, never values.
+fn fill_missing_values(
+    values: &mut BTreeMap<String, CliValue>,
+    secret_stdin: bool,
+    input: &mut dyn ValueInput,
+) -> Result<()> {
+    let missing: Vec<String> = values
+        .iter()
+        .filter(|(_, value)| matches!(value, CliValue::Missing))
+        .map(|(key, _)| key.clone())
+        .collect();
+    if secret_stdin {
+        let [key] = missing.as_slice() else {
+            bail!(
+                "--secret-stdin reads one value, for the one -e KEY or -H NAME given without a \
+                 value; {} name(s) have none{}",
+                missing.len(),
+                if missing.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", missing.join(", "))
+                }
+            );
+        };
+        let value = input
+            .read_stdin()
+            .map_err(|e| anyhow::anyhow!("could not read the value of {key} from stdin: {e}"))?;
+        if value.is_empty() {
+            bail!("stdin gave no value for {key}");
+        }
+        values.insert(key.clone(), CliValue::Secret(value));
+        return Ok(());
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    if !input.is_terminal() {
+        bail!(
+            "No value for {}: pass KEY=VALUE, --secret-stdin, or run in a terminal to type it \
+             unseen",
+            missing.join(", ")
+        );
+    }
+    for key in missing {
+        let value = input
+            .prompt(&key)
+            .map_err(|e| anyhow::anyhow!("no value read for {key}: {e}"))?;
+        if value.is_empty() {
+            bail!("No value entered for {key}");
+        }
+        values.insert(key, CliValue::Secret(value));
+    }
+    Ok(())
+}
+
 async fn run_add(args: AddArgs) -> Result<()> {
-    let resolved = resolve_add(&args)?;
+    let mut resolved = resolve_add(&args)?;
     for warning in &resolved.warnings {
         eprintln!("{warning}");
     }
+    if resolved
+        .values
+        .values()
+        .any(|value| matches!(value, CliValue::Secret(_)))
+    {
+        eprintln!(
+            "note: a value given on the command line can stay in your shell history; pass -e KEY \
+             or -H NAME with no value to type it unseen"
+        );
+    }
+    fill_missing_values(&mut resolved.values, args.secret_stdin, &mut Terminal)?;
 
     let name = &args.name;
     let kind = match resolved.kind {
@@ -262,16 +544,7 @@ async fn run_add(args: AddArgs) -> Result<()> {
         }
     };
 
-    let config = McpServerConfig {
-        transport: resolved.transport,
-        enabled: true,
-        oauth: None,
-        setup: None,
-        startup_timeout_sec: None,
-        tool_timeout_sec: None,
-        tool_timeouts: None,
-        expose_image_base64: None,
-    };
+    let config = added_server(resolved.transport);
 
     // Policy check BEFORE persist (the same gate as the TUI Add): a denied
     // server must not be written under a success message.
@@ -288,16 +561,93 @@ async fn run_add(args: AddArgs) -> Result<()> {
     }
 
     let path = scope_target(args.scope);
-    xai_grok_shell::util::config::save_mcp_server_config_at(&path, name, &config).await?;
+    let (upsert, stored) = into_upsert(config, resolved.values);
+    xai_grok_shell::util::config::upsert_mcp_server_at(&path, name, upsert).await?;
     println!("Added {summary} to {} config", args.scope.label());
+    if !stored.is_empty() {
+        println!("Stored in the credential store: {}", stored.join(", "));
+    }
     println!("File modified: {}", scope_display(args.scope, &path));
     Ok(())
+}
+
+/// The definition `mcp add` writes for `transport`.
+fn added_server(transport: McpServerTransportConfig) -> McpServerConfig {
+    McpServerConfig {
+        transport,
+        enabled: true,
+        oauth: None,
+        setup: None,
+        startup_timeout_sec: None,
+        tool_timeout_sec: None,
+        tool_timeouts: None,
+        expose_image_base64: None,
+    }
+}
+
+/// Refuse values to store when the server has no fixed destination to bind them to, before one is
+/// asked for or anything is written. Names keys only.
+fn check_secret_destination(name: &str, resolved: &ResolvedAdd) -> Result<()> {
+    let keys: Vec<&str> = resolved
+        .values
+        .iter()
+        .filter(|(_, value)| !matches!(value, CliValue::Plain(_)))
+        .map(|(key, _)| key.as_str())
+        .collect();
+    if keys.is_empty()
+        || added_server(resolved.transport.clone())
+            .secret_dest(name)
+            .is_some()
+    {
+        return Ok(());
+    }
+    let keys = keys.join(", ");
+    match &resolved.transport {
+        McpServerTransportConfig::Stdio { command, .. } => bail!(
+            "{keys} cannot be stored as a secret: the command '{command}' is a relative path, so \
+             it runs whatever file is at that path in the current folder. Give the command as an \
+             absolute path, or pass the value with --env-plain to write it as text."
+        ),
+        McpServerTransportConfig::StreamableHttp { .. } => bail!(
+            "{keys} cannot be stored as a secret: the URL names no host to bind it to. Pass the \
+             value with --header-plain to write it as text."
+        ),
+    }
+}
+
+/// The upsert for `config` and the filled `values`, and the names stored as secrets.
+fn into_upsert(
+    config: McpServerConfig,
+    values: BTreeMap<String, CliValue>,
+) -> (McpServerUpsert, Vec<String>) {
+    let mut stored = Vec::new();
+    let values = values
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let edit = match value {
+                CliValue::Secret(value) => {
+                    stored.push(key.clone());
+                    McpValueEdit::Set(value)
+                }
+                CliValue::Plain(value) => McpValueEdit::SetPlain(value),
+                CliValue::Missing => return None,
+            };
+            Some((key, edit))
+        })
+        .collect();
+    (McpServerUpsert { config, values }, stored)
 }
 
 /// Validate an `mcp add` request and build the transport config.
 /// An explicit transport flag fully determines how `command_or_url` is interpreted.
 /// Without one, a bare positional http(s):// URL is inferred to be an HTTP server; other URL-looking commands stay stdio with a warning.
 fn resolve_add(args: &AddArgs) -> Result<ResolvedAdd> {
+    let resolved = resolve_add_transport(args)?;
+    check_secret_destination(&args.name, &resolved)?;
+    Ok(resolved)
+}
+
+fn resolve_add_transport(args: &AddArgs) -> Result<ResolvedAdd> {
     validate_server_name(&args.name)?;
 
     // Extra args or --env mean the user is describing a command, and the legacy --command/--url flags keep their own rules
@@ -306,6 +656,7 @@ fn resolve_add(args: &AddArgs) -> Result<ResolvedAdd> {
         && args.url.is_none()
         && args.args.is_empty()
         && args.env.is_empty()
+        && args.env_plain.is_empty()
         && args
             .command_or_url
             .as_deref()
@@ -349,10 +700,10 @@ fn resolve_add(args: &AddArgs) -> Result<ResolvedAdd> {
         McpTransport::Stdio => {
             let Some(command) = source else {
                 bail!(
-                    "A command is required for stdio servers. Usage: grok mcp add <name> -- <command> [args...]"
+                    "A command is required for stdio servers. Usage: mlx agent mcp add <name> -- <command> [args...]"
                 );
             };
-            if !args.header.is_empty() {
+            if !args.header.is_empty() || !args.header_plain.is_empty() {
                 bail!("--header can only be used with HTTP or SSE servers.");
             }
             // A KEY=value command means an env pair leaked out of -e, which takes one pair per flag (the old --env was greedy)
@@ -362,14 +713,17 @@ fn resolve_add(args: &AddArgs) -> Result<ResolvedAdd> {
                     .iter()
                     .map(String::as_str)
                     .chain([command])
-                    .map(|pair| format!("-e {pair}"))
+                    .map(|pair| match pair.split_once('=') {
+                        Some((key, _)) => format!("-e {key}=…"),
+                        None => format!("-e {pair}"),
+                    })
                     .collect();
                 bail!(
-                    "Invalid command '{command}': it looks like an environment variable. Pass each variable as its own flag: {}",
+                    "Invalid command: it looks like an environment variable. Pass each variable as its own flag: {}",
                     pairs.join(" ")
                 );
             }
-            let env = parse_env_vars(&args.env)?;
+            let values = parse_values(&args.env, &args.env_plain, ValueSyntax::Env)?;
 
             let mut warnings = Vec::new();
             if !explicit_transport && looks_like_url(command) {
@@ -381,7 +735,7 @@ fn resolve_add(args: &AddArgs) -> Result<ResolvedAdd> {
                         format!("http://{command}")
                     };
                 warnings.push(format!(
-                    "Warning: '{command}' looks like a URL, but it is being added as a stdio command because --transport was not specified.\nFor a remote server, use: grok mcp add --transport http {} {suggested_url}",
+                    "Warning: '{command}' looks like a URL, but it is being added as a stdio command because --transport was not specified.\nFor a remote server, use: mlx agent mcp add --transport http {} {suggested_url}",
                     args.name
                 ));
             }
@@ -391,9 +745,10 @@ fn resolve_add(args: &AddArgs) -> Result<ResolvedAdd> {
                 transport: McpServerTransportConfig::Stdio {
                     command: command.to_string(),
                     args: server_args.clone(),
-                    env: (!env.is_empty()).then_some(env),
+                    env: None,
                     cwd: None,
                 },
+                values,
                 warnings,
             })
         }
@@ -405,7 +760,7 @@ fn resolve_add(args: &AddArgs) -> Result<ResolvedAdd> {
             };
             let Some(url) = source else {
                 bail!(
-                    "A URL is required for {label} servers. Usage: grok mcp add --transport {label} <name> <url>"
+                    "A URL is required for {label} servers. Usage: mlx agent mcp add --transport {label} <name> <url>"
                 );
             };
             if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -417,10 +772,10 @@ fn resolve_add(args: &AddArgs) -> Result<ResolvedAdd> {
                     server_args.join(" ")
                 );
             }
-            if !args.env.is_empty() {
+            if !args.env.is_empty() || !args.env_plain.is_empty() {
                 bail!("--env can only be used with stdio servers.");
             }
-            let headers = parse_headers(&args.header)?;
+            let values = parse_values(&args.header, &args.header_plain, ValueSyntax::Header)?;
 
             let mut warnings = Vec::new();
             if inferred_http {
@@ -436,11 +791,12 @@ fn resolve_add(args: &AddArgs) -> Result<ResolvedAdd> {
                     transport_type: (transport == McpTransport::Sse).then(|| "sse".to_string()),
                     bearer_token_env_var: None,
                     bearer_token_file: None,
-                    headers: (!headers.is_empty()).then_some(headers),
+                    headers: None,
                     oauth_client_id: None,
                     oauth_client_secret_env_var: None,
                     oauth_scopes: None,
                 },
+                values,
                 warnings,
             })
         }
@@ -460,34 +816,84 @@ fn validate_server_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn parse_env_vars(pairs: &[String]) -> Result<HashMap<String, String>> {
-    let mut env = HashMap::new();
-    for pair in pairs {
-        match pair.split_once('=') {
-            Some((key, value)) if !key.is_empty() => {
-                env.insert(key.to_string(), value.to_string());
-            }
-            _ => bail!(
-                "Invalid environment variable format: '{pair}'. Environment variables should be added as: -e KEY1=value1 -e KEY2=value2"
-            ),
-        }
-    }
-    Ok(env)
+#[derive(Clone, Copy)]
+enum ValueSyntax {
+    /// `KEY=VALUE` (`-e`, `--env-plain`).
+    Env,
+    /// `NAME: VALUE` (`-H`, `--header-plain`); both sides are trimmed.
+    Header,
 }
 
-fn parse_headers(headers: &[String]) -> Result<HashMap<String, String>> {
-    let mut parsed = HashMap::new();
-    for header in headers {
-        let Some((name, value)) = header.split_once(':') else {
-            bail!("Invalid header format: '{header}'. Expected format: 'Name: value'");
-        };
-        let name = name.trim();
-        if name.is_empty() {
-            bail!("Invalid header: '{header}'. Header name cannot be empty.");
+impl ValueSyntax {
+    fn split(self, item: &str) -> Option<(&str, &str)> {
+        match self {
+            ValueSyntax::Env => item.split_once('='),
+            ValueSyntax::Header => item
+                .split_once(':')
+                .map(|(name, value)| (name.trim(), value.trim())),
         }
-        parsed.insert(name.to_string(), value.trim().to_string());
     }
-    Ok(parsed)
+
+    fn name(self, item: &str) -> &str {
+        match self {
+            ValueSyntax::Env => item,
+            ValueSyntax::Header => item.trim(),
+        }
+    }
+
+    fn flags(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            ValueSyntax::Env => ("-e", "--env-plain", "KEY=VALUE"),
+            ValueSyntax::Header => ("-H", "--header-plain", "'NAME: VALUE'"),
+        }
+    }
+}
+
+/// Parse secret (`-e` / `-H`) and plain (`--env-plain` / `--header-plain`) values. A secret value
+/// that holds nothing secret (empty, `${VAR}`, a `secret:` ref) is written as it is; one with a
+/// `${VAR:-text}` fallback is refused (a stored value is not expanded, and the text is a value of
+/// its own). Errors name keys or flags, never a value.
+fn parse_values(
+    secret: &[String],
+    plain: &[String],
+    syntax: ValueSyntax,
+) -> Result<BTreeMap<String, CliValue>> {
+    let (secret_flag, plain_flag, shape) = syntax.flags();
+    let mut values = BTreeMap::new();
+    let mut add = |key: &str, value: CliValue| -> Result<()> {
+        if values.insert(key.to_owned(), value).is_some() {
+            bail!("{key} is given more than once.");
+        }
+        Ok(())
+    };
+    for item in secret {
+        match syntax.split(item) {
+            Some(("", _)) => bail!(
+                "A {secret_flag} value has no name before its separator. Use {secret_flag} {shape}."
+            ),
+            Some((key, value)) if has_literal_fallback(value) => bail!(
+                "{key} has a ${{VAR:-text}} fallback, which the config file would hold as text. \
+                 Pass it with {plain_flag} to write it so, or drop the fallback."
+            ),
+            Some((key, value)) if value_stays_literal(value) => {
+                add(key, CliValue::Plain(value.to_owned()))?;
+            }
+            Some((key, value)) => add(key, CliValue::Secret(Zeroizing::new(value.to_owned())))?,
+            None if syntax.name(item).is_empty() => {
+                bail!("A {secret_flag} value has no name. Use {secret_flag} {shape}.")
+            }
+            None => add(syntax.name(item), CliValue::Missing)?,
+        }
+    }
+    for item in plain {
+        match syntax.split(item) {
+            Some((key, value)) if !key.is_empty() => {
+                add(key, CliValue::Plain(value.to_owned()))?;
+            }
+            _ => bail!("{plain_flag} takes {shape}, and one of them has no name or no separator."),
+        }
+    }
+    Ok(values)
 }
 
 fn looks_like_url(command: &str) -> bool {
@@ -642,7 +1048,7 @@ async fn run_set_enabled(name: &str, enabled: bool) -> Result<()> {
         if !available.is_empty() {
             eprintln!("Available servers: {}", available.join(", "));
         } else {
-            eprintln!("No MCP servers configured. Run `grok mcp add --help` to get started.");
+            eprintln!("No MCP servers configured. Run `mlx agent mcp add --help` to get started.");
         }
         std::process::exit(1);
     }
@@ -707,7 +1113,7 @@ async fn run_set_enabled(name: &str, enabled: bool) -> Result<()> {
 
 async fn run_remove(name: &str, requested_scope: Option<McpScope>) -> Result<()> {
     use xai_grok_shell::util::config::{
-        delete_mcp_server_config_at, mcp_server_defined_at, user_config_path,
+        McpServerDeletion, delete_mcp_server_config_at, mcp_server_defined_at, user_config_path,
     };
 
     let cwd = current_dir_or_exit();
@@ -736,17 +1142,22 @@ async fn run_remove(name: &str, requested_scope: Option<McpScope>) -> Result<()>
                 display_user_grok_path(xai_grok_config::USER_CONFIG_FILENAME)
             );
             eprintln!("  project: {}", project_path.display());
-            eprintln!("Specify which one to remove, e.g.: grok mcp remove {name} --scope project");
+            eprintln!(
+                "Specify which one to remove, e.g.: mlx agent mcp remove {name} --scope project"
+            );
             std::process::exit(1);
         }
     };
 
-    let existed = delete_mcp_server_config_at(&path, name).await?;
-    if !existed {
-        // Race guard: the entry vanished between the existence check and the delete.
-        eprintln!("No MCP server named '{name}' in {} config", scope.label());
-        std::process::exit(1);
-    }
+    let kept = match delete_mcp_server_config_at(&path, name).await? {
+        McpServerDeletion::NotFound => {
+            // Race guard: the entry vanished between the existence check and the delete.
+            eprintln!("No MCP server named '{name}' in {} config", scope.label());
+            std::process::exit(1);
+        }
+        McpServerDeletion::Removed => None,
+        McpServerDeletion::SignInsKept(e) => Some(e),
+    };
 
     println!("Removed MCP server '{name}' from {} config", scope.label());
     println!("File modified: {}", scope_display(scope, &path));
@@ -762,6 +1173,47 @@ async fn run_remove(name: &str, requested_scope: Option<McpScope>) -> Result<()>
         );
     }
 
+    kept.map_or(Ok(()), Err)
+}
+
+/// `mcp remove <name> --leftover-sign-ins`: the sign-ins a remove left in the store when its config
+/// write landed and its store write failed. Sign-ins are keyed by name and URL for the whole agent
+/// home, so they go only while no config this folder reads defines the name (user and project
+/// `config.toml`, `.mcp.json` and other tools' files, plugins, the disabled list).
+async fn run_remove_leftover_sign_ins(name: &str) -> Result<()> {
+    let cwd = current_dir_or_exit();
+    let known_name = name.to_string();
+    let known = tokio::task::spawn_blocking(move || {
+        xai_grok_shell::util::config::cli_known_mcp_server_names(&cwd).contains(&known_name)
+    })
+    .await?;
+    if known {
+        eprintln!(
+            "MCP server '{name}' is still defined in a config this folder reads; its sign-ins \
+             belong to it and were not removed."
+        );
+        std::process::exit(1);
+    }
+    let removed = match xai_grok_shell::util::config::remove_leftover_sign_ins(name).await {
+        Ok(removed) => removed,
+        Err(e) => {
+            eprintln!("The sign-ins of '{name}' could not be removed: {e}");
+            std::process::exit(1);
+        }
+    };
+    if removed.is_empty() {
+        println!("No leftover sign-ins of '{name}'");
+        return Ok(());
+    }
+    let noun = if removed.len() == 1 {
+        "sign-in"
+    } else {
+        "sign-ins"
+    };
+    println!("Removed {} leftover {noun} of '{name}':", removed.len());
+    for url in &removed {
+        println!("  {}", xai_grok_shell::mcp_doctor::displayed_url(url));
+    }
     Ok(())
 }
 
@@ -805,7 +1257,7 @@ mod tests {
         match args.command {
             Some(Command::Mcp(McpArgs {
                 command: McpCommand::Add(add),
-            })) => add,
+            })) => *add,
             other => panic!("expected mcp add, got {other:?}"),
         }
     }
@@ -857,16 +1309,16 @@ mod tests {
         ]);
 
         let resolved = resolve_add(&add).expect("resolves to stdio");
+        assert_eq!(secret(&resolved, "FOO"), "bar");
+        // Values may themselves contain '='.
+        assert_eq!(secret(&resolved, "BAZ"), "qux=quux");
         match resolved.transport {
             McpServerTransportConfig::Stdio {
                 command, args, env, ..
             } => {
                 assert_eq!(command, "npx");
                 assert_eq!(args.first().map(String::as_str), Some("-y"));
-                let env = env.expect("env should be set");
-                assert_eq!(env.get("FOO").map(String::as_str), Some("bar"));
-                // Values may themselves contain '='.
-                assert_eq!(env.get("BAZ").map(String::as_str), Some("qux=quux"));
+                assert_eq!(env, None, "values travel beside the transport");
             }
             other => panic!("expected stdio transport, got {other:?}"),
         }
@@ -898,21 +1350,16 @@ mod tests {
         assert!(resolved.warnings.is_empty());
         match resolved.transport {
             McpServerTransportConfig::StreamableHttp {
-                url,
-                transport_type,
-                headers,
+                ref url,
+                ref transport_type,
                 ..
             } => {
                 assert_eq!(url, "https://mcp.example.com/mcp");
-                assert_eq!(transport_type, None);
-                let headers = headers.expect("headers should be set");
-                assert_eq!(
-                    headers.get("Authorization").map(String::as_str),
-                    Some("Bearer tok")
-                );
+                assert_eq!(*transport_type, None);
             }
-            other => panic!("expected http transport, got {other:?}"),
+            ref other => panic!("expected http transport, got {other:?}"),
         }
+        assert_eq!(secret(&resolved, "Authorization"), "Bearer tok");
     }
 
     #[test]
@@ -1014,16 +1461,11 @@ mod tests {
         ]);
         let resolved = resolve_add(&add).expect("URL with headers infers http");
         assert_eq!(resolved.kind, McpTransport::Http);
-        match resolved.transport {
-            McpServerTransportConfig::StreamableHttp { headers, .. } => {
-                let headers = headers.expect("headers should be set");
-                assert_eq!(
-                    headers.get("Authorization").map(String::as_str),
-                    Some("Bearer tok")
-                );
-            }
-            other => panic!("expected http transport, got {other:?}"),
-        }
+        assert!(matches!(
+            resolved.transport,
+            McpServerTransportConfig::StreamableHttp { .. }
+        ));
+        assert_eq!(secret(&resolved, "Authorization"), "Bearer tok");
     }
 
     #[test]
@@ -1072,7 +1514,7 @@ mod tests {
             "mcp",
             "add",
             "api",
-            "-e",
+            "--env-plain",
             "K=v",
             "https://mcp.example.com/mcp",
         ]);
@@ -1185,7 +1627,11 @@ mod tests {
             "grok", "mcp", "add", "pg", "--env", "A=1", "B=2", "--", "npx", "-y", "server",
         ]);
         let err = resolve_add(&add).expect_err("env-shaped command must fail");
-        assert!(err.to_string().contains("-e A=1 -e B=2"), "got: {err}");
+        assert!(err.to_string().contains("-e A=… -e B=…"), "got: {err}");
+        assert!(
+            !err.to_string().contains("=1") && !err.to_string().contains("=2"),
+            "the error must not echo a value: {err}"
+        );
     }
 
     #[test]
@@ -1220,13 +1666,9 @@ mod tests {
 
     #[test]
     fn add_validates_name_env_and_headers() {
-        let add = parse_add(&["grok", "mcp", "add", "fs", "-e", "NOT_A_PAIR", "--", "npx"]);
-        let err = resolve_add(&add).expect_err("malformed env must fail");
-        assert!(
-            err.to_string()
-                .contains("Invalid environment variable format"),
-            "got: {err}"
-        );
+        let add = parse_add(&["grok", "mcp", "add", "fs", "-e", "=v4lue", "--", "npx"]);
+        let err = resolve_add(&add).expect_err("a value with no name must fail");
+        assert!(err.to_string().contains("no name"), "got: {err}");
 
         let add = parse_add(&[
             "grok",
@@ -1237,17 +1679,357 @@ mod tests {
             "api",
             "https://mcp.example.com",
             "-H",
-            "NoColonHere",
+            ": v4lue",
         ]);
-        let err = resolve_add(&add).expect_err("malformed header must fail");
-        assert!(
-            err.to_string().contains("Invalid header format"),
-            "got: {err}"
-        );
+        let err = resolve_add(&add).expect_err("a header with no name must fail");
+        assert!(err.to_string().contains("no name"), "got: {err}");
 
         let add = parse_add(&["grok", "mcp", "add", "bad name!", "--", "npx"]);
         let err = resolve_add(&add).expect_err("invalid name must fail");
         assert!(err.to_string().contains("Invalid name"), "got: {err}");
+    }
+
+    const SENTINEL: &str = "sk-sentinel-77e1";
+
+    /// Every refusal of `mcp add` names keys and flags only: no error text carries a value.
+    #[test]
+    fn add_errors_never_echo_a_value() {
+        let with = |extra: &[&str]| {
+            let mut argv = vec!["grok", "mcp", "add", "fs"];
+            argv.extend_from_slice(extra);
+            resolve_add(&parse_add(&argv)).expect_err("must be refused")
+        };
+        let stdio_pair = format!("TOKEN={SENTINEL}");
+        let header = format!("Authorization: Bearer {SENTINEL}");
+        let plain_no_sep = SENTINEL.to_owned();
+        let empty_name = format!("={SENTINEL}");
+        for err in [
+            with(&["-e", &stdio_pair, "-e", &stdio_pair, "--", "npx"]),
+            with(&["-e", &empty_name, "--", "npx"]),
+            with(&["--env-plain", &plain_no_sep, "--", "npx"]),
+            with(&["-e", "A=1", "--", &stdio_pair]),
+            with(&["-H", &header, "--", "npx"]),
+            with(&["--header-plain", &header, "--", "npx"]),
+            with(&[
+                "--transport",
+                "http",
+                "https://mcp.example.com",
+                "-e",
+                &stdio_pair,
+            ]),
+            with(&[
+                "--transport",
+                "http",
+                "https://mcp.example.com",
+                "--header-plain",
+                &plain_no_sep,
+            ]),
+            with(&[
+                "--transport",
+                "http",
+                "https://mcp.example.com",
+                "-H",
+                &header,
+                "-H",
+                &header,
+            ]),
+        ] {
+            assert!(!format!("{err:#}").contains(SENTINEL), "echoed: {err:#}");
+        }
+    }
+
+    #[test]
+    fn add_sorts_values_into_secret_plain_and_missing() {
+        let add = parse_add(&[
+            "grok",
+            "mcp",
+            "add",
+            "fs",
+            "-e",
+            "TOKEN=t0k",
+            "-e",
+            "ASK",
+            "-e",
+            "HOME_DIR=${HOME}",
+            "-e",
+            "EMPTY=",
+            "--env-plain",
+            "MODE=fast",
+            "--",
+            "npx",
+        ]);
+        let resolved = resolve_add(&add).expect("valid values");
+        let shapes: Vec<(&str, String)> = resolved
+            .values
+            .iter()
+            .map(|(key, value)| {
+                let shape = match value {
+                    CliValue::Secret(v) => format!("secret {}", v.as_str()),
+                    CliValue::Plain(v) => format!("plain {v}"),
+                    CliValue::Missing => "missing".to_owned(),
+                };
+                (key.as_str(), shape)
+            })
+            .collect();
+        assert_eq!(
+            vec![
+                ("ASK", "missing".to_owned()),
+                ("EMPTY", "plain ".to_owned()),
+                ("HOME_DIR", "plain ${HOME}".to_owned()),
+                ("MODE", "plain fast".to_owned()),
+                ("TOKEN", "secret t0k".to_owned()),
+            ],
+            shapes
+        );
+        assert!(
+            !format!("{resolved:?}").contains("t0k"),
+            "Debug hides values"
+        );
+
+        let add = parse_add(&[
+            "grok",
+            "mcp",
+            "add",
+            "fs",
+            "-e",
+            "TOKEN=a",
+            "--env-plain",
+            "TOKEN=b",
+            "--",
+            "npx",
+        ]);
+        let err = resolve_add(&add).expect_err("one key twice");
+        assert!(
+            err.to_string().contains("TOKEN is given more than once"),
+            "{err}"
+        );
+    }
+
+    /// A relative command runs whatever file is at that path in the current folder, so values
+    /// for it are refused before one is asked for; plain values and absolute commands are not.
+    #[test]
+    fn a_relative_command_takes_plain_values_only() {
+        let add = |extra: &[&str]| {
+            let mut argv = vec!["grok", "mcp", "add", "local"];
+            argv.extend_from_slice(extra);
+            resolve_add(&parse_add(&argv))
+        };
+        let pair = format!("TOKEN={SENTINEL}");
+        for command in ["./server", "bin/server", "../server"] {
+            for values in [["-e", pair.as_str()], ["-e", "TOKEN"]] {
+                let mut extra = values.to_vec();
+                extra.extend(["--", command]);
+                let err = add(&extra).expect_err("a value for a relative command");
+                let text = format!("{err:#}");
+                assert!(!text.contains(SENTINEL), "echoed: {text}");
+                for part in ["TOKEN", "relative path", "--env-plain", "absolute path"] {
+                    assert!(text.contains(part), "{command}: {text}");
+                }
+            }
+        }
+        add(&["--env-plain", &pair, "--", "./server"]).expect("a plain value is written as text");
+        add(&["-e", "HOME_DIR=${HOME}", "--", "./server"]).expect("a variable is written as text");
+        let absolute = if cfg!(windows) {
+            "C:\\tools\\server.exe"
+        } else {
+            "/usr/local/bin/server"
+        };
+        add(&["-e", &pair, "--", absolute]).expect("an absolute command");
+        add(&["-e", &pair, "--", "npx"]).expect("a command on PATH");
+    }
+
+    /// A `${VAR:-text}` fallback is text the config file holds: it is written only when asked for
+    /// as plain, and the refusal names the key, never the value.
+    #[test]
+    fn a_value_with_a_fallback_is_written_only_as_plain() {
+        let header = format!("Authorization: Bearer ${{TOKEN:-{SENTINEL}}}");
+        let env = format!("TOKEN=${{TOKEN:-{SENTINEL}}}");
+        for (argv, plain_flag) in [
+            (
+                vec!["--transport", "http", "api", "https://h/mcp", "-H", &header],
+                "--header-plain",
+            ),
+            (vec!["api", "-e", &env, "--", "npx"], "--env-plain"),
+        ] {
+            let mut full = vec!["grok", "mcp", "add"];
+            full.extend(argv);
+            let err = resolve_add(&parse_add(&full)).expect_err("a fallback value");
+            let text = format!("{err:#}");
+            assert!(!text.contains(SENTINEL), "echoed: {text}");
+            for part in ["has a ${VAR:-text} fallback", plain_flag] {
+                assert!(text.contains(part), "{text}");
+            }
+        }
+
+        let add = parse_add(&[
+            "grok",
+            "mcp",
+            "add",
+            "--transport",
+            "http",
+            "api",
+            "https://h/mcp",
+            "--header-plain",
+            &header,
+            "-H",
+            "X-Team: ${TEAM:-}",
+        ]);
+        let resolved = resolve_add(&add).expect("a plain fallback");
+        let plain: Vec<(&str, &str)> = resolved
+            .values
+            .iter()
+            .map(|(key, value)| match value {
+                CliValue::Plain(value) => (key.as_str(), value.as_str()),
+                other => panic!("{key}: {other:?}"),
+            })
+            .collect();
+        let fallback = format!("Bearer ${{TOKEN:-{SENTINEL}}}");
+        assert_eq!(
+            vec![
+                ("Authorization", fallback.as_str()),
+                ("X-Team", "${TEAM:-}")
+            ],
+            plain
+        );
+    }
+
+    #[derive(Default)]
+    struct FakeInput {
+        terminal: bool,
+        prompts: Vec<String>,
+        typed: Vec<&'static str>,
+        stdin: Option<&'static str>,
+    }
+
+    impl ValueInput for FakeInput {
+        fn is_terminal(&self) -> bool {
+            self.terminal
+        }
+        fn prompt(&mut self, name: &str) -> std::io::Result<Zeroizing<String>> {
+            self.prompts.push(name.to_owned());
+            Ok(Zeroizing::new(self.typed.remove(0).to_owned()))
+        }
+        fn read_stdin(&mut self) -> std::io::Result<Zeroizing<String>> {
+            Ok(Zeroizing::new(
+                self.stdin.take().expect("stdin read once").to_owned(),
+            ))
+        }
+    }
+
+    fn missing(keys: &[&str]) -> BTreeMap<String, CliValue> {
+        keys.iter()
+            .map(|key| ((*key).to_owned(), CliValue::Missing))
+            .collect()
+    }
+
+    fn filled(values: &BTreeMap<String, CliValue>, key: &str) -> String {
+        match values.get(key) {
+            Some(CliValue::Secret(value)) => value.as_str().to_owned(),
+            other => panic!("{key}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_missing_value_is_typed_unseen_at_a_terminal() {
+        let mut values = missing(&["A", "B"]);
+        let mut input = FakeInput {
+            terminal: true,
+            typed: vec!["one", "two"],
+            ..FakeInput::default()
+        };
+        fill_missing_values(&mut values, false, &mut input).unwrap();
+        assert_eq!(vec!["A", "B"], input.prompts);
+        assert_eq!(
+            ("one".to_owned(), "two".to_owned()),
+            (filled(&values, "A"), filled(&values, "B"))
+        );
+
+        let mut values = missing(&["A"]);
+        let mut input = FakeInput {
+            terminal: true,
+            typed: vec![""],
+            ..FakeInput::default()
+        };
+        let err = fill_missing_values(&mut values, false, &mut input).unwrap_err();
+        assert!(err.to_string().contains("No value entered for A"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_value_without_a_terminal_fails_naming_the_key() {
+        let mut values = missing(&["TOKEN"]);
+        let err = fill_missing_values(&mut values, false, &mut FakeInput::default()).unwrap_err();
+        assert!(err.to_string().contains("No value for TOKEN"), "{err}");
+        assert!(err.to_string().contains("--secret-stdin"), "{err}");
+    }
+
+    #[test]
+    fn secret_stdin_fills_exactly_one_missing_value() {
+        let mut values = missing(&["TOKEN"]);
+        values.insert("MODE".to_owned(), CliValue::Plain("fast".to_owned()));
+        let mut input = FakeInput {
+            stdin: Some("from-stdin"),
+            ..FakeInput::default()
+        };
+        fill_missing_values(&mut values, true, &mut input).unwrap();
+        assert_eq!("from-stdin", filled(&values, "TOKEN"));
+
+        for keys in [&[][..], &["A", "B"][..]] {
+            let mut values = missing(keys);
+            let err = fill_missing_values(
+                &mut values,
+                true,
+                &mut FakeInput {
+                    stdin: Some("x"),
+                    ..FakeInput::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("--secret-stdin reads one value"),
+                "{err}"
+            );
+        }
+
+        let mut values = missing(&["TOKEN"]);
+        let err = fill_missing_values(
+            &mut values,
+            true,
+            &mut FakeInput {
+                stdin: Some(""),
+                ..FakeInput::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("stdin gave no value for TOKEN"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn filled_values_become_set_and_set_plain_edits() {
+        let mut values = BTreeMap::new();
+        values.insert(
+            "TOKEN".to_owned(),
+            CliValue::Secret(Zeroizing::new("t".to_owned())),
+        );
+        values.insert("MODE".to_owned(), CliValue::Plain("fast".to_owned()));
+        let config: McpServerConfig = toml::from_str("command = \"npx\"").unwrap();
+        let (upsert, stored) = into_upsert(config, values);
+        assert_eq!(vec!["TOKEN".to_owned()], stored);
+        assert!(
+            matches!(upsert.values.get("TOKEN"), Some(McpValueEdit::Set(v)) if v.as_str() == "t")
+        );
+        assert!(
+            matches!(upsert.values.get("MODE"), Some(McpValueEdit::SetPlain(v)) if v == "fast")
+        );
+    }
+
+    fn secret(resolved: &ResolvedAdd, key: &str) -> String {
+        match resolved.values.get(key) {
+            Some(CliValue::Secret(value)) => value.as_str().to_owned(),
+            other => panic!("{key}: {other:?}"),
+        }
     }
 
     #[test]
@@ -1308,13 +2090,47 @@ mod tests {
             .expect("remove with scope parses");
         match args.command {
             Some(Command::Mcp(McpArgs {
-                command: McpCommand::Remove { name, scope },
+                command:
+                    McpCommand::Remove {
+                        name,
+                        scope,
+                        leftover_sign_ins,
+                    },
             })) => {
                 assert_eq!(name, "fs");
                 assert_eq!(scope, Some(McpScope::Project));
+                assert!(!leftover_sign_ins);
             }
             other => panic!("expected mcp remove, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn remove_of_leftover_sign_ins_takes_no_scope() {
+        let args =
+            PagerArgs::try_parse_from(["grok", "mcp", "remove", "fs", "--leftover-sign-ins"])
+                .expect("remove --leftover-sign-ins parses");
+        assert!(matches!(
+            args.command,
+            Some(Command::Mcp(McpArgs {
+                command: McpCommand::Remove {
+                    scope: None,
+                    leftover_sign_ins: true,
+                    ..
+                },
+            }))
+        ));
+        let err = PagerArgs::try_parse_from([
+            "grok",
+            "mcp",
+            "remove",
+            "fs",
+            "--leftover-sign-ins",
+            "-s",
+            "user",
+        ])
+        .expect_err("a scope does not apply to leftover sign-ins");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]

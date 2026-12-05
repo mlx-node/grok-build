@@ -15,8 +15,8 @@ fn cli_marketplace_remove_fails_closed_when_init_flock_held() {
     )
     .unwrap();
 
-    let _flock =
-        xai_grok_shell::util::config::acquire_init_lock(grok_home.path()).expect("init flock");
+    let _flock = xai_grok_config::config_write::ConfigWriteLock::acquire(grok_home.path())
+        .expect("init flock");
 
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()

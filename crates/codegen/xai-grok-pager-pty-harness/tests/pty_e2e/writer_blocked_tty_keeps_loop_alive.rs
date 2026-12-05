@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use xai_grok_test_support::AgentEnvClear as _;
+
 /// Upper bound on waiting for the writer to park. Must stay well under the blocked-report
 /// deadline (`WRITER_BLOCKED_WARN_AFTER`, 5 s) so FocusGained is injected before the
 /// marker can fire; the pre-injection assertion below guards that ordering.
@@ -82,11 +84,11 @@ async fn writer_blocked_tty_keeps_loop_alive() {
         })
         .expect("openpty");
     let binary = pager_binary().expect("resolve pager binary");
-    let mut cmd = portable_pty::CommandBuilder::new(&binary);
+    let mut cmd = xai_grok_test_support::agent_pty_command_at(&binary);
     cmd.cwd(content.sandbox().home());
     // Hermetic like every harness spawn: ambient vars (GROK_SCROLL_LOG, TMUX, ...) must not
     // leak state outside the sandbox or shift which escape-emission path the test exercises.
-    cmd.env_clear();
+    cmd.agent_env_clear();
     for (key, value) in content.sandbox().env() {
         cmd.env(key, value);
     }

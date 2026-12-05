@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use tokio::sync::{Mutex, oneshot, watch};
 
+use crate::credentials::stored_access_token;
 use crate::oauth_config::McpOAuthConfig;
 use crate::rmcp::transport::auth::{
     AuthError, AuthorizationManager, AuthorizationMetadata, AuthorizationMetadataSource,
@@ -148,7 +149,9 @@ async fn authenticate_with_fs_lock(
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let token_before = stored_access_token(server_name, server_url).await;
+    let token_before = stored_access_token(server_name, server_url)
+        .await
+        .map_err(|e| e.to_string())?;
 
     let lock_file = match std::fs::OpenOptions::new()
         .create(true)
@@ -198,7 +201,9 @@ async fn authenticate_with_fs_lock(
         let mut mgr = auth_manager.lock().await;
         let readiness = ensure_oauth_ready(server_name, &mut mgr).await;
         if readiness.hydrated {
-            let token_after = stored_access_token(server_name, server_url).await;
+            let token_after = stored_access_token(server_name, server_url)
+                .await
+                .map_err(|e| e.to_string())?;
             if token_after.is_some() && token_after != token_before {
                 tracing::info!(
                     server = server_name,
@@ -250,7 +255,11 @@ async fn run_browser_auth_flow(
     let (listener, redirect_uri) = bind_loopback_callback(byo_config).await?;
     let auth_url =
         build_authorization_url(server_name, auth_manager, byo_config, &redirect_uri).await?;
-    let token_before_browser = stored_access_token(server_name, server_url).await;
+    // Also the last check before the browser opens: a store that cannot be read could not keep
+    // the new sign-in either.
+    let token_before_browser = stored_access_token(server_name, server_url)
+        .await
+        .map_err(|e| e.to_string())?;
 
     open_consent_browser(server_name, &auth_url);
     await_callback_or_disk_token(
@@ -263,37 +272,29 @@ async fn run_browser_auth_flow(
     .await
 }
 
-async fn stored_access_token(server_name: &str, server_url: &str) -> Option<String> {
-    let url = url::Url::parse(server_url).ok()?;
-    let name = server_name.to_string();
-    tokio::task::spawn_blocking(move || {
-        use oauth2::TokenResponse as _;
-        let store = crate::credentials::McpCredentialStore::load_default().ok()?;
-        store
-            .get(&name, &url)
-            .and_then(|entry| entry.token_response.as_ref())
-            .map(|t| t.access_token().secret().to_string())
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
 async fn try_token_refresh(
     server_name: &str,
     auth_manager: &Arc<Mutex<AuthorizationManager>>,
     readiness: Option<OauthReadiness>,
 ) -> bool {
-    let mut mgr = auth_manager.lock().await;
-    let hydrated = match readiness {
-        Some(r) => r.hydrated,
-        None => ensure_oauth_ready(server_name, &mut mgr).await.hydrated,
-    };
-    if !hydrated {
-        return false;
-    }
-    match mgr.refresh_token().await {
-        Ok(_) => {
+    let name = server_name.to_string();
+    let hydrated_before = readiness.map(|r| r.hydrated);
+    let refreshed = crate::token_task::run(auth_manager, move |mgr| {
+        Box::pin(async move {
+            let hydrated = match hydrated_before {
+                Some(hydrated) => hydrated,
+                None => ensure_oauth_ready(&name, mgr).await.hydrated,
+            };
+            if !hydrated {
+                return Ok(false);
+            }
+            mgr.refresh_token().await.map(|_| true)
+        })
+    })
+    .await;
+    match refreshed {
+        Ok(false) => false,
+        Ok(true) => {
             tracing::info!(
                 server = server_name,
                 "Token refreshed successfully (no browser)"
@@ -450,7 +451,7 @@ fn record_consent_url_for_test(_auth_url: &str) -> bool {
     false
 }
 
-/// Peeks the file directly: `initialize_from_store` would clobber the freshly registered client with stored values and break the pending exchange.
+/// Peeks the store directly: `initialize_from_store` would clobber the freshly registered client with stored values and break the pending exchange.
 async fn wait_for_disk_token(
     server_name: String,
     server_url: String,
@@ -465,11 +466,18 @@ async fn wait_for_disk_token(
         std::future::pending::<()>().await;
         return;
     }
+    let mut warned = false;
     loop {
         tokio::time::sleep(CREDENTIAL_POLL_INTERVAL).await;
-        let token_now = stored_access_token(&server_name, &server_url).await;
-        if token_now.is_some() && token_now != token_snapshot {
-            return;
+        match stored_access_token(&server_name, &server_url).await {
+            Ok(token_now) if token_now.is_some() && token_now != token_snapshot => return,
+            Ok(_) => {}
+            // The callback can still finish the flow; its save reports the store error.
+            Err(e) if !warned => {
+                warned = true;
+                tracing::warn!(server = server_name, error = %e, "credential-store poll failed");
+            }
+            Err(_) => {}
         }
     }
 }

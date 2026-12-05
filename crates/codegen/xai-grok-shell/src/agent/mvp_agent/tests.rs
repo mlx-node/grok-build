@@ -3225,6 +3225,8 @@ async fn lazy_registry_build_resolves_real_remote_trust_before_reading_disk_conf
 }
 mod list_running_heal_tests;
 #[cfg(unix)]
+mod mcp_delete_tests;
+#[cfg(unix)]
 mod process_scope_reclaim;
 mod session_rename_tests;
 mod session_resume_close_tests;

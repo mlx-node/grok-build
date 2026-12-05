@@ -686,3 +686,79 @@
         );
     }
 
+
+    fn credential_notice_fetches(app: &AppView) -> Vec<(AgentId, String)> {
+        app.pending_effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::FetchCredentialNotices { agent_id, session_id } => {
+                    Some((*agent_id, session_id.0.to_string()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn system_texts(app: &AppView, id: AgentId) -> Vec<String> {
+        test_agent(app, id)
+            .scrollback
+            .iter_entries()
+            .filter_map(|(_, e)| match &e.block {
+                RenderBlock::System(s) => Some(s.text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mcp_initialized_asks_the_owning_session_for_credential_notices_once() {
+        let mut app = make_app_with_agent("sess-A");
+        app.agents.insert(AgentId(1), make_agent(Some("sess-B")));
+
+        handle_ext_notification(&make_mcp_initialized_notif_for("sess-B"), &mut app);
+        handle_ext_notification(&make_mcp_initialized_notif_for("sess-B"), &mut app);
+        handle_ext_notification(&make_tools_changed_notif_post_h2("sess-B"), &mut app);
+
+        assert_eq!(
+            vec![(AgentId(1), "sess-B".to_owned())],
+            credential_notice_fetches(&app),
+            "one pending fetch per agent, only on mcp_initialized"
+        );
+    }
+
+    #[test]
+    fn credential_notices_show_once_per_process_in_the_session_that_raised_them() {
+        use crate::app::credential_notices::{CredentialNotice, show_credential_notices};
+        let mut app = make_app_with_agent("sess-A");
+        app.agents.insert(AgentId(1), make_agent(Some("sess-B")));
+        let notice = |key: &str, text: &str| CredentialNotice {
+            key: key.to_owned(),
+            text: text.to_owned(),
+        };
+
+        assert!(!show_credential_notices(
+            &mut app,
+            AgentId(7),
+            vec![notice("credentials_moved", "gone agent")],
+        ));
+        assert!(show_credential_notices(
+            &mut app,
+            AgentId(1),
+            vec![
+                notice("credentials_moved", "moved: run rekey"),
+                notice("plaintext_values", "2 values as text"),
+            ],
+        ));
+        assert!(!show_credential_notices(
+            &mut app,
+            AgentId(0),
+            vec![notice("plaintext_values", "2 values as text")],
+        ));
+
+        assert_eq!(
+            vec!["moved: run rekey".to_owned(), "2 values as text".to_owned()],
+            system_texts(&app, AgentId(1)),
+            "a notice for an agent that is gone is still shown later"
+        );
+        assert!(system_texts(&app, AgentId(0)).is_empty());
+    }

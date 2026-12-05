@@ -5,6 +5,7 @@ use xai_acp_lib::acp;
 
 use crate::compat::CompatVendor;
 use crate::mcp_bearer_token_file::bearer_token_file_meta;
+use crate::mcp_servers::ConfiguredValue;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServerDetails {
@@ -15,6 +16,12 @@ pub struct McpServerDetails {
     pub timeouts: McpServerTimeouts,
     pub disabled_tools: BTreeSet<String>,
     pub oauth: Option<McpServerOAuth>,
+    /// The env or header names whose configured value, before `${VAR}` expansion, is a whole
+    /// `secret:` ref (see [`crate::mcp_servers::SecretRef`]).
+    pub secret_ref_keys: BTreeSet<String>,
+    /// The env or header values as configured, before `${VAR}` expansion, described without
+    /// their values.
+    pub configured_values: Vec<ConfiguredValue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,9 +54,10 @@ pub enum McpServerSource {
     ProjectConfig {
         path: PathBuf,
     },
-    /// `scope` is the scope the plugin is installed at.
+    /// `scope` is the scope the plugin is installed at; `id` is its stable plugin id.
     Plugin {
         plugin_name: String,
+        id: String,
         path: PathBuf,
         scope: McpServerScope,
     },

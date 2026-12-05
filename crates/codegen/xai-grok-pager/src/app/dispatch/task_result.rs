@@ -906,6 +906,18 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             deliver_doctor_message(app, target.agent_id, message);
             vec![]
         }
+        TaskResult::ClaudeImportApplied {
+            cwd,
+            summary,
+            total_in_modal,
+            result,
+        } => super::import_claude::dispatch_claude_import_applied(
+            app,
+            &cwd,
+            summary,
+            total_in_modal,
+            result,
+        ),
         TaskResult::PromptHistoryLoaded { agent_id, prompts } => {
             use xai_grok_tools::implementations::skills::skill::extract_skill_display_text;
             if let Some(agent) = app.agents.get_mut(&agent_id) {
@@ -962,6 +974,10 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                     Err(e) => TabDataState::Error(e),
                 };
             }
+            vec![]
+        }
+        TaskResult::CredentialNoticesLoaded { agent_id, notices } => {
+            crate::app::credential_notices::show_credential_notices(app, agent_id, notices);
             vec![]
         }
         TaskResult::McpAuthTriggerDone {

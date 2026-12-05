@@ -34,6 +34,8 @@ xai-tty-utils = { workspace = true }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }
+# Only to check that AGENT_TEST_ENV names the selector the store reads.
+xai-grok-secrets = { workspace = true }
 reqwest = { workspace = true }
 # `test-util` enables the paused clock the recorder's deadline tests run on.
 tokio = { workspace = true, features = ["test-util"] }

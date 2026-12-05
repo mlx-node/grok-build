@@ -85,6 +85,20 @@ pub(super) fn handle_mcp_tools_changed(notif: &acp::ExtNotification, app: &mut A
         redraw |= is_active;
     }
 
+    // Servers that failed on the credential store, and values written as text, are told once.
+    if method == "x.ai/mcp_initialized"
+        && let Some(session_id) = session_id.as_deref()
+        && !app
+            .pending_effects
+            .iter()
+            .any(|e| matches!(e, Effect::FetchCredentialNotices { agent_id: a, .. } if *a == id))
+    {
+        app.pending_effects.push(Effect::FetchCredentialNotices {
+            agent_id: id,
+            session_id: acp::SessionId::new(session_id),
+        });
+    }
+
     // Modal refresh: schedule a debounced refetch for the OWNING agent (routed by sessionId, not active_view), per-agent coalesced
     let modal_open = app
         .agents

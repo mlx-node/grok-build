@@ -1,227 +1,333 @@
-//! Persistent credential storage for MCP server OAuth tokens.
+//! MCP OAuth sign-ins in the agent's credential store ([`xai_grok_secrets`]), keyed by
+//! `"<server>:<url>"`, and the rmcp `CredentialStore` adapter over them.
 //!
-//! Credentials are stored in `$GROK_HOME/mcp_credentials.json`, keyed by a composite key derived from the server name and URL.
-//! This keeps MCP OAuth tokens isolated from the user's xAI auth (`auth.json`).
-//!
-//! Stores rmcp's `StoredCredentials` type directly, the same type that rmcp's `AuthorizationManager` uses internally.
+//! The plain functions block (store lock, disk, OS key store); async code calls them through
+//! `spawn_blocking`. Every failure is an error: an unreadable store never reads as "no sign-in".
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use rmcp::transport::auth::{AuthError, CredentialRefreshGuard, StoredCredentials};
 use url::Url;
+use xai_grok_secrets::{CredentialStore, OAuthEntry, RefreshLock, SecretsError};
+use zeroize::Zeroizing;
 
 use crate::rmcp;
 
-/// Ensure credential paths are owner-only (Unix `0o600`).
-/// Local helper, not shell-base's: `xai-grok-mcp` sits below `config-types` in the dep graph.
-/// Shell-base pulls shared, then config-types, then mcp, so this crate linking shell-base would be a cycle.
-fn ensure_owner_only_permissions(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        match std::fs::metadata(path) {
-            Ok(metadata) => {
-                let mode = metadata.permissions().mode();
-                if mode & 0o777 != 0o600 {
-                    let mut perms = metadata.permissions();
-                    perms.set_mode(0o600);
-                    std::fs::set_permissions(path, perms)?;
-                }
-                Ok(())
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
-    }
-}
-
-type Result<T> = std::result::Result<T, McpCredentialError>;
-
+/// A sign-in could not be read or written.
 #[derive(Debug, thiserror::Error)]
 pub enum McpCredentialError {
-    #[error("JSON error: {0}")]
-    Json(#[from] serde_json::Error),
-    #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("{0}")]
-    Other(String),
+    #[error(transparent)]
+    Store(#[from] SecretsError),
+    #[error("the stored MCP sign-in of '{server}' is unreadable ({detail})")]
+    Entry { server: String, detail: String },
+    #[error("the MCP sign-in of '{server}' could not be stored ({detail})")]
+    Encode { server: String, detail: String },
+    #[error("credential store task failed: {0}")]
+    Task(String),
 }
 
-/// File name for the credential store inside `$GROK_HOME`.
-const CREDENTIALS_FILENAME: &str = "mcp_credentials.json";
+impl McpCredentialError {
+    /// Stable status code for auth status surfaces, e.g. `credentials_locked`.
+    pub fn status(&self) -> &'static str {
+        match self {
+            Self::Store(e) => e.status(),
+            Self::Entry { .. } | Self::Encode { .. } | Self::Task(_) => "credentials_error",
+        }
+    }
 
-/// On-disk credential store: `$GROK_HOME/mcp_credentials.json`.
-///
-/// Stores rmcp `StoredCredentials` per MCP server, keyed by `"{server_name}:{server_url}"`.
-#[derive(Clone, Serialize, Deserialize, Default)]
-pub struct McpCredentialStore {
-    #[serde(flatten)]
-    entries: BTreeMap<String, rmcp::transport::auth::StoredCredentials>,
+    /// The store was read and holds an entry for the server, but the entry cannot be decoded.
+    pub fn has_stored_entry(&self) -> bool {
+        matches!(self, Self::Entry { .. })
+    }
+
+    fn into_auth_error(self) -> AuthError {
+        AuthError::CredentialStoreError(self.to_string())
+    }
 }
 
-impl std::fmt::Debug for McpCredentialStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("McpCredentialStore")
-            .field("entry_count", &self.entries.len())
-            .finish()
-    }
+type Result<T, E = McpCredentialError> = std::result::Result<T, E>;
+
+/// How long a removal of sign-ins waits for a token refresh of one of them to save. Past it the
+/// removal goes ahead; the refresh's save then finds the entry gone and does not store it again.
+const REMOVAL_REFRESH_WAIT: Duration = Duration::from_secs(10);
+
+/// The store key of one server's sign-in.
+pub fn oauth_key(server_name: &str, server_url: &Url) -> String {
+    format!("{server_name}:{server_url}")
 }
 
-impl McpCredentialStore {
-    /// Build the composite key for a credential entry.
-    pub fn key(server_name: &str, server_url: &Url) -> String {
-        format!("{}:{}", server_name, server_url)
-    }
+/// The credential store of the live agent home.
+pub fn open_store() -> Result<CredentialStore> {
+    Ok(xai_grok_secrets::open_default()?)
+}
 
-    /// Load the credential store from the default path (`$GROK_HOME/mcp_credentials.json`).
-    ///
-    /// Returns an empty store if the file does not exist.
-    pub fn load_default() -> Result<Self> {
-        match Self::default_path() {
-            Some(path) => Self::load_from(&path),
-            None => Ok(Self::default()),
-        }
-    }
+/// The notice owed to the user after this process reset sign-ins (deleted the old OAuth file, or
+/// set aside a store whose key is gone), once. Only a store this process opened can owe one, so
+/// this never opens the store.
+pub fn take_reset_notice() -> Option<&'static str> {
+    xai_grok_secrets::opened_default()?.take_reset_notice()
+}
 
-    pub fn load_from(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let content = std::fs::read_to_string(path)?;
-        // Tighten world-readable credential files on load (hand copies, etc.).
-        // Best-effort: chmod failure must not block using existing tokens.
-        if let Err(e) = ensure_owner_only_permissions(path) {
-            tracing::warn!(
-                path = %path.display(),
-                error = %e,
-                "mcp credentials: failed to enforce owner-only permissions"
-            );
-        }
-        let store: McpCredentialStore = serde_json::from_str(&content)?;
-        Ok(store)
-    }
+/// The stored sign-in of one server; `None` when it has none.
+pub fn load_sign_in(server_name: &str, server_url: &Url) -> Result<Option<StoredCredentials>> {
+    load_sign_in_in(&open_store()?, server_name, server_url)
+}
 
-    pub fn save_default(&self) -> Result<()> {
-        let path = Self::default_path().ok_or_else(|| {
-            McpCredentialError::Other("no user grok home (set $GROK_HOME or $HOME)".into())
-        })?;
-        self.save_to(&path)
-    }
+/// Why [`remove_server_sign_ins_with`] failed, and whether `commit` took effect.
+#[derive(Debug)]
+pub enum SignInRemovalError<E> {
+    /// The store could not be locked or read; `commit` did not run and nothing changed.
+    NotRemoved(McpCredentialError),
+    /// `commit` failed; the sign-ins are still stored.
+    Commit(E),
+    /// `commit` took effect, but the store could not be written: the sign-ins are still stored.
+    Kept(McpCredentialError),
+}
 
-    fn locked_mutate_and_save(&mut self, mutate: &dyn Fn(&mut Self)) -> Result<()> {
-        let path = Self::default_path().ok_or_else(|| {
-            McpCredentialError::Other("no user grok home (set $GROK_HOME or $HOME)".into())
-        })?;
-        match acquire_store_lock(&path) {
-            Some(_lock) => {
-                let mut fresh = Self::load_from(&path).unwrap_or_default();
-                mutate(&mut fresh);
-                fresh.save_to(&path)?;
-                *self = fresh;
-                Ok(())
-            }
-            None => {
-                mutate(self);
-                self.save_to(&path)
-            }
-        }
-    }
+/// Remove every sign-in of `server_name` (any URL), but only if `commit` succeeds. `commit` runs
+/// under the store lock after the store was read and before it is written, so a failed `commit`
+/// leaves every sign-in in place and no sign-in of that server can be saved in between.
+/// Returns how many were removed.
+pub fn remove_server_sign_ins_with<E>(
+    server_name: &str,
+    commit: impl FnOnce() -> Result<(), E>,
+) -> Result<usize, SignInRemovalError<E>> {
+    let store = open_store().map_err(SignInRemovalError::NotRemoved)?;
+    remove_server_sign_ins_with_in(&store, server_name, REMOVAL_REFRESH_WAIT, commit)
+}
 
-    /// Locked insert ([`Self::locked_mutate_and_save`]) with a freshness guard.
-    /// Otherwise a slow writer rolls the stored refresh token back to a rotated-out value (`invalid_grant` on its next use).
-    pub fn insert_and_save(
-        &mut self,
-        server_name: &str,
-        server_url: &url::Url,
-        creds: rmcp::transport::auth::StoredCredentials,
-    ) -> Result<()> {
-        let key = Self::key(server_name, server_url);
-        self.locked_mutate_and_save(&move |store: &mut Self| {
-            if disk_entry_is_newer(store.entries.get(&key), &creds) {
+/// Remove every sign-in of `server_name` (any URL) that a remove left behind when its config
+/// write landed and its store write failed. The store keys carry no scope, so the caller must
+/// first check that no config still defines the server. Returns the URLs of the removed sign-ins.
+pub fn remove_leftover_sign_ins(server_name: &str) -> Result<Vec<String>> {
+    remove_leftover_sign_ins_in(&open_store()?, server_name, REMOVAL_REFRESH_WAIT)
+}
+
+/// The access token of the stored sign-in, if any. Off the async runtime.
+pub(crate) async fn stored_access_token(
+    server_name: &str,
+    server_url: &str,
+) -> Result<Option<String>> {
+    let Ok(url) = Url::parse(server_url) else {
+        return Ok(None);
+    };
+    let name = server_name.to_string();
+    tokio::task::spawn_blocking(move || {
+        Ok(access_token_secret(load_sign_in(&name, &url)?.as_ref()))
+    })
+    .await
+    .map_err(|e| McpCredentialError::Task(e.to_string()))?
+}
+
+fn load_sign_in_in(
+    store: &CredentialStore,
+    server_name: &str,
+    server_url: &Url,
+) -> Result<Option<StoredCredentials>> {
+    let document = store.load()?;
+    document
+        .oauth
+        .get(&oauth_key(server_name, server_url))
+        .map(|entry| decode(server_name, entry))
+        .transpose()
+}
+
+/// What a save ends.
+#[derive(Debug)]
+enum SaveOf {
+    /// A sign-in or token exchange: the entry is created or replaced.
+    SignIn,
+    /// A refresh, which started from the stored entry holding `loaded_refresh_token`: it only
+    /// replaces that entry while it still holds that token, so a removal or reset that ran while
+    /// the refresh was in flight stays, and a sign-in made meanwhile is kept.
+    Refresh {
+        loaded_refresh_token: Option<Zeroizing<String>>,
+    },
+}
+
+/// A save older than the stored entry (by `token_received_at`) is skipped: a slow writer must not
+/// roll a rotated refresh token back (`invalid_grant` on its next use).
+fn save_sign_in_in(
+    store: &CredentialStore,
+    server_name: &str,
+    server_url: &Url,
+    credentials: &StoredCredentials,
+    save_of: SaveOf,
+) -> Result<()> {
+    let key = oauth_key(server_name, server_url);
+    let entry = OAuthEntry::from_value(credentials).map_err(|e| McpCredentialError::Encode {
+        server: server_name.to_string(),
+        detail: json_error_detail(&e),
+    })?;
+    store.update(|document| {
+        if let SaveOf::Refresh {
+            loaded_refresh_token,
+        } = &save_of
+        {
+            let still_loaded = document
+                .oauth
+                .get(&key)
+                .and_then(|entry| decode(server_name, entry).ok())
+                .is_some_and(|stored| {
+                    refresh_token_secret(&stored).as_deref() == loaded_refresh_token.as_deref()
+                });
+            if !still_loaded {
                 tracing::info!(
-                    key = key.as_str(),
-                    "mcp credentials: skipping stale save (disk entry is newer)"
+                    server = server_name,
+                    "mcp credentials: skipping the save of a refresh whose sign-in was removed or replaced"
                 );
-                return;
+                return Ok(());
             }
-            store.entries.insert(key.clone(), creds.clone());
-        })
-    }
-
-    pub fn save_to(&self, path: &Path) -> Result<()> {
-        write_owner_only_atomic(path, &serde_json::to_string_pretty(self)?)
-    }
-
-    pub fn get(
-        &self,
-        server_name: &str,
-        server_url: &Url,
-    ) -> Option<&rmcp::transport::auth::StoredCredentials> {
-        self.entries.get(&Self::key(server_name, server_url))
-    }
-
-    pub fn insert_rmcp(
-        &mut self,
-        server_name: &str,
-        server_url: &Url,
-        creds: rmcp::transport::auth::StoredCredentials,
-    ) {
-        self.entries
-            .insert(Self::key(server_name, server_url), creds);
-    }
-
-    /// Check if credentials exist for a server (regardless of expiry).
-    pub fn has_credentials(&self, server_name: &str, server_url: &Url) -> bool {
-        self.entries
-            .contains_key(&Self::key(server_name, server_url))
-    }
-
-    pub fn remove(&mut self, server_name: &str, server_url: &Url) {
-        self.entries.remove(&Self::key(server_name, server_url));
-    }
-
-    /// Remove a server's credentials and persist, under the cross-process file lock (reload and merge, remove, then atomic save).
-    /// The locked counterpart of [`Self::remove`] and [`Self::save_default`] for callers that persist the removal.
-    /// An unlocked whole-file rewrite can drop other processes' concurrent writes for unrelated servers.
-    pub fn remove_and_save(&mut self, server_name: &str, server_url: &Url) -> Result<()> {
-        let key = Self::key(server_name, server_url);
-        self.locked_mutate_and_save(&move |store: &mut Self| {
-            store.entries.remove(&key);
-        })
-    }
-
-    /// Remove all credentials for a server by name (any URL).
-    pub fn remove_by_server_name(&mut self, server_name: &str) -> usize {
-        let prefix = format!("{server_name}:");
-        let before = self.entries.len();
-        self.entries.retain(|k, _| !k.starts_with(&prefix));
-        before - self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Default path: `$GROK_HOME/mcp_credentials.json`.
-    fn default_path() -> Option<PathBuf> {
-        Some(xai_grok_config::user_grok_home()?.join(CREDENTIALS_FILENAME))
-    }
+        }
+        let stored = match document.oauth.get(&key).map(|e| decode(server_name, e)) {
+            Some(Ok(stored)) => Some(stored),
+            Some(Err(e)) => {
+                tracing::warn!(server = server_name, error = %e, "replacing an unreadable MCP sign-in");
+                None
+            }
+            None => None,
+        };
+        if disk_entry_is_newer(stored.as_ref(), credentials) {
+            tracing::info!(
+                server = server_name,
+                "mcp credentials: skipping stale save (stored entry is newer)"
+            );
+            return Ok(());
+        }
+        document.oauth.insert(key, entry);
+        Ok(())
+    })
 }
 
-/// `true` when the on-disk `existing` entry is strictly newer than the `incoming` credentials by `token_received_at`.
-/// This is the [`Self::insert_and_save`] freshness guard.
-/// Missing timestamps on either side compare as "not newer" (the write proceeds), preserving pre-guard behavior for expiry-less tokens.
-fn disk_entry_is_newer(
-    existing: Option<&rmcp::transport::auth::StoredCredentials>,
-    incoming: &rmcp::transport::auth::StoredCredentials,
-) -> bool {
+fn clear_sign_in_in(store: &CredentialStore, server_name: &str, server_url: &Url) -> Result<()> {
+    let key = oauth_key(server_name, server_url);
+    store.update(|document| {
+        document.oauth.remove(&key);
+        Ok(())
+    })
+}
+
+fn remove_server_sign_ins_with_in<E>(
+    store: &CredentialStore,
+    server_name: &str,
+    refresh_wait: Duration,
+    commit: impl FnOnce() -> Result<(), E>,
+) -> Result<usize, SignInRemovalError<E>> {
+    enum Step<E> {
+        Store(SecretsError),
+        Commit(E),
+    }
+    impl<E> From<SecretsError> for Step<E> {
+        fn from(e: SecretsError) -> Self {
+            Self::Store(e)
+        }
+    }
+
+    let _refreshes = hold_refreshes_of(store, server_name, refresh_wait);
+    let mut committed = false;
+    let result = store.update(|document| {
+        let removed = drop_sign_ins_of(document, server_name).len();
+        commit().map_err(Step::Commit)?;
+        committed = true;
+        Ok::<_, Step<E>>(removed)
+    });
+    result.map_err(|step| match step {
+        Step::Commit(e) => SignInRemovalError::Commit(e),
+        Step::Store(e) if committed => SignInRemovalError::Kept(e.into()),
+        Step::Store(e) => SignInRemovalError::NotRemoved(e.into()),
+    })
+}
+
+fn remove_leftover_sign_ins_in(
+    store: &CredentialStore,
+    server_name: &str,
+    refresh_wait: Duration,
+) -> Result<Vec<String>> {
+    let _refreshes = hold_refreshes_of(store, server_name, refresh_wait);
+    Ok(store.update(|document| Ok::<_, SecretsError>(drop_sign_ins_of(document, server_name)))?)
+}
+
+/// The refresh locks of the stored sign-ins of `server_name`, taken before the update that removes
+/// them (refresh lock, then `credentials.lock`, as a refresh takes them), waiting at most `wait` in
+/// all. A refresh in flight saves first; one that is still running when the wait ends, or whose
+/// lock cannot be taken, saves after the removal and finds its entry gone ([`save_sign_in_in`]).
+/// An unreadable store holds nothing: the update reports it.
+fn hold_refreshes_of(
+    store: &CredentialStore,
+    server_name: &str,
+    wait: Duration,
+) -> Vec<RefreshLock> {
+    let Ok(document) = store.load() else {
+        return Vec::new();
+    };
+    let deadline = Instant::now() + wait;
+    document
+        .oauth
+        .keys()
+        .filter(|key| sign_in_url_of(key, server_name).is_some())
+        .filter_map(|key| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match store.lock_oauth_refresh_for_removal(key, left) {
+                Ok(lock) => Some(lock),
+                Err(e) => {
+                    tracing::warn!(
+                        server = server_name,
+                        error = %e,
+                        "removing an MCP sign-in while its refresh may still run"
+                    );
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
+/// Drop the entries of `server_name` and return their URLs. A key is `"<server>:<url>"` and the
+/// URL starts with its HTTP scheme, so a server named `"<server>:<more>"` keeps its entries.
+fn drop_sign_ins_of(
+    document: &mut xai_grok_secrets::Credentials,
+    server_name: &str,
+) -> Vec<String> {
+    let mut removed = Vec::new();
+    document
+        .oauth
+        .retain(|key, _| match sign_in_url_of(key, server_name) {
+            Some(url) => {
+                removed.push(url.to_string());
+                false
+            }
+            None => true,
+        });
+    removed
+}
+
+fn sign_in_url_of<'k>(key: &'k str, server_name: &str) -> Option<&'k str> {
+    let url = key.strip_prefix(server_name)?.strip_prefix(':')?;
+    (url.starts_with("https://") || url.starts_with("http://")).then_some(url)
+}
+
+fn decode(server_name: &str, entry: &OAuthEntry) -> Result<StoredCredentials> {
+    entry.to_value().map_err(|e| McpCredentialError::Entry {
+        server: server_name.to_string(),
+        detail: json_error_detail(&e),
+    })
+}
+
+/// serde's own message can quote the offending value, which may be a token.
+fn json_error_detail(error: &serde_json::Error) -> String {
+    let kind = match error.classify() {
+        serde_json::error::Category::Io => "write error",
+        serde_json::error::Category::Syntax => "invalid JSON",
+        serde_json::error::Category::Data => "unexpected shape",
+        serde_json::error::Category::Eof => "truncated JSON",
+    };
+    format!("{kind} at line {} column {}", error.line(), error.column())
+}
+
+/// `true` when the stored entry is strictly newer than `incoming` by `token_received_at`.
+/// A missing timestamp on either side is "not newer": tokens without expiry still save.
+fn disk_entry_is_newer(existing: Option<&StoredCredentials>, incoming: &StoredCredentials) -> bool {
     match (
         existing.and_then(|e| e.token_received_at),
         incoming.token_received_at,
@@ -229,45 +335,6 @@ fn disk_entry_is_newer(
         (Some(existing), Some(incoming)) => existing > incoming,
         _ => false,
     }
-}
-
-#[must_use]
-fn acquire_store_lock(store_path: &Path) -> Option<std::fs::File> {
-    let lock_path = store_path.with_extension("lock");
-    if let Some(parent) = lock_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .ok()?;
-        loop {
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                return Some(file);
-            }
-            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                return None;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    None
-}
-
-/// Config URLs can embed secrets. Written through a `GROK_HOME`-overlay link, like `auth.json`.
-fn write_owner_only_atomic(path: &Path, content: &str) -> Result<()> {
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    std::fs::create_dir_all(parent)?;
-    xai_grok_config::fs_atomic::write_user_file_atomically(path, content, Some(0o600))?;
-    Ok(())
 }
 
 /// Last access token an adapter served.
@@ -285,309 +352,146 @@ impl ObservedAccessToken {
     }
 }
 
-fn access_token_secret(creds: Option<&rmcp::transport::auth::StoredCredentials>) -> Option<String> {
+fn access_token_secret(creds: Option<&StoredCredentials>) -> Option<String> {
     use oauth2::TokenResponse as _;
     creds
         .and_then(|c| c.token_response.as_ref())
         .map(|t| t.access_token().secret().clone())
 }
 
-/// Every load records the served token in `observed`.
+fn refresh_token_secret(creds: &StoredCredentials) -> Option<Zeroizing<String>> {
+    use oauth2::TokenResponse as _;
+    creds
+        .token_response
+        .as_ref()
+        .and_then(|t| t.refresh_token())
+        .map(|t| Zeroizing::new(t.secret().clone()))
+}
+
+/// The refresh behind the guard rmcp holds now.
+#[derive(Default)]
+struct RefreshInFlight {
+    /// rmcp drops its guard when its future is dropped, but the save runs on the blocking pool
+    /// and outlives that; the save holds the lock until the rotated token is stored.
+    lock: Weak<RefreshLock>,
+    /// The refresh token the last load found; under a guard, that of the entry the refresh
+    /// started from.
+    loaded_refresh_token: Option<Zeroizing<String>>,
+}
+
+/// rmcp's view of one server's sign-in. Every load records the served token in `observed`.
+/// Refreshes hold the server's refresh lock from the load through the save, so processes sharing
+/// the store spend a rotating refresh token once.
 pub struct McpCredentialStoreAdapter {
     server_name: String,
-    server_url: url::Url,
+    server_url: Url,
     observed: ObservedAccessToken,
+    /// `None`: the store of the live agent home, opened on each call.
+    store: Option<CredentialStore>,
+    refresh: parking_lot::Mutex<RefreshInFlight>,
 }
 
 impl McpCredentialStoreAdapter {
-    pub fn new(server_name: String, server_url: url::Url) -> Self {
+    pub fn new(server_name: String, server_url: Url) -> Self {
         Self {
             server_name,
             server_url,
             observed: ObservedAccessToken::default(),
+            store: None,
+            refresh: parking_lot::Mutex::default(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_store(server_name: &str, server_url: &Url, store: CredentialStore) -> Self {
+        Self {
+            server_name: server_name.to_string(),
+            server_url: server_url.clone(),
+            observed: ObservedAccessToken::default(),
+            store: Some(store),
+            refresh: parking_lot::Mutex::default(),
         }
     }
 
     pub(crate) fn observed(&self) -> ObservedAccessToken {
         self.observed.clone()
     }
+
+    /// Run `f` on the store off the async runtime; every failure becomes rmcp's store error,
+    /// which callers keep apart from "authorization required".
+    async fn blocking<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&CredentialStore, &str, &Url) -> Result<T> + Send + 'static,
+    ) -> std::result::Result<T, AuthError> {
+        let name = self.server_name.clone();
+        let url = self.server_url.clone();
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || {
+            let store = match store {
+                Some(store) => store,
+                None => open_store()?,
+            };
+            f(&store, &name, &url)
+        })
+        .await
+        .map_err(|e| McpCredentialError::Task(e.to_string()))
+        .and_then(|result| result)
+        .map_err(McpCredentialError::into_auth_error)
+    }
 }
 
 #[async_trait::async_trait]
 impl rmcp::transport::auth::CredentialStore for McpCredentialStoreAdapter {
-    async fn load(
-        &self,
-    ) -> std::result::Result<
-        Option<rmcp::transport::auth::StoredCredentials>,
-        rmcp::transport::auth::AuthError,
-    > {
-        let name = self.server_name.clone();
-        let url = self.server_url.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let store = McpCredentialStore::load_default()
-                .map_err(|e| rmcp::transport::auth::AuthError::InternalError(e.to_string()))?;
-            Ok(store.get(&name, &url).cloned())
-        })
-        .await
-        .map_err(|e| rmcp::transport::auth::AuthError::InternalError(e.to_string()))?;
-        if let Ok(creds) = &result {
-            self.observed.record(access_token_secret(creds.as_ref()));
-        }
-        result
+    async fn load(&self) -> std::result::Result<Option<StoredCredentials>, AuthError> {
+        let creds = self.blocking(load_sign_in_in).await?;
+        self.observed.record(access_token_secret(creds.as_ref()));
+        // rmcp's refresh loads once under its guard and refreshes from what it found; a save
+        // under the guard reads this back.
+        self.refresh.lock().loaded_refresh_token = creds.as_ref().and_then(refresh_token_secret);
+        Ok(creds)
     }
 
-    async fn save(
-        &self,
-        credentials: rmcp::transport::auth::StoredCredentials,
-    ) -> std::result::Result<(), rmcp::transport::auth::AuthError> {
-        let name = self.server_name.clone();
-        let url = self.server_url.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut store = McpCredentialStore::load_default().unwrap_or_default();
-            store
-                .insert_and_save(&name, &url, credentials)
-                .map_err(|e| rmcp::transport::auth::AuthError::InternalError(e.to_string()))
+    async fn save(&self, credentials: StoredCredentials) -> std::result::Result<(), AuthError> {
+        // rmcp saves once per refresh guard; any other save is a sign-in.
+        let RefreshInFlight {
+            lock,
+            loaded_refresh_token,
+        } = std::mem::take(&mut *self.refresh.lock());
+        let refresh_lock = lock.upgrade();
+        let save_of = if refresh_lock.is_some() {
+            SaveOf::Refresh {
+                loaded_refresh_token,
+            }
+        } else {
+            SaveOf::SignIn
+        };
+        self.blocking(move |store, name, url| {
+            let saved = save_sign_in_in(store, name, url, &credentials, save_of);
+            drop(refresh_lock);
+            saved
         })
         .await
-        .map_err(|e| rmcp::transport::auth::AuthError::InternalError(e.to_string()))?
     }
 
-    async fn clear(&self) -> std::result::Result<(), rmcp::transport::auth::AuthError> {
-        let name = self.server_name.clone();
-        let url = self.server_url.clone();
-        tokio::task::spawn_blocking(move || {
-            // Under the same flock as `insert_and_save`: this is a whole-file read-modify-write
-            // An unlocked snapshot here could silently drop *other servers'* entries another process wrote concurrently
-            // Their just-rotated refresh tokens would go with them
-            let mut store = McpCredentialStore::load_default().unwrap_or_default();
-            store
-                .remove_and_save(&name, &url)
-                .map_err(|e| rmcp::transport::auth::AuthError::InternalError(e.to_string()))
-        })
-        .await
-        .map_err(|e| rmcp::transport::auth::AuthError::InternalError(e.to_string()))?
+    async fn clear(&self) -> std::result::Result<(), AuthError> {
+        self.blocking(clear_sign_in_in).await
+    }
+
+    async fn acquire_refresh_guard(
+        &self,
+    ) -> std::result::Result<Option<CredentialRefreshGuard>, AuthError> {
+        let lock = Arc::new(
+            self.blocking(|store, name, url| Ok(store.lock_oauth_refresh(&oauth_key(name, url))?))
+                .await?,
+        );
+        *self.refresh.lock() = RefreshInFlight {
+            lock: Arc::downgrade(&lock),
+            loaded_refresh_token: None,
+        };
+        Ok(Some(CredentialRefreshGuard::new(lock)))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn test_stored_creds(client_id: &str) -> rmcp::transport::auth::StoredCredentials {
-        rmcp::transport::auth::StoredCredentials::new(client_id.to_string(), None, Vec::new(), None)
-    }
-
-    #[test]
-    fn insert_and_get() {
-        let mut store = McpCredentialStore::default();
-        let url = Url::parse("https://test.example.com/mcp").unwrap();
-        store.insert_rmcp("test", &url, test_stored_creds("test-client"));
-        assert!(store.get("test", &url).is_some());
-        assert_eq!(store.get("test", &url).unwrap().client_id, "test-client");
-    }
-
-    #[test]
-    fn remove_entry() {
-        let mut store = McpCredentialStore::default();
-        let url = Url::parse("https://test.example.com/mcp").unwrap();
-        store.insert_rmcp("test", &url, test_stored_creds("test-client"));
-        store.remove("test", &url);
-        assert!(store.get("test", &url).is_none());
-    }
-
-    #[test]
-    fn has_credentials() {
-        let mut store = McpCredentialStore::default();
-        let url = Url::parse("https://test.example.com/mcp").unwrap();
-        assert!(!store.has_credentials("test", &url));
-        store.insert_rmcp("test", &url, test_stored_creds("c"));
-        assert!(store.has_credentials("test", &url));
-    }
-
-    #[test]
-    fn roundtrip_serialization() {
-        let mut store = McpCredentialStore::default();
-        let url = Url::parse("https://test.example.com/mcp").unwrap();
-        store.insert_rmcp("test", &url, test_stored_creds("test-client"));
-
-        let json = serde_json::to_string(&store).unwrap();
-        let loaded: McpCredentialStore = serde_json::from_str(&json).unwrap();
-        assert!(loaded.get("test", &url).is_some());
-    }
-
-    /// Raw JSON fixture in the exact shape rmcp 0.17 persisted to `$GROK_HOME/mcp_credentials.json`.
-    /// Existing credential files must keep loading across rmcp upgrades (2.1's `OAuthTokenResponse` gained vendor extra token fields).
-    /// So this must be a string literal, never JSON serialized by the current code.
-    #[test]
-    fn legacy_on_disk_fixture_still_deserializes() {
-        use oauth2::TokenResponse as _;
-
-        let fixture = r#"{
-            "linear:https://mcp.example.com/mcp": {
-                "client_id": "legacy-client-id",
-                "token_response": {
-                    "access_token": "at-123",
-                    "token_type": "bearer",
-                    "expires_in": 3600,
-                    "refresh_token": "rt-456",
-                    "scope": "read write"
-                },
-                "granted_scopes": ["read", "write"],
-                "token_received_at": 1730000000
-            },
-            "noauth:https://example.com/mcp": {
-                "client_id": "c2",
-                "token_response": null
-            }
-        }"#;
-
-        let store: McpCredentialStore = serde_json::from_str(fixture).unwrap();
-        let url = Url::parse("https://mcp.example.com/mcp").unwrap();
-        let creds = store.get("linear", &url).expect("legacy entry loads");
-        assert_eq!(creds.client_id, "legacy-client-id");
-        let token = creds.token_response.as_ref().expect("token loads");
-        assert_eq!(token.access_token().secret(), "at-123");
-        assert_eq!(token.refresh_token().unwrap().secret(), "rt-456");
-        assert_eq!(creds.granted_scopes, vec!["read", "write"]);
-        assert_eq!(creds.token_received_at, Some(1730000000));
-
-        // Entry without the `#[serde(default)]` fields on disk still loads.
-        let url2 = Url::parse("https://example.com/mcp").unwrap();
-        let creds2 = store.get("noauth", &url2).expect("minimal entry loads");
-        assert!(creds2.token_response.is_none());
-        assert!(creds2.granted_scopes.is_empty());
-        assert!(creds2.token_received_at.is_none());
-
-        // Round-trip through the current serializer and reload.
-        let json = serde_json::to_string(&store).unwrap();
-        let reloaded: McpCredentialStore = serde_json::from_str(&json).unwrap();
-        let re = reloaded
-            .get("linear", &url)
-            .expect("round-trip keeps entry");
-        assert_eq!(re.client_id, "legacy-client-id");
-        let re_token = re.token_response.as_ref().expect("round-trip keeps token");
-        assert_eq!(re_token.access_token().secret(), "at-123");
-        assert_eq!(re_token.refresh_token().unwrap().secret(), "rt-456");
-        assert_eq!(re.granted_scopes, vec!["read", "write"]);
-        assert_eq!(re.token_received_at, Some(1730000000));
-    }
-
-    #[test]
-    fn save_and_load_from_file() {
-        // Unique dir: a hardcoded `$TMP/grok-mcp-credentials-test` is shared
-        // across `--runs_per_test` shards on the same worker, so a sibling
-        // can delete the file between `exists()` and `read_to_string`.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test_creds.json");
-
-        let mut store = McpCredentialStore::default();
-        let url = Url::parse("https://test.example.com/mcp").unwrap();
-        store.insert_rmcp("test", &url, test_stored_creds("test-client"));
-        store.save_to(&path).unwrap();
-
-        let loaded = McpCredentialStore::load_from(&path).unwrap();
-        assert!(loaded.get("test", &url).is_some());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn save_is_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("creds.json");
-        let mut store = McpCredentialStore::default();
-        let url = Url::parse("https://test.example.com/mcp").unwrap();
-        store.insert_rmcp("test", &url, test_stored_creds("c"));
-        store.save_to(&path).unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn load_tightens_world_readable_credentials() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("creds.json");
-        let mut store = McpCredentialStore::default();
-        let url = Url::parse("https://test.example.com/mcp").unwrap();
-        store.insert_rmcp("test", &url, test_stored_creds("c"));
-        store.save_to(&path).unwrap();
-        let mut loose = std::fs::metadata(&path).unwrap().permissions();
-        loose.set_mode(0o644);
-        std::fs::set_permissions(&path, loose).unwrap();
-
-        let _ = McpCredentialStore::load_from(&path).unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
-
-    /// The `insert_and_save` freshness guard: a save older (by `token_received_at`) than the on-disk entry must be skipped.
-    #[test]
-    fn stale_save_does_not_clobber_newer_disk_entry() {
-        // `StoredCredentials` is #[non_exhaustive]; construct via `new` and set the (public) timestamp field afterwards
-        let mut older = test_stored_creds("c");
-        older.token_received_at = Some(1_000);
-        let mut newer = test_stored_creds("c");
-        newer.token_received_at = Some(2_000);
-        let no_ts = test_stored_creds("c");
-
-        assert!(
-            disk_entry_is_newer(Some(&newer), &older),
-            "older incoming vs newer disk → skip the write"
-        );
-        assert!(
-            !disk_entry_is_newer(Some(&older), &newer),
-            "newer incoming vs older disk → write proceeds"
-        );
-        assert!(
-            !disk_entry_is_newer(Some(&older), &older),
-            "equal timestamps → write proceeds (idempotent re-save)"
-        );
-        assert!(
-            !disk_entry_is_newer(None, &older),
-            "no disk entry → write proceeds"
-        );
-        assert!(
-            !disk_entry_is_newer(Some(&newer), &no_ts),
-            "timestamp-less incoming keeps pre-guard behavior (writes)"
-        );
-        assert!(
-            !disk_entry_is_newer(Some(&no_ts), &older),
-            "timestamp-less disk entry keeps pre-guard behavior (writes)"
-        );
-    }
-
-    /// The refresh-failure classifier gates browser escalation (`force_reauth`).
-    /// Network-level failures (the `oauth2` crate's `Display` for request/parse errors) are transient.
-    /// IdP rejections and missing-credential states stay terminal and escalate.
-    #[test]
-    fn refresh_failure_transient_classification() {
-        use crate::servers::mcp_refresh_failure_is_transient;
-        use rmcp::transport::auth::AuthError;
-
-        // oauth2 RequestTokenError::Request renders exactly "Request failed".
-        assert!(mcp_refresh_failure_is_transient(
-            &AuthError::TokenRefreshFailed("Request failed".into())
-        ));
-        // "Failed to parse server response" covers 5xx/proxy bodies that aren't OAuth JSON
-        assert!(mcp_refresh_failure_is_transient(
-            &AuthError::TokenRefreshFailed("Failed to parse server response".into())
-        ));
-
-        // IdP rejections carry the RFC 6749 code, so they stay terminal
-        assert!(!mcp_refresh_failure_is_transient(
-            &AuthError::TokenRefreshFailed(
-                "Server returned error response: invalid_grant: token revoked".into()
-            )
-        ));
-        // With no refresh token at all, only the browser flow can help
-        assert!(!mcp_refresh_failure_is_transient(
-            &AuthError::TokenRefreshFailed("No refresh token available".into())
-        ));
-        // An empty credential store requires interactive auth
-        assert!(!mcp_refresh_failure_is_transient(
-            &AuthError::AuthorizationRequired
-        ));
-    }
-}
+#[path = "credentials_tests.rs"]
+mod tests;

@@ -29,8 +29,8 @@ fn install_releases_registry_lock_before_post_install_config_write() {
     .unwrap();
 
     // Hold the config-init flock, as a concurrent marketplace remove does.
-    let init_flock =
-        xai_grok_shell::util::config::acquire_init_lock(grok_home.path()).expect("init flock");
+    let init_flock = xai_grok_config::config_write::ConfigWriteLock::acquire(grok_home.path())
+        .expect("init flock");
 
     let source = src.path().display().to_string();
     let cwd = std::env::current_dir().unwrap();

@@ -429,63 +429,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reloader_skips_unchanged_auth() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let auth = make_auth("same-key");
-        let mut store = BTreeMap::new();
-        let scope = "https://test.example.com".to_string();
-        store.insert(scope.clone(), auth);
-        let json = serde_json::to_string_pretty(&store).unwrap();
-        std::fs::write(tmp.path().join("auth.json"), &json).unwrap();
-
-        let initial_hash = hash_auth_key("same-key");
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let empty_config = toml::Value::Table(toml::map::Map::new());
-        let mut reloader = ConfigReloader::new(
-            tmp.path().to_path_buf(),
-            initial_hash,
-            empty_config,
-            scope,
-            tx,
-        );
-
-        reloader.reload_auth().unwrap();
-        assert!(
-            rx.try_recv().is_err(),
-            "should not send update when key is unchanged"
-        );
-    }
-
-    #[tokio::test]
-    async fn reloader_detects_new_auth_key() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let auth = make_auth("new-key");
-        let mut store = BTreeMap::new();
-        let scope = "https://test.example.com".to_string();
-        store.insert(scope.clone(), auth);
-        let json = serde_json::to_string_pretty(&store).unwrap();
-        std::fs::write(tmp.path().join("auth.json"), &json).unwrap();
-
-        let old_hash = hash_auth_key("old-key");
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let empty_config = toml::Value::Table(toml::map::Map::new());
-        let mut reloader = ConfigReloader::new(
-            tmp.path().to_path_buf(),
-            old_hash,
-            empty_config,
-            scope,
-            tx,
-        );
-
-        reloader.reload_auth().unwrap();
-        let update = rx.try_recv().expect("should send Auth update");
-        assert!(
-            matches!(update, ConfigUpdate::Auth(a) if a.key == "new-key"), // a is Box<GrokAuth>, Deref coercion
-            "should contain new key"
-        );
-    }
-
-    #[tokio::test]
     async fn reloader_detects_auth_cleared() {
         let tmp = tempfile::TempDir::new().unwrap();
         // Write auth.json with a DIFFERENT scope; our scope is missing
@@ -509,52 +452,6 @@ mod tests {
         reloader.reload_auth().unwrap();
         let update = rx.try_recv().expect("should send AuthCleared");
         assert!(matches!(update, ConfigUpdate::AuthCleared));
-    }
-
-    #[tokio::test]
-    async fn reloader_handles_malformed_auth_json() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        std::fs::write(tmp.path().join("auth.json"), "not valid json{{{").unwrap();
-
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let empty_config = toml::Value::Table(toml::map::Map::new());
-        let mut reloader = ConfigReloader::new(
-            tmp.path().to_path_buf(),
-            0,
-            empty_config,
-            "https://test.example.com".to_string(),
-            tx,
-        );
-
-        let result = reloader.reload_auth();
-        assert!(result.is_err(), "malformed JSON should return error");
-        assert!(
-            rx.try_recv().is_err(),
-            "should not send update on parse failure"
-        );
-    }
-
-    #[tokio::test]
-    async fn reloader_handles_missing_auth_json() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        // No auth.json written
-
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let empty_config = toml::Value::Table(toml::map::Map::new());
-        let mut reloader = ConfigReloader::new(
-            tmp.path().to_path_buf(),
-            0,
-            empty_config,
-            "https://test.example.com".to_string(),
-            tx,
-        );
-
-        let result = reloader.reload_auth();
-        assert!(result.is_err(), "missing file should return error");
-        assert!(
-            rx.try_recv().is_err(),
-            "should not send update on missing file"
-        );
     }
 
     /// `ModelsCacheChanged` is a pure pass-through: the reloader has no toml diff for it.

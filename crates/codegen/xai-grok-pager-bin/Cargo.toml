@@ -51,6 +51,8 @@ semver = { workspace = true }
 xai-tty-utils = { workspace = true }
 xai-grok-config = { workspace = true }
 xai-grok-extra-ca = { workspace = true }
+# Credential store: main() lets this binary use the OS key store (`os-keychain` feature).
+xai-grok-secrets = { workspace = true }
 
 # Single-binary builds: the embedded runtime, its unpacker, and the site setup command.
 clap = { workspace = true, features = ["derive"], optional = true }
@@ -81,6 +83,8 @@ tikv-jemalloc-ctl = { workspace = true, optional = true, features = ["stats", "u
 
 [dev-dependencies]
 serial_test = { workspace = true }
+tempfile = { workspace = true }
+xai-grok-test-support = { workspace = true }
 # `PagerArgs::try_parse_from` in the CLI-parsing unit tests (needs the
 # `clap::Parser` trait in scope).
 clap = { workspace = true, features = ["derive"] }
@@ -108,6 +112,9 @@ release-dist = [
     "stock",
     "xai-grok-pager/release-dist",
     ]
+# Keep MCP secrets under a key in the macOS Keychain / Windows Credential Manager. Not default:
+# only the macOS and Windows release jobs pass it, so test and dev builds never touch the keychain.
+os-keychain = ["xai-grok-secrets/os-keychain"]
 
 [lints]
 workspace = true

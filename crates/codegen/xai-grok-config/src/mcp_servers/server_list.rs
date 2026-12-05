@@ -5,9 +5,9 @@ use xai_acp_lib::acp;
 
 use crate::mcp_bearer_token_file::configured_bearer_token_file;
 use crate::mcp_servers::{
-    McpServerDetails, McpServerOAuth, McpServerSkipReason, McpServerSource, McpServerSources,
-    McpServerTimeouts, McpServerTransport, PluginMcpServers, SkippedMcpServer, config_toml,
-    json_config,
+    ConfiguredValue, McpServerDetails, McpServerOAuth, McpServerSkipReason, McpServerSource,
+    McpServerSources, McpServerTimeouts, McpServerTransport, PluginMcpServers, SecretRef,
+    SkippedMcpServer, config_toml, configured_values, json_config,
 };
 use crate::{McpPreferencesFile, McpServerConfig, McpServerProblemSeverity, McpSetupResolution};
 
@@ -78,6 +78,8 @@ impl<'a> DefinitionResolver<'a> {
                 return skipped(McpServerSkipReason::InvalidSetup { reason });
             }
         };
+        let secret_ref_keys = config.secret_ref_keys();
+        let configured_values = config.configured_values();
         config.expand_strings(self.substitute);
         let Some(transport) = config.resolve_transport(name) else {
             tracing::warn!(server = %name, "MCP server has an empty 'url'; skipping");
@@ -92,6 +94,8 @@ impl<'a> DefinitionResolver<'a> {
             timeouts: McpServerTimeouts::default(),
             disabled_tools: BTreeSet::new(),
             oauth: config.oauth_settings(),
+            secret_ref_keys,
+            configured_values,
         }))
     }
 }
@@ -221,6 +225,7 @@ impl UserMcpConfig {
                 // `McpServer` is #[non_exhaustive]; this ACP version has no other transport.
                 _ => continue,
             };
+            let configured_values = transport_configured_values(&transport);
             let replaced = list.servers.iter_mut().find(|known| known.name == name);
             let client = McpServerDetails {
                 oauth: replaced.as_ref().and_then(|known| known.oauth.clone()),
@@ -229,6 +234,8 @@ impl UserMcpConfig {
                 source: McpServerSource::Client,
                 timeouts: McpServerTimeouts::default(),
                 disabled_tools: BTreeSet::new(),
+                secret_ref_keys: BTreeSet::new(),
+                configured_values,
             };
             match replaced {
                 Some(known) => *known = client,
@@ -284,6 +291,12 @@ impl UserMcpConfig {
         for (source, parsed) in
             config_toml::toml_mcp_server_layers(&self.effective_config, project_configs)
         {
+            let written = match &source {
+                McpServerSource::UserConfig { path } | McpServerSource::ProjectConfig { path } => {
+                    configured_values::written_toml_values(path)
+                }
+                _ => HashMap::new(),
+            };
             for problem in parsed.problems {
                 if problem.severity == McpServerProblemSeverity::Error
                     && !definitions.claimed_timeouts.contains_key(&problem.server)
@@ -303,9 +316,19 @@ impl UserMcpConfig {
                 if definitions.claimed_timeouts.contains_key(&name) {
                     continue;
                 }
-                definitions
-                    .resolutions
-                    .push(resolver.resolve(&name, &config, source.clone()));
+                let mut resolution = resolver.resolve(&name, &config, source.clone());
+                if let (McpServerResolution::Server(details), Some(written)) =
+                    (&mut resolution, written.get(&name))
+                {
+                    // The loader already expanded `${VAR}` in this file: a value is a ref only
+                    // when the file has the ref itself.
+                    details.secret_ref_keys.retain(|key| {
+                        written
+                            .get(key)
+                            .is_none_or(|value| SecretRef::parse(value).is_some())
+                    });
+                }
+                definitions.resolutions.push(resolution);
                 if !config.enabled {
                     definitions.disabled.insert(name.clone());
                 }
@@ -341,6 +364,7 @@ pub(crate) fn non_toml_definitions(
         };
         let source = McpServerSource::Plugin {
             plugin_name: plugin.plugin_name.clone(),
+            id: plugin.id.clone(),
             path: plugin.root.clone(),
             scope: plugin.scope,
         };
@@ -395,6 +419,22 @@ pub(crate) fn non_toml_definitions(
         &resolver,
     ));
     definitions
+}
+
+/// The values a client sent, described as they came: the client already expanded any `${VAR}`.
+fn transport_configured_values(transport: &McpServerTransport) -> Vec<ConfiguredValue> {
+    let values = match transport {
+        McpServerTransport::Stdio { env, .. } => env,
+        McpServerTransport::Http { headers, .. } | McpServerTransport::Sse { headers, .. } => {
+            headers
+        }
+    };
+    let mut described: Vec<ConfiguredValue> = values
+        .iter()
+        .map(|(name, value)| ConfiguredValue::describe(name, value))
+        .collect();
+    described.sort_by(|a, b| a.name.cmp(&b.name));
+    described
 }
 
 fn merge_definitions(

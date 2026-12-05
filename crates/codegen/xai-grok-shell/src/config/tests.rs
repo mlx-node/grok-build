@@ -3284,7 +3284,7 @@ fn plugin_config_writes_keep_the_caller_local_set_live() {
     use std::rc::Rc;
     use std::time::Duration;
     let home = tempfile::tempdir().unwrap();
-    let held = crate::util::config::acquire_init_lock(home.path()).unwrap();
+    let held = xai_grok_config::config_write::ConfigWriteLock::acquire(home.path()).unwrap();
     let holder = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(300));
         drop(held);
@@ -3320,4 +3320,24 @@ fn plugin_config_writes_keep_the_caller_local_set_live() {
             }),
     );
     holder.join().unwrap();
+}
+/// `${VAR}` expands before the typed parse, so `credentials = "${VAR}"` reaches serde as the secret
+/// itself; the load error must name the expected table, never the value.
+#[test]
+#[serial_test::serial]
+fn a_credentials_string_fails_the_load_without_its_expanded_value() {
+    use xai_grok_test_support::EnvGuard;
+    let sentinel = "c6-sentinel-secret-9f3a";
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+            home.path().join("config.toml"),
+            "credentials = \"${GROK_TEST_CREDENTIALS_SECRET}\"\n",
+        )
+        .unwrap();
+    let _home = EnvGuard::set("GROK_HOME", home.path());
+    let _secret = EnvGuard::set("GROK_TEST_CREDENTIALS_SECRET", sentinel);
+    let err = load_agent_config_disk_only()
+        .expect_err("a string is not a [credentials] table");
+    assert!(!err.contains(sentinel), "the load error echoed the value: {err}");
+    assert!(err.contains("a [credentials] table"), "{err}");
 }

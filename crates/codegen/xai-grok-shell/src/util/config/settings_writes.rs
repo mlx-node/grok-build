@@ -108,12 +108,10 @@ pub async fn set_confirm_before_rewind(value: bool) -> Result<()> {
 }
 
 pub async fn set_dashboard_preview(value: bool) -> Result<()> {
-    rewrite_user_config_locked("dashboard preview", move |path| {
-        write_dashboard_preview(
-            path,
-            value,
-            crate::util::config::persist::atomic_write_follow_bound,
-        )
+    rewrite_user_config_locked("dashboard preview", move |lock, path| {
+        write_dashboard_preview(path, value, |slot, dest, content| {
+            crate::util::config::persist::atomic_write_follow_bound(lock, slot, dest, content)
+        })
     })
     .await
 }
@@ -138,13 +136,15 @@ pub(super) fn write_dashboard_preview(
 /// For keys `update_config` cannot express (a deletion, or a table `save_config_locked` does not merge).
 async fn rewrite_user_config_locked(
     what: &'static str,
-    rewrite: impl FnOnce(&Path) -> Result<()> + Send + 'static,
+    rewrite: impl FnOnce(&xai_grok_config::config_write::ConfigWriteLock, &Path) -> Result<()>
+    + Send
+    + 'static,
 ) -> Result<()> {
     let guard = crate::util::config::persist::lock_config_writes()
         .await
         .map_err(|error| anyhow::anyhow!("lock config.toml to save {what}: {error}"))?;
     guard
-        .run_blocking(move || rewrite(&crate::util::config::mcp::user_config_path()))
+        .run_blocking(move |lock| rewrite(lock, &crate::util::config::mcp::user_config_path()))
         .await
         .map_err(|error| anyhow::anyhow!("{what} persistence task failed: {error}"))?
 }
@@ -288,13 +288,10 @@ pub async fn set_trace_upload(value: bool) -> Result<()> {
 /// Persist or remove a registry `[features]` key in the user `config.toml`.
 /// `None` deletes the key so the remote and default tiers apply again.
 pub async fn set_feature_override(feature: Feature, value: Option<bool>) -> Result<()> {
-    rewrite_user_config_locked(feature.path(), move |path| {
-        write_feature_override(
-            path,
-            feature,
-            value,
-            crate::util::config::persist::atomic_write_follow_bound,
-        )
+    rewrite_user_config_locked(feature.path(), move |lock, path| {
+        write_feature_override(path, feature, value, |slot, dest, content| {
+            crate::util::config::persist::atomic_write_follow_bound(lock, slot, dest, content)
+        })
     })
     .await
 }

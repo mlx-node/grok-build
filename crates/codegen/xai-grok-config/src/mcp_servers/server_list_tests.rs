@@ -48,6 +48,8 @@ tool_timeouts = { search = 30 }
             },
             disabled_tools: BTreeSet::from(["delete".to_owned()]),
             oauth: None,
+            secret_ref_keys: BTreeSet::new(),
+            configured_values: vec![ConfiguredValue::describe("MODE", "read")],
         }],
         list.servers
     );
@@ -329,6 +331,8 @@ fn client_keeps_oauth_and_timeouts_when_the_toml_server_is_skipped() {
                         scopes: None,
                         callback_port: None,
                     }),
+                    secret_ref_keys: BTreeSet::new(),
+                    configured_values: Vec::new(),
                 }],
                 vec![skipped("linear", user_source(), reason)],
             ),
@@ -377,6 +381,8 @@ tool_timeout_sec = 600
                 scopes: None,
                 callback_port: None,
             }),
+            secret_ref_keys: BTreeSet::new(),
+            configured_values: Vec::new(),
         }],
         list.servers
     );
@@ -469,6 +475,7 @@ fn a_skipped_plugin_file_name_does_not_stay_skipped_when_inline_defines_it() {
         std::fs::write(&file, file_json).expect("plugin mcp.json");
         let plugin = PluginMcpServers {
             plugin_name: "acme".to_owned(),
+            id: "project/acme".to_owned(),
             root: root.clone(),
             data_dir: workspace.path().join("acme-data"),
             scope: McpServerScope::Project,
@@ -505,12 +512,15 @@ fn a_skipped_plugin_file_name_does_not_stay_skipped_when_inline_defines_it() {
                     },
                     source: McpServerSource::Plugin {
                         plugin_name: "acme".to_owned(),
+                        id: "project/acme".to_owned(),
                         path: root.clone(),
                         scope: McpServerScope::Project,
                     },
                     timeouts: McpServerTimeouts::default(),
                     disabled_tools: BTreeSet::new(),
                     oauth: None,
+                    secret_ref_keys: BTreeSet::new(),
+                    configured_values: Vec::new(),
                 }],
                 Vec::<SkippedMcpServer>::new(),
             ),
@@ -518,6 +528,43 @@ fn a_skipped_plugin_file_name_does_not_stay_skipped_when_inline_defines_it() {
             "{file_json}"
         );
     }
+}
+
+/// A `${VAR}` whose value is a ref is expanded like any value, and stays a literal: only a ref
+/// written in the config itself is a ref key.
+#[test]
+fn a_ref_that_only_appears_after_expansion_is_not_a_ref_key() {
+    const REF: &str = "secret:mcp.docs.env.DIRECT.3f9a1c07";
+    let config: McpServerConfig = toml::from_str(&format!(
+        "command = \"docs\"\nenv = {{ DIRECT = \"{REF}\", VIA_VAR = \"${{TOKEN_REF}}\" }}\n"
+    ))
+    .expect("stdio config");
+    let preferences = McpPreferencesFile::default();
+    let substitute = |value: &str| value.replace("${TOKEN_REF}", REF);
+    let resolver = DefinitionResolver {
+        preferences: &preferences,
+        substitute: &substitute,
+    };
+
+    let McpServerResolution::Server(server) = resolver.resolve("docs", &config, user_source())
+    else {
+        panic!("docs resolves");
+    };
+
+    let McpServerTransport::Stdio { mut env, .. } = server.transport.clone() else {
+        panic!("stdio transport");
+    };
+    env.sort();
+    assert_eq!(
+        (
+            vec![
+                ("DIRECT".to_owned(), REF.to_owned()),
+                ("VIA_VAR".to_owned(), REF.to_owned()),
+            ],
+            BTreeSet::from(["DIRECT".to_owned()]),
+        ),
+        (env, server.secret_ref_keys)
+    );
 }
 
 struct Workspace {

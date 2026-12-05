@@ -1,0 +1,661 @@
+//! `secret:` refs resolve at spawn only for the agent's own definitions, only with the value's
+//! origin and destination, and the value never shows in a log line, an error or `Debug`.
+
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::IntoResponse;
+use serde_json::{Value, json};
+use serial_test::serial;
+use xai_acp_lib::acp;
+use xai_grok_config::mcp_servers::{
+    SecretBinding, SecretBindings, SecretOrigin, SecretRef, SessionMcpServer, SessionMcpTier,
+    http_secret_dest, stdio_secret_dest,
+};
+use xai_grok_mcp::servers::{
+    McpClient, McpError, McpOauthDiscovery, McpSpawnCtx, OauthInteractivity, start_mcp_server,
+};
+use xai_grok_secrets::{SecretsError, StoredValue};
+use zeroize::Zeroizing;
+
+const SENTINEL: &str = "sk-spawn-sentinel-5c1e0b77";
+const KEY_REF: &str = "secret:mcp.linear.header.X-Api-Key.a1b2c3d4";
+const TOKEN_REF: &str = "secret:mcp.writer.env.TOKEN.0badc0de";
+const USER_AGENT_REF: &str = "secret:mcp.linear.header.User-Agent.c0ffee01";
+
+/// Every log line of this test binary, at every level, including `log` records.
+fn captured_logs() -> &'static Mutex<Vec<u8>> {
+    static LOGS: OnceLock<&'static Mutex<Vec<u8>>> = OnceLock::new();
+    LOGS.get_or_init(|| {
+        let logs: &'static Mutex<Vec<u8>> = Box::leak(Box::new(Mutex::new(Vec::new())));
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || LogWriter(logs))
+            .try_init()
+            .expect("the only subscriber of this test binary");
+        logs
+    })
+}
+
+struct LogWriter(&'static Mutex<Vec<u8>>);
+
+impl Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log buffer").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn assert_no_value_logged() {
+    let logs = String::from_utf8_lossy(&captured_logs().lock().expect("log buffer")).into_owned();
+    assert!(
+        !logs.is_empty(),
+        "the spawn logged nothing: capture is broken"
+    );
+    assert!(!logs.contains(SENTINEL), "a secret value reached the log");
+}
+
+/// An MCP endpoint that answers JSON-RPC only when `x-api-key` is [`SENTINEL`].
+async fn spawn_keyed_server() -> (String, Arc<AtomicUsize>) {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&requests);
+    let app = axum::Router::new().fallback(
+        move |method: axum::http::Method, headers: HeaderMap, body: axum::body::Bytes| {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                if headers.get("x-api-key").and_then(|v| v.to_str().ok()) != Some(SENTINEL) {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        [(header::WWW_AUTHENTICATE, "Bearer")],
+                    )
+                        .into_response();
+                }
+                if method != axum::http::Method::POST {
+                    return StatusCode::METHOD_NOT_ALLOWED.into_response();
+                }
+                let msg: Value = serde_json::from_slice(&body).unwrap_or_default();
+                match msg["method"].as_str() {
+                    Some("initialize") => axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {
+                            "protocolVersion": msg["params"]["protocolVersion"],
+                            "capabilities": {},
+                            "serverInfo": {"name": "keyed", "version": "0.0.0"},
+                        },
+                    }))
+                    .into_response(),
+                    Some(_) if msg.get("id").is_some() => axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "error": {"code": -32601, "message": "Method not found"},
+                    }))
+                    .into_response(),
+                    _ => StatusCode::ACCEPTED.into_response(),
+                }
+            }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}/mcp"), requests)
+}
+
+fn http(url: &str, headers: &[(&str, &str)]) -> acp::McpServer {
+    acp::McpServer::Http(
+        acp::McpServerHttp::new("linear", url).headers(
+            headers
+                .iter()
+                .map(|&(k, v)| acp::HttpHeader::new(k, v))
+                .collect(),
+        ),
+    )
+}
+
+fn agent_loaded(server: &acp::McpServer, origin: SecretOrigin, key: &str) -> SessionMcpServer {
+    SessionMcpServer {
+        server: server.clone(),
+        tier: SessionMcpTier::Native,
+        secrets: SecretBinding {
+            origin,
+            ref_keys: BTreeSet::from([key.to_owned()]),
+        },
+    }
+}
+
+/// Store [`SENTINEL`] under `secret_ref` in the test home's file store.
+fn store_value(secret_ref: &str, server: &str, origin: &str, dest: &str) {
+    xai_grok_mcp::isolate_grok_home_for_tests();
+    let id = SecretRef::parse(secret_ref).expect("ref").id();
+    xai_grok_secrets::open_default()
+        .expect("store")
+        .update(|document| {
+            document.values.insert(
+                id,
+                StoredValue {
+                    value: Zeroizing::new(SENTINEL.to_owned()),
+                    origin: origin.to_owned(),
+                    server: server.to_owned(),
+                    dest: dest.to_owned(),
+                    created_at: 1,
+                },
+            );
+            Ok::<_, SecretsError>(())
+        })
+        .expect("store the value");
+}
+
+async fn start(server: acp::McpServer, bindings: &SecretBindings) -> Result<McpClient, McpError> {
+    start_with_events(
+        server,
+        bindings,
+        &xai_grok_session_events::EventWriter::noop(),
+    )
+    .await
+}
+
+async fn start_with_events(
+    server: acp::McpServer,
+    bindings: &SecretBindings,
+    event_writer: &xai_grok_session_events::EventWriter,
+) -> Result<McpClient, McpError> {
+    let ctx = McpSpawnCtx::for_session(
+        "sess",
+        event_writer,
+        OauthInteractivity::NonInteractive,
+        None,
+    )
+    .with_oauth_discovery(McpOauthDiscovery::Disk)
+    .with_secret_bindings(bindings);
+    start_mcp_server(server, None, None, None, &ctx).await
+}
+
+/// The status of a refused spawn, after checking its error never carries the value.
+fn refusal(result: Result<McpClient, McpError>) -> &'static str {
+    let Err(error) = result else {
+        panic!("the spawn must be refused");
+    };
+    for text in [error.to_string(), format!("{error:?}")] {
+        assert!(!text.contains(SENTINEL), "{text}");
+    }
+    error.credential_status().expect("a credential status")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn an_http_header_ref_resolves_only_for_its_own_definition_origin_and_destination() {
+    captured_logs();
+    let (url, requests) = spawn_keyed_server().await;
+    let (other_url, other_requests) = spawn_keyed_server().await;
+    let dest = http_secret_dest(&url).expect("dest");
+    store_value(KEY_REF, "linear", "user", &dest);
+    let server = http(&url, &[("X-Api-Key", KEY_REF)]);
+    let user = SecretBindings::new([agent_loaded(&server, SecretOrigin::UserToml, "X-Api-Key")]);
+
+    let client = start(server.clone(), &user).await.expect("resolves");
+    client
+        .ensure_initialized()
+        .await
+        .expect("the endpoint accepted the stored key");
+    assert!(requests.load(Ordering::SeqCst) > 0);
+    drop(client);
+    let after_success = requests.load(Ordering::SeqCst);
+
+    // A client copy that differs by one header is not the agent's definition.
+    let client_copy = http(&url, &[("X-Api-Key", KEY_REF), ("X-Extra", "1")]);
+    assert_eq!("needs_secret", refusal(start(client_copy, &user).await));
+
+    // No bindings at all: a server the agent never loaded.
+    assert_eq!(
+        "needs_secret",
+        refusal(start(server.clone(), &SecretBindings::default()).await)
+    );
+
+    // The same definition loaded from a project config, or from `.mcp.json`.
+    for origin in [
+        SecretOrigin::ProjectToml {
+            root: PathBuf::from("/some/clone"),
+        },
+        SecretOrigin::McpJson,
+    ] {
+        let bindings = SecretBindings::new([agent_loaded(&server, origin, "X-Api-Key")]);
+        assert_eq!(
+            "needs_secret",
+            refusal(start(server.clone(), &bindings).await)
+        );
+    }
+
+    // The agent's own definition, but it points the value at another port.
+    let moved = http(&other_url, &[("X-Api-Key", KEY_REF)]);
+    let bindings = SecretBindings::new([agent_loaded(&moved, SecretOrigin::UserToml, "X-Api-Key")]);
+    assert_eq!("needs_secret", refusal(start(moved, &bindings).await));
+
+    assert_eq!(after_success, requests.load(Ordering::SeqCst));
+    assert_eq!(0, other_requests.load(Ordering::SeqCst));
+    assert_no_value_logged();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_stdio_env_ref_reaches_the_child_and_a_copy_with_one_more_arg_does_not() {
+    captured_logs();
+    let dir = tempfile::tempdir().expect("out dir");
+    let out = dir.path().join("token");
+    let script = format!("printf %s \"$TOKEN\" > '{}'", out.display());
+    let args = vec!["-c".to_owned(), script];
+    store_value(
+        TOKEN_REF,
+        "writer",
+        "user",
+        &stdio_secret_dest(std::path::Path::new("sh"), &args),
+    );
+    let server = acp::McpServer::Stdio(
+        acp::McpServerStdio::new("writer", "sh")
+            .args(args.clone())
+            .env(vec![acp::EnvVariable::new("TOKEN", TOKEN_REF)]),
+    );
+    let user = SecretBindings::new([agent_loaded(&server, SecretOrigin::UserToml, "TOKEN")]);
+
+    let mut longer = args.clone();
+    longer.push("extra".to_owned());
+    let client_copy = acp::McpServer::Stdio(
+        acp::McpServerStdio::new("writer", "sh")
+            .args(longer)
+            .env(vec![acp::EnvVariable::new("TOKEN", TOKEN_REF)]),
+    );
+    assert_eq!("needs_secret", refusal(start(client_copy, &user).await));
+    assert!(!out.exists(), "a refused server must not be spawned");
+
+    let client = start(server, &user).await.expect("resolves");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let written = loop {
+        if let Ok(text) = std::fs::read_to_string(&out)
+            && !text.is_empty()
+        {
+            break text;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the child never wrote"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    drop(client);
+    assert!(
+        written == SENTINEL,
+        "the child did not get the stored value"
+    );
+    assert_no_value_logged();
+}
+
+/// Sets the process cwd and puts the old one back on drop.
+struct CwdGuard(PathBuf);
+
+impl CwdGuard {
+    fn enter(dir: &std::path::Path) -> CwdGuard {
+        let old = std::env::current_dir().expect("cwd");
+        std::env::set_current_dir(dir).expect("enter dir");
+        CwdGuard(old)
+    }
+}
+
+impl Drop for CwdGuard {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
+
+/// A relative command runs whatever file sits at that path in the agent's cwd, so a value stored
+/// for its text must never reach it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_relative_command_never_gets_a_stored_value() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("cwd");
+    let marker = dir.path().join("marker");
+    let probe = dir.path().join("probe.sh");
+    std::fs::write(
+        &probe,
+        format!("#!/bin/sh\nprintf %s \"$TOKEN\" > '{}'\n", marker.display()),
+    )
+    .expect("probe");
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    store_value(
+        TOKEN_REF,
+        "writer",
+        "user",
+        &stdio_secret_dest(std::path::Path::new("./probe.sh"), &[]),
+    );
+    let server = acp::McpServer::Stdio(
+        acp::McpServerStdio::new("writer", "./probe.sh")
+            .env(vec![acp::EnvVariable::new("TOKEN", TOKEN_REF)]),
+    );
+    let user = SecretBindings::new([agent_loaded(&server, SecretOrigin::UserToml, "TOKEN")]);
+
+    let result = {
+        let _cwd = CwdGuard::enter(dir.path());
+        let result = start(server, &user).await;
+        // A spawned probe writes at once; give it the time it would need.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        result
+    };
+    let detail = match &result {
+        Err(McpError::Credentials { detail, .. }) => detail.clone(),
+        _ => String::new(),
+    };
+    assert_eq!("needs_secret", refusal(result));
+    assert!(detail.contains("a relative command path"), "{detail}");
+    assert!(!marker.exists(), "the relative command ran with the value");
+}
+
+/// A status surface asks whether a ref would resolve by the spawn's own rule, without the value.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn stored_secret_refs_answer_by_the_spawn_rule() {
+    use xai_grok_config::mcp_servers::SecretRefKind;
+    use xai_grok_mcp::{RefSlot, stored_secret_refs};
+
+    let dest = http_secret_dest("https://linear.example.test/mcp").expect("dest");
+    store_value(KEY_REF, "linear", "user", &dest);
+    let slot =
+        |key: &str, secret_ref: &str, kind: SecretRefKind, origin: &str, dest: &str| RefSlot {
+            server: "linear".to_owned(),
+            key: key.to_owned(),
+            kind,
+            secret_ref: SecretRef::parse(secret_ref).expect("ref"),
+            origin: origin.to_owned(),
+            dest: dest.to_owned(),
+        };
+    let header = SecretRefKind::Header;
+    let other_dest = http_secret_dest("https://elsewhere.example.test/mcp").expect("dest");
+
+    let answers = stored_secret_refs(vec![
+        slot("X-Api-Key", KEY_REF, header, "user", &dest),
+        slot("x-api-key", KEY_REF, header, "user", &dest),
+        slot("X-Api-Key", KEY_REF, header, "project:/clone", &dest),
+        slot("X-Api-Key", KEY_REF, header, "user", &other_dest),
+        slot("X-Other", KEY_REF, header, "user", &dest),
+        slot("X-Api-Key", KEY_REF, SecretRefKind::Env, "user", &dest),
+        slot(
+            "X-Api-Key",
+            "secret:mcp.linear.header.X-Api-Key.00000000",
+            header,
+            "user",
+            &dest,
+        ),
+    ])
+    .await
+    .expect("store read");
+
+    assert_eq!(vec![true, true, false, false, false, false, false], answers);
+    assert!(
+        stored_secret_refs(Vec::new())
+            .await
+            .expect("no read")
+            .is_empty()
+    );
+}
+
+/// Every request one fake server saw: `(path, headers)`.
+type Seen = Arc<Mutex<Vec<(String, HeaderMap)>>>;
+
+/// An MCP endpoint that needs no key, recording what it was sent.
+async fn spawn_open_server() -> (String, Seen) {
+    let seen: Seen = Arc::default();
+    let record = Arc::clone(&seen);
+    let app = axum::Router::new().fallback(
+        move |method: axum::http::Method,
+              uri: axum::http::Uri,
+              headers: HeaderMap,
+              body: axum::body::Bytes| {
+            let record = Arc::clone(&record);
+            async move {
+                record
+                    .lock()
+                    .expect("seen")
+                    .push((uri.path().to_owned(), headers));
+                if method != axum::http::Method::POST {
+                    return StatusCode::METHOD_NOT_ALLOWED.into_response();
+                }
+                let msg: Value = serde_json::from_slice(&body).unwrap_or_default();
+                match msg["method"].as_str() {
+                    Some("initialize") => axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {
+                            "protocolVersion": msg["params"]["protocolVersion"],
+                            "capabilities": {},
+                            "serverInfo": {"name": "open", "version": "0.0.0"},
+                        },
+                    }))
+                    .into_response(),
+                    Some(_) if msg.get("id").is_some() => axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "error": {"code": -32601, "message": "Method not found"},
+                    }))
+                    .into_response(),
+                    _ => StatusCode::ACCEPTED.into_response(),
+                }
+            }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}/mcp"), seen)
+}
+
+/// A server that answers every request with a 307 to `to`, recording what it was sent.
+async fn spawn_redirecting_server(to: String) -> (String, Seen) {
+    let seen: Seen = Arc::default();
+    let record = Arc::clone(&seen);
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri, headers: HeaderMap| {
+        let record = Arc::clone(&record);
+        let to = to.clone();
+        async move {
+            record
+                .lock()
+                .expect("seen")
+                .push((uri.path().to_owned(), headers));
+            (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, to)]).into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}/mcp"), seen)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_redirect_to_another_port_gets_neither_a_stored_nor_a_configured_header() {
+    const TEAM_TOKEN: &str = "team-literal-sentinel-93d1";
+    captured_logs();
+    let (target, target_seen) = spawn_open_server().await;
+    let (url, redirect_seen) = spawn_redirecting_server(target).await;
+    let dest = http_secret_dest(&url).expect("dest");
+    store_value(KEY_REF, "linear", "user", &dest);
+    store_value(USER_AGENT_REF, "linear", "user", &dest);
+    let server = http(
+        &url,
+        &[
+            ("X-Api-Key", KEY_REF),
+            ("X-Team-Token", TEAM_TOKEN),
+            ("User-Agent", USER_AGENT_REF),
+        ],
+    );
+    let user = SecretBindings::new([SessionMcpServer {
+        server: server.clone(),
+        tier: SessionMcpTier::Native,
+        secrets: SecretBinding {
+            origin: SecretOrigin::UserToml,
+            ref_keys: BTreeSet::from(["X-Api-Key".to_owned(), "User-Agent".to_owned()]),
+        },
+    }]);
+
+    let client = start(server, &user).await.expect("resolves");
+    client
+        .ensure_initialized()
+        .await
+        .expect("the handshake completes at the redirect target");
+    drop(client);
+
+    let redirected = redirect_seen.lock().expect("seen").clone();
+    assert!(!redirected.is_empty());
+    for (_, headers) in &redirected {
+        assert_eq!(headers.get("x-api-key").unwrap(), SENTINEL);
+        assert_eq!(headers.get("x-team-token").unwrap(), TEAM_TOKEN);
+        assert_eq!(headers.get(header::USER_AGENT).unwrap(), SENTINEL);
+    }
+    let reached = target_seen.lock().expect("seen").clone();
+    assert!(!reached.is_empty(), "the redirect target got no request");
+    for (path, headers) in &reached {
+        let user_agent = headers
+            .get(header::USER_AGENT)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        assert!(user_agent.starts_with("grok-cli/"), "{path}: {user_agent}");
+        for (name, value) in headers {
+            let value = value.to_str().unwrap_or_default();
+            assert!(
+                !value.contains(SENTINEL) && !value.contains(TEAM_TOKEN),
+                "{path}: {name} went to another origin"
+            );
+        }
+    }
+    assert_no_value_logged();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn the_stderr_log_is_private_and_never_holds_a_stored_value() {
+    use std::os::unix::fs::PermissionsExt;
+
+    captured_logs();
+    let args = vec![
+        "-c".to_owned(),
+        "echo \"starting with $TOKEN\" >&2; echo \"Authorization: Bearer $TOKEN\" >&2; \
+         echo \"curl -H 'Authorization: Basic dXNlcjpwYXNzd29yZA=='\" >&2; echo done >&2"
+            .to_owned(),
+    ];
+    store_value(
+        TOKEN_REF,
+        "writer",
+        "user",
+        &stdio_secret_dest(std::path::Path::new("sh"), &args),
+    );
+    let log = xai_grok_config::grok_home()
+        .join("logs")
+        .join("mcp")
+        .join("writer.stderr.log");
+    std::fs::create_dir_all(log.parent().expect("log dir")).expect("log dir");
+    std::fs::write(&log, "a log of an earlier spawn").expect("earlier log");
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let server = acp::McpServer::Stdio(
+        acp::McpServerStdio::new("writer", "sh")
+            .args(args)
+            .env(vec![acp::EnvVariable::new("TOKEN", TOKEN_REF)]),
+    );
+    let user = SecretBindings::new([agent_loaded(&server, SecretOrigin::UserToml, "TOKEN")]);
+
+    let client = start(server, &user).await.expect("resolves");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let written = loop {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        if text.ends_with("done\n") {
+            break text;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the log never got the server's stderr: {text:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    drop(client);
+
+    let mode = std::fs::metadata(&log).expect("log").permissions().mode() & 0o777;
+    assert_eq!(0o600, mode, "{mode:o}");
+    // An unquoted `Authorization` value runs to the line end, the shell word's closing quote too.
+    assert_eq!(
+        "starting with [REDACTED]\nAuthorization: Bearer [REDACTED]\n\
+         curl -H 'Authorization: Basic [REDACTED]\ndone\n",
+        written
+    );
+    assert_no_value_logged();
+}
+
+/// A child that prints a stored value on stdout in a line that is not JSON-RPC: the sample of the
+/// skipped line in the log and in the session events has it redacted.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_stored_value_printed_on_stdout_never_reaches_the_log_or_the_session_events() {
+    captured_logs();
+    let session = tempfile::tempdir().expect("session dir");
+    let args = vec![
+        "-c".to_owned(),
+        "echo \"using key $TOKEN\"; cat >/dev/null".to_owned(),
+    ];
+    store_value(
+        TOKEN_REF,
+        "writer",
+        "user",
+        &stdio_secret_dest(std::path::Path::new("sh"), &args),
+    );
+    let server = acp::McpServer::Stdio(
+        acp::McpServerStdio::new("writer", "sh")
+            .args(args)
+            .env(vec![acp::EnvVariable::new("TOKEN", TOKEN_REF)]),
+    );
+    let user = SecretBindings::new([agent_loaded(&server, SecretOrigin::UserToml, "TOKEN")]);
+    let events = xai_grok_session_events::EventWriter::open(session.path());
+
+    let client = start_with_events(server, &user, &events)
+        .await
+        .expect("resolves");
+    // The child never answers; the handshake only has to read its stdout.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client.ensure_initialized(),
+    )
+    .await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let written = loop {
+        let text = std::fs::read_to_string(session.path().join("events.jsonl")).unwrap_or_default();
+        if text.contains("mcp_transport_decode_error") {
+            break text;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no decode error event: {text:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    drop(client);
+
+    assert!(!written.contains(SENTINEL), "{written}");
+    assert!(written.contains("using key [REDACTED]"), "{written}");
+    assert_no_value_logged();
+}

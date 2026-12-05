@@ -14,6 +14,7 @@ pub use sources::{load_filtered_marketplace_sources, load_marketplace_sources};
 pub(crate) use acquire::marketplace_require_sha;
 
 use std::path::{Path, PathBuf};
+use xai_grok_config::config_write::ConfigWriteLock;
 
 use xai_grok_agent::plugins::discovery::PluginScope;
 use xai_grok_agent::plugins::git_install::{self, UpdateStatus};
@@ -1173,8 +1174,9 @@ pub fn uninstall_marketplace_source_plugins(
 }
 
 /// The ONE add-write core (modal + CLI): appends a `[[marketplace.sources]]` entry and the official
-/// flag in one atomic write (idempotent); callers hold the config-init flock across check→write.
+/// flag in one atomic write (idempotent) under the caller's config lock, held across check→write.
 pub fn add_marketplace_source(
+    lock: &ConfigWriteLock,
     config_path: &Path,
     name: &str,
     source: &MarketplaceAddInput,
@@ -1252,7 +1254,7 @@ pub fn add_marketplace_source(
         );
     }
 
-    crate::util::config::atomic_write_follow_bound(config_path, &dest, &doc.to_string())
+    crate::util::config::atomic_write_follow_bound(lock, config_path, &dest, &doc.to_string())
 }
 
 /// Remove a `[[marketplace.sources]]` entry matching `git` or `path`.
@@ -1313,9 +1315,10 @@ pub enum MarketplaceSourceRemoval {
     NotFound,
 }
 
-/// The ONE remove-write core (modal + CLI); callers hold the config-init flock across check→write.
+/// The ONE remove-write core (modal + CLI), under the caller's config lock held across check→write.
 /// Always leaves `official_marketplace_auto_installed` set so auto-register can't re-add the source.
 pub fn remove_marketplace_source_from_stores(
+    lock: &ConfigWriteLock,
     config_path: &Path,
     source_identity: &str,
 ) -> std::io::Result<MarketplaceSourceRemoval> {
@@ -1327,11 +1330,11 @@ pub fn remove_marketplace_source_from_stores(
         } else {
             removed
         };
-        crate::util::config::atomic_write_follow_bound(config_path, &dest, &final_content)?;
+        crate::util::config::atomic_write_follow_bound(lock, config_path, &dest, &final_content)?;
         return Ok(MarketplaceSourceRemoval::ConfigToml);
     }
     if try_remove_source_from_json_files(source_identity) {
-        if is_official && let Err(e) = set_official_marketplace_auto_installed(config_path) {
+        if is_official && let Err(e) = set_official_marketplace_auto_installed(lock, config_path) {
             tracing::warn!(
                 error = %e,
                 path = %config_path.display(),
@@ -1373,21 +1376,28 @@ pub(crate) fn set_marketplace_bool_flag_in_toml(
 }
 
 /// Set `[marketplace].<key> = true` in `config_path` via atomic replace.
-pub(crate) fn set_marketplace_bool_flag(config_path: &Path, key: &str) -> std::io::Result<()> {
+pub(crate) fn set_marketplace_bool_flag(
+    lock: &ConfigWriteLock,
+    config_path: &Path,
+    key: &str,
+) -> std::io::Result<()> {
     if let Some(parent) = config_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let (dest, existing) = crate::util::config::read_follow_bound(config_path)?;
     let updated = set_marketplace_bool_flag_in_toml(&existing, key)?;
-    crate::util::config::atomic_write_follow_bound(config_path, &dest, &updated)
+    crate::util::config::atomic_write_follow_bound(lock, config_path, &dest, &updated)
 }
 
 pub(crate) fn set_official_flag_in_toml(content: &str) -> std::io::Result<String> {
     set_marketplace_bool_flag_in_toml(content, OFFICIAL_MARKETPLACE_FLAG)
 }
 
-pub(crate) fn set_official_marketplace_auto_installed(config_path: &Path) -> std::io::Result<()> {
-    set_marketplace_bool_flag(config_path, OFFICIAL_MARKETPLACE_FLAG)
+pub(crate) fn set_official_marketplace_auto_installed(
+    lock: &ConfigWriteLock,
+    config_path: &Path,
+) -> std::io::Result<()> {
+    set_marketplace_bool_flag(lock, config_path, OFFICIAL_MARKETPLACE_FLAG)
 }
 
 /// Try removing a source from `settings.json` / `known_marketplaces.json` under

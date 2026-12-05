@@ -723,6 +723,8 @@ pub struct AppView {
     /// Passed to `show_ephemeral_tip`, which increments the matching key in place.
     /// In-memory only and per-session: never persisted to disk, so each pager run starts fresh (count 0).
     pub tip_seen_counts: std::collections::HashMap<&'static str, u32>,
+    /// Keys of the credential store notices already shown; each is shown once per process.
+    pub shown_credential_notices: std::collections::HashSet<String>,
     /// Session-wide: /copy or /export ran. Suppresses the export-copy tip on every view.
     pub export_copy_slash_used: bool,
     /// Terminal height (rows) from startup / the last `Event::Resize`.
@@ -1003,6 +1005,7 @@ impl AppView {
             contextual_hints: Default::default(),
             remote_contextual_hints: None,
             tip_seen_counts: Default::default(),
+            shown_credential_notices: Default::default(),
             export_copy_slash_used: false,
             last_known_terminal_rows: 0,
             small_screen_tip_evaluated: false,

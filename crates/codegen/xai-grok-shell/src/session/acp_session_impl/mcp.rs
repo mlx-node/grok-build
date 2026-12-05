@@ -243,6 +243,7 @@ impl SessionActor {
         let session_id = self.session_info.id.0.as_ref();
         let oauth_config_map = self.spawn_oauth_config_map(cwd);
         let byo_config = oauth_config_map.get(server_name).cloned();
+        let secret_bindings = self.spawn_secret_bindings(cwd, std::slice::from_ref(&server_config));
         let event_writer = self.events.writer();
         let ctx = crate::session::mcp_servers::McpSpawnCtx::for_session(
             session_id,
@@ -250,7 +251,8 @@ impl SessionActor {
             crate::session::mcp_servers::OauthInteractivity::Interactive,
             self.tool_context.process_scope.as_ref(),
         )
-        .with_oauth_discovery(discovery);
+        .with_oauth_discovery(discovery)
+        .with_secret_bindings(&secret_bindings);
         let new_client = crate::session::mcp_servers::start_mcp_server(
             server_config.clone(),
             Some(cwd),
@@ -391,6 +393,21 @@ impl SessionActor {
             self.emit_mcp_tools_changed_notifications(all_ui_tools);
         }
     }
+    /// The secret bindings every spawn path must use: the session's own definitions of `servers`,
+    /// with the origin each came from (see [`crate::session::managed_mcp::secret_bindings_for`]).
+    pub(super) fn spawn_secret_bindings(
+        &self,
+        cwd: &std::path::Path,
+        servers: &[acp::McpServer],
+    ) -> xai_grok_config::mcp_servers::SecretBindings {
+        let plugin_registry_snapshot = self.plugin_registry.borrow().clone();
+        crate::session::managed_mcp::secret_bindings_for(
+            servers,
+            cwd,
+            plugin_registry_snapshot.as_deref(),
+            &self.rebuild_spec.compat,
+        )
+    }
     /// The OAuth config map every spawn path must use.
     /// It merges the config file's own OAuth settings with plugin-provided OAuth (client IDs, callbacks) for plugin MCP servers.
     /// Both initial init and the unreachable respawn share it, so a recovered plugin server keeps its OAuth identity.
@@ -438,13 +455,15 @@ impl SessionActor {
         );
         let cwd = std::path::Path::new(&self.session_info.cwd);
         let oauth_config_map = self.spawn_oauth_config_map(cwd);
+        let secret_bindings = self.spawn_secret_bindings(cwd, &configs);
         let spawn_writer = self.events.writer();
         let ctx = crate::session::mcp_servers::McpSpawnCtx::for_session(
             self.session_info.id.0.as_ref(),
             &spawn_writer,
             OauthInteractivity::from_non_interactive(self.attach_non_interactive.get()),
             self.tool_context.process_scope.as_ref(),
-        );
+        )
+        .with_secret_bindings(&secret_bindings);
         let results = crate::session::mcp_servers::start_mcp_servers(
             configs,
             Some(cwd),
@@ -584,6 +603,11 @@ impl SessionActor {
             state.record_init_failure(server_name, true, None);
         } else if error.is_transient_connectivity() {
             state.settle_unreachable_attempt_failed(server_name, token, detail());
+        } else if let Some(status) = error.credential_status() {
+            if !state.settle_unreachable_attempt_unretryable(server_name, token) {
+                return;
+            }
+            state.record_credential_failure(server_name, status, detail());
         } else {
             if !state.settle_unreachable_attempt_unretryable(server_name, token) {
                 return;
@@ -1012,13 +1036,15 @@ impl SessionActor {
         let (_, oauth_config_map) =
             crate::util::config::load_mcp_servers_with_oauth(cwd, &self.rebuild_spec.compat);
         let byo_config = oauth_config_map.get(server).cloned();
+        let secret_bindings = self.spawn_secret_bindings(cwd, std::slice::from_ref(&server_config));
         let event_writer = self.events.writer();
         let ctx = crate::session::mcp_servers::McpSpawnCtx::for_session(
             session_id,
             &event_writer,
             OauthInteractivity::from_non_interactive(self.attach_non_interactive.get()),
             self.tool_context.process_scope.as_ref(),
-        );
+        )
+        .with_secret_bindings(&secret_bindings);
         let new_client = crate::session::mcp_servers::start_mcp_server(
             server_config.clone(),
             Some(cwd),
@@ -1375,13 +1401,15 @@ impl SessionActor {
         tokio::task::yield_now().await;
         let cwd = std::path::Path::new(&self.session_info.cwd);
         let oauth_config_map = self.spawn_oauth_config_map(cwd);
+        let secret_bindings = self.spawn_secret_bindings(cwd, &configs_to_start);
         let spawn_writer = self.events.writer();
         let ctx = crate::session::mcp_servers::McpSpawnCtx::for_session(
             session_id,
             &spawn_writer,
             OauthInteractivity::from_non_interactive(self.attach_non_interactive.get()),
             self.tool_context.process_scope.as_ref(),
-        );
+        )
+        .with_secret_bindings(&secret_bindings);
         let Ok(mcp_results) = generation
             .or_cancel(build_pending_clients(
                 &self.mcp_state,
@@ -1399,6 +1427,7 @@ impl SessionActor {
         tokio::task::yield_now().await;
         let mut spawn_auth_failures: Vec<String> = Vec::new();
         let mut spawn_unreachable_failures: Vec<(String, String)> = Vec::new();
+        let mut spawn_credential_failures: Vec<(String, &'static str, String)> = Vec::new();
         let mcp_clients: Vec<_> = mcp_results
             .into_iter()
             .filter_map(|result| match result {
@@ -1413,6 +1442,8 @@ impl SessionActor {
                         spawn_auth_failures.push(sname.clone());
                     } else if e.is_unreachable() && sname != "unknown" {
                         spawn_unreachable_failures.push((sname.clone(), e.to_string()));
+                    } else if let Some(status) = e.credential_status() {
+                        spawn_credential_failures.push((sname.clone(), status, e.to_string()));
                     }
                     let cfg = claim
                         .configs
@@ -1455,6 +1486,10 @@ impl SessionActor {
                         spawn_unreachable_failures.iter().find(|(n, _)| n == name)
                     {
                         mcp_state.record_unreachable_failure(name, detail.clone());
+                    } else if let Some((_, status, detail)) =
+                        spawn_credential_failures.iter().find(|(n, _, _)| n == name)
+                    {
+                        mcp_state.record_credential_failure(name, status, detail.clone());
                     }
                     mcp_state.mark_server_ready(name);
                 }

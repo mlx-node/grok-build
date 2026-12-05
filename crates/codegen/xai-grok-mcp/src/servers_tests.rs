@@ -10,6 +10,7 @@ async fn resilient_transport_skips_undecodable_line_and_keeps_stream_alive() {
         tokio::io::sink(),
         "fwbuild".to_string(),
         xai_grok_session_events::EventWriter::noop(),
+        Vec::new(),
     );
 
     let valid = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
@@ -31,6 +32,52 @@ async fn resilient_transport_skips_undecodable_line_and_keeps_stream_alive() {
     assert!(
         transport.receive().await.is_none(),
         "only a genuine end-of-stream yields None"
+    );
+}
+
+/// A stored value and a bearer token on an undecodable line are redacted before the sample is cut,
+/// so a value that straddles the cut leaves no prefix behind.
+#[tokio::test]
+async fn a_decode_error_sample_is_scrubbed_before_it_is_cut() {
+    const STORED: &str = "sk-stored-value-0d4e9b";
+    const BEARER: &str = "bearer-token-77a1c3";
+    let session = tempfile::tempdir().unwrap();
+    let (mut server_out, client_in) = tokio::io::duplex(64 * 1024);
+    let mut transport = ResilientRwTransport::new(
+        client_in,
+        tokio::io::sink(),
+        "s".to_string(),
+        xai_grok_session_events::EventWriter::open(session.path()),
+        vec![zeroize::Zeroizing::new(STORED.to_owned())],
+    );
+
+    let valid = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
+    let straddling = format!("{}{STORED}", "x".repeat(DECODE_ERROR_SAMPLE_LEN - 4));
+    server_out
+        .write_all(
+            format!("{straddling}\nusing {STORED}\nAuthorization: Bearer {BEARER}\n{valid}\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    drop(server_out);
+    assert!(transport.receive().await.is_some());
+
+    let events = std::fs::read_to_string(session.path().join("events.jsonl")).unwrap();
+    let samples: Vec<String> = events
+        .lines()
+        .map(|line| {
+            let event: serde_json::Value = serde_json::from_str(line).unwrap();
+            event["sample"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(
+        vec![
+            format!("{}[RED", "x".repeat(DECODE_ERROR_SAMPLE_LEN - 4)),
+            "using [REDACTED]".to_owned(),
+            "Authorization: Bearer [REDACTED]".to_owned(),
+        ],
+        samples
     );
 }
 
@@ -223,6 +270,20 @@ fn apply_user_agent_policy_preserves_figma_attribution() {
     );
 }
 
+/// The `User-Agent` a redirect to another origin gets never comes from config or the store.
+#[test]
+fn policy_user_agent_is_the_default_for_the_server() {
+    let versioned = format!("grok-cli/{}", xai_grok_version::VERSION);
+    assert_eq!(
+        policy_user_agent("linear", "https://mcp.linear.app/mcp"),
+        versioned.as_str()
+    );
+    assert_eq!(
+        policy_user_agent("other", "https://mcp.figma.com/mcp"),
+        "grok-cli"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn safe_stdio_child_drop_without_entered_runtime_reaps_child() {
@@ -240,6 +301,7 @@ fn safe_stdio_child_drop_without_entered_runtime_reaps_child() {
             None,
             "test".to_string(),
             xai_grok_session_events::EventWriter::noop(),
+            Vec::new(),
         )
         .await
         .expect("spawn test child");
@@ -285,6 +347,7 @@ async fn scope_kill_all_reaps_enrolled_mcp_child_while_owner_wedged() {
         Some(&scope),
         "wedge-test".to_string(),
         xai_grok_session_events::EventWriter::noop(),
+        Vec::new(),
     )
     .await
     .expect("spawn enrolled MCP child");
@@ -4255,8 +4318,12 @@ async fn ensure_initialized_inflight_wait_times_out_when_holder_silent() {
 
 #[tokio::test]
 async fn ensure_initialized_drop_guard_restores_state_after_holder_aborted() {
+    // A listener that is never accepted from: the kernel completes the connect
+    // and the request is never answered, so the holder stays in the handshake.
+    // An unroutable address fails at once on hosts with no route to it.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let config = HttpConfig {
-        url: "http://192.0.2.1:1/unreachable".to_string(),
+        url: format!("http://{}/mcp", silent.local_addr().unwrap()),
         headers: vec![],
         local_agent_endpoint: false,
         ..HttpConfig::default()
@@ -4279,6 +4346,12 @@ async fn ensure_initialized_drop_guard_restores_state_after_holder_aborted() {
     loop {
         if matches!(&*client.state.lock().await, ClientState::Initializing) {
             break;
+        }
+        if holder.is_finished() {
+            panic!(
+                "holder finished before the handshake could be aborted: {:?}",
+                holder.await.map(|result| result.map(|_| ()))
+            );
         }
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
@@ -4612,6 +4685,7 @@ fn probe_ctx<'a>(
         scope: None,
         discovery: McpOauthDiscovery::Network,
         send_grok_agent_id_header: false,
+        secret_bindings: None,
     }
 }
 
@@ -4997,6 +5071,7 @@ async fn spawn_into_a_closed_scope_fails_fast() {
         Some(&scope),
         "closed-scope".to_string(),
         xai_grok_session_events::EventWriter::noop(),
+        Vec::new(),
     )
     .await;
 
@@ -5026,6 +5101,65 @@ fn unreachable_error_is_retryable_not_auth() {
         }
         .is_auth_rejection()
     );
+}
+
+/// An unreadable credential store is neither an auth verdict (a browser sign-in cannot help) nor a
+/// connectivity blip; it keeps its status for the auth status reply.
+#[test]
+fn credential_store_error_is_not_auth_and_keeps_its_status() {
+    let err = McpError::Credentials {
+        server: "srv".to_string(),
+        status: "credentials_locked",
+        detail: "the system keychain is locked; unlock it and try again".to_string(),
+    };
+    assert!(!err.is_auth_rejection());
+    assert!(!err.is_unreachable());
+    assert!(!err.is_transient_connectivity());
+    assert!(!err.is_connect_failure());
+    assert_eq!(err.server_name(), Some("srv"));
+    assert_eq!(err.credential_status(), Some("credentials_locked"));
+    assert_eq!(
+        McpError::AuthRequired {
+            server: "srv".to_string()
+        }
+        .credential_status(),
+        None
+    );
+}
+
+#[test]
+fn credential_failures_are_recorded_with_status_and_cleared_with_init_failed() {
+    let mut state = McpState::new(vec![
+        make_http_server("locked", "https://a.example/mcp"),
+        make_http_server("other", "https://b.example/mcp"),
+    ]);
+    state.record_init_failure("locked", true, None);
+    state.record_credential_failure(
+        "locked",
+        "credentials_locked",
+        "keychain locked".to_string(),
+    );
+    assert!(
+        !state.auth_required.contains("locked"),
+        "a store failure is not a missing sign-in"
+    );
+    assert_eq!(
+        state.init_failed.get("locked").map(String::as_str),
+        Some("keychain locked")
+    );
+    let failures: Vec<_> = state
+        .credential_failures()
+        .map(|(name, status)| (name.clone(), status))
+        .collect();
+    assert_eq!(failures, vec![("locked".to_string(), "credentials_locked")]);
+
+    state.clear_init_failed("locked");
+    assert_eq!(state.credential_failures().count(), 0);
+    assert!(!state.init_failed.contains_key("locked"));
+
+    state.record_credential_failure("other", "credentials_moved", "moved".to_string());
+    assert!(state.update_configs(vec![make_http_server("other", "https://c.example/mcp")]));
+    assert_eq!(state.credential_failures().count(), 0);
 }
 
 /// Candidates are returned only when the cooldown expired AND the server is still configured.
@@ -5685,4 +5819,215 @@ async fn completed_tool_call_sends_no_cancellation() {
     ));
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(cancellations(&received).is_empty());
+}
+
+fn locked_store() -> crate::credentials::McpCredentialError {
+    xai_grok_secrets::SecretsError::Locked.into()
+}
+
+/// A server with no OAuth and no stream on GET: GET answers 405, POST answers `post_status` and
+/// records its headers.
+async fn spawn_server_without_oauth(
+    post_status: axum::http::StatusCode,
+) -> (String, FakeStreamableHttpHandles) {
+    use axum::response::IntoResponse;
+    let handles = FakeStreamableHttpHandles {
+        post_headers: Arc::new(parking_lot::Mutex::new(None)),
+    };
+    let post_handles = handles.clone();
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::get(|| async { axum::http::StatusCode::METHOD_NOT_ALLOWED }).post(
+            move |headers: axum::http::HeaderMap| async move {
+                *post_handles.post_headers.lock() = Some(headers);
+                post_status.into_response()
+            },
+        ),
+    );
+    (spawn_test_http_server(app).await, handles)
+}
+
+/// A locked or unreadable store does not stop a server that answers without a sign-in.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_store_connects_a_server_that_needs_no_sign_in() {
+    for status in [
+        axum::http::StatusCode::OK,
+        axum::http::StatusCode::BAD_REQUEST,
+    ] {
+        let (url, handles) = spawn_server_without_oauth(status).await;
+        let decision = decide_http_auth_without_store("fake", &url, &[], locked_store()).await;
+        assert!(
+            matches!(decision, HttpAuthDecision::NoOauthSupport),
+            "{status}"
+        );
+        assert!(
+            handles.post_headers.lock().is_some(),
+            "decided by the probe"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_store_probes_with_the_configured_headers() {
+    let (url, handles) = spawn_server_without_oauth(axum::http::StatusCode::OK).await;
+    let headers = [("X-Api-Key".to_string(), "key-123".to_string())];
+    let decision = decide_http_auth_without_store("fake", &url, &headers, locked_store()).await;
+    assert!(matches!(decision, HttpAuthDecision::NoOauthSupport));
+    let captured = handles.post_headers.lock().take().expect("probe POST");
+    assert_eq!(
+        header_values(
+            &captured,
+            axum::http::header::HeaderName::from_static("x-api-key")
+        ),
+        vec!["key-123".to_string()]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_store_keeps_its_error_for_a_server_that_challenges() {
+    for status in [
+        axum::http::StatusCode::UNAUTHORIZED,
+        axum::http::StatusCode::FORBIDDEN,
+    ] {
+        let (url, _handles) = spawn_fake_streamable_http(status).await;
+        match decide_http_auth_without_store("fake", &url, &[], locked_store()).await {
+            HttpAuthDecision::CredentialsUnavailable(e) => {
+                assert_eq!(e.status(), "credentials_locked", "{status}");
+            }
+            HttpAuthDecision::NeedsInteractiveLogin => {
+                panic!("{status}: a sign-in cannot help while the store is locked")
+            }
+            _ => panic!("{status}: not the store error"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_store_with_an_unreachable_server_is_unreachable() {
+    let (url, _handles) =
+        spawn_fake_streamable_http(axum::http::StatusCode::SERVICE_UNAVAILABLE).await;
+    let decision = decide_http_auth_without_store("fake", &url, &[], locked_store()).await;
+    assert!(matches!(decision, HttpAuthDecision::Unreachable));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_stored_entry_keeps_its_error_without_a_request() {
+    let (url, handles) = spawn_fake_streamable_http(axum::http::StatusCode::OK).await;
+    let error = crate::credentials::McpCredentialError::Entry {
+        server: "fake".to_string(),
+        detail: "unexpected shape at line 1 column 2".to_string(),
+    };
+    let decision = decide_http_auth_without_store("fake", &url, &[], error).await;
+    assert!(matches!(
+        decision,
+        HttpAuthDecision::CredentialsUnavailable(ref e) if e.status() == "credentials_error"
+    ));
+    assert!(
+        handles.post_headers.lock().is_none(),
+        "the store holds a sign-in for it: no probe"
+    );
+}
+
+/// A server with public tools: it answers a POST that carries no credentials, and it also
+/// publishes OAuth authorization-server metadata (and, with `resource_metadata`, the
+/// protected-resource document that names it).
+async fn spawn_public_server_offering_oauth(resource_metadata: bool) -> String {
+    use axum::response::IntoResponse;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("{base}/mcp");
+    let authorization_server = serde_json::json!({
+        "issuer": base,
+        "authorization_endpoint": format!("{base}/authorize"),
+        "token_endpoint": format!("{base}/token"),
+        "response_types_supported": ["code"],
+        "code_challenge_methods_supported": ["S256"],
+    });
+    let resource = serde_json::json!({ "resource": url, "authorization_servers": [base] });
+    let app = axum::Router::new()
+        .route(
+            "/mcp",
+            axum::routing::post(|| async { axum::http::StatusCode::OK }),
+        )
+        .fallback(move |req: axum::extract::Request| {
+            let authorization_server = authorization_server.clone();
+            let resource = resource.clone();
+            async move {
+                let path = req.uri().path();
+                if resource_metadata && path.starts_with("/.well-known/oauth-protected-resource") {
+                    return axum::Json(resource).into_response();
+                }
+                if path == "/.well-known/oauth-authorization-server" {
+                    return axum::Json(authorization_server).into_response();
+                }
+                axum::http::StatusCode::NOT_FOUND.into_response()
+            }
+        });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    url
+}
+
+/// The store may hold a sign-in for a server that offers OAuth, and nothing outside the store
+/// says whether it does: the store error stands even though the server answers anonymously.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_store_keeps_its_error_for_a_server_that_offers_oauth() {
+    for resource_metadata in [false, true] {
+        let url = spawn_public_server_offering_oauth(resource_metadata).await;
+        let decision = decide_http_auth_without_store("fake", &url, &[], locked_store()).await;
+        assert!(
+            matches!(
+                decision,
+                HttpAuthDecision::CredentialsUnavailable(ref e) if e.status() == "credentials_locked"
+            ),
+            "resource metadata {resource_metadata}: the store error must stand"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oauth_offer_is_read_from_metadata_alone() {
+    for resource_metadata in [false, true] {
+        let url = spawn_public_server_offering_oauth(resource_metadata).await;
+        assert!(
+            matches!(oauth_offered("fake", &url).await, OauthOffer::Offered),
+            "resource metadata {resource_metadata}"
+        );
+    }
+
+    let (url, _handles) = spawn_server_without_oauth(axum::http::StatusCode::OK).await;
+    assert!(matches!(
+        oauth_offered("fake", &url).await,
+        OauthOffer::NotOffered
+    ));
+
+    let failing = spawn_test_http_server(
+        axum::Router::new().fallback(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+    )
+    .await;
+    assert!(matches!(
+        oauth_offered("fake", &failing).await,
+        OauthOffer::Unknown
+    ));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed = format!("http://{}/mcp", listener.local_addr().unwrap());
+    drop(listener);
+    assert!(matches!(
+        oauth_offered("fake", &closed).await,
+        OauthOffer::Unreachable
+    ));
+}
+
+/// A server that streams on any GET keeps discovery from finishing: whether it offers OAuth stays
+/// unknown, so the store error stands (fail closed) even though it answers anonymously.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_store_keeps_its_error_when_discovery_cannot_finish() {
+    let (url, _handles) = spawn_fake_streamable_http(axum::http::StatusCode::OK).await;
+    let decision = decide_http_auth_without_store("fake", &url, &[], locked_store()).await;
+    assert!(matches!(
+        decision,
+        HttpAuthDecision::CredentialsUnavailable(ref e) if e.status() == "credentials_locked"
+    ));
 }

@@ -32,6 +32,8 @@ tracing = { workspace = true }
 url = { workspace = true }
 webbrowser = { workspace = true }
 xai-grok-config = { workspace = true }
+xai-grok-secrets = { workspace = true }
+zeroize = { workspace = true }
 
 # For mcp_http_client.rs (rmcp trait signatures). Must match rmcp 3.x's own
 # versions or the trait types won't unify.
@@ -58,6 +60,8 @@ libc = { workspace = true }
 [dev-dependencies]
 # Serializes the integration tests that share the process-global $GROK_HOME.
 serial_test = { workspace = true }
+# `fmt`: the secret ref spawn test captures every log line of a spawn to check no value leaks.
+tracing-subscriber = { workspace = true, features = ["fmt"] }
 # `test-util` enables `tokio::time::pause` / `advance`, required by
 # the deterministic timing tests in `liveness.rs`.
 tokio = { workspace = true, features = ["test-util"] }

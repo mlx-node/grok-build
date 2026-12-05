@@ -1474,8 +1474,8 @@ pub enum Effect {
     /// config-init flock, so it must run off the render path.
     PersistPluginCtaDismissed { plugin_id: String },
     /// Persist the dashboard's `[dashboard]` configuration to `~/.grok/config.toml`.
-    /// Multi-pager safe via `config_toml_edit::read_config_document_for_edit`, which loads, modifies, then writes the whole document.
-    /// Concurrent pagers may produce last-writer-wins behaviour but never corrupt the file.
+    /// Multi-pager safe via `config_toml_edit::edit_user_config_document`: the whole read-modify-write
+    /// runs under the config lock, so concurrent writers keep each other's edits.
     PersistDashboard(crate::views::dashboard::PersistedDashboard),
     /// Persist a per-command worktree mode preference to `[hints]` in config.toml.
     /// `config_key` is the TOML key under `[hints]` (`"new_session_worktree_mode"` or `"fork_worktree_mode"`).
@@ -1609,6 +1609,11 @@ pub enum Effect {
         agent_id: AgentId,
         session_id: acp::SessionId,
         cache: bool,
+    },
+    /// Fetch the credential store notices of a session (x.ai/mcp/auth_status).
+    FetchCredentialNotices {
+        agent_id: AgentId,
+        session_id: acp::SessionId,
     },
     /// Trigger MCP OAuth for a server (x.ai/mcp/auth_trigger).
     McpAuthTrigger {
@@ -1940,6 +1945,15 @@ pub enum Effect {
     ApplyDoctorFix {
         target: DoctorFixTarget,
         plan: Box<crate::diagnostics::FixPlan>,
+    },
+    /// Write the Claude settings selected in the import modal (config files, and secret values
+    /// into the credential store, which can wait on the system keychain) on the blocking pool.
+    ApplyClaudeImport {
+        plan: Box<xai_grok_external_agent_migration::ImportPlan>,
+        cwd: std::path::PathBuf,
+        /// What the modal listed for import, reported with the result.
+        summary: String,
+        total_in_modal: usize,
     },
 }
 /// Wire params for `x.ai/session/rename`.
@@ -2351,6 +2365,11 @@ pub enum TaskResult {
         agent_id: AgentId,
         result: Result<Vec<crate::views::mcps_modal::McpServerInfo>, String>,
     },
+    /// Credential store notices of a session, to show once each.
+    CredentialNoticesLoaded {
+        agent_id: AgentId,
+        notices: Vec<crate::app::credential_notices::CredentialNotice>,
+    },
     /// MCP auth trigger completed.
     McpAuthTriggerDone {
         agent_id: AgentId,
@@ -2676,6 +2695,12 @@ pub enum TaskResult {
     DoctorFixApplied {
         target: DoctorFixTarget,
         result: Result<crate::diagnostics::FixOutcome, String>,
+    },
+    ClaudeImportApplied {
+        cwd: std::path::PathBuf,
+        summary: String,
+        total_in_modal: usize,
+        result: Result<xai_grok_external_agent_migration::ImportResult, String>,
     },
 }
 #[cfg(test)]

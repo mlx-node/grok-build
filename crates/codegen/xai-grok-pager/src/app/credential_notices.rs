@@ -1,0 +1,137 @@
+//! Credential store notices in the terminal UI: sign-ins reset, a store that moved or changed,
+//! a locked keychain, values written as text. Each kind is shown once per pager process, as a
+//! system line in the transcript of the session whose MCP init brought it up.
+//!
+//! ```text
+//! x.ai/mcp_initialized (root session) ─► x.ai/mcp/auth_status ─► notices ─► not shown yet?
+//!                                                                         ─► system line
+//! ```
+//!
+//! `x.ai/mcp/auth_status` never reads the credential store, so asking costs no keychain prompt.
+
+use std::collections::BTreeMap;
+
+use super::agent::AgentId;
+use super::app_view::AppView;
+
+/// One notice, with the key it is shown once under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialNotice {
+    pub key: String,
+    pub text: String,
+}
+
+#[derive(serde::Deserialize)]
+struct AuthStatus {
+    #[serde(default)]
+    servers: Vec<ServerStatus>,
+    #[serde(default)]
+    notice: Option<String>,
+    #[serde(default)]
+    plaintext_values: usize,
+}
+
+#[derive(serde::Deserialize)]
+struct ServerStatus {
+    server_name: String,
+    status: String,
+}
+
+/// What to say about servers that did not start for a credential store `status`; `None` for a
+/// status shown elsewhere (`needs_auth` in the MCP list) or unknown.
+fn status_text(status: &str, servers: &str) -> Option<String> {
+    let text = match status {
+        "credentials_moved" => format!(
+            "MCP servers {servers} did not start: the credential store belongs to another agent \
+             home. Run `mlx agent mcp secrets rekey` to use it here."
+        ),
+        "credentials_store_changed" => format!(
+            "MCP servers {servers} did not start: credentials.enc exists, but this agent uses the \
+             file store. Restart the agent; if the file store is set on purpose, run `mlx agent \
+             mcp secrets reset`."
+        ),
+        "credentials_reset" => format!(
+            "MCP servers {servers} did not start: the system keychain no longer holds the key of \
+             the credential store, so their sign-ins and secret values are gone. Sign in and set \
+             them again."
+        ),
+        "credentials_locked" => format!(
+            "MCP servers {servers} did not start: the system keychain is locked or refused \
+             access. Unlock it and restart the agent."
+        ),
+        "needs_secret" => format!(
+            "MCP servers {servers} did not start: a secret value they refer to is not in the \
+             credential store. Set it again with `mlx agent mcp add`."
+        ),
+        "credentials_error" => format!(
+            "MCP servers {servers} did not start: the credential store cannot be read. Run `mlx \
+             agent mcp doctor` for details."
+        ),
+        _ => return None,
+    };
+    Some(text)
+}
+
+/// The notices in an `x.ai/mcp/auth_status` result; `None` when it is not one.
+pub(crate) fn notices_from_auth_status(
+    result: &serde_json::Value,
+) -> Option<Vec<CredentialNotice>> {
+    let status: AuthStatus = serde_json::from_value(result.clone()).ok()?;
+    let mut notices = Vec::new();
+    if let Some(text) = status.notice.filter(|text| !text.is_empty()) {
+        notices.push(CredentialNotice {
+            key: format!("notice:{text}"),
+            text,
+        });
+    }
+    let mut by_status: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for server in status.servers {
+        by_status
+            .entry(server.status)
+            .or_default()
+            .push(server.server_name);
+    }
+    for (status, mut servers) in by_status {
+        servers.sort();
+        if let Some(text) = status_text(&status, &servers.join(", ")) {
+            notices.push(CredentialNotice { key: status, text });
+        }
+    }
+    if let Some(text) =
+        xai_grok_shell::util::config::plaintext_values_warning(status.plaintext_values)
+    {
+        notices.push(CredentialNotice {
+            key: "plaintext_values".to_owned(),
+            text,
+        });
+    }
+    Some(notices)
+}
+
+/// Show each notice not shown before in this process in `agent_id`'s transcript. A notice for an
+/// agent that is gone stays unshown, so the next session can still show it.
+pub(crate) fn show_credential_notices(
+    app: &mut AppView,
+    agent_id: AgentId,
+    notices: Vec<CredentialNotice>,
+) -> bool {
+    let Some(agent) = app.agents.get_mut(&agent_id) else {
+        return false;
+    };
+    let mut shown = false;
+    for notice in notices {
+        if !app.shown_credential_notices.insert(notice.key) {
+            continue;
+        }
+        super::mode_switch::push_block_behind_live_stream(
+            &mut agent.scrollback,
+            crate::scrollback::block::RenderBlock::system(notice.text),
+        );
+        shown = true;
+    }
+    shown
+}
+
+#[cfg(test)]
+#[path = "credential_notices_tests.rs"]
+mod tests;

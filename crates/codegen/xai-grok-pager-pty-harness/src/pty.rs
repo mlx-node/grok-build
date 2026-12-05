@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use portable_pty::{ExitStatus, PtySize, native_pty_system};
-use xai_grok_test_support::{TestProcessTree, TestSandbox, process_has_exited_without_reap};
+use xai_grok_test_support::{
+    AgentEnvClear as _, TestProcessTree, TestSandbox, process_has_exited_without_reap,
+};
 
 const PTY_DROP_REAP_TIMEOUT: Duration = Duration::from_millis(250);
 /// Grace after group SIGTERM before SIGKILL so a responsive child can run TERM cleanup. Wedged children fall through to SIGKILL.
@@ -133,8 +135,11 @@ impl PtyController {
         let child: Box<dyn portable_pty::Child + Send> = {
             let env_map = crate::pty_spawn::compute_child_env(sandbox, env);
             let dir = crate::pty_spawn::resolve_child_cwd(cwd, env_map.get(OsStr::new("HOME")))?;
-            let mut cmd = std::process::Command::new(binary);
-            cmd.args(args).env_clear().envs(&env_map).current_dir(dir);
+            let mut cmd = xai_grok_test_support::agent_command_at(binary);
+            cmd.args(args)
+                .agent_env_clear()
+                .envs(&env_map)
+                .current_dir(dir);
             Box::new(crate::pty_spawn::spawn_pty_session_child(
                 cmd,
                 pair.master.as_ref(),
@@ -145,7 +150,7 @@ impl PtyController {
         // before enrollment; diagnostics preserve that downgrade.
         #[cfg(windows)]
         let child = {
-            let mut cmd = portable_pty::CommandBuilder::new(binary);
+            let mut cmd = xai_grok_test_support::agent_pty_command_at(binary);
             for arg in args {
                 cmd.arg(*arg);
             }
@@ -153,7 +158,7 @@ impl PtyController {
                 cmd.cwd(dir);
             }
             if let Some(sandbox) = sandbox {
-                cmd.env_clear();
+                cmd.agent_env_clear();
                 sandbox.apply_to_command_builder(&mut cmd);
             }
             crate::pty_spawn::apply_child_env(&mut cmd, env);

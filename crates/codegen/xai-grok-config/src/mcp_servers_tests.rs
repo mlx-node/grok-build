@@ -125,6 +125,7 @@ impl Workspace {
             .map(|config| serde_json::from_str(config).expect("plugin inline config parses"));
         PluginMcpServers {
             plugin_name: "acme".to_owned(),
+            id: "user/acme".to_owned(),
             root,
             data_dir: self.path().join("acme-data"),
             scope: McpServerScope::User,
@@ -163,6 +164,7 @@ fn plugin_inline_stdio_expands_plugin_root() {
     let root = workspace.path().join("team-tool");
     let plugin = PluginMcpServers {
         plugin_name: "team-tool".to_owned(),
+        id: "user/team-tool".to_owned(),
         root: root.clone(),
         data_dir: workspace.path().join("team-tool-data"),
         scope: McpServerScope::User,
@@ -197,6 +199,7 @@ fn plugin_inline_direct_map_loads_http_server() {
     let workspace = Workspace::new();
     let plugin = PluginMcpServers {
         plugin_name: "sentry".to_owned(),
+        id: "user/sentry".to_owned(),
         root: workspace.path().join("sentry"),
         data_dir: workspace.path().join("sentry-data"),
         scope: McpServerScope::User,

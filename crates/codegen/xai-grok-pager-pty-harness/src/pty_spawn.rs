@@ -11,6 +11,7 @@ use std::path::Path;
 #[cfg(unix)]
 use anyhow::{Context, Result};
 use portable_pty::CommandBuilder;
+use xai_grok_test_support::AGENT_TEST_ENV;
 #[cfg(any(unix, test))]
 use xai_grok_test_support::TestSandbox;
 
@@ -162,6 +163,10 @@ pub(crate) fn apply_child_env<S: EnvSink>(cmd: &mut S, env: &[EnvOp<'_>]) {
     for term_var in HOST_TERMINAL_ENV_VARS {
         cmd.remove_var(OsStr::new(term_var));
     }
+    // An inherited-env spawn must not pick up the developer's credential store choice.
+    for (key, value) in AGENT_TEST_ENV {
+        cmd.set_var(OsStr::new(key), OsStr::new(value));
+    }
     for operation in env {
         match operation {
             EnvOp::Set(key, value) => cmd.set_var(key, value),
@@ -264,6 +269,8 @@ fn pty_session_pre_exec(tty: &std::ffi::CStr) -> io::Result<()> {
 mod tests {
     use std::ffi::OsString;
 
+    use xai_grok_test_support::{AgentEnvClear as _, CREDENTIALS_STORE_ENV};
+
     use super::*;
 
     /// Seed into the sink, not process-global `set_var` (racy under parallel tests). This covers the Windows CommandBuilder sink.
@@ -289,7 +296,7 @@ mod tests {
         // re-applying the baseline and explicit overrides.
         cmd.env("GROK_SCROLL_LOG", "/tmp/scroll.jsonl");
         let sandbox = TestSandbox::new();
-        cmd.env_clear();
+        cmd.agent_env_clear();
         sandbox.apply_to_command_builder(&mut cmd);
 
         apply_child_env(&mut cmd, &[]);
@@ -343,7 +350,7 @@ mod tests {
     fn apply_child_env_uses_sandbox_baseline() {
         let sandbox = TestSandbox::new();
         let mut cmd = CommandBuilder::new("true");
-        cmd.env_clear();
+        cmd.agent_env_clear();
         sandbox.apply_to_command_builder(&mut cmd);
 
         apply_child_env(&mut cmd, &[]);
@@ -418,7 +425,7 @@ mod tests {
             .mock_url("http://127.0.0.1:43123/v1")
             .build();
         let mut cmd = CommandBuilder::new("true");
-        cmd.env_clear();
+        cmd.agent_env_clear();
         sandbox.apply_to_command_builder(&mut cmd);
 
         apply_child_env(&mut cmd, &[EnvOp::remove("XAI_API_KEY")]);
@@ -435,7 +442,15 @@ mod tests {
     fn inherited_env_projection_preserves_unrelated_ambient_vars() {
         let mut cmd = CommandBuilder::new("true");
         cmd.env("AMBIENT_MARKER", "inherited");
+        cmd.env(CREDENTIALS_STORE_ENV, "keychain");
         apply_child_env(&mut cmd, &[EnvOp::set("EXPLICIT_MARKER", "set")]);
+
+        assert_eq!(
+            cmd.get_env(CREDENTIALS_STORE_ENV)
+                .and_then(|value| value.to_str()),
+            Some("file"),
+            "an inherited store choice must not reach the agent"
+        );
 
         assert_eq!(
             cmd.get_env("AMBIENT_MARKER")

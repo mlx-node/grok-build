@@ -11,9 +11,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use xai_acp_lib::acp::{self as acp, Client};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as TokioMutex;
+use xai_acp_lib::acp::{self as acp, Client};
 // rmcp is quarantined in xai-grok-mcp; see that crate's docs.
 use xai_grok_mcp::rmcp;
 // `wire::MCP_CALL` is the one cross-SDK contract literal; the agent-only siblings live in `mcp_methods` below
@@ -43,6 +43,7 @@ pub mod mcp_methods {
 }
 use crate::agent::MvpAgent;
 use crate::session::mcp_servers::{MCP_TOOL_NAME_DELIMITER, McpClient, McpState, SharedMcpState};
+use crate::util::config::McpServerDeletion;
 
 // ── Wire types: mcp/list ────────────────────────────────────────────
 
@@ -92,8 +93,9 @@ pub struct McpServerEntry {
 }
 
 /// MCP server config for the `mcp/list` catalog response.
-/// Distinct from `acp::McpServer` (session/new input) because: HTTP: exposes `scope`, `scope_id`, and `scope_name` for connector selection, NOT headers (auth tokens stay private)
-/// Stdio: same structure but optimized for JSON wire format
+/// Distinct from `acp::McpServer` (session/new input): no env or header value is ever sent, only
+/// what each one is ([`McpValueEntry`]); HTTP also has `scope`, `scope_id`, and `scope_name` for
+/// connector selection.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum McpServerConfig {
@@ -106,6 +108,8 @@ pub enum McpServerConfig {
         scope_id: Option<String>,
         #[serde(rename = "scopeName", skip_serializing_if = "Option::is_none")]
         scope_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        headers: Vec<McpValueEntry>,
     },
     #[serde(rename = "stdio")]
     Stdio {
@@ -113,16 +117,128 @@ pub enum McpServerConfig {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         args: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        env: Vec<McpEnvVar>,
+        env: Vec<McpValueEntry>,
     },
     #[serde(rename = "managedGateway")]
     ManagedGateway,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct McpEnvVar {
+/// One env variable or header of a server, described from its config as written, without its
+/// value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpValueEntry {
     pub name: String,
-    pub value: String,
+    /// `literal`, `env-ref` (expanded from the agent's environment) or `secret-ref` (in the
+    /// credential store).
+    pub kind: &'static str,
+    /// A `secret-ref` whose value is stored and bound to this definition, so it resolves at start.
+    pub stored: bool,
+    /// The config file holds the value as written text.
+    pub plaintext: bool,
+    /// The variable an `env-ref` names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env_var: Option<String>,
+}
+
+/// [`McpValueEntry`] rows of each local server, by name.
+pub type McpValueEntries = HashMap<String, Vec<McpValueEntry>>;
+
+/// The value rows of the local servers `load_mcp_servers` reads for `cwd`; see
+/// [`value_rows`].
+pub(crate) async fn mcp_value_entries(
+    cwd: std::path::PathBuf,
+    compat: xai_grok_tools::types::compat::CompatConfig,
+) -> McpValueEntries {
+    match tokio::task::spawn_blocking(move || {
+        crate::util::config::configured_mcp_server_values(&cwd, &compat)
+    })
+    .await
+    {
+        Ok(described) => value_rows(&described).await,
+        Err(e) => {
+            tracing::warn!(error = %e, "MCP value description task failed");
+            McpValueEntries::new()
+        }
+    }
+}
+
+/// The rows of `described`. A `secret-ref` is `stored` only when the credential store holds its
+/// value for this definition's origin and destination; the store is read only when some ref could
+/// resolve, and an unreadable store lists every ref as not stored.
+pub async fn value_rows(
+    described: &HashMap<String, xai_grok_config::mcp_servers::McpServerValues>,
+) -> McpValueEntries {
+    let (slots, at) = ref_slots(described);
+    let stored = match xai_grok_mcp::stored_secret_refs(slots).await {
+        Ok(answers) => at
+            .into_iter()
+            .zip(answers)
+            .filter(|(_, yes)| *yes)
+            .map(|(at, _)| at)
+            .collect(),
+        Err(e) => {
+            tracing::warn!(
+                status = e.status(),
+                "credential store unreadable; listing MCP secret refs as not stored"
+            );
+            HashSet::new()
+        }
+    };
+    value_entries(described, &stored)
+}
+
+/// The refs that can resolve (an origin that may use stored values, a known destination), with
+/// the `(server, value index)` each one is at.
+fn ref_slots(
+    described: &HashMap<String, xai_grok_config::mcp_servers::McpServerValues>,
+) -> (Vec<xai_grok_mcp::RefSlot>, Vec<(String, usize)>) {
+    let mut slots = Vec::new();
+    let mut at = Vec::new();
+    for (server, values) in described {
+        let (Some(origin), Some(dest)) = (values.origin.store_key(), values.dest.as_ref()) else {
+            continue;
+        };
+        for (index, value) in values.values.iter().enumerate() {
+            let Some(secret_ref) = &value.secret_ref else {
+                continue;
+            };
+            slots.push(xai_grok_mcp::RefSlot {
+                server: server.clone(),
+                key: value.name.clone(),
+                kind: values.ref_kind,
+                secret_ref: secret_ref.clone(),
+                origin: origin.clone(),
+                dest: dest.clone(),
+            });
+            at.push((server.clone(), index));
+        }
+    }
+    (slots, at)
+}
+
+fn value_entries(
+    described: &HashMap<String, xai_grok_config::mcp_servers::McpServerValues>,
+    stored: &HashSet<(String, usize)>,
+) -> McpValueEntries {
+    described
+        .iter()
+        .map(|(server, values)| {
+            let rows = values
+                .values
+                .iter()
+                .enumerate()
+                .map(|(index, value)| McpValueEntry {
+                    name: value.name.clone(),
+                    kind: value.kind.as_str(),
+                    stored: stored.contains(&(server.clone(), index)),
+                    plaintext: value.plaintext,
+                    env_var: value.env_var.clone(),
+                })
+                .collect();
+            (server.clone(), rows)
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -295,8 +411,9 @@ pub struct McpReadResourceContent {
 pub async fn notify_servers_updated(
     gateway: &xai_acp_lib::AcpAgentGatewaySender,
     local_servers: &[acp::McpServer],
+    values: &McpValueEntries,
 ) {
-    let catalog = build_mcp_catalog(local_servers);
+    let catalog = build_mcp_catalog(local_servers, values);
     let payload = McpServersUpdated {
         mcp_servers: catalog,
     };
@@ -374,12 +491,16 @@ fn mcp_server_url(server: &acp::McpServer) -> Option<&str> {
 
 /// Build the MCP server catalog: gateway rows and local servers, deduplicated by name.
 /// Pure function, no I/O. Used by `mcp/list`, `InitializeResponse._meta`, and `mcp/servers_updated`.
-pub fn build_mcp_catalog(local_servers: &[acp::McpServer]) -> Vec<McpServerEntry> {
-    build_mcp_catalog_with_gateway_tools(local_servers, None, &Default::default())
+pub fn build_mcp_catalog(
+    local_servers: &[acp::McpServer],
+    values: &McpValueEntries,
+) -> Vec<McpServerEntry> {
+    build_mcp_catalog_with_gateway_tools(local_servers, values, None, &Default::default())
 }
 
 pub(crate) fn build_mcp_catalog_with_gateway_tools(
     local_servers: &[acp::McpServer],
+    values: &McpValueEntries,
     gateway_catalog: Option<&crate::session::managed_mcp::GatewayToolCatalog>,
     disabled_tools: &HashMap<String, HashSet<String>>,
 ) -> Vec<McpServerEntry> {
@@ -474,6 +595,7 @@ pub(crate) fn build_mcp_catalog_with_gateway_tools(
         let name = crate::session::mcp_servers::mcp_server_name(server).to_string();
         if seen.insert(name.clone()) {
             let source = McpServerSource::Local;
+            let rows = values.get(&name).cloned().unwrap_or_default();
             let config = match server {
                 acp::McpServer::Http(acp::McpServerHttp { url, .. })
                 | acp::McpServer::Sse(acp::McpServerSse { url, .. }) => McpServerConfig::Http {
@@ -481,20 +603,15 @@ pub(crate) fn build_mcp_catalog_with_gateway_tools(
                     scope: None,
                     scope_id: None,
                     scope_name: None,
+                    headers: rows,
                 },
-                acp::McpServer::Stdio(acp::McpServerStdio {
-                    command, args, env, ..
-                }) => McpServerConfig::Stdio {
-                    command: command.clone(),
-                    args: args.clone(),
-                    env: env
-                        .iter()
-                        .map(|e| McpEnvVar {
-                            name: e.name.clone(),
-                            value: e.value.clone(),
-                        })
-                        .collect(),
-                },
+                acp::McpServer::Stdio(acp::McpServerStdio { command, args, .. }) => {
+                    McpServerConfig::Stdio {
+                        command: command.clone(),
+                        args: args.clone(),
+                        env: rows,
+                    }
+                }
                 // TODO(acp-0.10): `McpServer` is #[non_exhaustive].
                 _ => continue,
             };
@@ -783,9 +900,18 @@ pub(crate) async fn init_agent_mcp_pool(
         (state.configs.clone(), generation, init_claim)
     };
 
+    // The pool holds no plugin servers. Compat only switches other tools' files on or off, and
+    // their servers never use stored values.
+    let secret_bindings = crate::session::managed_mcp::secret_bindings_for(
+        &configs,
+        cwd,
+        None,
+        &xai_grok_tools::types::compat::CompatConfig::default(),
+    );
     let noop = xai_grok_session_events::EventWriter::noop();
     let ctx = crate::session::mcp_servers::McpSpawnCtx::standalone(&noop)
-        .with_oauth_discovery(crate::session::mcp_servers::McpOauthDiscovery::Network);
+        .with_oauth_discovery(crate::session::mcp_servers::McpOauthDiscovery::Network)
+        .with_secret_bindings(&secret_bindings);
     let meta = Default::default();
     let oauth = Default::default();
     let results = start_mcp_servers(configs, Some(cwd), &meta, &oauth, &ctx).await;
@@ -1007,9 +1133,11 @@ async fn handle_list(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     let compat = agent.cfg.borrow().compat_resolved;
     let plugin_registry_snapshot = agent.plugin_registry_snapshot();
     let local_servers = crate::util::config::load_mcp_servers(&cwd, &compat);
+    let value_rows = mcp_value_entries(cwd.clone(), compat).await;
     let disabled_tools = crate::util::config::get_all_mcp_disabled_tools(&cwd);
     let mut servers = build_mcp_catalog_with_gateway_tools(
         &local_servers,
+        &value_rows,
         gateway_catalog.as_ref(),
         &disabled_tools,
     );
@@ -1060,6 +1188,7 @@ async fn handle_list(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
                 scope: None,
                 scope_id: None,
                 scope_name: None,
+                headers: Vec::new(),
             },
             session: Some(McpServerSessionState {
                 enabled,
@@ -1543,15 +1672,49 @@ struct McpAuthStatusRequest {
     session_id: String,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub struct McpAuthStatusEntry {
     pub server_name: String,
+    /// `needs_auth`, or the credential status that kept the server from starting: `needs_secret`
+    /// (a `secret:` ref with no usable stored value), `credentials_locked`, `credentials_moved`,
+    /// `credentials_reset`, `credentials_store_changed`, `credentials_error`.
     pub status: &'static str,
+}
+
+/// One entry per server that needs the user: a sign-in, a stored secret value, or a readable
+/// credential store.
+pub(crate) fn auth_status_entries(
+    state: &crate::session::mcp_servers::McpState,
+) -> Vec<McpAuthStatusEntry> {
+    let mut entries: Vec<McpAuthStatusEntry> = state
+        .auth_required
+        .iter()
+        .map(|name| McpAuthStatusEntry {
+            server_name: name.clone(),
+            status: "needs_auth",
+        })
+        .chain(
+            state
+                .credential_failures()
+                .map(|(name, status)| McpAuthStatusEntry {
+                    server_name: name.clone(),
+                    status,
+                }),
+        )
+        .collect();
+    entries.sort_by(|a, b| a.server_name.cmp(&b.server_name));
+    entries
 }
 
 #[derive(serde::Serialize)]
 struct McpAuthStatusResponse {
     servers: Vec<McpAuthStatusEntry>,
+    /// Shown once per agent process, e.g. after old sign-ins were reset by a store change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notice: Option<&'static str>,
+    /// Non-empty literal env and header values in the user and the session's project
+    /// `config.toml` files. Counted from the files; the credential store is not read.
+    plaintext_values: usize,
 }
 
 async fn handle_auth_status(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
@@ -1561,7 +1724,22 @@ async fn handle_auth_status(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResu
         .get_session_handle(&acp_id)
         .ok_or_else(|| acp::Error::invalid_params().data("session not found"))?;
     let entries = handle.mcp_auth_status().await;
-    to_ext_response(Ok(McpAuthStatusResponse { servers: entries }))
+    let cwd = agent.get_session_cwd(&acp_id);
+    let (notice, plaintext_values) = tokio::task::spawn_blocking(move || {
+        (
+            xai_grok_mcp::credentials::take_reset_notice(),
+            cwd.map_or(0, |cwd| {
+                crate::util::config::own_config_plaintext_values(&cwd)
+            }),
+        )
+    })
+    .await
+    .unwrap_or_default();
+    to_ext_response(Ok(McpAuthStatusResponse {
+        servers: entries,
+        notice,
+        plaintext_values,
+    }))
 }
 
 #[derive(serde::Deserialize)]
@@ -2134,20 +2312,146 @@ async fn handle_toggle_tool(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResu
 
 // ── mcp/upsert handler ──────────────────────────────────────────────
 
+/// `x.ai/mcp/upsert` params: `server_name`, an optional `session_id`, and the server definition
+/// beside them, whose `env` (stdio) or `headers` (HTTP) map holds a write-only edit per name:
+/// `"keep"`, `{"set": value}` (stored as a secret), `{"set_plain": value}` (written as it is) or
+/// `"delete"`. Names not listed are dropped.
 #[derive(serde::Deserialize)]
 struct McpUpsertRequest {
-    session_id: String,
+    #[serde(default)]
+    session_id: Option<String>,
     server_name: String,
     #[serde(flatten)]
-    config: crate::util::config::McpServerConfig,
+    definition: serde_json::Map<String, serde_json::Value>,
+}
+
+/// An `invalid_params` error with a stable code and a message that names fields, never values.
+fn upsert_param_error(code: &str, message: impl Into<String>) -> acp::Error {
+    acp::Error::invalid_params().data(serde_json::json!({
+        "code": code,
+        "message": message.into(),
+    }))
+}
+
+/// Parse an upsert's params without echoing any part of them: they carry secret values.
+fn parse_upsert_request(
+    raw: &str,
+) -> Result<(Option<String>, String, crate::util::config::McpServerUpsert), acp::Error> {
+    let request: McpUpsertRequest = serde_json::from_str(raw).map_err(|_| {
+        upsert_param_error(
+            "invalid_params",
+            "x.ai/mcp/upsert takes an object with a string server_name, an optional string \
+             session_id, and the server definition",
+        )
+    })?;
+    let mut definition = request.definition;
+    let env = definition.remove("env");
+    let headers = definition.remove("headers");
+    let config: crate::util::config::McpServerConfig =
+        serde_json::from_value(serde_json::Value::Object(definition)).map_err(|_| {
+            upsert_param_error(
+                "invalid_params",
+                "the server definition is not a valid stdio (command) or HTTP (url) MCP server",
+            )
+        })?;
+    let (field, edits, other) = match config.transport {
+        crate::util::config::McpServerTransportConfig::Stdio { .. } => {
+            ("env", env, ("headers", headers))
+        }
+        crate::util::config::McpServerTransportConfig::StreamableHttp { .. } => {
+            ("headers", headers, ("env", env))
+        }
+    };
+    if other.1.is_some_and(|value| !value.is_null()) {
+        return Err(upsert_param_error(
+            "invalid_secret_field",
+            format!("{} does not apply to this transport; use {field}", other.0),
+        ));
+    }
+    let values = parse_value_edits(field, edits)?;
+    Ok((
+        request.session_id,
+        request.server_name,
+        crate::util::config::McpServerUpsert { config, values },
+    ))
+}
+
+/// `{ name: "keep" | "delete" | {"set": string} | {"set_plain": string} }`.
+fn parse_value_edits(
+    field: &str,
+    edits: Option<serde_json::Value>,
+) -> Result<BTreeMap<String, crate::util::config::McpValueEdit>, acp::Error> {
+    use crate::util::config::McpValueEdit;
+    use serde_json::Value;
+
+    let entries = match edits {
+        None | Some(Value::Null) => return Ok(Default::default()),
+        Some(Value::Object(entries)) => entries,
+        Some(_) => {
+            return Err(upsert_param_error(
+                "invalid_secret_field",
+                format!("{field} must be an object of names to edits"),
+            ));
+        }
+    };
+    let mut values = BTreeMap::new();
+    for (name, edit) in entries {
+        let parsed = match edit {
+            Value::String(word) if word == "keep" => Some(McpValueEdit::Keep),
+            Value::String(word) if word == "delete" => Some(McpValueEdit::Delete),
+            Value::Object(mut object) if object.len() == 1 => {
+                match (object.remove("set"), object.remove("set_plain")) {
+                    (Some(Value::String(value)), None) => {
+                        Some(McpValueEdit::Set(xai_grok_secrets::Zeroizing::new(value)))
+                    }
+                    (None, Some(Value::String(value))) => Some(McpValueEdit::SetPlain(value)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some(parsed) = parsed else {
+            return Err(upsert_param_error(
+                "invalid_secret_field",
+                format!(
+                    "{field}.{name} must be \"keep\", \"delete\", {{\"set\": string}} or \
+                     {{\"set_plain\": string}}"
+                ),
+            ));
+        };
+        values.insert(name, parsed);
+    }
+    Ok(values)
+}
+
+fn upsert_error(error: crate::util::config::McpUpsertError) -> acp::Error {
+    use crate::util::config::McpUpsertError;
+    let code = error.code();
+    let message = error.to_string();
+    match error {
+        McpUpsertError::SecretRebindRequired { .. }
+        | McpUpsertError::KeepMissing { .. }
+        | McpUpsertError::InvalidSecretName { .. }
+        | McpUpsertError::NoDestination => upsert_param_error(code, message),
+        McpUpsertError::Store(_) | McpUpsertError::Config(_) => acp::Error::internal_error()
+            .data(serde_json::json!({ "code": code, "message": message })),
+    }
 }
 
 /// Policy subject for an `mcp/upsert`: grok-native user config.toml unless a project source
-/// claims the name — then foreign (fail closed), via the ONE shared origin classifier.
+/// claims the name — then foreign (fail closed), via the ONE shared origin classifier. Without a
+/// session there is no project to judge against, so the subject is foreign.
 fn upsert_policy_subject(
-    cwd: &std::path::Path,
+    cwd: Option<&std::path::Path>,
     server_name: &str,
 ) -> xai_grok_workspace::permission::resolution::McpSubject {
+    let Some(cwd) = cwd else {
+        return crate::session::managed_mcp::mcp_subject_for_tier(
+            server_name,
+            xai_grok_config::mcp_servers::SessionMcpTier::Foreign,
+            &HashSet::new(),
+        );
+    };
     crate::session::managed_mcp::mcp_subject_for_tier(
         server_name,
         xai_grok_config::mcp_servers::SessionMcpTier::Native,
@@ -2155,28 +2459,61 @@ fn upsert_policy_subject(
     )
 }
 
+/// Write a server definition into the user config. With a session, the server also starts (or
+/// restarts) in it; without one, only the user config changes.
 async fn handle_upsert(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
-    let req = parse_params::<McpUpsertRequest>(args)?;
-    let acp_id = acp::SessionId::new(req.session_id.clone());
+    let (session_id, server_name, upsert) = parse_upsert_request(args.params.get())?;
 
     // Resolve the session BEFORE the policy check and persist: a dead session id must fail
     // without a config write, and the subject classifies against the session's cwd.
-    let handle = agent
-        .get_session_handle(&acp_id)
-        .ok_or_else(|| acp::Error::invalid_params().data("session not found"))?;
-    let cwd = agent
-        .get_session_cwd(&acp_id)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let session = match session_id {
+        Some(session_id) => {
+            let acp_id = acp::SessionId::new(session_id);
+            let handle = agent
+                .get_session_handle(&acp_id)
+                .ok_or_else(|| acp::Error::invalid_params().data("session not found"))?;
+            let cwd = agent
+                .get_session_cwd(&acp_id)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            Some((handle, cwd))
+        }
+        None => None,
+    };
 
-    // Build the ACP server config before persisting so a refused upsert
-    // leaves no state behind.
-    let server_config = req
+    let server_config = gate_and_write_upsert(
+        xai_grok_workspace::permission::resolution::managed_settings(),
+        session.as_ref().map(|(_, cwd)| cwd.as_path()),
+        &server_name,
+        upsert,
+    )
+    .await?;
+
+    if let Some((handle, _)) = session {
+        handle
+            .toggle_mcp_server(server_name, true, Some(server_config))
+            .await
+            .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
+    }
+    to_ext_response(Ok(McpToggleResponse { ok: true }))
+}
+
+/// Gate `upsert` on policy, then write it into the user config. Returns the server to start: the
+/// definition as the agent loads it from config (refs in place, `${VAR}` expanded), so a spawn
+/// finds it among the agent's own definitions and resolves its refs.
+async fn gate_and_write_upsert(
+    ms: &xai_grok_workspace::permission::resolution::ManagedSettings,
+    session_cwd: Option<&std::path::Path>,
+    server_name: &str,
+    upsert: crate::util::config::McpServerUpsert,
+) -> Result<acp::McpServer, acp::Error> {
+    // Build the ACP server before persisting so a refused upsert leaves no state behind.
+    let policy_server = upsert
         .config
-        .to_acp_mcp_server(&req.server_name)
+        .to_acp_mcp_server(server_name)
         .ok_or_else(|| {
             // `to_acp_mcp_server` is `None` for a disabled config or one whose
             // setup is unresolved; name the actual cause.
-            let detail = if req.config.enabled {
+            let detail = if upsert.config.enabled {
                 "server config requires setup"
             } else {
                 "server config is disabled"
@@ -2186,22 +2523,18 @@ async fn handle_upsert(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
 
     // Policy check BEFORE persist and live spawn: /mcps Add/Edit is a spawn path, so a denied
     // server must fail closed exactly like the setup/toggle siblings.
-    let subject = upsert_policy_subject(&cwd, &req.server_name);
-    let ms = xai_grok_workspace::permission::resolution::managed_settings();
-    upsert_gate_then_persist(ms, &server_config, subject, || {
-        crate::util::config::save_mcp_server_config(&req.server_name, &req.config)
+    let subject = upsert_policy_subject(session_cwd, server_name);
+    let mut written = upsert_gate_then_persist(ms, &policy_server, subject, || {
+        crate::util::config::upsert_mcp_server(server_name, upsert)
     })
     .await
     .map_err(|message| acp::Error::invalid_params().data(message))?
-    .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
+    .map_err(upsert_error)?;
 
-    // Reuse the toggle path: enable=true with the built config.
-    handle
-        .toggle_mcp_server(req.server_name, true, Some(server_config))
-        .await
-        .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
-
-    to_ext_response(Ok(McpToggleResponse { ok: true }))
+    written.expand_strings(&xai_grok_config::expand_env_vars_in_string);
+    written.to_acp_mcp_server(server_name).ok_or_else(|| {
+        acp::Error::internal_error().data("the written server config is not startable")
+    })
 }
 
 // ── mcp/delete handler ──────────────────────────────────────────────
@@ -2217,37 +2550,81 @@ async fn handle_delete(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     let acp_id = acp::SessionId::new(req.session_id.clone());
 
     // Verify the server exists in local config (not managed).
-    let existed = crate::util::config::delete_mcp_server_config(&req.server_name)
+    let deletion = crate::util::config::delete_mcp_server_config(&req.server_name)
         .await
         .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
+    let kept = match deletion {
+        McpServerDeletion::NotFound => {
+            return Err(acp::Error::invalid_params().data(format!(
+                "server '{}' not found in config.toml (only locally-configured servers can be deleted)",
+                req.server_name
+            )));
+        }
+        McpServerDeletion::Removed => None,
+        McpServerDeletion::SignInsKept(e) => Some(e),
+    };
 
-    if !existed {
-        return Err(acp::Error::invalid_params().data(format!(
-            "server '{}' not found in config.toml (only locally-configured servers can be deleted)",
-            req.server_name
-        )));
+    // Live teardown: the server is gone from the config even when its sign-ins stayed.
+    let teardown = async {
+        let handle = agent
+            .get_session_handle(&acp_id)
+            .ok_or_else(|| acp::Error::invalid_params().data("session not found"))?;
+        handle
+            .toggle_mcp_server(req.server_name.clone(), false, None)
+            .await
+            .map_err(|e| acp::Error::internal_error().data(e.to_string()))
+    }
+    .await;
+
+    if teardown.is_ok() {
+        // The toggle path spawns a task that adds the server to `disabled_mcp_servers`
+        // Clear the user list only; leave any project-level disable in place
+        let _ = crate::util::config::save_user_mcp_server_enabled(&req.server_name, true).await;
     }
 
-    // Live teardown: disable the server in the running session.
-    let handle = agent
-        .get_session_handle(&acp_id)
-        .ok_or_else(|| acp::Error::invalid_params().data("session not found"))?;
-
-    handle
-        .toggle_mcp_server(req.server_name.clone(), false, None)
-        .await
-        .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
-
-    // The toggle path spawns a task that adds the server to `disabled_mcp_servers`
-    // Clear the user list only; leave any project-level disable in place
-    let _ = crate::util::config::save_user_mcp_server_enabled(&req.server_name, true).await;
-
-    to_ext_response(Ok(McpToggleResponse { ok: true }))
+    match (teardown, kept) {
+        (Ok(()), None) => to_ext_response(Ok(McpToggleResponse { ok: true })),
+        (Err(e), None) => Err(e),
+        (teardown, Some(kept)) => {
+            if let Err(e) = teardown {
+                tracing::warn!(
+                    server = %req.server_name,
+                    error = ?e,
+                    "removed MCP server could not be stopped in the session"
+                );
+            }
+            Err(acp::Error::internal_error().data(kept.to_string()))
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_status_reports_missing_sign_ins_and_unreadable_credential_stores() {
+        let mut state = crate::session::mcp_servers::McpState::new(vec![]);
+        state.auth_required.insert("linear".to_string());
+        state.record_credential_failure(
+            "github",
+            "credentials_locked",
+            "the system keychain is locked".to_string(),
+        );
+        assert_eq!(
+            auth_status_entries(&state),
+            vec![
+                McpAuthStatusEntry {
+                    server_name: "github".to_string(),
+                    status: "credentials_locked",
+                },
+                McpAuthStatusEntry {
+                    server_name: "linear".to_string(),
+                    status: "needs_auth",
+                },
+            ]
+        );
+    }
 
     /// The emit-only reverse method (`x.ai/mcp/sdk_call`) shares the `x.ai/mcp/` prefix. `mvp_agent`'s dispatcher therefore routes an inbound copy of it to this module's `handle`.
     /// It must NOT collide with any forward route, so it has no `McpRoute`. `handle` then returns `method_not_found` instead of misrouting a stray inbound reverse call to `handle_call`.
@@ -2677,10 +3054,12 @@ mod tests {
         )
         .unwrap();
 
-        let claimed = upsert_policy_subject(cwd.path(), "claimed");
+        let claimed = upsert_policy_subject(Some(cwd.path()), "claimed");
         assert_eq!(claimed.origin, PolicySubjectOrigin::Foreign);
         assert!(claimed.project_scoped);
-        let fresh = upsert_policy_subject(cwd.path(), "fresh");
+        let fresh = upsert_policy_subject(Some(cwd.path()), "fresh");
+        let sessionless = upsert_policy_subject(None, "fresh");
+        assert_eq!(sessionless.origin, PolicySubjectOrigin::Foreign);
         assert_eq!(fresh.origin, PolicySubjectOrigin::GrokNative);
         assert!(!fresh.project_scoped);
 
@@ -2825,6 +3204,7 @@ mod tests {
                         scope: Some("team".to_string()),
                         scope_id: Some("team-uuid-123".to_string()),
                         scope_name: Some("Grok CLI".to_string()),
+                        headers: Vec::new(),
                     },
                     source_label: None,
                     setup: None,
@@ -2987,6 +3367,7 @@ mod tests {
                 scope: None,
                 scope_id: None,
                 scope_name: None,
+                headers: Vec::new(),
             },
             session: Some(McpServerSessionState {
                 enabled: true,
@@ -3065,8 +3446,12 @@ mod tests {
             connectors_needing_reauth: vec!["Slack".into()],
             reauth_connectors: vec![reauth_connector("slack", "Slack")],
         };
-        let servers =
-            build_mcp_catalog_with_gateway_tools(&[], Some(&catalog), &Default::default());
+        let servers = build_mcp_catalog_with_gateway_tools(
+            &[],
+            &McpValueEntries::new(),
+            Some(&catalog),
+            &Default::default(),
+        );
 
         assert_eq!(servers.len(), 2);
         let [linear, slack] = servers.as_slice() else {
@@ -3116,8 +3501,12 @@ mod tests {
             connectors_needing_reauth: vec!["Google Drive".into()],
             reauth_connectors: vec![reauth_connector("google_drive", "Google Drive")],
         };
-        let servers =
-            build_mcp_catalog_with_gateway_tools(&[], Some(&catalog), &Default::default());
+        let servers = build_mcp_catalog_with_gateway_tools(
+            &[],
+            &McpValueEntries::new(),
+            Some(&catalog),
+            &Default::default(),
+        );
         assert_eq!(servers.len(), 1);
         let Some(server) = servers.first() else {
             panic!("expected one server: {servers:?}");
@@ -3156,8 +3545,12 @@ mod tests {
             connectors_needing_reauth: vec!["GOOGLE drive".into(), "SLACK".into(), "GitHub".into()],
             reauth_connectors: vec![],
         };
-        let servers =
-            build_mcp_catalog_with_gateway_tools(&[], Some(&catalog), &Default::default());
+        let servers = build_mcp_catalog_with_gateway_tools(
+            &[],
+            &McpValueEntries::new(),
+            Some(&catalog),
+            &Default::default(),
+        );
         let by_name: HashMap<&str, bool> = servers
             .iter()
             .map(|s| (s.name.as_str(), s.session.as_ref().unwrap().auth_required))
@@ -3199,8 +3592,12 @@ mod tests {
             connectors_needing_reauth: vec!["Google Drive".into()],
             reauth_connectors: vec![reauth_connector("google_drive_work", "Google Drive")],
         };
-        let servers =
-            build_mcp_catalog_with_gateway_tools(&[], Some(&catalog), &Default::default());
+        let servers = build_mcp_catalog_with_gateway_tools(
+            &[],
+            &McpValueEntries::new(),
+            Some(&catalog),
+            &Default::default(),
+        );
         let flagged: HashMap<&str, bool> = servers
             .iter()
             .map(|s| (s.name.as_str(), s.session.as_ref().unwrap().auth_required))
@@ -3229,8 +3626,12 @@ mod tests {
             connectors_needing_reauth: vec!["GitHub".into()],
             reauth_connectors: vec![reauth_connector("github", "GitHub")],
         };
-        let servers =
-            build_mcp_catalog_with_gateway_tools(&[], Some(&catalog), &Default::default());
+        let servers = build_mcp_catalog_with_gateway_tools(
+            &[],
+            &McpValueEntries::new(),
+            Some(&catalog),
+            &Default::default(),
+        );
         assert_eq!(servers.len(), 2);
         let github = servers
             .iter()
@@ -3261,8 +3662,12 @@ mod tests {
                 reauth_connector("github", "GITHUB"),
             ],
         };
-        let servers =
-            build_mcp_catalog_with_gateway_tools(&[], Some(&catalog), &Default::default());
+        let servers = build_mcp_catalog_with_gateway_tools(
+            &[],
+            &McpValueEntries::new(),
+            Some(&catalog),
+            &Default::default(),
+        );
         assert_eq!(servers.len(), 1);
         let Some(server) = servers.first() else {
             panic!("expected one server: {servers:?}");
@@ -3280,8 +3685,12 @@ mod tests {
             connectors_needing_reauth: vec![],
             reauth_connectors: vec![reauth_connector("", "blank")],
         };
-        let servers =
-            build_mcp_catalog_with_gateway_tools(&[], Some(&catalog), &Default::default());
+        let servers = build_mcp_catalog_with_gateway_tools(
+            &[],
+            &McpValueEntries::new(),
+            Some(&catalog),
+            &Default::default(),
+        );
         assert!(servers.is_empty());
     }
 
@@ -3301,8 +3710,12 @@ mod tests {
             connectors_needing_reauth: vec![],
             reauth_connectors: vec![reauth_connector("github", "")],
         };
-        let servers =
-            build_mcp_catalog_with_gateway_tools(&[], Some(&catalog), &Default::default());
+        let servers = build_mcp_catalog_with_gateway_tools(
+            &[],
+            &McpValueEntries::new(),
+            Some(&catalog),
+            &Default::default(),
+        );
         let labels: Vec<(&str, Option<&str>)> = servers
             .iter()
             .map(|s| (s.name.as_str(), s.display_name.as_deref()))
@@ -3337,8 +3750,12 @@ mod tests {
                 .env(vec![]),
         );
 
-        let servers =
-            build_mcp_catalog_with_gateway_tools(&[local], Some(&catalog), &Default::default());
+        let servers = build_mcp_catalog_with_gateway_tools(
+            &[local],
+            &McpValueEntries::new(),
+            Some(&catalog),
+            &Default::default(),
+        );
 
         assert_eq!(servers.len(), 2);
         let [managed, local] = servers.as_slice() else {
@@ -3375,7 +3792,12 @@ mod tests {
             acp::McpServerHttp::new("grok_com_slack", "https://mcp.example.test/sse")
                 .headers(vec![]),
         );
-        let servers = build_mcp_catalog_with_gateway_tools(&[local], None, &Default::default());
+        let servers = build_mcp_catalog_with_gateway_tools(
+            &[local],
+            &McpValueEntries::new(),
+            None,
+            &Default::default(),
+        );
         assert_eq!(servers.len(), 1);
         let Some(server) = servers.first() else {
             panic!("expected one server: {servers:?}");
@@ -3424,7 +3846,12 @@ mod tests {
                 HashSet::from(["linear__create_issue".to_string()]),
             ),
         ]);
-        let servers = build_mcp_catalog_with_gateway_tools(&[], Some(&catalog), &disabled);
+        let servers = build_mcp_catalog_with_gateway_tools(
+            &[],
+            &McpValueEntries::new(),
+            Some(&catalog),
+            &disabled,
+        );
         let Some(server) = servers.first() else {
             panic!("expected one server: {servers:?}");
         };
@@ -3487,6 +3914,7 @@ mod tests {
                 scope: None,
                 scope_id: None,
                 scope_name: None,
+                headers: Vec::new(),
             },
             session: Some(McpServerSessionState {
                 enabled: true,
@@ -3577,6 +4005,7 @@ mod tests {
                 scope: Some("user".to_string()),
                 scope_id: Some("user-uuid-456".to_string()),
                 scope_name: None,
+                headers: Vec::new(),
             },
             session: Some(McpServerSessionState {
                 enabled: false,
@@ -3600,5 +4029,226 @@ mod tests {
         );
         assert!(json.get("session").and_then(|s| s.get("status")).is_none());
         assert!(json.get("session").and_then(|s| s.get("tools")).is_none());
+    }
+
+    const UPSERT_SENTINEL: &str = "sk-upsert-sentinel-31a9";
+
+    fn error_data(err: &acp::Error) -> serde_json::Value {
+        err.data.clone().expect("error data")
+    }
+
+    #[test]
+    fn upsert_params_parse_into_value_edits() {
+        use crate::util::config::McpValueEdit;
+        let raw = serde_json::json!({
+            "server_name": "gh",
+            "command": "npx",
+            "args": ["-y", "srv"],
+            "env": {
+                "A": "keep",
+                "B": "delete",
+                "C": {"set": UPSERT_SENTINEL},
+                "D": {"set_plain": "fast"},
+            },
+        })
+        .to_string();
+        let (session_id, name, upsert) = parse_upsert_request(&raw).expect("valid params");
+        assert_eq!((session_id, name.as_str()), (None, "gh"));
+        assert!(matches!(upsert.values.get("A"), Some(McpValueEdit::Keep)));
+        assert!(matches!(upsert.values.get("B"), Some(McpValueEdit::Delete)));
+        assert!(
+            matches!(upsert.values.get("C"), Some(McpValueEdit::Set(v)) if v.as_str() == UPSERT_SENTINEL)
+        );
+        assert!(matches!(upsert.values.get("D"), Some(McpValueEdit::SetPlain(v)) if v == "fast"));
+        assert!(matches!(
+            upsert.config.transport,
+            crate::util::config::McpServerTransportConfig::Stdio { env: None, .. }
+        ));
+
+        let raw = serde_json::json!({
+            "session_id": "s-1",
+            "server_name": "api",
+            "url": "https://mcp.example.com/mcp",
+            "headers": {"Authorization": {"set": UPSERT_SENTINEL}},
+        })
+        .to_string();
+        let (session_id, _, upsert) = parse_upsert_request(&raw).expect("valid http params");
+        assert_eq!(session_id.as_deref(), Some("s-1"));
+        assert!(matches!(
+            upsert.values.get("Authorization"),
+            Some(McpValueEdit::Set(_))
+        ));
+    }
+
+    /// A refused upsert names the field, never a value: the params carry secrets.
+    #[test]
+    fn refused_upsert_params_never_echo_a_value() {
+        let bad = [
+            // A bare string is a literal from an old client: refused, not stored as written.
+            serde_json::json!({"server_name": "gh", "command": "npx", "env": {"T": UPSERT_SENTINEL}}),
+            serde_json::json!({"server_name": "gh", "command": "npx", "env": {"T": {"set": UPSERT_SENTINEL, "set_plain": "x"}}}),
+            serde_json::json!({"server_name": "gh", "command": "npx", "env": {"T": {"set": [UPSERT_SENTINEL]}}}),
+            serde_json::json!({"server_name": "gh", "command": "npx", "env": [UPSERT_SENTINEL]}),
+            serde_json::json!({"server_name": "gh", "command": "npx", "headers": {"T": {"set": UPSERT_SENTINEL}}}),
+            serde_json::json!({"server_name": "gh", "command": 7, "env": {"T": {"set": UPSERT_SENTINEL}}}),
+            serde_json::json!({"server_name": UPSERT_SENTINEL.len(), "env": {"T": {"set": UPSERT_SENTINEL}}}),
+        ];
+        for params in bad {
+            let err = parse_upsert_request(&params.to_string())
+                .err()
+                .unwrap_or_else(|| panic!("must be refused: {params}"));
+            let shown = format!("{err:?} {}", error_data(&err));
+            assert!(!shown.contains(UPSERT_SENTINEL), "echoed: {shown}");
+        }
+        let err = parse_upsert_request(
+            &serde_json::json!({"server_name": "gh", "command": "npx", "env": {"T": UPSERT_SENTINEL}})
+                .to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(error_data(&err)["code"], "invalid_secret_field");
+        assert!(
+            error_data(&err)["message"]
+                .as_str()
+                .unwrap()
+                .contains("env.T")
+        );
+    }
+
+    /// Without a session the upsert writes the user config only: the value goes to the store,
+    /// the config and the returned server hold the ref.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sessionless_upsert_stores_the_value_and_returns_the_ref_server() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+        let ms = xai_grok_workspace::permission::resolution::ManagedSettings::default();
+        let params = |dest: &str, edit: serde_json::Value| {
+            serde_json::json!({"server_name": "gh", "command": "npx", "args": [dest], "env": {"T": edit}})
+                .to_string()
+        };
+
+        let (_, name, upsert) =
+            parse_upsert_request(&params("srv", serde_json::json!({"set": UPSERT_SENTINEL})))
+                .unwrap();
+        let server = gate_and_write_upsert(&ms, None, &name, upsert)
+            .await
+            .unwrap();
+        let acp::McpServer::Stdio(stdio) = server else {
+            panic!("expected a stdio server");
+        };
+        let value = stdio
+            .env
+            .iter()
+            .find(|var| var.name == "T")
+            .map(|var| var.value.clone())
+            .expect("T is set");
+        assert!(value.starts_with("secret:mcp.gh.env.T."), "{value}");
+        let config = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+        assert!(
+            config.contains(&value) && !config.contains(UPSERT_SENTINEL),
+            "{config}"
+        );
+        let store = xai_grok_secrets::open_default().unwrap().load().unwrap();
+        let stored = format!("{:?}", store.values.keys().collect::<Vec<_>>());
+        assert!(
+            stored.contains(value.trim_start_matches("secret:")),
+            "{stored}"
+        );
+
+        // Keeping the value for a new destination needs it to be set again.
+        let (_, name, upsert) =
+            parse_upsert_request(&params("other", serde_json::json!("keep"))).unwrap();
+        let err = gate_and_write_upsert(&ms, None, &name, upsert)
+            .await
+            .unwrap_err();
+        assert_eq!(error_data(&err)["code"], "secret_rebind_required");
+        assert!(!format!("{err:?}").contains(UPSERT_SENTINEL));
+        let after = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+        assert_eq!(config, after, "a refused upsert writes nothing");
+    }
+
+    const LIST_SENTINEL: &str = "sk-list-sentinel-6d02e9";
+
+    /// `x.ai/mcp/list` sends what each value is, never the value: a literal, the variable an
+    /// `${VAR}` names (not its expansion), and whether a ref's value is stored for this definition.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn listed_servers_describe_values_without_sending_any() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+        let project = tempfile::tempdir().unwrap();
+        let stored_ref = "secret:mcp.gh.env.TOKEN.3f9a1c07";
+        let missing_ref = "secret:mcp.other.env.TOKEN.0badc0de";
+        let agent_dir = project.path().join(xai_dirs::AGENT_DIR_NAME);
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(
+            agent_dir.join("config.toml"),
+            format!(
+                "[mcp_servers.gh]\ncommand = \"gh-mcp\"\nenv = {{ TOKEN = \"{stored_ref}\", LITERAL = \"{LIST_SENTINEL}\", HOME_DIR = \"${{HOME}}\" }}\n\n[mcp_servers.other]\ncommand = \"other-mcp\"\nenv = {{ TOKEN = \"{missing_ref}\" }}\n"
+            ),
+        )
+        .unwrap();
+        let root = dunce::canonicalize(project.path()).unwrap();
+        let id = xai_grok_config::mcp_servers::SecretRef::parse(stored_ref)
+            .unwrap()
+            .id();
+        xai_grok_secrets::open_default()
+            .unwrap()
+            .update(|document| {
+                document.values.insert(
+                    id,
+                    xai_grok_secrets::StoredValue {
+                        value: xai_grok_secrets::Zeroizing::new(LIST_SENTINEL.to_owned()),
+                        origin: format!("project:{}", root.display()),
+                        server: "gh".to_owned(),
+                        dest: xai_grok_config::mcp_servers::stdio_secret_dest(
+                            std::path::Path::new("gh-mcp"),
+                            &[],
+                        ),
+                        created_at: 1,
+                    },
+                );
+                Ok::<_, xai_grok_secrets::SecretsError>(())
+            })
+            .unwrap();
+        let compat = xai_grok_tools::types::compat::CompatConfig::default();
+
+        let rows = mcp_value_entries(project.path().to_path_buf(), compat).await;
+        let row =
+            |name: &str, kind: &'static str, stored: bool, plaintext: bool, var: Option<&str>| {
+                McpValueEntry {
+                    name: name.to_owned(),
+                    kind,
+                    stored,
+                    plaintext,
+                    env_var: var.map(str::to_owned),
+                }
+            };
+        assert_eq!(
+            Some(&vec![
+                row("HOME_DIR", "env-ref", false, false, Some("HOME")),
+                row("LITERAL", "literal", false, true, None),
+                row("TOKEN", "secret-ref", true, false, None),
+            ]),
+            rows.get("gh")
+        );
+        assert_eq!(
+            Some(&vec![row("TOKEN", "secret-ref", false, false, None)]),
+            rows.get("other")
+        );
+
+        let local = crate::util::config::load_mcp_servers(project.path(), &compat);
+        let wire = serde_json::to_string(&build_mcp_catalog(&local, &rows)).unwrap();
+        assert!(wire.contains("\"envVar\":\"HOME\""), "{wire}");
+        assert!(
+            !wire.contains(LIST_SENTINEL),
+            "a value reached the list: {wire}"
+        );
+        assert!(!wire.contains(stored_ref), "a ref reached the list: {wire}");
+        let home_dir = std::env::var("HOME").unwrap();
+        assert!(
+            !wire.contains(&format!("\"{home_dir}\"")),
+            "an expanded value reached the list: {wire}"
+        );
     }
 }

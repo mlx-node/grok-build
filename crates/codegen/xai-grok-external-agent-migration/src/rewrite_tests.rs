@@ -1,6 +1,6 @@
 use super::{
     apply_import, apply_import_in, apply_items_to_config, merge_env_vars, merge_paths,
-    merge_permissions, write_import_marker,
+    merge_permissions, store_then_publish, write_import_marker,
 };
 use crate::{
     ImportPatternMode, ImportPermission, ImportPlan, ImportRuleAction, ImportScope, ImportTool,
@@ -206,7 +206,8 @@ fn apply_items_to_config_writes_path_entries() {
         },
     ];
 
-    let count = apply_items_to_config(&path, &items, ImportScope::Global).unwrap();
+    let count =
+        apply_items_to_config(dir.path(), &path, &items, ImportScope::Global, &no_store).unwrap();
     assert_eq!(count, 2);
 
     let content = std::fs::read_to_string(&path).unwrap();
@@ -282,7 +283,7 @@ fn project_import_writes_the_agent_folder_and_leaves_git_clean() {
 fn project_import_in_the_home_folder_writes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
-    let error = apply_import_in(&project_plan(), home, Some(home), None).unwrap_err();
+    let error = apply_import_in(&project_plan(), home, Some(home), None, &no_store).unwrap_err();
     assert!(
         matches!(error, crate::MigrationError::NoProjectFolder { .. }),
         "{error}"
@@ -347,7 +348,8 @@ fn global_import_writes_through_user_config_symlink() {
         path: "/foo/skills".into(),
     }];
 
-    let count = apply_items_to_config(&slot, &items, ImportScope::Global).unwrap();
+    let count =
+        apply_items_to_config(home.path(), &slot, &items, ImportScope::Global, &no_store).unwrap();
     assert_eq!(count, 1);
 
     assert!(
@@ -359,4 +361,222 @@ fn global_import_writes_through_user_config_symlink() {
     );
     let body = std::fs::read_to_string(&outside).unwrap();
     assert!(body.contains("/foo/skills"), "{body}");
+}
+
+/// For imports with no MCP value to store: opening the store fails the test.
+fn no_store() -> Result<xai_grok_secrets::CredentialStore, xai_grok_secrets::SecretsError> {
+    panic!("the store must not be opened")
+}
+
+const SENTINEL: &str = "sk-import-sentinel-8d04";
+
+fn file_store(home: &std::path::Path) -> xai_grok_secrets::CredentialStore {
+    xai_grok_secrets::open_at(home, xai_grok_config::CredentialStoreSetting::File).unwrap()
+}
+
+fn mcp_item(name: &str, toml_text: &str) -> ImportableItem {
+    ImportableItem::McpServer {
+        name: name.to_owned(),
+        config: Box::new(toml::from_str(toml_text).unwrap()),
+    }
+}
+
+fn entry_value(content: &str, server: &str, field: &str, key: &str) -> String {
+    let parsed: TomlValue = toml::from_str(content).unwrap();
+    parsed
+        .get("mcp_servers")
+        .and_then(|s| s.get(server))
+        .and_then(|s| s.get(field))
+        .and_then(|f| f.get(key))
+        .and_then(TomlValue::as_str)
+        .unwrap_or_else(|| panic!("no {server}.{field}.{key} in {content}"))
+        .to_owned()
+}
+
+#[test]
+fn imported_mcp_values_are_stored_and_config_gets_refs() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.toml");
+    let items = vec![
+        mcp_item(
+            "gh",
+            &format!(
+                "command = \"npx\"\nargs = [\"srv\"]\n[env]\nTOKEN = \"{SENTINEL}\"\nFROM_ENV = \"${{HOME}}\"\nEMPTY = \"\"\n"
+            ),
+        ),
+        mcp_item(
+            "api",
+            &format!(
+                "url = \"https://mcp.example.com:8443/mcp\"\n[headers]\nAuthorization = \"Bearer {SENTINEL}\"\n"
+            ),
+        ),
+    ];
+    let store_home = tempfile::tempdir().unwrap();
+    let open = || Ok(file_store(store_home.path()));
+    let count =
+        apply_items_to_config(home.path(), &path, &items, ImportScope::Global, &open).unwrap();
+    assert_eq!(count, 2);
+
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(!content.contains(SENTINEL), "{content}");
+    assert_eq!(entry_value(&content, "gh", "env", "FROM_ENV"), "${HOME}");
+    assert_eq!(entry_value(&content, "gh", "env", "EMPTY"), "");
+    let token = entry_value(&content, "gh", "env", "TOKEN");
+    let auth = entry_value(&content, "api", "headers", "Authorization");
+    assert!(token.starts_with("secret:mcp.gh.env.TOKEN."), "{token}");
+    assert!(
+        auth.starts_with("secret:mcp.api.header.Authorization."),
+        "{auth}"
+    );
+
+    let credentials = file_store(store_home.path()).load().unwrap();
+    assert_eq!(credentials.values.len(), 2);
+    let stored = |secret_ref: &str| {
+        credentials
+            .values
+            .get(secret_ref.trim_start_matches("secret:"))
+            .unwrap_or_else(|| panic!("{secret_ref} is not stored"))
+    };
+    let token_value = stored(&token);
+    assert_eq!(token_value.value.as_str(), SENTINEL);
+    assert_eq!(
+        (token_value.origin.as_str(), token_value.server.as_str()),
+        ("user", "gh")
+    );
+    let gh: xai_grok_config::McpServerConfig =
+        toml::from_str("command = \"npx\"\nargs = [\"srv\"]").unwrap();
+    assert_eq!(Some(token_value.dest.clone()), gh.secret_dest("gh"));
+    let auth_value = stored(&auth);
+    assert_eq!(auth_value.value.as_str(), format!("Bearer {SENTINEL}"));
+    assert_eq!(auth_value.dest, "url:https://mcp.example.com:8443");
+}
+
+/// A `${VAR:-text}` value keeps working only while it is expanded, so the import keeps it as text
+/// (the plaintext count reports it) and stores nothing.
+#[test]
+fn an_imported_value_with_a_fallback_is_kept_as_text() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.toml");
+    let fallback = format!("Bearer ${{T:-{SENTINEL}}}");
+    let items = vec![mcp_item(
+        "api",
+        &format!(
+            "url = \"https://mcp.example.com/mcp\"\n[headers]\nAuthorization = \"{fallback}\"\n"
+        ),
+    )];
+    let count =
+        apply_items_to_config(home.path(), &path, &items, ImportScope::Global, &no_store).unwrap();
+    assert_eq!(count, 1);
+
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        entry_value(&content, "api", "headers", "Authorization"),
+        fallback
+    );
+    let config: xai_grok_config::McpServerConfig = toml::from_str(&format!(
+        "url = \"https://mcp.example.com/mcp\"\n[headers]\nAuthorization = \"{fallback}\"\n"
+    ))
+    .unwrap();
+    assert!(
+        config
+            .configured_values()
+            .iter()
+            .any(|value| value.name == "Authorization" && value.plaintext)
+    );
+}
+
+#[test]
+fn a_project_import_binds_values_to_the_project_root() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join(".mlx-agent");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("config.toml");
+    let items = vec![mcp_item(
+        "gh",
+        &format!("command = \"npx\"\n[env]\nTOKEN = \"{SENTINEL}\"\n"),
+    )];
+    let store_home = tempfile::tempdir().unwrap();
+    let open = || Ok(file_store(store_home.path()));
+    apply_items_to_config(root.path(), &path, &items, ImportScope::Project, &open).unwrap();
+
+    let credentials = file_store(store_home.path()).load().unwrap();
+    let origins: Vec<&str> = credentials
+        .values
+        .values()
+        .map(|value| value.origin.as_str())
+        .collect();
+    let canonical = dunce::canonicalize(root.path()).unwrap();
+    assert_eq!(vec![format!("project:{}", canonical.display())], origins);
+}
+
+#[test]
+fn an_existing_server_is_kept_and_the_store_never_opened() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.toml");
+    std::fs::write(&path, "[mcp_servers.gh]\ncommand = \"mine\"\n").unwrap();
+    let items = vec![mcp_item(
+        "gh",
+        &format!("command = \"npx\"\n[env]\nTOKEN = \"{SENTINEL}\"\n"),
+    )];
+    let count =
+        apply_items_to_config(home.path(), &path, &items, ImportScope::Global, &no_store).unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "[mcp_servers.gh]\ncommand = \"mine\"\n"
+    );
+}
+
+#[test]
+fn a_store_that_cannot_open_fails_the_import_before_any_write() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.toml");
+    std::fs::write(&path, "keep = 1\n").unwrap();
+    let items = vec![mcp_item(
+        "gh",
+        &format!("command = \"npx\"\n[env]\nTOKEN = \"{SENTINEL}\"\n"),
+    )];
+    let open = || Err(xai_grok_secrets::SecretsError::Locked);
+    let err =
+        apply_items_to_config(home.path(), &path, &items, ImportScope::Global, &open).unwrap_err();
+    assert!(matches!(err, crate::MigrationError::Secrets(_)), "{err}");
+    assert!(!err.to_string().contains(SENTINEL), "{err}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep = 1\n");
+}
+
+#[test]
+fn a_failed_config_write_takes_the_stored_values_out_again() {
+    let store_home = tempfile::tempdir().unwrap();
+    let open = || Ok(file_store(store_home.path()));
+    let secret_ref = xai_grok_secrets::new_ref(
+        "gh",
+        xai_grok_config::mcp_servers::SecretRefKind::Env,
+        "TOKEN",
+    )
+    .unwrap();
+    let staged = vec![super::StagedValue {
+        secret_ref,
+        value: xai_grok_secrets::Zeroizing::new(SENTINEL.to_owned()),
+        server: "gh".to_owned(),
+        dest: "cmd:x".to_owned(),
+    }];
+    let stored_during_publish = std::cell::Cell::new(0);
+    let err = store_then_publish(&open, Some("user"), staged, &|| {
+        stored_during_publish.set(file_store(store_home.path()).load().unwrap().values.len());
+        Err(crate::MigrationError::NotATable { section: "x" })
+    })
+    .unwrap_err();
+    assert!(matches!(err, crate::MigrationError::NotATable { .. }));
+    assert_eq!(
+        stored_during_publish.get(),
+        1,
+        "values are stored before the publish"
+    );
+    assert!(
+        file_store(store_home.path())
+            .load()
+            .unwrap()
+            .values
+            .is_empty()
+    );
 }

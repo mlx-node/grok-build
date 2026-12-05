@@ -4326,9 +4326,9 @@ pub fn load_persisted_from_path(path: &std::path::Path) -> Option<PersistedDashb
     })
 }
 
-/// Synchronous, blocking write of the persisted dashboard config. That helper returns `None` only
-/// when the file is non-empty AND unparseable, meaning we. MUST NOT overwrite it (the file may
-/// contain user data we cannot interpret).
+/// Synchronous, blocking write of the persisted dashboard config, under the config lock. A
+/// non-empty config.toml that does not parse is left as it is (it may hold user data we cannot
+/// interpret).
 pub fn write_persisted(p: &PersistedDashboard) -> std::io::Result<()> {
     let path = config_path()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no grok home"))?;
@@ -4340,60 +4340,39 @@ pub fn write_persisted_to_path(
     path: &std::path::Path,
     p: &PersistedDashboard,
 ) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut doc = match crate::config_toml_edit::read_config_document_for_edit(path) {
-        Some(d) => d,
-        None => {
-            // File exists but is unparseable
-            // Refuse to overwrite; doing so would erase every other table
-            tracing::warn!(
-                path = %path.display(),
-                "refusing to persist dashboard: config.toml is non-empty and unparseable"
-            );
+    let wrote = crate::config_toml_edit::edit_user_config_document(path, |doc| {
+        let dash = doc.entry("dashboard").or_insert(toml_edit::table());
+        let Some(t) = dash.as_table_mut() else {
             return Ok(());
+        };
+        t.insert("enabled", toml_edit::value(p.enabled));
+        t.insert(
+            "grouping",
+            toml_edit::value(match p.grouping {
+                Grouping::State => "state",
+                Grouping::Directory => "directory",
+            }),
+        );
+        let mut pin_arr = toml_edit::Array::new();
+        for id in &p.pinned {
+            pin_arr.push(id.to_key());
         }
-    };
-    let dash = doc.entry("dashboard").or_insert(toml_edit::table());
-    let Some(t) = dash.as_table_mut() else {
-        return Ok(());
-    };
-    t.insert("enabled", toml_edit::value(p.enabled));
-    t.insert(
-        "grouping",
-        toml_edit::value(match p.grouping {
-            Grouping::State => "state",
-            Grouping::Directory => "directory",
-        }),
-    );
-    let mut pin_arr = toml_edit::Array::new();
-    for id in &p.pinned {
-        pin_arr.push(id.to_key());
-    }
-    t.insert("pinned", toml_edit::value(pin_arr));
-    let mut reorder_arr = toml_edit::Array::new();
-    for id in &p.reorder {
-        reorder_arr.push(id.to_key());
-    }
-    t.insert("reorder", toml_edit::value(reorder_arr));
-    // The onboarding hint was removed; drop the stale table so old configs don't carry a dead `[dashboard.onboarding]` key forever
-    t.remove("onboarding");
-    atomic_write(path, &doc.to_string())
-}
-
-/// Atomic write through a symlinked `config.toml`. Concurrent readers see either the old file or
-/// the new file, never a partial truncated copy that would parse as `None` and trigger the
-/// catastrophic clobber on the next writer.
-fn atomic_write(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
-    xai_grok_config::fs_atomic::write_user_file_atomically(path, contents, None)?;
-    // Parent directory fsync (defense in depth on unusual filesystems / network mounts)
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = std::fs::File::open(parent)
-    {
-        // sync_all on a directory is allowed on Unix and is a no-op on platforms that don't support it
-        // Swallow errors: the rename succeeded, and the durability question is moot if the OS won't fsync the directory
-        let _ = dir.sync_all();
+        t.insert("pinned", toml_edit::value(pin_arr));
+        let mut reorder_arr = toml_edit::Array::new();
+        for id in &p.reorder {
+            reorder_arr.push(id.to_key());
+        }
+        t.insert("reorder", toml_edit::value(reorder_arr));
+        // The onboarding hint was removed; drop the stale table so old configs don't carry a dead `[dashboard.onboarding]` key forever
+        t.remove("onboarding");
+        Ok(())
+    })
+    .map_err(std::io::Error::other)?;
+    if !wrote {
+        tracing::warn!(
+            path = %path.display(),
+            "refusing to persist dashboard: config.toml is non-empty and unparseable"
+        );
     }
     Ok(())
 }

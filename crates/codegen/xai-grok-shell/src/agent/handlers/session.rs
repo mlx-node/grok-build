@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use xai_acp_lib::acp::{self as acp};
 use serde::Deserialize;
+use xai_acp_lib::acp::{self as acp};
 
 use super::super::mvp_agent::MvpAgent;
 use crate::session::persistence::{Summary, list_recent_summaries, list_summaries};
@@ -68,7 +68,7 @@ async fn handle_session_info(
     args: &acp::ExtRequest,
 ) -> Result<acp::ExtResponse, acp::Error> {
     let req: SessionInfoRequest = serde_json::from_str(args.params.get())
-        .map_err(|e| acp::Error::invalid_params().data(format!("invalid params: {e}")))?;
+        .map_err(|e| crate::extensions::invalid_params(&e))?;
 
     let session_id = req.session_id.or_else(|| {
         agent
@@ -144,7 +144,7 @@ async fn handle_session_close(
     }
 
     let req: CloseRequest = serde_json::from_str(args.params.get())
-        .map_err(|e| acp::Error::invalid_params().data(format!("invalid params: {e}")))?;
+        .map_err(|e| crate::extensions::invalid_params(&e))?;
 
     let sid = acp::SessionId::new(req.session_id);
     let outcome = agent.close_active_session(&sid).await;
@@ -169,7 +169,7 @@ async fn handle_session_summaries(
 ) -> Result<acp::ExtResponse, acp::Error> {
     match args.method.as_ref() {
         "x.ai/session_summaries/session_list" => {
-            let req = serde_json::from_str::<SessionListRequest>(args.params.get())?;
+            let req = crate::extensions::parse_params::<SessionListRequest>(args)?;
             let cwd = req.workspace_directory.to_string_lossy().to_string();
 
             let _timer = crate::instrumentation_timer!("session.list_sessions_for_workspace");
@@ -192,7 +192,7 @@ async fn handle_session_summaries(
         }
         "x.ai/session_summaries/workspace_list" => {
             tracing::debug!("xai/session_summaries/workspace_list is working");
-            let _req = serde_json::from_str::<AllSessionOverviewRequest>(args.params.get())?;
+            let _req = crate::extensions::parse_params::<AllSessionOverviewRequest>(args)?;
 
             let _timer = crate::instrumentation_timer!("session.list_sessions_for_load");
 
@@ -203,7 +203,7 @@ async fn handle_session_summaries(
             summaries_to_overview_response(summaries)
         }
         "x.ai/session_summaries/workspace_list_recent" => {
-            let req = serde_json::from_str::<RecentSessionsRequest>(args.params.get())?;
+            let req = crate::extensions::parse_params::<RecentSessionsRequest>(args)?;
 
             let _timer = crate::instrumentation_timer!("session.list_sessions_recent");
 
@@ -256,7 +256,7 @@ async fn handle_session_list(
 
     // Under chat mode `parse_list_req` rewrites `kind` to conversations unless `local-workspace` is compiled in and the client sent chat or build
     let req = unified_list::parse_list_req(args.params.get())
-        .map_err(|e| acp::Error::invalid_params().data(format!("invalid params: {e}")))?;
+        .map_err(|e| crate::extensions::invalid_params(&e))?;
     tracing::debug!(
         chat_mode_forced_kind = crate::agent::chat_modes::process_chat_mode_enabled(),
         "session/list"

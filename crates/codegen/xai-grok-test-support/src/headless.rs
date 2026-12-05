@@ -50,7 +50,7 @@ pub async fn run_headless_with_env(
     if let Some(ca_pem) = server.ca_pem_path() {
         sandbox.set_env("GROK_EXTRA_CA_BUNDLE", ca_pem);
     }
-    let mut cmd = tokio::process::Command::new(grok_binary());
+    let mut cmd = crate::agent_tokio_command_at(grok_binary());
     cmd.args(args).current_dir(cwd);
     run_headless_with_cmd_and_sandbox(cmd, &sandbox, env).await
 }

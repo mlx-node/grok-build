@@ -39,17 +39,21 @@ async fn test_last_api_request_at_idle_detection() {
         .await;
 }
 /// End-to-end test for `maybe_refresh_model_metadata_on_resume`.
-/// Simulates a session idle for more than 10 minutes, then verifies the function fetches `/models-v2` and parses the response.
-/// The refresh must update `context_window` and `max_completion_tokens` in the sampling config.
+/// A session idle for more than 10 minutes on a loopback endpoint: the idle refresh only talks to
+/// the production cli-chat-proxy, so it never sends the session bearer to `/models-v2` here and
+/// leaves `context_window` and `max_completion_tokens` as they are.
 #[tokio::test(flavor = "current_thread")]
-async fn test_e2e_idle_resume_refreshes_model_metadata() {
+async fn idle_resume_never_fetches_models_from_a_non_proxy_host() {
     use axum::routing::get;
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let route_hits = hits.clone();
             let app = axum::Router::new().route(
                 "/v1/models-v2",
-                get(|| async {
+                get(move || async move {
+                    route_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     axum::Json(serde_json::json!({
                         "data": [{
                             "model": "test-model",
@@ -335,14 +339,14 @@ async fn test_e2e_idle_resume_refreshes_model_metadata() {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             let cfg_after = actor.chat_state_handle.get_sampling_config().await.unwrap();
             assert_eq!(
-                cfg_after.context_window,
-                std::num::NonZeroU64::new(300_000).unwrap(),
-                "context_window should be updated to 300K from /models-v2"
+                hits.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "a loopback endpoint must not get the /models-v2 request"
             );
+            assert_eq!(cfg_after.context_window, cfg_before.context_window);
             assert_eq!(
                 cfg_after.max_completion_tokens,
-                Some(16384),
-                "max_completion_tokens should be updated to 16384 from /models-v2"
+                cfg_before.max_completion_tokens
             );
         })
         .await;

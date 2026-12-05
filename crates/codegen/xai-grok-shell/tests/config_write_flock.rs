@@ -49,7 +49,7 @@ fn open_fd_paths() -> Vec<PathBuf> {
         .collect()
 }
 
-/// `acquire_init_lock` opens `.config-init.lock` before its 1s `try_lock` loop.
+/// `ConfigWriteLock::acquire` opens `.config-init.lock` before its 1s `try_lock` loop.
 /// A second fd means the saver is already in that loop.
 fn saver_has_opened_init_lock(lock_path: &Path) -> bool {
     let opens = open_fd_paths()
@@ -80,8 +80,8 @@ fn settings_save_serializes_against_init_flock_writer() {
 
     // Flock-holding writer mid read-modify-write (the shape of
     // session-start auto-enable's `add_enabled_plugin`).
-    let flock =
-        xai_grok_shell::util::config::acquire_init_lock(grok_home.path()).expect("init flock");
+    let flock = xai_grok_config::config_write::ConfigWriteLock::acquire(grok_home.path())
+        .expect("init flock");
     let stale_read = std::fs::read_to_string(&config_path).unwrap();
 
     // Concurrent settings toggle on its own runtime thread.
@@ -111,6 +111,7 @@ fn settings_save_serializes_against_init_flock_writer() {
         toml::from_str("enabled = [\"demo\"]").unwrap(),
     );
     xai_grok_shell::util::config::atomic_write_string(
+        &flock,
         &config_path,
         &toml::to_string_pretty(&modified).unwrap(),
     )

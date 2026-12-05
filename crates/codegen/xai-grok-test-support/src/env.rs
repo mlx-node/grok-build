@@ -105,7 +105,7 @@ pub unsafe fn isolate_grok_env(home: &Path) {
     }
 }
 
-fn workspace_root() -> PathBuf {
+pub(crate) fn workspace_root() -> PathBuf {
     // nth(3): crate is nested three levels below the cargo workspace root.
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
@@ -215,14 +215,14 @@ pub fn grok_binary() -> PathBuf {
         return path;
     }
 
-    if let Ok(path) = std::env::var("CARGO_BIN_EXE_xai-grok-pager") {
+    if let Ok(path) = std::env::var("CARGO_BIN_EXE_mlx-agent") {
         let p = PathBuf::from(path);
         if p.exists() {
             return p;
         }
     }
 
-    ensure_cargo_bin("xai-grok-pager-bin", "xai-grok-pager")
+    ensure_cargo_bin("xai-grok-pager-bin", "mlx-agent")
 }
 
 fn resolved_override() -> Option<PathBuf> {

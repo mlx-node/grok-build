@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use url::Url;
 
-use crate::credentials::{McpCredentialStore, McpCredentialStoreAdapter, ObservedAccessToken};
+use crate::credentials::{McpCredentialError, McpCredentialStoreAdapter, ObservedAccessToken};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpOauthDiscovery {
@@ -18,6 +18,8 @@ pub(crate) enum HttpAuthDecision {
     },
     NeedsInteractiveLogin,
     Unreachable,
+    /// The credential store could not be read, so whether the server has a sign-in is unknown.
+    CredentialsUnavailable(McpCredentialError),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,11 +30,9 @@ enum StoredAuthVerdict {
 }
 
 fn classify_stored_http_auth(
-    credentials: &McpCredentialStore,
-    server_name: &str,
-    server_url: &Url,
+    stored: Option<&rmcp::transport::auth::StoredCredentials>,
 ) -> StoredAuthVerdict {
-    match credentials.get(server_name, server_url) {
+    match stored {
         Some(creds) if creds.token_response.is_some() => StoredAuthVerdict::StoredCredentials,
         Some(_) => StoredAuthVerdict::NeedsLogin,
         None => StoredAuthVerdict::Unknown,
@@ -45,25 +45,27 @@ pub(crate) async fn decide_http_auth_from_disk(server_name: &str, url: &str) -> 
     };
     let name = server_name.to_string();
     let key_url = parsed_url.clone();
-    let (verdict, stored_token) = tokio::task::spawn_blocking(move || {
-        let credentials = McpCredentialStore::load_default().unwrap_or_default();
-        let verdict = classify_stored_http_auth(&credentials, &name, &key_url);
-        let stored_token = {
-            use oauth2::TokenResponse as _;
-            credentials
-                .get(&name, &key_url)
-                .and_then(|c| c.token_response.as_ref())
-                .map(|t| t.access_token().secret().clone())
-        };
-        (verdict, stored_token)
-    })
-    .await
-    .unwrap_or_else(|e| {
-        tracing::warn!(server = server_name, %e, "stored auth classification task failed");
-        (StoredAuthVerdict::Unknown, None)
-    });
+    let loaded =
+        tokio::task::spawn_blocking(move || crate::credentials::load_sign_in(&name, &key_url))
+            .await
+            .unwrap_or_else(|e| Err(McpCredentialError::Task(e.to_string())));
+    decide_from_stored(server_name, url, parsed_url, loaded).await
+}
 
-    match verdict {
+async fn decide_from_stored(
+    server_name: &str,
+    url: &str,
+    parsed_url: Url,
+    loaded: Result<Option<rmcp::transport::auth::StoredCredentials>, McpCredentialError>,
+) -> HttpAuthDecision {
+    let stored = match loaded {
+        Ok(stored) => stored,
+        Err(e) => {
+            tracing::warn!(server = server_name, status = e.status(), error = %e, "MCP sign-in unreadable");
+            return HttpAuthDecision::CredentialsUnavailable(e);
+        }
+    };
+    match classify_stored_http_auth(stored.as_ref()) {
         StoredAuthVerdict::StoredCredentials => {
             match rmcp::transport::auth::AuthorizationManager::new(url).await {
                 Ok(mut manager) => {
@@ -71,7 +73,12 @@ pub(crate) async fn decide_http_auth_from_disk(server_name: &str, url: &str) -> 
                         McpCredentialStoreAdapter::new(server_name.to_string(), parsed_url);
                     let observed = adapter.observed();
                     // Seed so reauth does not read this token back as fresh.
-                    observed.record(stored_token);
+                    observed.record(stored.as_ref().and_then(|c| {
+                        use oauth2::TokenResponse as _;
+                        c.token_response
+                            .as_ref()
+                            .map(|t| t.access_token().secret().clone())
+                    }));
                     manager.set_credential_store(adapter);
                     tracing::info!(
                         server = server_name,
@@ -101,25 +108,18 @@ pub(crate) async fn decide_http_auth_from_disk(server_name: &str, url: &str) -> 
 
 #[cfg(test)]
 mod tests {
+    use xai_grok_secrets::SecretsError;
+
     use super::*;
 
     #[test]
     fn stored_auth_classification_matrix() {
-        let url = Url::parse("https://mcp.example.com/mcp").unwrap();
-        let empty = McpCredentialStore::default();
-        assert_eq!(
-            classify_stored_http_auth(&empty, "srv", &url),
-            StoredAuthVerdict::Unknown
-        );
+        assert_eq!(classify_stored_http_auth(None), StoredAuthVerdict::Unknown);
 
-        let mut creds = McpCredentialStore::default();
-        creds.insert_rmcp(
-            "srv",
-            &url,
-            rmcp::transport::auth::StoredCredentials::new("c".to_string(), None, Vec::new(), None),
-        );
+        let login =
+            rmcp::transport::auth::StoredCredentials::new("c".to_string(), None, Vec::new(), None);
         assert_eq!(
-            classify_stored_http_auth(&creds, "srv", &url),
+            classify_stored_http_auth(Some(&login)),
             StoredAuthVerdict::NeedsLogin,
             "a credential entry without a token is an unfinished login"
         );
@@ -128,11 +128,35 @@ mod tests {
             r#"{"client_id":"c","token_response":{"access_token":"at","token_type":"bearer","expires_in":1,"refresh_token":"rt"}}"#,
         )
         .unwrap();
-        creds.insert_rmcp("srv", &url, expired_with_refresh);
         assert_eq!(
-            classify_stored_http_auth(&creds, "srv", &url),
+            classify_stored_http_auth(Some(&expired_with_refresh)),
             StoredAuthVerdict::StoredCredentials,
             "an expired token with a refresh token still classifies as stored"
         );
+    }
+
+    #[tokio::test]
+    async fn a_locked_store_is_credentials_locked_not_no_oauth_support() {
+        let url = "https://mcp.example.com/mcp";
+        for (error, status) in [
+            (SecretsError::Locked, "credentials_locked"),
+            (SecretsError::Denied, "credentials_locked"),
+            (SecretsError::Moved, "credentials_moved"),
+            (
+                SecretsError::Corrupt {
+                    path: "credentials.json".into(),
+                    detail: "invalid JSON at line 1 column 2".into(),
+                },
+                "credentials_error",
+            ),
+        ] {
+            let decision =
+                decide_from_stored("srv", url, Url::parse(url).unwrap(), Err(error.into())).await;
+            match decision {
+                HttpAuthDecision::CredentialsUnavailable(e) => assert_eq!(e.status(), status),
+                HttpAuthDecision::NoOauthSupport => panic!("{status}: read as no OAuth support"),
+                _ => panic!("{status}: not a credential failure"),
+            }
+        }
     }
 }

@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use xai_grok_pager_pty_harness::pager_binary;
+use xai_grok_test_support::{AgentEnvClear as _, agent_command_at};
 
 // A child forked while the copy's write fd is open, even pager_binary's cargo build, fails the copy's exec with "Text file busy".
 static EXEC_LOCK: Mutex<()> = Mutex::new(());
@@ -63,9 +64,9 @@ fn spawn_pointer_server(
 
 /// `exe` with an isolated `home`, pointed at the local pointer base.
 fn grok_command(exe: &Path, home: &Path, base: &str) -> Command {
-    let mut command = Command::new(exe);
+    let mut command = agent_command_at(exe);
     command
-        .env_clear()
+        .agent_env_clear()
         .env("HOME", home)
         .env("GROK_HOME", home)
         .env("PATH", std::env::var("PATH").unwrap_or_default())

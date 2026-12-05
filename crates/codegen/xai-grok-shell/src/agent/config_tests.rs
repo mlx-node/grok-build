@@ -3633,7 +3633,10 @@ fn e2e_credential_priority_model_key_beats_session_beats_env() {
         "no credentials available → api_key should be None"
     );
 }
+/// Serial: the default entry has no key of its own, so its sampling key comes from `XAI_API_KEY`,
+/// which other serial tests set.
 #[test]
+#[serial]
 fn e2e_duplicate_model_field_both_entries_survive() {
     let dm = crate::models::default_model();
     let (_, models) = resolve_models_from_toml(
@@ -5954,6 +5957,8 @@ fn config_warns_on_field_typos() {
             yoloo = true
             [features]
             telmetry = true
+            [credentials]
+            stroe = "file"
         "#,
     );
     assert!(
@@ -5965,6 +5970,23 @@ fn config_warns_on_field_typos() {
         unused.iter().any(|k| k == "features.telmetry"),
         "got: {unused:?}"
     );
+    assert!(
+        unused.iter().any(|k| k == "credentials.stroe"),
+        "got: {unused:?}"
+    );
+}
+/// The config loader expands `${VAR}`, so `[credentials] store` may hold a secret; `Debug` of the
+/// parsed config must not print it.
+#[test]
+fn credentials_store_value_is_not_in_config_debug() {
+    let sentinel = "ghp_SENTINEL_0123456789";
+    let raw: toml::Value =
+        toml::from_str(&format!("[credentials]\nstore = \"{sentinel}\"\n")).unwrap();
+    let config = Config::new_from_toml_cfg(&raw).expect("should parse");
+    assert!(config.credentials.store.is_some());
+    let text = format!("{config:?}");
+    assert!(text.contains("credentials"), "{text}");
+    assert!(!text.contains(sentinel), "{text}");
 }
 #[test]
 fn config_accepts_all_known_sections() {
@@ -6043,6 +6065,8 @@ fn config_accepts_all_known_sections() {
             some_key = "value"
             [file_acceleration]
             routes = "fuse=on"
+            [credentials]
+            store = "file"
         "#,
     );
     assert!(

@@ -614,6 +614,58 @@ pub struct ShellEnvironmentPolicyKnownKeys {
     pub set: Option<toml::Value>,
     pub include_only: Option<toml::Value>,
 }
+/// `[credentials]` known keys, for the unrecognized-key scan only.
+/// The value is read by `xai_grok_secrets` through [`xai_grok_config::load_credential_store_setting`].
+#[derive(Clone, Default)]
+pub struct CredentialsKnownKeys {
+    pub store: Option<toml::Value>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct CredentialsTable {
+    store: Option<toml::Value>,
+}
+
+/// `credentials = "${VAR}"` reaches serde already expanded: the error for a string names its type, never
+/// its value. A table goes through the derived [`CredentialsTable`] on the caller's `MapAccess`, so
+/// `serde_ignored` still reports unknown keys.
+impl<'de> Deserialize<'de> for CredentialsKnownKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TableVisitor;
+        impl<'de> serde::de::Visitor<'de> for TableVisitor {
+            type Value = CredentialsKnownKeys;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a [credentials] table")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let table = CredentialsTable::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                Ok(CredentialsKnownKeys { store: table.store })
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Err(E::invalid_type(
+                    serde::de::Unexpected::Other("string"),
+                    &self,
+                ))
+            }
+        }
+        deserializer.deserialize_any(TableVisitor)
+    }
+}
+
+/// The value went through `${VAR}` expansion and may be a secret.
+impl std::fmt::Debug for CredentialsKnownKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialsKnownKeys")
+            .field("store", &self.store.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     pub features: Features,
@@ -754,6 +806,9 @@ pub struct Config {
     /// `[diagnostics]`: crash handler toggle (`load_crash_handler_enabled_sync`).
     #[serde(default, skip_serializing)]
     pub diagnostics: DiagnosticsConfig,
+    /// `[credentials]`: consumed out-of-band; see [`CredentialsKnownKeys`].
+    #[serde(default, skip_serializing)]
+    pub credentials: CredentialsKnownKeys,
     /// When running in relay/headless mode, this should be set to Writeback.
     /// Defaults to reading from GROK_STORAGE_MODE env var.
     #[serde(skip)]
@@ -1068,6 +1123,7 @@ impl Default for Config {
             storage: StorageConfig::default(),
             marketplace: MarketplaceConfig::default(),
             diagnostics: DiagnosticsConfig::default(),
+            credentials: CredentialsKnownKeys::default(),
             storage_mode: StorageMode::resolve(None, None),
             default_model_override: None,
             reasoning_effort_override: None,

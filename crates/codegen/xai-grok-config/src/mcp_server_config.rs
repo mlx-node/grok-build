@@ -1,11 +1,11 @@
-use xai_acp_lib::acp;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::path::PathBuf;
+use xai_acp_lib::acp;
 
-use crate::mcp_servers::{McpServerOAuth, McpServerTransport};
+use crate::mcp_servers::{McpServerOAuth, McpServerTransport, SecretRef};
 
 /// The external `acp::McpServer` type has no field for OAuth client settings.
 #[derive(Debug, Clone, Default)]
@@ -281,6 +281,37 @@ impl McpServerConfig {
             Ok(()) => McpSetupResolution::Resolved(Box::new(resolved)),
             Err(e) => McpSetupResolution::Invalid(e),
         }
+    }
+
+    /// The env or header names whose value is a whole `secret:` ref. Call it before
+    /// [`Self::expand_strings`]: a ref that only appears after `${VAR}` expansion is a literal.
+    pub fn secret_ref_keys(&self) -> BTreeSet<String> {
+        let values = match &self.transport {
+            McpServerTransportConfig::Stdio { env, .. } => env,
+            McpServerTransportConfig::StreamableHttp { headers, .. } => headers,
+        };
+        values
+            .iter()
+            .flatten()
+            .filter(|(_, value)| SecretRef::parse(value).is_some())
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Where `name`'s stored values are sent, as the agent computes it when it starts the server:
+    /// `${VAR}` expanded from this process's environment. `None` for a definition that needs
+    /// setup (its command or URL is not known yet), whose URL has no host, or whose command is a
+    /// relative path.
+    pub fn secret_dest(&self, name: &str) -> Option<String> {
+        if self.setup.is_some() {
+            return None;
+        }
+        let mut expanded = self.clone();
+        expanded.expand_strings(&crate::expand_env_vars_in_string);
+        let server = expanded
+            .resolve_transport(name)?
+            .into_acp_mcp_server(name.to_owned());
+        crate::mcp_servers::secret_dest(&server)
     }
 
     pub fn expand_strings(&mut self, sub: &dyn Fn(&str) -> String) {

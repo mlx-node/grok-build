@@ -6,7 +6,9 @@ pub use gateway::*;
 use std::collections::HashMap;
 
 use xai_acp_lib::acp;
-use xai_grok_config::mcp_servers::{McpServerOrigin, SessionMcpTier};
+use xai_grok_config::mcp_servers::{
+    McpServerOrigin, SecretBindings, SessionMcpTier, has_secret_refs,
+};
 use xai_grok_workspace::permission::resolution::{
     McpBlockReason, McpSubject, McpVerdict, PolicySubjectOrigin,
 };
@@ -360,6 +362,35 @@ pub(crate) fn discover_mcp_definitions_ignoring_disable(
         .into_iter()
         .map(|(server, subject)| (mcp_server_name(&server).to_owned(), (server, subject)))
         .collect()
+}
+
+/// The agent's own server definitions, each with the origin it came from, for spawning
+/// `servers`: only a server equal to one of them may use its stored `secret:` values. Built by the
+/// session merge with no client servers and the folder-trust filter, so neither a client nor an
+/// untrusted project can add to it. Reads nothing when no server in `servers` carries a ref.
+pub(crate) fn secret_bindings_for(
+    servers: &[acp::McpServer],
+    cwd: &std::path::Path,
+    plugin_registry: Option<&xai_grok_agent::plugins::PluginRegistry>,
+    compat: &xai_grok_tools::types::compat::CompatConfig,
+) -> SecretBindings {
+    if !servers.iter().any(has_secret_refs) {
+        return SecretBindings::default();
+    }
+    let resolved = xai_grok_config::mcp_servers::resolve_session_mcp_servers(
+        &crate::util::config::mcp_server_sources(cwd, compat, "secret_bindings_for"),
+        &plugin_mcp_servers(plugin_registry),
+        Vec::new(),
+    );
+    let project = crate::agent::folder_trust::project_scoped_mcp_names(cwd);
+    SecretBindings::new(
+        crate::agent::folder_trust::filter_untrusted_project_mcp_with(
+            cwd,
+            resolved,
+            &project,
+            |entry| mcp_server_name(&entry.server),
+        ),
+    )
 }
 
 fn plugin_mcp_servers(
@@ -1559,6 +1590,73 @@ Authorization = "Bearer org2-token"
                 "{name} must be attributed to config.toml, got {source:?}"
             );
         }
+    }
+
+    #[test]
+    fn secret_bindings_hold_trusted_agent_definitions_with_their_origin() {
+        const REF: &str = "secret:mcp.projsecret.env.TOKEN.3f9a1c07";
+        fn repo_with_ref_server() -> tempfile::TempDir {
+            let cwd = tempfile::tempdir().unwrap();
+            git2::Repository::init(cwd.path()).unwrap();
+            let agent_dir = cwd.path().join(".mlx-agent");
+            std::fs::create_dir_all(&agent_dir).unwrap();
+            std::fs::write(
+                agent_dir.join("config.toml"),
+                format!(
+                    "[mcp_servers.projsecret]\ncommand = \"srv\"\nargs = [\"--stdio\"]\nenv = {{ TOKEN = \"{REF}\" }}\n"
+                ),
+            )
+            .unwrap();
+            cwd
+        }
+        let server = |args: &[&str]| {
+            acp::McpServer::Stdio(
+                acp::McpServerStdio::new("projsecret", "srv")
+                    .args(args.iter().map(|a| (*a).to_owned()).collect())
+                    .env(vec![acp::EnvVariable::new("TOKEN", REF)]),
+            )
+        };
+        let compat = xai_grok_tools::types::compat::CompatConfig::default();
+
+        let trusted = repo_with_ref_server();
+        crate::agent::folder_trust::record_for_test(trusted.path(), true);
+        let loaded = server(&["--stdio"]);
+        let bindings =
+            secret_bindings_for(std::slice::from_ref(&loaded), trusted.path(), None, &compat);
+        let root = dunce::canonicalize(trusted.path()).unwrap();
+        assert_eq!(
+            Some(&xai_grok_config::mcp_servers::SecretBinding {
+                origin: xai_grok_config::mcp_servers::SecretOrigin::ProjectToml { root },
+                ref_keys: std::collections::BTreeSet::from(["TOKEN".to_owned()]),
+            }),
+            bindings.binding_for(&loaded)
+        );
+        assert_eq!(
+            None,
+            bindings.binding_for(&server(&["--stdio", "--more"])),
+            "a copy with one more arg is not the agent's definition"
+        );
+
+        let no_refs = acp::McpServer::Stdio(acp::McpServerStdio::new("projsecret", "srv"));
+        assert_eq!(
+            None,
+            secret_bindings_for(&[no_refs], trusted.path(), None, &compat).binding_for(&loaded),
+            "without a ref to resolve nothing is loaded"
+        );
+
+        let untrusted = repo_with_ref_server();
+        crate::agent::folder_trust::record_for_test(untrusted.path(), false);
+        assert_eq!(
+            None,
+            secret_bindings_for(
+                std::slice::from_ref(&loaded),
+                untrusted.path(),
+                None,
+                &compat
+            )
+            .binding_for(&loaded),
+            "an untrusted project's servers may not use stored values"
+        );
     }
 
     #[test]

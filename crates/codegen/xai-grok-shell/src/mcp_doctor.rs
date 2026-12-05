@@ -4,10 +4,22 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use serde::Serialize;
-use xai_grok_config::mcp_servers::{McpServerOrigin, SessionMcpTier};
+use xai_grok_config::mcp_servers::{
+    McpServerOrigin, SecretBindings, SessionMcpTier, has_secret_refs,
+};
 use xai_grok_tools::types::config_source::ConfigSource;
 
+use crate::extensions::credentials::CredentialsStatus;
 use crate::session::mcp_servers;
+
+#[path = "mcp_doctor_secrets.rs"]
+mod secrets;
+
+/// `url` as the doctor shows it: a password, token-like path segments and secret-looking query
+/// values replaced.
+pub fn displayed_url(url: &str) -> String {
+    secrets::scan_url(url).0
+}
 
 // ── Report types ────────────────────────────────────────────────
 
@@ -29,10 +41,14 @@ pub enum ConfigSourceState {
 pub struct McpServerStatus {
     pub name: String,
     pub transport: String,
+    /// The command and args, or the URL, with secret-looking parts replaced.
     pub target: String,
     pub source: String,
     pub checks: Vec<Check>,
     pub healthy: bool,
+    /// Secrets written into the args or URL. They do not make the server unhealthy.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -77,6 +93,7 @@ impl Check {
 #[derive(Debug, Serialize)]
 pub struct DoctorReport {
     pub sources: Vec<ConfigSourceStatus>,
+    pub credentials: CredentialsStatus,
     pub servers: Vec<McpServerStatus>,
     #[serde(skip)]
     pub all_server_names: Vec<String>,
@@ -299,11 +316,13 @@ fn check_command_exists(command: &str) -> Check {
 async fn check_server_start(
     acp_server: xai_acp_lib::acp::McpServer,
     cwd: &Path,
+    secret_bindings: &SecretBindings,
 ) -> Result<(mcp_servers::McpClient, Check), Check> {
     let start = std::time::Instant::now();
     let noop = xai_grok_session_events::EventWriter::noop();
     let ctx = mcp_servers::McpSpawnCtx::standalone(&noop)
-        .with_oauth_discovery(mcp_servers::McpOauthDiscovery::Network);
+        .with_oauth_discovery(mcp_servers::McpOauthDiscovery::Network)
+        .with_secret_bindings(secret_bindings);
     match mcp_servers::start_mcp_server(acp_server, Some(cwd), None, None, &ctx).await {
         Ok(client) => {
             let elapsed = start.elapsed();
@@ -449,10 +468,13 @@ fn skip_verdict_checks(
     checks
 }
 
-fn describe_server(server: &xai_acp_lib::acp::McpServer) -> (String, String) {
+/// The transport, the target as shown (secret-looking parts replaced) and its warnings.
+fn describe_server(server: &xai_acp_lib::acp::McpServer) -> (String, String, Vec<String>) {
+    let scan = secrets::scan_target(server);
     (
         mcp_servers::mcp_transport_str(server).to_string(),
-        mcp_servers::mcp_target_str(server),
+        scan.target,
+        scan.warnings,
     )
 }
 
@@ -460,9 +482,10 @@ async fn check_server(
     server: xai_acp_lib::acp::McpServer,
     source_label: &str,
     cwd: &Path,
+    secret_bindings: &SecretBindings,
 ) -> McpServerStatus {
     let name = mcp_servers::mcp_server_name(&server).to_string();
-    let (transport, target) = describe_server(&server);
+    let (transport, target, warnings) = describe_server(&server);
 
     let mut checks = Vec::new();
 
@@ -482,11 +505,12 @@ async fn check_server(
                 source: source_label.to_string(),
                 checks,
                 healthy: false,
+                warnings,
             };
         }
     }
 
-    match check_server_start(server, cwd).await {
+    match check_server_start(server, cwd, secret_bindings).await {
         Err(check) => {
             checks.push(check);
         }
@@ -513,6 +537,7 @@ async fn check_server(
         source: source_label.to_string(),
         checks,
         healthy,
+        warnings,
     }
 }
 
@@ -742,6 +767,21 @@ pub async fn run_doctor(cwd: &Path, name_filter: Option<&str>) -> DoctorReport {
 
     const PROBE_CONCURRENCY: usize = 8;
 
+    // Same rule as a session spawn: only the agent's own definitions use stored secret values.
+    let probed: Vec<xai_acp_lib::acp::McpServer> =
+        to_probe.iter().map(|d| d.server.clone()).collect();
+    let secret_bindings = if probed.iter().any(has_secret_refs) {
+        crate::session::managed_mcp::secret_bindings_for(
+            &probed,
+            cwd,
+            Some(&crate::util::config::load_cli_plugin_registry(cwd)),
+            &xai_grok_tools::types::compat::CompatConfig::default(),
+        )
+    } else {
+        SecretBindings::default()
+    };
+    let secret_bindings = &secret_bindings;
+
     // Classify each server's origin the way the session merge does, so the
     // doctor's verdicts match what actually loads.
     let blocked = policy_blocked_reasons(&to_probe, &project_names, ms);
@@ -759,7 +799,7 @@ pub async fn run_doctor(cwd: &Path, name_filter: Option<&str>) -> DoctorReport {
             async move {
                 let skip_checks = skip_verdict_checks(block_detail, untrusted, disabled);
                 if !skip_checks.is_empty() {
-                    let (transport, target) = describe_server(&d.server);
+                    let (transport, target, warnings) = describe_server(&d.server);
                     return McpServerStatus {
                         name,
                         transport,
@@ -767,9 +807,10 @@ pub async fn run_doctor(cwd: &Path, name_filter: Option<&str>) -> DoctorReport {
                         source: label,
                         checks: skip_checks,
                         healthy: false,
+                        warnings,
                     };
                 }
-                check_server(d.server, &label, cwd).await
+                check_server(d.server, &label, cwd, secret_bindings).await
             }
         })
         .buffer_unordered(PROBE_CONCURRENCY)
@@ -778,8 +819,28 @@ pub async fn run_doctor(cwd: &Path, name_filter: Option<&str>) -> DoctorReport {
     let healthy_count = results.iter().filter(|s| s.healthy).count();
     let failing_count = results.len() - healthy_count;
 
+    let credentials = {
+        let cwd = cwd.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            crate::extensions::credentials::credentials_status(&cwd)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "credential store status task failed");
+            CredentialsStatus {
+                store: None,
+                reason: None,
+                locked: false,
+                protection: None,
+                plaintext_values: 0,
+                error: Some("credentials_error"),
+            }
+        })
+    };
+
     DoctorReport {
         sources,
+        credentials,
         servers: results,
         all_server_names,
         healthy_count,
@@ -811,9 +872,11 @@ pub fn print_report(report: &DoctorReport) {
     }
     println!();
 
+    print_credentials(&report.credentials);
+
     if report.servers.is_empty() {
         println!("  No MCP servers configured.");
-        println!("  Run `grok mcp add --help` to get started.");
+        println!("  Run `mlx agent mcp add --help` to get started.");
         println!();
         return;
     }
@@ -835,6 +898,9 @@ pub fn print_report(report: &DoctorReport) {
                 println!("    \u{2192} {}", hint);
             }
         }
+        for warning in &server.warnings {
+            println!("    ! {warning}");
+        }
         println!();
     }
 
@@ -843,7 +909,7 @@ pub fn print_report(report: &DoctorReport) {
         report.healthy_count,
         report.failing_count,
         if report.failing_count > 0 {
-            " Run `grok mcp doctor --json` for full diagnostics."
+            " Run `mlx agent mcp doctor --json` for full diagnostics."
         } else {
             ""
         }
@@ -851,10 +917,145 @@ pub fn print_report(report: &DoctorReport) {
     println!();
 }
 
+fn print_credentials(status: &CredentialsStatus) {
+    println!("  Credential store");
+    for line in credentials_lines(status) {
+        println!("    {line}");
+    }
+    println!();
+}
+
+/// The doctor's lines for the credential store, with what to do when it cannot be used.
+fn credentials_lines(status: &CredentialsStatus) -> Vec<String> {
+    let mut lines = Vec::new();
+    match (status.store, status.reason) {
+        (Some(store), Some(reason)) => lines.push(format!("{:<12} {store} ({reason})", "store")),
+        _ => lines.push(format!("{:<12} cannot be opened", "store")),
+    }
+    if let Some(protection) = status.protection {
+        let meaning = match protection {
+            "acl" => "encrypted; only this program may read the key",
+            "user-readable" => "encrypted; any program you run can read the key",
+            _ => "a file only your user can read, not encrypted",
+        };
+        lines.push(format!("{:<12} {protection}: {meaning}", "protection"));
+    }
+    let state = match status.error {
+        None => "readable".to_owned(),
+        Some("credentials_locked") => {
+            "locked: unlock the system keychain, then run the doctor again".to_owned()
+        }
+        Some("credentials_moved") => {
+            "belongs to another agent home: run `mlx agent mcp secrets rekey`".to_owned()
+        }
+        Some("credentials_store_changed") => {
+            "the keychain store exists, but this process uses the file store: restart, or run \
+             `mlx agent mcp secrets reset`"
+                .to_owned()
+        }
+        Some(code) => format!("unreadable ({code})"),
+    };
+    lines.push(format!("{:<12} {state}", "state"));
+    if status.plaintext_values > 0 {
+        lines.push(format!(
+            "{:<12} ! {} env or header value{} written in config.toml as text: run `mlx agent \
+             mcp secrets migrate` to move them into the store",
+            "plaintext",
+            status.plaintext_values,
+            if status.plaintext_values == 1 {
+                ""
+            } else {
+                "s"
+            }
+        ));
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use mcp_servers::McpError;
+
+    fn status(
+        store: Option<&'static str>,
+        error: Option<&'static str>,
+        plaintext_values: usize,
+    ) -> CredentialsStatus {
+        CredentialsStatus {
+            store,
+            reason: store.map(|_| "default"),
+            locked: error == Some("credentials_locked"),
+            protection: store.map(|_| "acl"),
+            plaintext_values,
+            error,
+        }
+    }
+
+    #[test]
+    fn credential_store_lines_say_what_to_do() {
+        assert_eq!(
+            vec![
+                "store        keychain (default)".to_owned(),
+                "protection   acl: encrypted; only this program may read the key".to_owned(),
+                "state        readable".to_owned(),
+            ],
+            credentials_lines(&status(Some("keychain"), None, 0))
+        );
+        let locked = credentials_lines(&status(Some("keychain"), Some("credentials_locked"), 2));
+        assert!(
+            locked.contains(
+                &"state        locked: unlock the system keychain, then run the doctor again"
+                    .to_owned()
+            ),
+            "{locked:?}"
+        );
+        assert!(
+            locked
+                .iter()
+                .any(|line| line.starts_with("plaintext    ! 2 env or header values written")),
+            "{locked:?}"
+        );
+        let closed = credentials_lines(&status(None, Some("credentials_error"), 1));
+        assert_eq!(
+            vec![
+                "store        cannot be opened".to_owned(),
+                "state        unreadable (credentials_error)".to_owned(),
+                "plaintext    ! 1 env or header value written in config.toml as text: run `mlx \
+                 agent mcp secrets migrate` to move them into the store"
+                    .to_owned(),
+            ],
+            closed
+        );
+    }
+
+    /// A secret in the args is named in a warning, kept out of the target, and the server's
+    /// health does not depend on it.
+    #[test]
+    fn a_secret_in_the_args_is_a_warning_and_never_shown() {
+        const SENTINEL: &str = "sk-doctor-sentinel-1c9e0b";
+        let server = xai_acp_lib::acp::McpServer::Stdio(
+            xai_acp_lib::acp::McpServerStdio::new("srv", "npx")
+                .args(vec!["--api-key".to_owned(), SENTINEL.to_owned()]),
+        );
+        let (transport, target, warnings) = describe_server(&server);
+        let report = McpServerStatus {
+            name: "srv".to_owned(),
+            transport,
+            target,
+            source: "config.toml".to_owned(),
+            checks: vec![Check::pass("server started", "0.1s")],
+            healthy: true,
+            warnings,
+        };
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains(SENTINEL), "{json}");
+        assert!(
+            json.contains("argument 2 (the value of --api-key)"),
+            "{json}"
+        );
+        assert_eq!("npx --api-key <redacted>", report.target);
+    }
 
     /// A hint must only survive on the first barrier.
     #[test]

@@ -1,6 +1,5 @@
 use super::*;
 use crate::session::acp_session::{
-    sampler_turn::call_with_auth_retry,
     support::{create_test_actor, prepare_call, test_agent_with_tools},
     tool_dispatch::dispatch_tool,
 };
@@ -933,7 +932,7 @@ async fn failed_preparations_preserve_order_and_known_byte_counts() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
-async fn real_auth_retry_uses_one_read_and_post_hook_snapshot() {
+async fn redispatch_uses_one_read_and_post_hook_snapshot() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let (actor, fs, receiver, gateway) = fixture(true).await;
@@ -967,37 +966,6 @@ async fn real_auth_retry_uses_one_read_and_post_hook_snapshot() {
             let prepared = prepare_call(&actor, call(json!({"file":"/tmp/mcp-source.json"})))
                 .await
                 .unwrap();
-            let auth_dir = tempfile::tempdir().unwrap();
-            let auth = Arc::new(xai_grok_login::AuthManager::new(
-                auth_dir.path(),
-                xai_grok_login::GrokComConfig::default(),
-            ));
-            auth.hot_swap(xai_grok_login::GrokAuth {
-                key: "fixture".into(),
-                auth_mode: xai_grok_login::AuthMode::Oidc,
-                refresh_token: Some("fixture".into()),
-                expires_at: Some(chrono::DateTime::from_timestamp(0, 0).unwrap()),
-                ..xai_grok_login::GrokAuth::test_default()
-            });
-            struct Refresh;
-            #[async_trait::async_trait]
-            impl xai_grok_login::refresh::TokenRefresher for Refresh {
-                async fn refresh(
-                    &self,
-                    _: xai_grok_login::refresh::RefreshReason,
-                ) -> xai_grok_login::refresh::RefreshOutcome {
-                    xai_grok_login::refresh::RefreshOutcome::Success(Box::new(
-                        xai_grok_login::GrokAuth {
-                            key: "fixture-refreshed".into(),
-                            expires_at: Some(
-                                chrono::DateTime::from_timestamp(4_102_444_800, 0).unwrap(),
-                            ),
-                            ..xai_grok_login::GrokAuth::test_default()
-                        },
-                    ))
-                }
-            }
-            auth.set_refresher(Arc::new(Refresh));
             assert_eq!(
                 &json!({"file":"/tmp/mcp-source.json"}),
                 prepared.authored_arguments()
@@ -1006,11 +974,11 @@ async fn real_auth_retry_uses_one_read_and_post_hook_snapshot() {
             assert_eq!(&rewritten, prepared.hook_arguments().as_ref());
             assert!(!format!("{:?}", prepared.mcp_file.as_ref().unwrap()).contains("rewritten"));
             let session = actor.session_id_string();
-            let result = call_with_auth_retry(Some(&auth), None, &prepared.tool_name, || {
-                dispatch_tool(&actor.workspace_ops, &prepared, &session)
-            })
-            .await
-            .unwrap();
+            let first = dispatch_tool(&actor.workspace_ops, &prepared, &session).await;
+            assert!(first.is_err(), "the receiver rejects the first call");
+            let result = dispatch_tool(&actor.workspace_ops, &prepared, &session)
+                .await
+                .unwrap();
             actor
                 .dispatch_post_tool_use_hook(&prepared, &result.output, Some(0))
                 .await;

@@ -1,13 +1,14 @@
-use xai_acp_lib::acp;
 use anyhow::Result;
 use indexmap::IndexMap;
 use std::path::PathBuf;
 use toml::Value as TomlValue;
 use toml::map::Map as TomlMap;
+use xai_acp_lib::acp;
 use xai_grok_agent::prompt::skills::SkillsConfig;
 use xai_grok_tools::types::compat::{CompatConfig, CompatConfigToml};
 
 use xai_grok_config::ClaudeImport;
+use xai_grok_config::config_write::ConfigWriteLock;
 pub(crate) use xai_grok_config::mcp_servers::{
     MCP_SCOPE_PROJECT, McpEnabledFilter, get_mcp_server_config, load_mcp_json_file,
     load_mcp_preferences, materialize_mcp_config, parse_mcp_servers_from_toml,
@@ -106,6 +107,46 @@ pub fn load_mcp_servers(cwd: &std::path::Path, compat: &CompatConfig) -> Vec<acp
     ))
 }
 
+/// The env and header values of the definitions [`load_mcp_servers`] reads (and of disabled
+/// `config.toml` ones), by name, described from the config as written and never holding a value.
+pub fn configured_mcp_server_values(
+    cwd: &std::path::Path,
+    compat: &CompatConfig,
+) -> std::collections::HashMap<String, xai_grok_config::mcp_servers::McpServerValues> {
+    xai_grok_config::mcp_servers::configured_mcp_server_values(
+        &mcp_server_sources(cwd, compat, "configured_mcp_server_values"),
+        &[],
+    )
+}
+
+/// As [`configured_mcp_server_values`], for the `config.toml` definitions only (user and the
+/// project files of `cwd`).
+pub fn configured_toml_mcp_server_values(
+    cwd: &std::path::Path,
+) -> std::collections::HashMap<String, xai_grok_config::mcp_servers::McpServerValues> {
+    let mut compat = CompatConfig::default();
+    compat.claude.mcps = false;
+    compat.cursor.mcps = false;
+    xai_grok_config::mcp_servers::configured_mcp_server_values(
+        &McpServerSources {
+            cwd: cwd.to_path_buf(),
+            project_configs: crate::config::find_project_configs(cwd),
+            mcp_json_files: Vec::new(),
+            compat,
+            claude_import: ClaudeImport::Imported,
+        },
+        &[],
+    )
+}
+
+/// How many env and header values the user `config.toml` and the project `config.toml` files of
+/// `cwd` hold as written text.
+pub fn own_config_plaintext_values(cwd: &std::path::Path) -> usize {
+    xai_grok_config::mcp_servers::own_config_plaintext_values(&crate::config::find_project_configs(
+        cwd,
+    ))
+}
+
 pub(crate) fn mcp_server_sources(
     cwd: &std::path::Path,
     compat: &CompatConfig,
@@ -195,6 +236,7 @@ pub(crate) fn plugin_mcp_servers(
 ) -> xai_grok_config::mcp_servers::PluginMcpServers {
     xai_grok_config::mcp_servers::PluginMcpServers {
         plugin_name: plugin.name.clone(),
+        id: plugin.id.to_string(),
         root: plugin.root.clone(),
         data_dir: plugin.data_dir(),
         scope: xai_grok_config::mcp_servers::McpServerScope::from(plugin.scope),
@@ -441,12 +483,25 @@ fn parse_mcp_root(path: &std::path::Path, original: &str) -> Result<TomlValue> {
     })
 }
 
+/// Writes the edited config; `Ok` means it is on disk.
+type Publish<'a> = Box<dyn FnOnce() -> Result<()> + 'a>;
+
+/// Runs the publish of one config edit. A commit may do work around it (under the same config
+/// lock) and must call it exactly once to write the edit.
+trait McpCommit: FnOnce(Publish<'_>) -> Result<()> + Send + 'static {}
+impl<F: FnOnce(Publish<'_>) -> Result<()> + Send + 'static> McpCommit for F {}
+
+fn publish_only(publish: Publish<'_>) -> Result<()> {
+    publish()
+}
+
 fn apply_mcp_rmw(
     path: &std::path::Path,
     original: &str,
     f: impl FnOnce(&mut TomlMap<String, TomlValue>) -> Result<bool>,
     skip_if_unchanged: bool,
     publish: impl FnOnce(&str) -> std::io::Result<()>,
+    commit: impl McpCommit,
 ) -> Result<bool> {
     let mut root = parse_mcp_root(path, original)?;
     let before = toml::to_string_pretty(&root)?;
@@ -460,29 +515,45 @@ fn apply_mcp_rmw(
     if skip_if_unchanged && before == toml_str {
         return Ok(false);
     }
-    publish(&toml_str).map_err(|e| anyhow::anyhow!("failed to write {}: {e}", path.display()))?;
+    commit(Box::new(|| {
+        publish(&toml_str).map_err(|e| anyhow::anyhow!("failed to write {}: {e}", path.display()))
+    }))?;
     Ok(true)
 }
 
 fn rmw_mcp_toml_user(
+    lock: &ConfigWriteLock,
     path: &std::path::Path,
     f: impl FnOnce(&mut TomlMap<String, TomlValue>) -> Result<bool>,
     skip_if_unchanged: bool,
+    commit: impl McpCommit,
 ) -> Result<bool> {
     let (dest, original) = super::persist::read_follow_bound(path)
         .map_err(|e| anyhow::anyhow!("failed to read {}: {e}", path.display()))?;
-    apply_mcp_rmw(path, &original, f, skip_if_unchanged, |s| {
-        super::persist::atomic_write_follow_bound(path, &dest, s)
-    })
+    apply_mcp_rmw(
+        path,
+        &original,
+        f,
+        skip_if_unchanged,
+        |s| super::persist::atomic_write_follow_bound(lock, path, &dest, s),
+        commit,
+    )
 }
 
 fn rmw_mcp_toml_project(
+    lock: &ConfigWriteLock,
     path: &std::path::Path,
     missing: McpMissing,
     f: impl FnOnce(&mut TomlMap<String, TomlValue>) -> Result<bool>,
     skip_if_unchanged: bool,
+    commit: impl McpCommit,
 ) -> Result<bool> {
-    let original = match std::fs::read_to_string(path) {
+    let dest = xai_grok_config::config_write::bind_config(
+        path,
+        xai_grok_config::config_write::ConfigLeaf::Replace,
+    )
+    .map_err(|e| anyhow::anyhow!("failed to read {}: {e}", path.display()))?;
+    let original = match std::fs::read_to_string(dest.as_path()) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => match missing {
             McpMissing::Skip => return Ok(false),
@@ -492,9 +563,14 @@ fn rmw_mcp_toml_project(
             return Err(anyhow::anyhow!("failed to read {}: {e}", path.display()));
         }
     };
-    apply_mcp_rmw(path, &original, f, skip_if_unchanged, |s| {
-        super::persist::atomic_replace_string(path, s)
-    })
+    apply_mcp_rmw(
+        path,
+        &original,
+        f,
+        skip_if_unchanged,
+        |s| lock.publish_to(path, &dest, s),
+        commit,
+    )
 }
 
 async fn rmw_mcp_toml(
@@ -503,21 +579,30 @@ async fn rmw_mcp_toml(
     skip_if_unchanged: bool,
     f: impl FnOnce(&mut TomlMap<String, TomlValue>) -> Result<bool> + Send + 'static,
 ) -> Result<bool> {
+    rmw_mcp_toml_committing(path, missing, skip_if_unchanged, f, publish_only).await
+}
+
+/// [`rmw_mcp_toml`] with `commit` around the publish.
+async fn rmw_mcp_toml_committing(
+    path: &std::path::Path,
+    missing: McpMissing,
+    skip_if_unchanged: bool,
+    f: impl FnOnce(&mut TomlMap<String, TomlValue>) -> Result<bool> + Send + 'static,
+    commit: impl McpCommit,
+) -> Result<bool> {
     let is_user = is_user_config_path(path);
     let path = path.to_path_buf();
-    if is_user {
-        let guard = super::persist::lock_config_writes().await?;
-        guard
-            .run_blocking(move || rmw_mcp_toml_user(&path, f, skip_if_unchanged))
-            .await
-            .map_err(|e| anyhow::anyhow!("config write task failed: {e}"))?
-    } else {
-        tokio::task::spawn_blocking(move || {
-            rmw_mcp_toml_project(&path, missing, f, skip_if_unchanged)
+    let guard = super::persist::lock_config_writes().await?;
+    guard
+        .run_blocking(move |lock| {
+            if is_user {
+                rmw_mcp_toml_user(lock, &path, f, skip_if_unchanged, commit)
+            } else {
+                rmw_mcp_toml_project(lock, &path, missing, f, skip_if_unchanged, commit)
+            }
         })
         .await
         .map_err(|e| anyhow::anyhow!("config write task failed: {e}"))?
-    }
 }
 
 /// Production MCP saves go through [`rmw_mcp_toml`]; this remains for the
@@ -527,23 +612,18 @@ async fn persist_mcp_toml(path: &std::path::Path, toml_str: &str) -> Result<()> 
     let is_user = is_user_config_path(path);
     let path = path.to_path_buf();
     let toml_str = toml_str.to_string();
-    if is_user {
-        let guard = super::persist::lock_config_writes().await?;
-        guard
-            .run_blocking(move || {
-                super::persist::atomic_write_string(&path, &toml_str)
-                    .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", path.display()))
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("config write task failed: {e}"))?
-    } else {
-        tokio::task::spawn_blocking(move || {
-            super::persist::atomic_replace_string(&path, &toml_str)
-                .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", path.display()))
+    let guard = super::persist::lock_config_writes().await?;
+    guard
+        .run_blocking(move |lock| {
+            if is_user {
+                super::persist::atomic_write_string(lock, &path, &toml_str)
+            } else {
+                super::persist::atomic_replace_string(lock, &path, &toml_str)
+            }
+            .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", path.display()))
         })
         .await
         .map_err(|e| anyhow::anyhow!("config write task failed: {e}"))?
-    }
 }
 
 async fn write_toml_table_if_changed(
@@ -567,79 +647,59 @@ async fn clear_sticky_project_disabled_at(
     path: &std::path::Path,
     server_name: &str,
 ) -> Result<bool> {
-    let original = match tokio::fs::read_to_string(path).await {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => {
-            return Err(anyhow::anyhow!("failed to read {}: {e}", path.display()));
-        }
-    };
-    let mut doc: toml_edit::DocumentMut = original
-        .parse()
-        .map_err(|e| anyhow::anyhow!("refusing to rewrite unparseable {}: {e}", path.display()))?;
-
-    let Some(servers) = doc
-        .get_mut("mcp_servers")
-        .and_then(|item| item.as_table_like_mut())
-    else {
-        return Ok(false);
-    };
-    let Some(entry) = servers.get_mut(server_name) else {
-        return Ok(false);
-    };
-    let Some(server_table) = entry.as_table_like_mut() else {
-        return Ok(false);
-    };
-    if server_table.get("enabled").and_then(|v| v.as_bool()) != Some(false) {
-        return Ok(false);
-    }
-    server_table.insert("enabled", toml_edit::value(true));
-
-    let updated = doc.to_string();
-    if updated == original {
-        return Ok(false);
-    }
-    super::persist::atomic_replace_string(path, &updated)
-        .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", path.display()))?;
-    Ok(true)
+    set_project_server_enabled_field(path, server_name, false, true).await
 }
 
 async fn set_sticky_project_disabled_at(path: &std::path::Path, server_name: &str) -> Result<bool> {
-    let original = match tokio::fs::read_to_string(path).await {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => {
-            return Err(anyhow::anyhow!("failed to read {}: {e}", path.display()));
-        }
-    };
-    let mut doc: toml_edit::DocumentMut = original
-        .parse()
-        .map_err(|e| anyhow::anyhow!("refusing to rewrite unparseable {}: {e}", path.display()))?;
+    set_project_server_enabled_field(path, server_name, true, false).await
+}
 
-    let Some(servers) = doc
-        .get_mut("mcp_servers")
-        .and_then(|item| item.as_table_like_mut())
-    else {
-        return Ok(false);
-    };
-    let Some(entry) = servers.get_mut(server_name) else {
-        return Ok(false);
-    };
-    let Some(server_table) = entry.as_table_like_mut() else {
-        return Ok(false);
-    };
-    if server_table.get("enabled").and_then(|v| v.as_bool()) != Some(true) {
-        return Ok(false);
-    }
-    server_table.insert("enabled", toml_edit::value(false));
-
-    let updated = doc.to_string();
-    if updated == original {
-        return Ok(false);
-    }
-    super::persist::atomic_replace_string(path, &updated)
-        .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", path.display()))?;
-    Ok(true)
+/// Flip `[mcp_servers.<name>].enabled` from `from` to `to` in a project file, under the config
+/// lock. A missing file, entry, or a field that is not `from` leaves the file as it is.
+async fn set_project_server_enabled_field(
+    path: &std::path::Path,
+    server_name: &str,
+    from: bool,
+    to: bool,
+) -> Result<bool> {
+    let path = path.to_path_buf();
+    let server_name = server_name.to_owned();
+    let guard = super::persist::lock_config_writes().await?;
+    guard
+        .run_blocking(move |lock| {
+            let (dest, original) = xai_grok_config::config_write::read_config(
+                &path,
+                xai_grok_config::config_write::ConfigLeaf::Replace,
+            )
+            .map_err(|e| anyhow::anyhow!("failed to read {}: {e}", path.display()))?;
+            if original.is_empty() {
+                return Ok(false);
+            }
+            let mut doc: toml_edit::DocumentMut = original.parse().map_err(|e| {
+                anyhow::anyhow!("refusing to rewrite unparseable {}: {e}", path.display())
+            })?;
+            let Some(server_table) = doc
+                .get_mut("mcp_servers")
+                .and_then(|item| item.as_table_like_mut())
+                .and_then(|servers| servers.get_mut(&server_name))
+                .and_then(|entry| entry.as_table_like_mut())
+            else {
+                return Ok(false);
+            };
+            if server_table.get("enabled").and_then(|v| v.as_bool()) != Some(from) {
+                return Ok(false);
+            }
+            server_table.insert("enabled", toml_edit::value(to));
+            let updated = doc.to_string();
+            if updated == original {
+                return Ok(false);
+            }
+            lock.publish_to(&path, &dest, &updated)
+                .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", path.display()))?;
+            Ok(true)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("config write task failed: {e}"))?
 }
 
 fn apply_mcp_server_enabled(
@@ -689,66 +749,101 @@ fn set_mcp_server_enabled_field(
     }
 }
 
-/// Also removes the server from `disabled_mcp_servers`, so a newly defined server starts enabled.
-pub(crate) async fn save_mcp_server_config(
+#[path = "mcp_upsert.rs"]
+mod upsert;
+pub use upsert::{McpServerUpsert, McpUpsertError, McpValueEdit, upsert_mcp_server_at};
+
+#[path = "mcp_migrate.rs"]
+mod migrate;
+pub use migrate::{
+    McpMigrateSkip, McpSecretsMigration, McpValueName, migrate_mcp_secrets_at,
+    plaintext_values_warning,
+};
+
+/// [`upsert_mcp_server_at`] on the user config.
+pub(crate) async fn upsert_mcp_server(
     server_name: &str,
-    config: &McpServerConfig,
-) -> Result<()> {
-    save_mcp_server_config_at(&config_path(), server_name, config).await
+    upsert: McpServerUpsert,
+) -> Result<McpServerConfig, McpUpsertError> {
+    upsert_mcp_server_at(&config_path(), server_name, upsert).await
 }
 
-pub async fn save_mcp_server_config_at(
-    path: &std::path::Path,
-    server_name: &str,
-    config: &McpServerConfig,
-) -> Result<()> {
-    let name = server_name.to_string();
-    let serialized = toml::Value::try_from(config)
-        .map_err(|e| anyhow::anyhow!("failed to serialize MCP server config: {e}"))?;
-    rmw_mcp_toml(path, McpMissing::EmptyTable, false, move |table| {
-        let servers = table
-            .entry("mcp_servers")
-            .or_insert_with(|| TomlValue::Table(TomlMap::new()))
-            .as_table_mut()
-            .ok_or_else(|| anyhow::anyhow!("mcp_servers is not a table"))?;
-        servers.insert(name.clone(), serialized);
-
-        if let Some(arr) = table
-            .get_mut("disabled_mcp_servers")
-            .and_then(|v| v.as_array_mut())
-        {
-            arr.retain(|v| v.as_str() != Some(name.as_str()));
-            if arr.is_empty() {
-                table.remove("disabled_mcp_servers");
-            }
-        }
-        Ok(true)
-    })
-    .await?;
-    Ok(())
-}
-
-pub(crate) async fn delete_mcp_server_config(server_name: &str) -> Result<bool> {
+pub(crate) async fn delete_mcp_server_config(server_name: &str) -> Result<McpServerDeletion> {
     delete_mcp_server_config_at(&config_path(), server_name).await
 }
 
-/// OAuth credential cleanup is keyed by server name against the global credential store.
-/// It therefore also drops credentials a same-named server in another config file uses.
+/// What [`delete_mcp_server_config_at`] did to a config file and the credential store.
+#[derive(Debug)]
+pub enum McpServerDeletion {
+    /// The file defines no server by that name; nothing changed.
+    NotFound,
+    /// The server and its sign-ins are removed.
+    Removed,
+    /// The server is removed from the file, but the store write failed and its sign-ins are
+    /// still stored. The error says so; a running session must still stop the server.
+    SignInsKept(anyhow::Error),
+}
+
+/// The server's OAuth sign-ins are removed under the credential store lock, around the config
+/// write: the config is published with the store read and locked, and the sign-ins are dropped
+/// only once it is written. Then the stored secret values its entry referred to are dropped,
+/// unless another entry of the file still refers to them or they belong to another config file
+/// (a copied ref). When the store cannot be read the config is left as it was; when the
+/// config cannot be written the sign-ins stay. Sign-ins are keyed by server name, so this also
+/// drops those of a same-named server in another config file.
 pub async fn delete_mcp_server_config_at(
     path: &std::path::Path,
     server_name: &str,
-) -> Result<bool> {
+) -> Result<McpServerDeletion> {
+    use xai_grok_mcp::credentials::{SignInRemovalError, remove_server_sign_ins_with};
+
     let name = server_name.to_string();
-    let wrote = rmw_mcp_toml(path, McpMissing::Skip, false, move |table| {
-        let existed = table
+    let removal = name.clone();
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let kept_by_commit = kept.clone();
+    let removed_ids = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+    let removed_ids_by_edit = removed_ids.clone();
+    let written = path.to_path_buf();
+    let commit = move |publish: Publish<'_>| match remove_server_sign_ins_with(&removal, publish) {
+        Ok(_) => {
+            let ids = std::mem::take(
+                &mut *removed_ids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            if !ids.is_empty()
+                && let Some(store) = upsert::open_store_for_cleanup()
+            {
+                upsert::drop_unused_values(&store, &written, ids);
+            }
+            Ok(())
+        }
+        Err(SignInRemovalError::NotRemoved(e)) => Err(anyhow::anyhow!(
+            "MCP server '{removal}' was not removed because its sign-ins could not be removed: {e}"
+        )),
+        Err(SignInRemovalError::Commit(e)) => Err(e),
+        Err(SignInRemovalError::Kept(e)) => {
+            *kept_by_commit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(anyhow::anyhow!(
+                "MCP server '{removal}' was removed, but its sign-ins could not be removed: {e}. \
+                 Remove them later with `mlx agent mcp remove {removal} --leftover-sign-ins`"
+            ));
+            Ok(())
+        }
+    };
+    let edit = move |table: &mut TomlMap<String, TomlValue>| {
+        let Some(removed) = table
             .get_mut("mcp_servers")
             .and_then(|v| v.as_table_mut())
             .and_then(|servers| servers.remove(&name))
-            .is_some();
-
-        if !existed {
+        else {
             return Ok(false);
-        }
+        };
+        *removed_ids_by_edit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            upsert::entry_ref_ids(Some(&removed));
 
         if table
             .get("mcp_servers")
@@ -777,20 +872,29 @@ pub async fn delete_mcp_server_config_at(
                 table.remove("disabled_mcp_tools");
             }
         }
+
         Ok(true)
-    })
-    .await?;
-
-    if wrote
-        && let Ok(mut cred_store) = xai_grok_mcp::credentials::McpCredentialStore::load_default()
-    {
-        let removed = cred_store.remove_by_server_name(server_name);
-        if removed > 0 {
-            let _ = cred_store.save_default();
-        }
+    };
+    if !rmw_mcp_toml_committing(path, McpMissing::Skip, false, edit, commit).await? {
+        return Ok(McpServerDeletion::NotFound);
     }
+    let kept = kept
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    Ok(kept.map_or(McpServerDeletion::Removed, McpServerDeletion::SignInsKept))
+}
 
-    Ok(wrote)
+/// Remove the sign-ins of `server_name` that an earlier delete left in the store (its config write
+/// landed, its store write failed). Only for a name that no config defines any more; the store
+/// keys carry no scope. Returns the URLs of the removed sign-ins.
+pub async fn remove_leftover_sign_ins(server_name: &str) -> Result<Vec<String>> {
+    let name = server_name.to_string();
+    let removed = tokio::task::spawn_blocking(move || {
+        xai_grok_mcp::credentials::remove_leftover_sign_ins(&name)
+    })
+    .await??;
+    Ok(removed)
 }
 
 pub(crate) fn get_all_mcp_disabled_tools(
@@ -994,6 +1098,49 @@ pub fn session_registry_local_override_sourced(
 
 pub(crate) fn session_registry_local_override(root: Option<&TomlValue>) -> Option<bool> {
     session_registry_local_override_sourced(root).map(|(v, _)| v)
+}
+
+/// `config.toml` links to a writable folder and the store's lock files exist, so the config
+/// write and both locks succeed in a read-only agent home while the store's atomic write
+/// (temp file beside `credentials.json`) fails. Returns the config target and the store path.
+#[cfg(all(test, unix))]
+pub(crate) fn removed_server_with_an_unwritable_store(
+    home: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dotfiles = home.join("dotfiles");
+    std::fs::create_dir_all(&dotfiles).unwrap();
+    let outside = dotfiles.join("config.toml");
+    std::fs::write(
+        &outside,
+        "[mcp_servers.keep]\ncommand = \"true\"\n[mcp_servers.svc]\ncommand = \"true\"\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&outside, home.join("config.toml")).unwrap();
+    let store = home.join("credentials.json");
+    std::fs::write(
+        &store,
+        r#"{"oauth": {"svc:https://a.example.com/mcp": {"client_id": "c"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(home.join(".config-init.lock"), "").unwrap();
+    std::fs::write(home.join("credentials.lock"), "").unwrap();
+    std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o555)).unwrap();
+    (outside, store)
+}
+
+/// Makes the agent home writable again, also when the test panics.
+#[cfg(all(test, unix))]
+pub(crate) fn restore_writable(home: &std::path::Path) -> impl Drop + use<> {
+    struct Writable(std::path::PathBuf);
+    impl Drop for Writable {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    Writable(home.to_path_buf())
 }
 
 #[cfg(test)]
@@ -1262,7 +1409,7 @@ ignore = ["~/.grok/skills/noisy/SKILL.md"]
     }
 
     #[tokio::test]
-    async fn save_mcp_server_config_at_refuses_an_unparseable_file() {
+    async fn upsert_mcp_server_at_refuses_an_unparseable_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "[models\ndefault = \"grok-4.6\"\n").unwrap();
@@ -1282,7 +1429,7 @@ ignore = ["~/.grok/skills/noisy/SKILL.md"]
             expose_image_base64: None,
         };
 
-        let err = save_mcp_server_config_at(&path, "qa-echo", &config)
+        let err = upsert_mcp_server_at(&path, "qa-echo", McpServerUpsert::plain(config))
             .await
             .unwrap_err();
 
@@ -1562,14 +1709,18 @@ enabled = false
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
-    async fn save_mcp_server_config_at_refuses_unparseable() {
+    async fn upsert_mcp_server_at_refuses_unparseable() {
         let home = tempfile::tempdir().unwrap();
         let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
         let slot = home.path().join("config.toml");
         std::fs::write(&slot, "not = [valid\n").unwrap();
-        let err = save_mcp_server_config_at(&config_path(), "svc", &test_stdio_server())
-            .await
-            .unwrap_err();
+        let err = upsert_mcp_server_at(
+            &config_path(),
+            "svc",
+            McpServerUpsert::plain(test_stdio_server()),
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.to_string().contains("unparseable"),
             "expected refuse, got {err}"
@@ -1584,7 +1735,7 @@ enabled = false
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
-    async fn save_mcp_server_config_at_follows_user_symlink() {
+    async fn upsert_mcp_server_at_follows_user_symlink() {
         let home = tempfile::tempdir().unwrap();
         let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
         let outside = home.path().join("dotfiles").join("config.toml");
@@ -1593,9 +1744,13 @@ enabled = false
         let slot = home.path().join("config.toml");
         std::os::unix::fs::symlink(&outside, &slot).unwrap();
 
-        save_mcp_server_config_at(&config_path(), "svc", &test_stdio_server())
-            .await
-            .unwrap();
+        upsert_mcp_server_at(
+            &config_path(),
+            "svc",
+            McpServerUpsert::plain(test_stdio_server()),
+        )
+        .await
+        .unwrap();
         assert!(
             std::fs::symlink_metadata(&slot)
                 .unwrap()
@@ -1670,11 +1825,12 @@ enabled = false
         let slot = home.path().join("config.toml");
         std::os::unix::fs::symlink(&outside, &slot).unwrap();
 
-        assert!(
+        assert!(matches!(
             delete_mcp_server_config_at(&config_path(), "svc")
                 .await
-                .unwrap()
-        );
+                .unwrap(),
+            McpServerDeletion::Removed
+        ));
         assert!(
             std::fs::symlink_metadata(&slot)
                 .unwrap()
@@ -1703,6 +1859,153 @@ enabled = false
             "expected refuse, got {err}"
         );
         assert_eq!(std::fs::read_to_string(&slot).unwrap(), "not = [valid\n");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn delete_mcp_server_config_at_removes_only_that_servers_sign_ins() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+        std::fs::write(
+            home.path().join("config.toml"),
+            "[mcp_servers.keep]\ncommand = \"true\"\n[mcp_servers.svc]\ncommand = \"true\"\n",
+        )
+        .unwrap();
+        let store = home.path().join("credentials.json");
+        std::fs::write(
+            &store,
+            r#"{"oauth": {
+                "svc:https://a.example.com/mcp": {"client_id": "c"},
+                "svc:https://b.example.com/mcp": {"client_id": "c"},
+                "svcx:https://a.example.com/mcp": {"client_id": "c"},
+                "keep:https://k.example.com/mcp": {"client_id": "c"}
+            }}"#,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            delete_mcp_server_config_at(&config_path(), "svc")
+                .await
+                .unwrap(),
+            McpServerDeletion::Removed
+        ));
+        let document: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+        let mut keys: Vec<&str> = document["oauth"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "keep:https://k.example.com/mcp",
+                "svcx:https://a.example.com/mcp"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn delete_mcp_server_config_at_keeps_the_config_when_sign_ins_cannot_be_removed() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+        let config = "[mcp_servers.svc]\ncommand = \"true\"\n";
+        std::fs::write(home.path().join("config.toml"), config).unwrap();
+        let store = home.path().join("credentials.json");
+        std::fs::write(&store, br#"{"oauth": {"svc:https://a.example.com/mcp": {"#).unwrap();
+
+        let err = delete_mcp_server_config_at(&config_path(), "svc")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("was not removed"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("config.toml")).unwrap(),
+            config
+        );
+        assert_eq!(
+            std::fs::read(&store).unwrap(),
+            br#"{"oauth": {"svc:https://a.example.com/mcp": {"#
+        );
+    }
+
+    /// The config write fails after the server was taken out of the table: its sign-ins must
+    /// still be in the store, since the server is still configured.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn delete_mcp_server_config_at_keeps_the_sign_ins_when_the_config_cannot_be_written() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+        let dotfiles = home.path().join("dotfiles");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        let outside = dotfiles.join("config.toml");
+        let config = "[mcp_servers.svc]\ncommand = \"true\"\n";
+        std::fs::write(&outside, config).unwrap();
+        std::os::unix::fs::symlink(&outside, home.path().join("config.toml")).unwrap();
+        let store = home.path().join("credentials.json");
+        let signed_in = r#"{"oauth": {"svc:https://a.example.com/mcp": {"client_id": "c"}}}"#;
+        std::fs::write(&store, signed_in).unwrap();
+        // The atomic write puts its temp file beside the target, so a read-only target directory
+        // fails the publish while the agent home (lock, store) stays writable.
+        std::fs::set_permissions(&dotfiles, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = delete_mcp_server_config_at(&config_path(), "svc").await;
+        std::fs::set_permissions(&dotfiles, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("failed to write"), "{err}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), config);
+        let document: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+        assert!(
+            document["oauth"]
+                .get("svc:https://a.example.com/mcp")
+                .is_some(),
+            "the sign-in of a server that is still configured was removed: {document}"
+        );
+    }
+
+    /// The config is written, then the store write fails: the server is gone from the config, so
+    /// the delete reports it removed and carries the sign-in failure beside it.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn delete_mcp_server_config_at_reports_kept_sign_ins_of_a_removed_server() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+        let (outside, store) = removed_server_with_an_unwritable_store(home.path());
+        let _writable = restore_writable(home.path());
+
+        let result = delete_mcp_server_config_at(&config_path(), "svc").await;
+
+        let McpServerDeletion::SignInsKept(err) = result.unwrap() else {
+            panic!("expected SignInsKept");
+        };
+        assert!(
+            err.to_string().starts_with(
+                "MCP server 'svc' was removed, but its sign-ins could not be removed: "
+            ),
+            "{err}"
+        );
+        assert!(
+            err.to_string()
+                .ends_with("`mlx agent mcp remove svc --leftover-sign-ins`"),
+            "{err}"
+        );
+        let body = std::fs::read_to_string(&outside).unwrap();
+        assert!(!body.contains("[mcp_servers.svc]"), "{body}");
+        assert!(body.contains("[mcp_servers.keep]"), "{body}");
+        assert!(
+            std::fs::read_to_string(store)
+                .unwrap()
+                .contains("svc:https://a.example.com/mcp"),
+            "the failed store write must leave the sign-in in place"
+        );
     }
 
     #[tokio::test]

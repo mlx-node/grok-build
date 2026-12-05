@@ -1656,12 +1656,7 @@ pub(super) async fn run_session(
                             let mcp_state = session.mcp_state.clone();
                             tokio::task::spawn_local(async move {
                                 let state = mcp_state.lock().await;
-                                let entries: Vec<_> = state.auth_required.iter().map(|name| {
-                                    crate::extensions::mcp::McpAuthStatusEntry {
-                                        server_name: name.clone(),
-                                        status: "needs_auth",
-                                    }
-                                }).collect();
+                                let entries = crate::extensions::mcp::auth_status_entries(&state);
                                 let _ = respond_to.send(entries);
                             });
                         }

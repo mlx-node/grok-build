@@ -7,8 +7,10 @@
 //! The caller applies folder trust and the managed MCP policy.
 
 mod config_toml;
+mod configured_values;
 mod json_config;
 mod preferences;
+mod secret_ref;
 mod server_details;
 mod server_list;
 mod session_merge;
@@ -16,8 +18,8 @@ mod session_merge;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use xai_acp_lib::acp;
 use indexmap::IndexMap;
+use xai_acp_lib::acp;
 
 use crate::compat::{CompatConfig, CompatVendor};
 use crate::{
@@ -31,6 +33,10 @@ pub use config_toml::{
     load_mcp_server_configs_with_project, load_mcp_server_problems_with_project, mcp_server_scope,
     parse_mcp_servers_from_toml,
 };
+pub use configured_values::{
+    ConfiguredValue, ConfiguredValueKind, McpServerValues, configured_mcp_server_values,
+    has_literal_fallback, own_config_plaintext_values,
+};
 pub use json_config::{
     load_claude_json_mcp_servers_as_configs, load_claude_json_mcp_servers_as_configs_unfiltered,
     load_cursor_mcp_servers_as_configs, load_mcp_json_file, load_mcp_json_servers,
@@ -39,6 +45,10 @@ pub use json_config::{
 };
 pub use preferences::{
     McpPreferencesLoad, load_mcp_preferences, load_mcp_preferences_from, mcp_preferences_path,
+};
+pub use secret_ref::{
+    SecretBinding, SecretBindings, SecretOrigin, SecretRef, SecretRefKind, has_secret_refs,
+    http_secret_dest, secret_dest, stdio_secret_dest, value_stays_literal,
 };
 pub use server_details::{
     McpServerDetails, McpServerOAuth, McpServerScope, McpServerSkipReason, McpServerSource,
@@ -82,6 +92,8 @@ pub enum McpServerOrigin {
 
 pub struct PluginMcpServers {
     pub plugin_name: String,
+    /// The plugin's stable id (scope, root and name); secret values are bound to it.
+    pub id: String,
     pub root: PathBuf,
     pub data_dir: PathBuf,
     pub scope: McpServerScope,
@@ -184,9 +196,7 @@ impl McpServerOrigin {
                 path: crate::grok_home().join(crate::USER_CONFIG_FILENAME),
             },
             McpServerSource::Plugin {
-                plugin_name,
-                path,
-                scope: _,
+                plugin_name, path, ..
             } => McpServerOrigin::Plugin { plugin_name, path },
             McpServerSource::ClaudeUser { path } | McpServerSource::ClaudeProject { path } => {
                 McpServerOrigin::ClaudeJson { path }

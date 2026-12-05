@@ -1660,7 +1660,7 @@ fn print_human(r: &InspectReport, out: &mut impl Write) -> std::io::Result<()> {
     if r.mcp_servers.is_empty() {
         writeln!(out)?;
         writeln!(out, "  MCP Servers (0)")?;
-        writeln!(out, "  {TREE} (none) \u{2014} see `grok mcp add --help`")?;
+        writeln!(out, "  {TREE} (none) \u{2014} see `mlx agent mcp add --help`")?;
     } else {
         print_columns(
             out,
@@ -2831,6 +2831,19 @@ mod tests {
             !text.contains("MCP managed servers only: enforced"),
             "{text}"
         );
+    }
+
+    /// An empty MCP section points at the fork's own command.
+    #[test]
+    fn print_human_with_no_mcp_servers_names_the_add_command() {
+        let mut out = Vec::new();
+        print_human(&empty_report(), &mut out).expect("buffer write succeeds");
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("(none) \u{2014} see `mlx agent mcp add --help`"),
+            "{text}"
+        );
+        assert!(!text.contains("grok mcp"), "{text}");
     }
 
     fn native_lockdown(source: &str) -> LockdownSource {

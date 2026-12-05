@@ -74,13 +74,6 @@ pub fn acp_channel_failure(err: &acp::Error) -> Option<AcpChannelFailure> {
         .and_then(AcpChannelFailure::from_tag)
 }
 
-/// Compact single-line JSON for gateway debug traces. Uncolored: this feeds log files.
-/// Replaces the former `colored_json` helper (dropped to shrink the dependency tree).
-#[doc(hidden)]
-pub fn compact_json<T: serde::Serialize>(value: &T) -> String {
-    serde_json::to_string(value).unwrap_or_default()
-}
-
 #[cfg(test)]
 mod channel_failure_tests {
     use super::{
