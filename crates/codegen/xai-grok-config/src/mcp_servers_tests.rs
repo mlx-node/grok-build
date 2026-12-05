@@ -220,3 +220,106 @@ fn plugin_inline_direct_map_loads_http_server() {
     };
     assert_eq!("https://mcp.sentry.dev/mcp", http.url);
 }
+
+/// A built stdio server's args and its env, sorted.
+type BuiltStdio = (Vec<String>, Vec<(String, String)>);
+
+/// The stdio server `name` (without [`SERVER_NAME_PREFIX`]) as both loaders build it.
+fn built_stdio(sources: &McpServerSources, name: &str) -> [BuiltStdio; 2] {
+    let full_name = format!("{SERVER_NAME_PREFIX}{name}");
+    let pick = |servers: Vec<acp::McpServer>| {
+        servers
+            .into_iter()
+            .find_map(|server| match server {
+                acp::McpServer::Stdio(stdio) if stdio.name == full_name => {
+                    let mut env: Vec<(String, String)> = stdio
+                        .env
+                        .into_iter()
+                        .map(|variable| (variable.name, variable.value))
+                        .collect();
+                    env.sort();
+                    Some((stdio.args, env))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{full_name} is built"))
+    };
+    [
+        pick(
+            load_mcp_servers_with_origin(sources, &[])
+                .into_iter()
+                .map(|(server, _)| server)
+                .collect(),
+        ),
+        pick(load_mcp_servers(sources)),
+    ]
+}
+
+/// One `$VAR` pass reads a config.toml server string, as it does a `.mcp.json` one: `$$` is one
+/// `$`, never the start of a second reference.
+#[test]
+fn a_config_toml_dollar_escape_is_read_once() {
+    let workspace = Workspace::new();
+    let project_config = workspace.write(
+        ".grok/config.toml",
+        "[mcp_servers.mcp-servers-test-escape]\ncommand = \"c\"\nargs = [\"$$HOME\"]\nenv = { A = \"$$HOME\" }\n",
+    );
+
+    let built = built_stdio(&workspace.sources(vec![project_config], vec![]), "escape");
+
+    let expected = (
+        vec!["$HOME".to_owned()],
+        vec![("A".to_owned(), "$HOME".to_owned())],
+    );
+    assert_eq!([expected.clone(), expected], built);
+}
+
+#[test]
+fn an_expanded_value_is_not_expanded_again() {
+    const VAR: &str = "MLX_AGENT_TEST_EXPANDED_ONCE_VALUE";
+    // SAFETY: no other test reads or writes this variable.
+    unsafe { std::env::set_var(VAR, "ab$HOME") };
+    let workspace = Workspace::new();
+    let project_config = workspace.write(
+        ".grok/config.toml",
+        &format!(
+            "[mcp_servers.mcp-servers-test-once]\ncommand = \"c\"\nargs = [\"${{{VAR}}}\"]\nenv = {{ A = \"${{{VAR}}}\" }}\n"
+        ),
+    );
+
+    let built = built_stdio(&workspace.sources(vec![project_config], vec![]), "once");
+
+    let expected = (
+        vec!["ab$HOME".to_owned()],
+        vec![("A".to_owned(), "ab$HOME".to_owned())],
+    );
+    assert_eq!([expected.clone(), expected], built);
+}
+
+/// Only the strings a server build expands are left for it: the OAuth client settings are
+/// expanded when the file is read.
+#[test]
+fn oauth_fields_are_still_expanded_at_load() {
+    const VAR: &str = "MLX_AGENT_TEST_OAUTH_CLIENT_ID_AT_LOAD";
+    // SAFETY: no other test reads or writes this variable.
+    unsafe { std::env::set_var(VAR, "client-from-env") };
+    let workspace = Workspace::new();
+    let project_config = workspace.write(
+        ".grok/config.toml",
+        &format!(
+            "[mcp_servers.mcp-servers-test-oauth]\nurl = \"https://mcp.example.test/mcp\"\noauth_client_id = \"${{{VAR}}}\"\n\n[mcp_servers.mcp-servers-test-block]\nurl = \"https://block.example.test/mcp\"\noauth = {{ clientId = \"${{{VAR}}}\" }}\n"
+        ),
+    );
+
+    let (_, oauth) = load_mcp_servers_with_oauth(&workspace.sources(vec![project_config], vec![]));
+
+    for name in ["mcp-servers-test-oauth", "mcp-servers-test-block"] {
+        assert_eq!(
+            Some("client-from-env"),
+            oauth
+                .get(name)
+                .and_then(|config| config.client_id.as_deref()),
+            "{name}"
+        );
+    }
+}

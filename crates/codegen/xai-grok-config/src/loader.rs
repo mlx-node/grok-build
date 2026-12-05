@@ -22,7 +22,8 @@ fn parse_toml_source(path: &Path, source: &str) -> std::io::Result<toml::Value> 
     })
 }
 
-/// Load and parse a TOML file, expanding `$VAR` references. Empty table if absent.
+/// Load and parse a TOML file, expanding `$VAR` references (see [`expand_env_vars_in_config`]).
+/// Empty table if absent.
 pub fn load_toml_file(path: &Path) -> std::io::Result<toml::Value> {
     let mut v = match std::fs::read_to_string(path) {
         Ok(s) => parse_toml_source(path, &s)?,
@@ -34,7 +35,7 @@ pub fn load_toml_file(path: &Path) -> std::io::Result<toml::Value> {
             return Err(e);
         }
     };
-    expand_env_vars_in_toml(&mut v);
+    expand_env_vars_in_config(&mut v);
     Ok(v)
 }
 
@@ -561,6 +562,41 @@ pub fn expand_env_vars_in_toml(value: &mut toml::Value) {
     }
 }
 
+/// [`expand_env_vars_in_toml`] for a config file, except the strings of each server under an
+/// `mcp_servers` table, at any depth, that a server build expands
+/// ([`crate::mcp_server_config::EXPANDED_WHEN_BUILT`]).
+pub fn expand_env_vars_in_config(value: &mut toml::Value) {
+    match value {
+        toml::Value::Table(table) => {
+            for (key, item) in table.iter_mut() {
+                match item {
+                    toml::Value::Table(servers) if key == "mcp_servers" => {
+                        servers
+                            .iter_mut()
+                            .for_each(|(_, server)| expand_mcp_server_strings(server));
+                    }
+                    _ => expand_env_vars_in_config(item),
+                }
+            }
+        }
+        toml::Value::Array(items) => items.iter_mut().for_each(expand_env_vars_in_config),
+        _ => expand_env_vars_in_toml(value),
+    }
+}
+
+fn expand_mcp_server_strings(server: &mut toml::Value) {
+    let toml::Value::Table(fields) = server else {
+        expand_env_vars_in_toml(server);
+        return;
+    };
+    for (key, item) in fields.iter_mut() {
+        // These strings are expanded when a server is built from them; expanding here too would read `$$` twice
+        if !crate::mcp_server_config::EXPANDED_WHEN_BUILT.contains(&key.as_str()) {
+            expand_env_vars_in_toml(item);
+        }
+    }
+}
+
 /// Expand `$VAR` / `${VAR}` in a single string.
 pub fn expand_env_vars_in_string(input: &str) -> String {
     let context = |name: &str| std::env::var(name).ok();
@@ -887,6 +923,67 @@ mod tests {
             Some("from_file")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every string of a config file is expanded when it is read, except the MCP server strings
+    /// a server build expands, under `mcp_servers` at any depth (a `[[version_overrides]]` patch
+    /// too).
+    #[test]
+    fn a_config_file_leaves_the_server_strings_a_build_expands() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(USER_CONFIG_FILENAME);
+        write(
+            dir.path(),
+            USER_CONFIG_FILENAME,
+            r#"
+note = "${HOME}"
+
+[mcp_servers.gh]
+command = "${HOME}/gh"
+args = ["${HOME}"]
+env = { A = "${HOME}" }
+oauth_client_id = "${HOME}"
+oauth = { clientId = "${HOME}" }
+
+[[version_overrides]]
+minimum_version = "0.0.0"
+[version_overrides.mcp_servers.api]
+url = "${HOME}/mcp"
+headers = { H = "${HOME}" }
+oauth_client_id = "${HOME}"
+"#,
+        );
+        let home = std::env::var("HOME").expect("tests run with HOME set");
+
+        let loaded = load_toml_file(&path).unwrap();
+
+        let at = |keys: &[&str]| {
+            keys.iter()
+                .try_fold(&loaded, |value, key| match key.parse::<usize>() {
+                    Ok(index) => value.get(index),
+                    Err(_) => value.get(*key),
+                })
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+        };
+        let expanded = Some(home);
+        let written = Some("${HOME}".to_owned());
+        assert_eq!(expanded, at(&["note"]));
+        assert_eq!(
+            Some("${HOME}/gh".to_owned()),
+            at(&["mcp_servers", "gh", "command"])
+        );
+        assert_eq!(written, at(&["mcp_servers", "gh", "args", "0"]));
+        assert_eq!(written, at(&["mcp_servers", "gh", "env", "A"]));
+        assert_eq!(expanded, at(&["mcp_servers", "gh", "oauth_client_id"]));
+        assert_eq!(expanded, at(&["mcp_servers", "gh", "oauth", "clientId"]));
+        let api = ["version_overrides", "0", "mcp_servers", "api"];
+        assert_eq!(
+            Some("${HOME}/mcp".to_owned()),
+            at(&[&api[..], &["url"]].concat())
+        );
+        assert_eq!(written, at(&[&api[..], &["headers", "H"]].concat()));
+        assert_eq!(expanded, at(&[&api[..], &["oauth_client_id"]].concat()));
     }
 
     /// The returned error keeps the parser's kind and location but never the source snippet, which can carry a secret and would reach clients.

@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use xai_acp_lib::acp;
 
 use crate::mcp_servers::{
-    McpServerSource, McpServerSources, McpServerTransport, PluginMcpServers, SecretOrigin,
-    SecretRef, SecretRefKind, config_toml, secret_dest, server_list,
+    McpServerSources, McpServerTransport, PluginMcpServers, SecretOrigin, SecretRef, SecretRefKind,
+    config_toml, secret_dest, server_list,
 };
 use crate::{McpPreferencesFile, McpServerConfig, McpServerTransportConfig, McpSetupResolution};
 
@@ -157,12 +157,6 @@ impl McpServerConfig {
     /// The env (stdio) or header (HTTP) values of this definition, sorted by name, described from
     /// the values it holds. `bearer_token_env_var` adds the `Authorization` header it sends.
     pub fn configured_values(&self) -> Vec<ConfiguredValue> {
-        self.describe_values(None)
-    }
-
-    /// As [`Self::configured_values`], with each value taken from `written` (the value as the file
-    /// has it) when it holds the name.
-    fn describe_values(&self, written: Option<&HashMap<String, String>>) -> Vec<ConfiguredValue> {
         let (values, bearer) = match &self.transport {
             McpServerTransportConfig::Stdio { env, .. } => (env, None),
             McpServerTransportConfig::StreamableHttp {
@@ -174,10 +168,7 @@ impl McpServerConfig {
         let mut described: Vec<ConfiguredValue> = values
             .iter()
             .flatten()
-            .map(|(name, value)| {
-                let value = written.and_then(|w| w.get(name)).unwrap_or(value);
-                ConfiguredValue::describe(name, value)
-            })
+            .map(|(name, value)| ConfiguredValue::describe(name, value))
             .collect();
         described.sort_by(|a, b| a.name.cmp(&b.name));
         if let Some(variable) = bearer {
@@ -201,10 +192,9 @@ impl McpServerConfig {
     }
 }
 
-/// The env and header values of each server in one `config.toml` file, as the file has them. The
-/// config loader expands `${VAR}` in every string when it reads a file, so a description of what
-/// was written reads the file again, unexpanded. An unreadable file has none.
-pub(crate) fn written_toml_values(path: &Path) -> HashMap<String, HashMap<String, String>> {
+/// The env and header values of each server in one `config.toml` file, as the file has them, of
+/// every definition it holds (one the merge shadows too). An unreadable file has none.
+fn written_toml_values(path: &Path) -> HashMap<String, HashMap<String, String>> {
     let Some(root) = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
@@ -286,12 +276,6 @@ impl server_list::UserMcpConfig {
         for (source, parsed) in
             config_toml::toml_mcp_server_layers(&self.effective_config, &sources.project_configs)
         {
-            let written = match &source {
-                McpServerSource::UserConfig { path } | McpServerSource::ProjectConfig { path } => {
-                    written_toml_values(path)
-                }
-                _ => HashMap::new(),
-            };
             for (name, config) in parsed.servers {
                 if described.contains_key(&name) {
                     continue;
@@ -301,7 +285,7 @@ impl server_list::UserMcpConfig {
                     origin: SecretOrigin::from_source(&source),
                     dest: config.secret_dest(&name),
                     ref_kind: config.value_ref_kind(),
-                    values: config.describe_values(written.get(&name)),
+                    values: config.configured_values(),
                 };
                 described.insert(name, values);
             }

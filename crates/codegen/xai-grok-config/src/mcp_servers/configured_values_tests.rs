@@ -1,7 +1,7 @@
 use super::*;
 use crate::ClaudeImport;
 use crate::compat::CompatConfig;
-use crate::mcp_servers::http_secret_dest;
+use crate::mcp_servers::{McpServerSource, http_secret_dest};
 
 const SENTINEL: &str = "sk-sentinel-7f3a9c1e5b";
 const REF: &str = "secret:mcp.gh.env.TOKEN.3f9a1c07";
@@ -193,17 +193,16 @@ env = { HOME_DIR = "${HOME}" }
             gh.values.clone()
         )
     );
-    // The loader expands `${HOME}` when it reads the file; the description is of what was written.
+    // The loader leaves a server's env as written; it is expanded when the server is built.
     let loaded = crate::load_config_file(&project).expect("project config loads");
-    assert_ne!(
+    assert_eq!(
         Some("${HOME}"),
         loaded
             .get("mcp_servers")
             .and_then(|servers| servers.get("home"))
             .and_then(|home| home.get("env"))
             .and_then(|env| env.get("HOME_DIR"))
-            .and_then(toml::Value::as_str),
-        "the test needs HOME set"
+            .and_then(toml::Value::as_str)
     );
     let home = values.get("home").expect("home described");
     assert_eq!(

@@ -76,6 +76,21 @@ pub struct McpServerConfigProblem {
     pub message: String,
 }
 
+/// The server keys, as a config file may spell them, whose strings
+/// [`McpServerConfig::expand_strings`] expands when a server is built: the config loader leaves
+/// them as written. Kept in step with `try_for_each_substitutable_field`.
+pub(crate) const EXPANDED_WHEN_BUILT: &[&str] = &[
+    "command",
+    "args",
+    "env",
+    "cwd",
+    "url",
+    "urlTemplate",
+    "url_template",
+    "headers",
+    "bearer_token_file",
+];
+
 /// Listed by hand because `serde_ignored` cannot see unknown keys inside the flattened untagged transport enum.
 pub const KNOWN_MCP_SERVER_FIELDS: &[&str] = &[
     "args",

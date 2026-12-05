@@ -6,8 +6,8 @@ use xai_acp_lib::acp;
 use crate::mcp_bearer_token_file::configured_bearer_token_file;
 use crate::mcp_servers::{
     ConfiguredValue, McpServerDetails, McpServerOAuth, McpServerSkipReason, McpServerSource,
-    McpServerSources, McpServerTimeouts, McpServerTransport, PluginMcpServers, SecretRef,
-    SkippedMcpServer, config_toml, configured_values, json_config,
+    McpServerSources, McpServerTimeouts, McpServerTransport, PluginMcpServers, SkippedMcpServer,
+    config_toml, json_config,
 };
 use crate::{McpPreferencesFile, McpServerConfig, McpServerProblemSeverity, McpSetupResolution};
 
@@ -291,12 +291,6 @@ impl UserMcpConfig {
         for (source, parsed) in
             config_toml::toml_mcp_server_layers(&self.effective_config, project_configs)
         {
-            let written = match &source {
-                McpServerSource::UserConfig { path } | McpServerSource::ProjectConfig { path } => {
-                    configured_values::written_toml_values(path)
-                }
-                _ => HashMap::new(),
-            };
             for problem in parsed.problems {
                 if problem.severity == McpServerProblemSeverity::Error
                     && !definitions.claimed_timeouts.contains_key(&problem.server)
@@ -316,19 +310,9 @@ impl UserMcpConfig {
                 if definitions.claimed_timeouts.contains_key(&name) {
                     continue;
                 }
-                let mut resolution = resolver.resolve(&name, &config, source.clone());
-                if let (McpServerResolution::Server(details), Some(written)) =
-                    (&mut resolution, written.get(&name))
-                {
-                    // The loader already expanded `${VAR}` in this file: a value is a ref only
-                    // when the file has the ref itself.
-                    details.secret_ref_keys.retain(|key| {
-                        written
-                            .get(key)
-                            .is_none_or(|value| SecretRef::parse(value).is_some())
-                    });
-                }
-                definitions.resolutions.push(resolution);
+                definitions
+                    .resolutions
+                    .push(resolver.resolve(&name, &config, source.clone()));
                 if !config.enabled {
                     definitions.disabled.insert(name.clone());
                 }

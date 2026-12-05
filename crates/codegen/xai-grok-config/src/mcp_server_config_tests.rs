@@ -81,6 +81,83 @@ fn known_mcp_server_fields_cover_serialized_keys() {
     }
 }
 
+/// The config loader skips [`EXPANDED_WHEN_BUILT`] and expands every other server string, so the
+/// list must name exactly the fields a server build expands, each spelling a file may use.
+#[test]
+fn the_loader_leaves_exactly_the_fields_a_server_build_expands() {
+    const MARK: &str = "$MARK";
+    let mark = || MARK.to_owned();
+    let marked_oauth = McpJsonOAuthBlock {
+        client_id: Some(mark()),
+        client_secret_env_var: Some(mark()),
+        scopes: Some(vec![mark()]),
+        callback_port: None,
+    };
+    let stdio = McpServerConfig {
+        transport: McpServerTransportConfig::Stdio {
+            command: mark(),
+            args: vec![mark()],
+            env: Some(HashMap::from([("A".to_owned(), mark())])),
+            cwd: Some(mark()),
+        },
+        enabled: true,
+        oauth: Some(marked_oauth.clone()),
+        setup: None,
+        startup_timeout_sec: None,
+        tool_timeout_sec: None,
+        tool_timeouts: None,
+        expose_image_base64: None,
+    };
+    let http = McpServerConfig {
+        transport: McpServerTransportConfig::StreamableHttp {
+            url: mark(),
+            transport_type: Some(mark()),
+            bearer_token_env_var: Some(mark()),
+            bearer_token_file: Some(mark()),
+            headers: Some(HashMap::from([("H".to_owned(), mark())])),
+            oauth_client_id: Some(mark()),
+            oauth_client_secret_env_var: Some(mark()),
+            oauth_scopes: Some(vec![mark()]),
+        },
+        oauth: Some(marked_oauth),
+        ..stdio.clone()
+    };
+
+    let mut expanded_keys = BTreeSet::new();
+    for config in [stdio, http] {
+        let before = toml::Value::try_from(&config).expect("server config serializes");
+        let mut built = config;
+        built.expand_strings(&|value| value.replace(MARK, "built"));
+        let after = toml::Value::try_from(&built).expect("server config serializes");
+        let (Some(before), Some(after)) = (before.as_table(), after.as_table()) else {
+            panic!("a server config serializes to a table");
+        };
+        expanded_keys.extend(
+            before
+                .iter()
+                .filter(|(key, value)| after.get(key.as_str()) != Some(*value))
+                .map(|(key, _)| key.clone()),
+        );
+    }
+    for alias in ["urlTemplate", "url_template"] {
+        let config: McpServerConfig =
+            toml::from_str(&format!("{alias} = \"{MARK}\"")).expect("alias of url parses");
+        assert!(
+            matches!(&config.transport, McpServerTransportConfig::StreamableHttp { url, .. } if url == MARK),
+            "{alias} is read as url"
+        );
+        expanded_keys.insert(alias.to_owned());
+    }
+
+    assert_eq!(
+        EXPANDED_WHEN_BUILT
+            .iter()
+            .map(|key| (*key).to_owned())
+            .collect::<BTreeSet<_>>(),
+        expanded_keys
+    );
+}
+
 #[test]
 fn mcp_setup_schema_parses_and_missing_preference_requires_setup() {
     let config: McpConfig =

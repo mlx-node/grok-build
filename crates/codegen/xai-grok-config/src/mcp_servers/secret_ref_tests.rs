@@ -161,7 +161,7 @@ fields = []
     assert_eq!(None, needs_setup.secret_dest("s"));
 }
 
-/// A ref has no `$`, so both `${VAR}` passes leave it as it is and never resolve anything in it.
+/// A ref has no `$`, so the `${VAR}` pass leaves it as it is and never resolves anything in it.
 #[test]
 fn env_expansion_leaves_a_ref_untouched() {
     assert_eq!(REF, crate::expand_env_vars_in_string(REF));
@@ -376,8 +376,8 @@ env = {{ TOKEN = "{REF}", HOME_DIR = "${{HOME}}", PLAIN = "x", VIA_VAR = "${{REF
     );
 }
 
-/// The loader expands `${VAR}` in a config.toml when it reads the file, so the value the merge
-/// sees for `TOKEN = "${VAR}"` is already whatever the variable holds.
+/// A config.toml `TOKEN = "${VAR}"` whose variable holds a ref is expanded to that text when the
+/// server is built, after the ref keys were read from the definition as written.
 #[test]
 fn a_config_toml_variable_that_holds_a_ref_stays_literal() {
     const VAR: &str = "MLX_AGENT_TEST_SECRET_REF_IN_CONFIG_TOML_VAR";
