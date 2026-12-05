@@ -1,7 +1,7 @@
 //! REST client for the session replicas registry (cli-chat-proxy).
 //!
 //! Searches and downloads session replicas for cross-host session replication.
-//! The read methods (`search`, `get_session`, `download_file`) return typed results.
+//! The read methods (`search`, `download_file`) return typed results.
 
 use anyhow::{Context, Result};
 use reqwest::RequestBuilder;
@@ -176,16 +176,6 @@ impl SessionRegistryClient {
         }
         let resp: SearchResponse = response.json().await.context("parse search response")?;
         Ok(resp.sessions)
-    }
-
-    /// GET /v1/sessions/{id}/replicas
-    pub async fn get_session(&self, session_id: &str) -> Result<SessionRecord> {
-        let url = format!("{}/sessions/{}/replicas", self.base_url, session_id);
-        let response = self.send_authed(self.get(&url), "session get").await?;
-        if !response.status().is_success() {
-            return Err(self.check_response(response, "session get"));
-        }
-        response.json().await.context("parse session response")
     }
 
     /// GET /v1/sessions/{id}/download; returns a signed GCS URL without downloading.
