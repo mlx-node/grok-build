@@ -200,10 +200,31 @@ fn save_sign_in_in(
     })
 }
 
-fn clear_sign_in_in(store: &CredentialStore, server_name: &str, server_url: &Url) -> Result<()> {
+/// rmcp clears a sign-in it found stale after a load; the entry goes only while it is still the
+/// one that load found, so a sign-in saved in between stays.
+fn clear_sign_in_in(
+    store: &CredentialStore,
+    server_name: &str,
+    server_url: &Url,
+    loaded: Option<&LoadedSignIn>,
+) -> Result<()> {
     let key = oauth_key(server_name, server_url);
     store.update(|document| {
-        document.oauth.remove(&key);
+        let still_loaded = loaded.is_some_and(|loaded| {
+            document
+                .oauth
+                .get(&key)
+                .and_then(|entry| decode(server_name, entry).ok())
+                .is_some_and(|stored| loaded.is(&stored))
+        });
+        if still_loaded {
+            document.oauth.remove(&key);
+        } else if document.oauth.contains_key(&key) {
+            tracing::info!(
+                server = server_name,
+                "mcp credentials: keeping a sign-in saved after the load that found it stale"
+            );
+        }
         Ok(())
     })
 }
@@ -368,6 +389,26 @@ fn refresh_token_secret(creds: &StoredCredentials) -> Option<Zeroizing<String>> 
         .map(|t| Zeroizing::new(t.secret().clone()))
 }
 
+/// What tells one stored sign-in from the next: its refresh token and when its token was received.
+struct LoadedSignIn {
+    refresh_token: Option<Zeroizing<String>>,
+    token_received_at: Option<u64>,
+}
+
+impl LoadedSignIn {
+    fn of(creds: &StoredCredentials) -> Self {
+        Self {
+            refresh_token: refresh_token_secret(creds),
+            token_received_at: creds.token_received_at,
+        }
+    }
+
+    fn is(&self, stored: &StoredCredentials) -> bool {
+        refresh_token_secret(stored).as_deref() == self.refresh_token.as_deref()
+            && stored.token_received_at == self.token_received_at
+    }
+}
+
 /// The refresh behind the guard rmcp holds now.
 #[derive(Default)]
 struct RefreshInFlight {
@@ -389,6 +430,8 @@ pub struct McpCredentialStoreAdapter {
     /// `None`: the store of the live agent home, opened on each call.
     store: Option<CredentialStore>,
     refresh: parking_lot::Mutex<RefreshInFlight>,
+    /// The sign-in the last load found, if any.
+    loaded: parking_lot::Mutex<Option<LoadedSignIn>>,
 }
 
 impl McpCredentialStoreAdapter {
@@ -399,6 +442,7 @@ impl McpCredentialStoreAdapter {
             observed: ObservedAccessToken::default(),
             store: None,
             refresh: parking_lot::Mutex::default(),
+            loaded: parking_lot::Mutex::default(),
         }
     }
 
@@ -410,6 +454,7 @@ impl McpCredentialStoreAdapter {
             observed: ObservedAccessToken::default(),
             store: Some(store),
             refresh: parking_lot::Mutex::default(),
+            loaded: parking_lot::Mutex::default(),
         }
     }
 
@@ -448,6 +493,7 @@ impl rmcp::transport::auth::CredentialStore for McpCredentialStoreAdapter {
         // rmcp's refresh loads once under its guard and refreshes from what it found; a save
         // under the guard reads this back.
         self.refresh.lock().loaded_refresh_token = creds.as_ref().and_then(refresh_token_secret);
+        *self.loaded.lock() = creds.as_ref().map(LoadedSignIn::of);
         Ok(creds)
     }
 
@@ -474,7 +520,9 @@ impl rmcp::transport::auth::CredentialStore for McpCredentialStoreAdapter {
     }
 
     async fn clear(&self) -> std::result::Result<(), AuthError> {
-        self.blocking(clear_sign_in_in).await
+        let loaded = self.loaded.lock().take();
+        self.blocking(move |store, name, url| clear_sign_in_in(store, name, url, loaded.as_ref()))
+            .await
     }
 
     async fn acquire_refresh_guard(

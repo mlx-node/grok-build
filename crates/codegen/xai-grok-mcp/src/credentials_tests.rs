@@ -464,6 +464,87 @@ async fn a_refresh_never_replaces_a_sign_in_made_during_it() {
     );
 }
 
+fn with_issuer(mut credentials: StoredCredentials, issuer: &str) -> StoredCredentials {
+    credentials.issuer = Some(issuer.to_string());
+    credentials
+}
+
+/// rmcp drops a sign-in bound to an authorization server that is no longer the server's: the
+/// entry it loaded goes.
+#[tokio::test]
+async fn an_issuer_change_clears_the_sign_in_it_loaded() {
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    sign_in(
+        &store,
+        "gh",
+        &server_url(),
+        &with_issuer(creds("at-1", Some("rt-1"), Some(10)), "https://old.example"),
+    )
+    .unwrap();
+    let mut manager = AuthorizationManager::new(server_url().as_str())
+        .await
+        .unwrap();
+    let mut metadata = AuthorizationMetadata::default();
+    metadata.authorization_endpoint = "https://new.example/authorize".to_string();
+    metadata.token_endpoint = "https://new.example/token".to_string();
+    metadata.issuer = Some("https://new.example".to_string());
+    manager.set_metadata(metadata);
+    manager.set_credential_store(adapter(&store, "gh"));
+
+    assert!(!manager.initialize_from_store().await.unwrap());
+
+    assert!(
+        load_sign_in_in(&store, "gh", &server_url())
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// The clear after an issuer change comes after its load and a discovery round trip: a sign-in
+/// saved in between (another process, or this one's browser flow) is not the entry it found
+/// stale, and stays. Each stored field that tells two sign-ins apart is checked on its own.
+#[tokio::test]
+async fn a_clear_keeps_a_sign_in_made_after_its_load() {
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    let loaded = creds("at-1", Some("rt-1"), Some(10));
+    for newer in [
+        creds("at-2", Some("rt-2"), Some(10)),
+        creds("at-2", Some("rt-1"), Some(20)),
+        creds("at-2", None, Some(10)),
+    ] {
+        sign_in(&store, "gh", &server_url(), &loaded).unwrap();
+        let clearing = adapter(&store, "gh");
+        assert!(clearing.load().await.unwrap().is_some());
+        store
+            .update(|document| {
+                document.oauth.insert(
+                    oauth_key("gh", &server_url()),
+                    OAuthEntry::from_value(&newer).unwrap(),
+                );
+                Ok::<_, SecretsError>(())
+            })
+            .unwrap();
+
+        clearing.clear().await.unwrap();
+
+        let stored = load_sign_in_in(&store, "gh", &server_url())
+            .unwrap()
+            .expect("the newer sign-in stays");
+        assert_eq!(access(&stored), "at-2");
+    }
+
+    let never_loaded = adapter(&store, "gh");
+    never_loaded.clear().await.unwrap();
+    assert!(
+        load_sign_in_in(&store, "gh", &server_url())
+            .unwrap()
+            .is_some(),
+        "a clear with nothing loaded removes nothing"
+    );
+}
+
 /// An entry that turned unreadable while a refresh was in flight was written by someone else
 /// meanwhile: the refresh's save leaves it as it is.
 #[tokio::test(flavor = "multi_thread")]
