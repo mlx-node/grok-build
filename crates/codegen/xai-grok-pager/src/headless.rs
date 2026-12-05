@@ -36,6 +36,7 @@ use xai_grok_shell::sampling::types::{
 };
 use xai_grok_shell::util::config as cli_config;
 use xai_grok_telemetry::startup::PendingStartup;
+mod credential_notices;
 mod ext_protocol;
 mod mcp_init;
 mod prompt_ack;
@@ -1333,6 +1334,9 @@ pub async fn run_single_turn(
             );
             reap_pending_background_tasks(&pending_bg, &session_id, &acp_tx).await;
         }
+    }
+    if terminated_by_signal.is_none() && !connection_closed {
+        credential_notices::print_credential_notices(&acp_tx, &session_id).await;
     }
     flush_unified_log_at_exit(
         crate::unified_log::flush_blocking(),

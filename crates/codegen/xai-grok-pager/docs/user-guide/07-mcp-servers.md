@@ -342,7 +342,7 @@ OAuth tokens and the secret values of `env` and `headers` live in one credential
 
 The old `mcp_credentials.json` is not read. The first time the store opens, it deletes that file and tells you once: "MCP sign-ins were reset by the credential store change; sign in again." If that file was a symlink or had other hard links, only that name is removed, and you are also told once where the old tokens stay in plaintext: "A plaintext copy of your MCP sign-ins remains at <path>; delete it." (for hard links: "remains under another name (a hard link) of <path>"). Delete it yourself.
 
-Each of these store notices is told once per process, by whichever surface asks first: the terminal UI shows it in the session, `mlx-agent` commands that open the store (`mcp add`, `mcp remove`, `mcp secrets ...`, `mcp doctor`, `credentials-store`) print it on stderr (stdout stays the command's own output), and ACP clients get it in `x.ai/mcp/auth_status` (`notices`) or `x.ai/credentials/status` (`notices`).
+Each of these store notices is told once per process, by whichever surface asks first: the terminal UI shows it in the session, a `-p` run prints it on stderr as it ends, `mlx-agent` commands that open the store (`mcp add`, `mcp remove`, `mcp secrets ...`, `mcp doctor`, `credentials-store`) print it on stderr (stdout stays the command's own output), and ACP clients get it in `x.ai/mcp/auth_status` (`notices`) or `x.ai/credentials/status` (`notices`).
 
 ### Choosing the store
 

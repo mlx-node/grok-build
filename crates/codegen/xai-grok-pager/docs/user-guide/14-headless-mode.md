@@ -382,6 +382,8 @@ mlx-agent -p "Generate a README" > README.md
 mlx-agent -p "List files" --output-format json | jq -r '.text'
 ```
 
+Credential store notices go to stderr, never stdout, as the run ends, each once: MCP sign-ins reset, a plaintext copy of sign-ins left behind, MCP servers the credential store kept from starting, and env or header values still written as text (the same notices the terminal UI shows; see [MCP Servers](07-mcp-servers.md#secrets-and-the-credential-store)).
+
 ### Standard Input
 
 Headless mode does not read piped stdin into the prompt. Pass external content through command substitution or `--prompt-file`:

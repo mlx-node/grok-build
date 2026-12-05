@@ -12,6 +12,8 @@
 
 use std::collections::BTreeMap;
 
+use xai_acp_lib::{AcpAgentTx, acp, acp_send};
+
 use super::agent::AgentId;
 use super::app_view::AppView;
 
@@ -121,6 +123,30 @@ pub(crate) fn notices_from_auth_status(
         });
     }
     Some(notices)
+}
+
+/// Ask the agent for the credential notices of `session_id` (`x.ai/mcp/auth_status`). Empty when
+/// the request fails or its answer is not a status.
+pub(crate) async fn fetch_credential_notices(
+    acp_tx: &AcpAgentTx,
+    session_id: &acp::SessionId,
+) -> Vec<CredentialNotice> {
+    let params = serde_json::json!({ "session_id": session_id.0.to_string() });
+    let Ok(raw) = serde_json::value::to_raw_value(&params) else {
+        return Vec::new();
+    };
+    let req = acp::ExtRequest::new("x.ai/mcp/auth_status", raw.into());
+    match acp_send(req, acp_tx).await {
+        Ok(resp) => {
+            let wrapper: serde_json::Value = serde_json::from_str(resp.0.get()).unwrap_or_default();
+            let result = wrapper.get("result").unwrap_or(&wrapper);
+            notices_from_auth_status(result).unwrap_or_default()
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, "x.ai/mcp/auth_status failed; no credential notices");
+            Vec::new()
+        }
+    }
 }
 
 /// Show each notice not shown before in this process in `agent_id`'s transcript. A notice for an
