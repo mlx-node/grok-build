@@ -171,7 +171,7 @@ enum SaveOf {
     /// rmcp drops the tokens of the sign-in a load found bound to another issuer and keeps its
     /// portable client ID: like a clear, it replaces the entry only while it still is the one
     /// `loaded` describes, so a sign-in saved or removed in between stays as it is.
-    TokensDropped { loaded: Option<LoadedSignIn> },
+    TokensDropped { loaded: LoadedSignIn },
 }
 
 /// A save older than the stored entry (by `token_received_at`) is skipped: a slow writer must not
@@ -209,7 +209,7 @@ fn save_sign_in_in(
             }
         }
         if let SaveOf::TokensDropped { loaded } = &save_of
-            && !holds_loaded(document, &key, server_name, loaded.as_ref())
+            && !holds_loaded(document, &key, server_name, Some(loaded))
         {
             tracing::info!(
                 server = server_name,
@@ -582,11 +582,11 @@ impl rmcp::transport::auth::CredentialStore for McpCredentialStoreAdapter {
             SaveOf::Refresh {
                 loaded_refresh_token,
             }
-        } else if credentials.token_response.is_none() {
-            // rmcp saves no tokens only to drop those of the sign-in its load found.
-            SaveOf::TokensDropped {
-                loaded: self.loaded.lock().take(),
-            }
+        } else if credentials.token_response.is_none()
+            && let Some(loaded) = self.loaded.lock().take()
+        {
+            // rmcp saves no tokens over a sign-in its load found only to drop those tokens.
+            SaveOf::TokensDropped { loaded }
         } else {
             SaveOf::SignIn
         };

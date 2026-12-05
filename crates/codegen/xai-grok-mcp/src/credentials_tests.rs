@@ -733,6 +733,29 @@ async fn an_issuer_change_keeps_a_sign_in_made_after_its_load() {
     );
 }
 
+/// A save with no tokens from an adapter whose loads found no sign-in drops nothing: it is stored
+/// as it is (a client ID alone).
+#[tokio::test]
+async fn a_save_with_no_tokens_after_no_sign_in_was_loaded_is_stored() {
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    let saving = adapter(&store, "gh");
+
+    saving.save(tokens_dropped()).await.unwrap();
+    assert!(saving.load().await.unwrap().is_some());
+    let other = adapter(&store, "gh");
+    assert!(other.load().await.unwrap().is_some());
+
+    let fresh = adapter(&store, "other");
+    assert!(fresh.load().await.unwrap().is_none());
+    fresh.save(tokens_dropped()).await.unwrap();
+
+    let stored = load_sign_in_in(&store, "other", &server_url())
+        .unwrap()
+        .expect("stored");
+    assert_eq!(stored.client_id, PORTABLE_CLIENT_ID);
+}
+
 /// An entry that turned unreadable while a refresh was in flight was written by someone else
 /// meanwhile: the refresh's save leaves it as it is.
 #[tokio::test(flavor = "multi_thread")]
