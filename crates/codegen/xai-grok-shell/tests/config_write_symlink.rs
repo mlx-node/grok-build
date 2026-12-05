@@ -70,9 +70,14 @@ fn user_config_writers_write_through_a_symlink() {
             );
 
             assert!(matches!(
-                xai_grok_shell::util::config::delete_mcp_server_config_at(&link, "qa-echo")
-                    .await
-                    .expect("mcp remove"),
+                xai_grok_shell::util::config::delete_mcp_server_config_at(
+                    &link,
+                    "qa-echo",
+                    dotfiles.path(),
+                    None,
+                )
+                .await
+                .expect("mcp remove"),
                 xai_grok_shell::util::config::McpServerDeletion::Removed
             ));
             assert!(is_symlink(&link), "mcp remove must keep the link");
@@ -101,9 +106,14 @@ fn user_config_writers_write_through_a_symlink() {
             std::fs::create_dir_all(project_link.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(&outside, &project_link).unwrap();
             assert!(matches!(
-                xai_grok_shell::util::config::delete_mcp_server_config_at(&project_link, "planted")
-                    .await
-                    .expect("project mcp remove"),
+                xai_grok_shell::util::config::delete_mcp_server_config_at(
+                    &project_link,
+                    "planted",
+                    repo.path(),
+                    None,
+                )
+                .await
+                .expect("project mcp remove"),
                 xai_grok_shell::util::config::McpServerDeletion::Removed
             ));
             assert!(

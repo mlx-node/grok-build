@@ -8,7 +8,7 @@ use crate::session::SessionCommand;
 use crate::util::config::{removed_server_with_an_unwritable_store, restore_writable};
 
 /// The server is gone from the config, so the running session must stop it even though its
-/// sign-ins could not be removed; that failure is still reported to the client.
+/// sign-in could not be removed; that failure is still reported to the client.
 #[tokio::test]
 #[serial_test::serial]
 async fn a_removed_server_is_torn_down_when_its_sign_ins_cannot_be_removed() {
@@ -54,7 +54,7 @@ async fn a_removed_server_is_torn_down_when_its_sign_ins_cannot_be_removed() {
     let err = result.expect_err("the sign-in failure must reach the client");
     let detail = err.data.as_ref().and_then(|d| d.as_str()).unwrap_or("");
     assert!(
-        detail.starts_with("MCP server 'svc' was removed, but its sign-ins could not be removed: "),
+        detail.starts_with("MCP server 'svc' was removed, but its sign-in could not be removed: "),
         "{err:?}"
     );
     assert!(

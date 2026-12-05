@@ -211,7 +211,7 @@ pub(crate) struct ParsedMcpServers {
     pub(crate) problems: Vec<McpServerConfigProblem>,
 }
 
-fn parse_mcp_servers_with_problems(root: &toml::Value) -> ParsedMcpServers {
+pub(crate) fn parse_mcp_servers_with_problems(root: &toml::Value) -> ParsedMcpServers {
     let mut servers = IndexMap::new();
     let mut problems = Vec::new();
 

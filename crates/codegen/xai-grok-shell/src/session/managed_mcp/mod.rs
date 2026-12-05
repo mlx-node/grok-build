@@ -393,7 +393,7 @@ pub(crate) fn secret_bindings_for(
     )
 }
 
-fn plugin_mcp_servers(
+pub(crate) fn plugin_mcp_servers(
     plugin_registry: Option<&xai_grok_agent::plugins::PluginRegistry>,
 ) -> Vec<xai_grok_config::mcp_servers::PluginMcpServers> {
     let Some(registry) = plugin_registry else {

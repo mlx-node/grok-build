@@ -768,8 +768,13 @@ pub(crate) async fn upsert_mcp_server(
     upsert_mcp_server_at(&config_path(), server_name, upsert).await
 }
 
-pub(crate) async fn delete_mcp_server_config(server_name: &str) -> Result<McpServerDeletion> {
-    delete_mcp_server_config_at(&config_path(), server_name).await
+/// [`delete_mcp_server_config_at`] on the user config.
+pub(crate) async fn delete_mcp_server_config(
+    server_name: &str,
+    cwd: &std::path::Path,
+    plugins: Option<&xai_grok_agent::plugins::PluginRegistry>,
+) -> Result<McpServerDeletion> {
+    delete_mcp_server_config_at(&config_path(), server_name, cwd, plugins).await
 }
 
 /// What [`delete_mcp_server_config_at`] did to a config file and the credential store.
@@ -777,60 +782,71 @@ pub(crate) async fn delete_mcp_server_config(server_name: &str) -> Result<McpSer
 pub enum McpServerDeletion {
     /// The file defines no server by that name; nothing changed.
     NotFound,
-    /// The server and its sign-ins are removed.
+    /// The server and its sign-in are removed.
     Removed,
-    /// The server is removed from the file, but the store write failed and its sign-ins are
+    /// The server is removed from the file, but the store write failed and its sign-in is
     /// still stored. The error says so; a running session must still stop the server.
     SignInsKept(anyhow::Error),
 }
 
-/// The server's OAuth sign-ins are removed under the credential store lock, around the config
-/// write: the config is published with the store read and locked, and the sign-ins are dropped
+/// The server's OAuth sign-in is removed under the credential store lock, around the config
+/// write: the config is published with the store read and locked, and the sign-in is dropped
 /// only once it is written. Then the stored secret values its entry referred to are dropped,
 /// unless another entry of the file still refers to them or they belong to another config file
 /// (a copied ref). When the store cannot be read the config is left as it was; when the
-/// config cannot be written the sign-ins stay. Sign-ins are keyed by server name, so this also
-/// drops those of a same-named server in another config file.
+/// config cannot be written the sign-in stays.
+///
+/// A sign-in is keyed by server name and URL for the whole agent home. Only the one of the removed
+/// entry's own URL goes, and only while no other definition that `cwd` reads has that name and URL
+/// (another scope's `config.toml`, `.mcp.json` or another tool's file, one of the active `plugins`):
+/// it still signs in with it. `plugins` is the caller's registry, never loaded here: loading one
+/// records a folder-trust verdict for `cwd` that ignores the agent's remote settings.
 pub async fn delete_mcp_server_config_at(
     path: &std::path::Path,
     server_name: &str,
+    cwd: &std::path::Path,
+    plugins: Option<&xai_grok_agent::plugins::PluginRegistry>,
 ) -> Result<McpServerDeletion> {
-    use xai_grok_mcp::credentials::{SignInRemovalError, remove_server_sign_ins_with};
+    use xai_grok_mcp::credentials::remove_sign_in_with;
 
     let name = server_name.to_string();
+    let other_tools = {
+        let (cwd, name) = (cwd.to_path_buf(), name.clone());
+        let plugins = crate::session::managed_mcp::plugin_mcp_servers(plugins);
+        tokio::task::spawn_blocking(move || other_sources_definition_urls(&cwd, &name, &plugins))
+            .await?
+    };
+    let project_configs_of = cwd.to_path_buf();
     let removal = name.clone();
+    let removed_url = std::sync::Arc::new(std::sync::Mutex::new(None::<url::Url>));
+    let removed_url_by_edit = removed_url.clone();
     let kept = std::sync::Arc::new(std::sync::Mutex::new(None));
     let kept_by_commit = kept.clone();
     let removed_ids = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
     let removed_ids_by_edit = removed_ids.clone();
     let written = path.to_path_buf();
-    let commit = move |publish: Publish<'_>| match remove_server_sign_ins_with(&removal, publish) {
-        Ok(_) => {
-            let ids = std::mem::take(
-                &mut *removed_ids
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
-            if !ids.is_empty()
-                && let Some(store) = upsert::open_store_for_cleanup()
-            {
-                upsert::drop_unused_values(&store, &written, ids);
-            }
-            Ok(())
-        }
-        Err(SignInRemovalError::NotRemoved(e)) => Err(anyhow::anyhow!(
-            "MCP server '{removal}' was not removed because its sign-ins could not be removed: {e}"
-        )),
-        Err(SignInRemovalError::Commit(e)) => Err(e),
-        Err(SignInRemovalError::Kept(e)) => {
-            *kept_by_commit
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(anyhow::anyhow!(
-                "MCP server '{removal}' was removed, but its sign-ins could not be removed: {e}. \
-                 Remove them later with `mlx agent mcp remove {removal} --leftover-sign-ins`"
-            ));
-            Ok(())
-        }
+    let commit = move |publish: Publish<'_>| {
+        let url = removed_url
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        // Asked after the publish: the TOML files no longer hold the removed entry.
+        let still_used = |url: &url::Url| {
+            xai_grok_config::mcp_servers::toml_definition_urls(
+                &removal,
+                &crate::config::find_project_configs(&project_configs_of),
+            )
+            .iter()
+            .chain(&other_tools)
+            .any(|other| url::Url::parse(other).is_ok_and(|other| &other == url))
+        };
+        commit_sign_in_removal(
+            remove_sign_in_with(&removal, url.as_ref(), publish, still_used),
+            &removal,
+            &kept_by_commit,
+            &removed_ids,
+            &written,
+        )
     };
     let edit = move |table: &mut TomlMap<String, TomlValue>| {
         let Some(removed) = table
@@ -840,6 +856,11 @@ pub async fn delete_mcp_server_config_at(
         else {
             return Ok(false);
         };
+        *removed_url_by_edit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            xai_grok_config::mcp_servers::toml_entry_url(&name, &removed)
+                .and_then(|url| url::Url::parse(&url).ok());
         *removed_ids_by_edit
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -883,6 +904,64 @@ pub async fn delete_mcp_server_config_at(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
     Ok(kept.map_or(McpServerDeletion::Removed, McpServerDeletion::SignInsKept))
+}
+
+/// The end of a delete's commit: on success the stored secret values the removed entry referred
+/// to go too; a sign-in the store write could not remove is kept for the caller to report.
+fn commit_sign_in_removal(
+    removal: Result<bool, xai_grok_mcp::credentials::SignInRemovalError<anyhow::Error>>,
+    server_name: &str,
+    kept: &std::sync::Mutex<Option<anyhow::Error>>,
+    removed_ids: &std::sync::Mutex<std::collections::BTreeSet<String>>,
+    written: &std::path::Path,
+) -> Result<()> {
+    use xai_grok_mcp::credentials::SignInRemovalError;
+
+    match removal {
+        Ok(_) => {
+            let ids = std::mem::take(
+                &mut *removed_ids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            if !ids.is_empty()
+                && let Some(store) = upsert::open_store_for_cleanup()
+            {
+                upsert::drop_unused_values(&store, written, ids);
+            }
+            Ok(())
+        }
+        Err(SignInRemovalError::NotRemoved(e)) => Err(anyhow::anyhow!(
+            "MCP server '{server_name}' was not removed because its sign-in could not be \
+             removed: {e}"
+        )),
+        Err(SignInRemovalError::Commit(e)) => Err(e),
+        Err(SignInRemovalError::Kept(e)) => {
+            *kept
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(anyhow::anyhow!(
+                "MCP server '{server_name}' was removed, but its sign-in could not be removed: \
+                 {e}. Remove it later with `mlx agent mcp remove {server_name} \
+                 --leftover-sign-ins`"
+            ));
+            Ok(())
+        }
+    }
+}
+
+/// The URL of each definition of `name` that `cwd` reads outside the TOML config files (`plugins`,
+/// `.mcp.json`, other tools' files), each source on its own and every compat source on: the
+/// sources `mlx agent mcp remove --leftover-sign-ins` checks.
+fn other_sources_definition_urls(
+    cwd: &std::path::Path,
+    name: &str,
+    plugins: &[xai_grok_config::mcp_servers::PluginMcpServers],
+) -> Vec<String> {
+    xai_grok_config::mcp_servers::non_toml_definition_urls(
+        name,
+        &mcp_server_sources(cwd, &CompatConfig::default(), "delete_mcp_server_config_at"),
+        plugins,
+    )
 }
 
 /// Remove the sign-ins of `server_name` that an earlier delete left in the store (its config write
@@ -1114,7 +1193,8 @@ pub(crate) fn removed_server_with_an_unwritable_store(
     let outside = dotfiles.join("config.toml");
     std::fs::write(
         &outside,
-        "[mcp_servers.keep]\ncommand = \"true\"\n[mcp_servers.svc]\ncommand = \"true\"\n",
+        "[mcp_servers.keep]\ncommand = \"true\"\n\
+         [mcp_servers.svc]\nurl = \"https://a.example.com/mcp\"\n",
     )
     .unwrap();
     std::os::unix::fs::symlink(&outside, home.join("config.toml")).unwrap();
@@ -1439,7 +1519,7 @@ ignore = ["~/.grok/skills/noisy/SKILL.md"]
             "[models\ndefault = \"grok-4.6\"\n",
             "the file must be untouched"
         );
-        let err = delete_mcp_server_config_at(&path, "qa-echo")
+        let err = delete_mcp_server_config_at(&path, "qa-echo", dir.path(), None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("unparseable"), "{err}");
@@ -1826,7 +1906,7 @@ enabled = false
         std::os::unix::fs::symlink(&outside, &slot).unwrap();
 
         assert!(matches!(
-            delete_mcp_server_config_at(&config_path(), "svc")
+            delete_mcp_server_config_at(&config_path(), "svc", home.path(), None)
                 .await
                 .unwrap(),
             McpServerDeletion::Removed
@@ -1851,7 +1931,7 @@ enabled = false
         let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
         let slot = home.path().join("config.toml");
         std::fs::write(&slot, "not = [valid\n").unwrap();
-        let err = delete_mcp_server_config_at(&config_path(), "svc")
+        let err = delete_mcp_server_config_at(&config_path(), "svc", home.path(), None)
             .await
             .unwrap_err();
         assert!(
@@ -1861,6 +1941,120 @@ enabled = false
         assert_eq!(std::fs::read_to_string(&slot).unwrap(), "not = [valid\n");
     }
 
+    /// A store at `home` holding a sign-in under each key.
+    fn store_with_sign_ins(home: &std::path::Path, keys: &[&str]) -> std::path::PathBuf {
+        let oauth: serde_json::Map<String, serde_json::Value> = keys
+            .iter()
+            .map(|key| (key.to_string(), serde_json::json!({"client_id": "c"})))
+            .collect();
+        let store = home.join("credentials.json");
+        std::fs::write(&store, serde_json::json!({ "oauth": oauth }).to_string()).unwrap();
+        store
+    }
+
+    fn stored_sign_ins(store: &std::path::Path) -> Vec<String> {
+        let document: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(store).unwrap()).unwrap();
+        let mut keys: Vec<String> = document["oauth"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// `project/.mlx-agent/config.toml` with `body`.
+    fn project_config(project: &std::path::Path, body: &str) -> std::path::PathBuf {
+        let folder = project.join(".mlx-agent");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("config.toml");
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    const SVC_AT_A: &str = "[mcp_servers.svc]\nurl = \"https://a.example.com/mcp\"\n";
+    const SVC_AT_B: &str = "[mcp_servers.svc]\nurl = \"https://b.example.com/mcp\"\n";
+    const SIGN_IN_A: &str = "svc:https://a.example.com/mcp";
+    const SIGN_IN_B: &str = "svc:https://b.example.com/mcp";
+    const SIGN_IN_OLD: &str = "svc:https://old.example.com/mcp";
+
+    async fn delete_in(
+        path: &std::path::Path,
+        name: &str,
+        cwd: &std::path::Path,
+    ) -> McpServerDeletion {
+        delete_mcp_server_config_at(path, name, cwd, None)
+            .await
+            .unwrap()
+    }
+
+    /// Each scope's definition owns the sign-in of its own URL: removing one leaves the other's,
+    /// and a sign-in of a URL no removed definition had stays too.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn deleting_a_server_removes_only_the_sign_in_of_its_own_url() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+        std::fs::write(home.path().join("config.toml"), SVC_AT_A).unwrap();
+        let project_path = project_config(project.path(), SVC_AT_B);
+        let store = store_with_sign_ins(home.path(), &[SIGN_IN_A, SIGN_IN_B, SIGN_IN_OLD]);
+
+        assert!(matches!(
+            delete_in(&config_path(), "svc", project.path()).await,
+            McpServerDeletion::Removed
+        ));
+        assert_eq!(stored_sign_ins(&store), vec![SIGN_IN_B, SIGN_IN_OLD]);
+
+        assert!(matches!(
+            delete_in(&project_path, "svc", project.path()).await,
+            McpServerDeletion::Removed
+        ));
+        assert_eq!(stored_sign_ins(&store), vec![SIGN_IN_OLD]);
+    }
+
+    /// Another scope still defines the server at the same URL and signs in with the same entry.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn deleting_a_server_keeps_a_sign_in_another_scope_still_uses() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+        std::fs::write(home.path().join("config.toml"), SVC_AT_A).unwrap();
+        let project_path = project_config(project.path(), SVC_AT_A);
+        let store = store_with_sign_ins(home.path(), &[SIGN_IN_A]);
+
+        delete_in(&project_path, "svc", project.path()).await;
+        assert_eq!(stored_sign_ins(&store), vec![SIGN_IN_A]);
+
+        delete_in(&config_path(), "svc", project.path()).await;
+        assert!(stored_sign_ins(&store).is_empty());
+    }
+
+    /// A project `.mcp.json` (read as it is, never written) still defines the server at that URL.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn deleting_a_server_keeps_a_sign_in_an_mcp_json_server_still_uses() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+        std::fs::write(home.path().join("config.toml"), SVC_AT_A).unwrap();
+        std::fs::write(
+            project.path().join(".mcp.json"),
+            r#"{"mcpServers": {"svc": {"type": "http", "url": "https://a.example.com/mcp"}}}"#,
+        )
+        .unwrap();
+        let store = store_with_sign_ins(home.path(), &[SIGN_IN_A]);
+
+        assert!(matches!(
+            delete_in(&config_path(), "svc", project.path()).await,
+            McpServerDeletion::Removed
+        ));
+        assert_eq!(stored_sign_ins(&store), vec![SIGN_IN_A]);
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn delete_mcp_server_config_at_removes_only_that_servers_sign_ins() {
@@ -1868,7 +2062,8 @@ enabled = false
         let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
         std::fs::write(
             home.path().join("config.toml"),
-            "[mcp_servers.keep]\ncommand = \"true\"\n[mcp_servers.svc]\ncommand = \"true\"\n",
+            "[mcp_servers.keep]\nurl = \"https://k.example.com/mcp\"\n\
+             [mcp_servers.svc]\nurl = \"https://a.example.com/mcp\"\n",
         )
         .unwrap();
         let store = home.path().join("credentials.json");
@@ -1884,7 +2079,7 @@ enabled = false
         .unwrap();
 
         assert!(matches!(
-            delete_mcp_server_config_at(&config_path(), "svc")
+            delete_mcp_server_config_at(&config_path(), "svc", home.path(), None)
                 .await
                 .unwrap(),
             McpServerDeletion::Removed
@@ -1902,6 +2097,7 @@ enabled = false
             keys,
             vec![
                 "keep:https://k.example.com/mcp",
+                "svc:https://b.example.com/mcp",
                 "svcx:https://a.example.com/mcp"
             ]
         );
@@ -1912,12 +2108,12 @@ enabled = false
     async fn delete_mcp_server_config_at_keeps_the_config_when_sign_ins_cannot_be_removed() {
         let home = tempfile::tempdir().unwrap();
         let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
-        let config = "[mcp_servers.svc]\ncommand = \"true\"\n";
+        let config = "[mcp_servers.svc]\nurl = \"https://a.example.com/mcp\"\n";
         std::fs::write(home.path().join("config.toml"), config).unwrap();
         let store = home.path().join("credentials.json");
         std::fs::write(&store, br#"{"oauth": {"svc:https://a.example.com/mcp": {"#).unwrap();
 
-        let err = delete_mcp_server_config_at(&config_path(), "svc")
+        let err = delete_mcp_server_config_at(&config_path(), "svc", home.path(), None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("was not removed"), "{err}");
@@ -1944,7 +2140,7 @@ enabled = false
         let dotfiles = home.path().join("dotfiles");
         std::fs::create_dir_all(&dotfiles).unwrap();
         let outside = dotfiles.join("config.toml");
-        let config = "[mcp_servers.svc]\ncommand = \"true\"\n";
+        let config = "[mcp_servers.svc]\nurl = \"https://a.example.com/mcp\"\n";
         std::fs::write(&outside, config).unwrap();
         std::os::unix::fs::symlink(&outside, home.path().join("config.toml")).unwrap();
         let store = home.path().join("credentials.json");
@@ -1954,7 +2150,7 @@ enabled = false
         // fails the publish while the agent home (lock, store) stays writable.
         std::fs::set_permissions(&dotfiles, std::fs::Permissions::from_mode(0o555)).unwrap();
 
-        let result = delete_mcp_server_config_at(&config_path(), "svc").await;
+        let result = delete_mcp_server_config_at(&config_path(), "svc", home.path(), None).await;
         std::fs::set_permissions(&dotfiles, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let err = result.unwrap_err();
@@ -1981,14 +2177,14 @@ enabled = false
         let (outside, store) = removed_server_with_an_unwritable_store(home.path());
         let _writable = restore_writable(home.path());
 
-        let result = delete_mcp_server_config_at(&config_path(), "svc").await;
+        let result = delete_mcp_server_config_at(&config_path(), "svc", home.path(), None).await;
 
         let McpServerDeletion::SignInsKept(err) = result.unwrap() else {
             panic!("expected SignInsKept");
         };
         assert!(
             err.to_string().starts_with(
-                "MCP server 'svc' was removed, but its sign-ins could not be removed: "
+                "MCP server 'svc' was removed, but its sign-in could not be removed: "
             ),
             "{err}"
         );

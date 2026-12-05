@@ -2548,11 +2548,16 @@ struct McpDeleteRequest {
 async fn handle_delete(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     let req = parse_params::<McpDeleteRequest>(args)?;
     let acp_id = acp::SessionId::new(req.session_id.clone());
+    let cwd = agent
+        .get_session_cwd(&acp_id)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
 
     // Verify the server exists in local config (not managed).
-    let deletion = crate::util::config::delete_mcp_server_config(&req.server_name)
-        .await
-        .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
+    let plugins = agent.plugin_registry_snapshot();
+    let deletion =
+        crate::util::config::delete_mcp_server_config(&req.server_name, &cwd, plugins.as_deref())
+            .await
+            .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
     let kept = match deletion {
         McpServerDeletion::NotFound => {
             return Err(acp::Error::invalid_params().data(format!(

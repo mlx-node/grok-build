@@ -38,8 +38,16 @@ fn adapter(store: &CredentialStore, server: &str) -> McpCredentialStoreAdapter {
     McpCredentialStoreAdapter::with_store(server, &server_url(), store.clone())
 }
 
-fn remove(store: &CredentialStore, server: &str) -> Result<usize, SignInRemovalError<()>> {
-    remove_server_sign_ins_with_in(store, server, REMOVAL_REFRESH_WAIT, || Ok(()))
+/// Remove the sign-in of the definition of `server` at [`server_url`], no other one using it.
+fn remove(store: &CredentialStore, server: &str) -> Result<bool, SignInRemovalError<()>> {
+    remove_sign_in_with_in(
+        store,
+        server,
+        Some(&server_url()),
+        REMOVAL_REFRESH_WAIT,
+        || Ok(()),
+        |_| false,
+    )
 }
 
 fn sign_in(
@@ -216,8 +224,8 @@ async fn an_unreadable_entry_fails_only_its_own_server() {
     assert!(adapter(&store, "linear").load().await.unwrap().is_some());
 }
 
-#[tokio::test]
-async fn removing_a_server_drops_every_url_of_that_server_only() {
+#[test]
+fn removing_a_definition_drops_only_the_sign_in_of_its_name_and_url() {
     let home = tempfile::tempdir().unwrap();
     let store = file_store(home.path());
     for (server, url) in [
@@ -229,16 +237,64 @@ async fn removing_a_server_drops_every_url_of_that_server_only() {
         let url = Url::parse(url).unwrap();
         sign_in(&store, server, &url, &creds("at", None, None)).unwrap();
     }
-    assert_eq!(remove(&store, "gh").unwrap(), 2);
+    let a = Url::parse("https://a.example.com/mcp").unwrap();
+    let removal = |url: Option<&Url>| {
+        remove_sign_in_with_in(
+            &store,
+            "gh",
+            url,
+            REMOVAL_REFRESH_WAIT,
+            || Ok::<_, ()>(()),
+            |_| false,
+        )
+        .unwrap()
+    };
+
+    assert!(!removal(None), "a definition with no URL has no sign-in");
+    assert!(removal(Some(&a)));
     let keys: Vec<String> = store.load().unwrap().oauth.keys().cloned().collect();
     assert_eq!(
         keys,
         vec![
+            "gh:https://b.example.com/mcp".to_string(),
             "gh:x:https://a.example.com/mcp".to_string(),
             "ghx:https://a.example.com/mcp".to_string()
         ]
     );
-    assert_eq!(remove(&store, "gh").unwrap(), 0);
+    assert!(!removal(Some(&a)));
+}
+
+/// Another definition of that name at that URL still signs in with the entry: it stays. The
+/// check runs after the commit, so it sees the config without the removed definition.
+#[test]
+fn a_sign_in_another_definition_still_uses_stays() {
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    sign_in(&store, "gh", &server_url(), &creds("at", None, None)).unwrap();
+    let committed = std::cell::Cell::new(false);
+
+    let removed = remove_sign_in_with_in(
+        &store,
+        "gh",
+        Some(&server_url()),
+        REMOVAL_REFRESH_WAIT,
+        || {
+            committed.set(true);
+            Ok::<_, ()>(())
+        },
+        |url| {
+            assert!(committed.get(), "asked before the commit");
+            url == &server_url()
+        },
+    )
+    .unwrap();
+
+    assert!(!removed);
+    assert!(
+        load_sign_in_in(&store, "gh", &server_url())
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]
@@ -330,7 +386,7 @@ async fn a_removal_waits_for_a_refresh_in_flight_and_removes_what_it_saved() {
         .await
         .unwrap();
     drop(guard);
-    assert_eq!(removal.join().unwrap().unwrap(), 1);
+    assert!(removal.join().unwrap().unwrap());
     assert!(
         saved.elapsed() < REMOVAL_REFRESH_WAIT / 2,
         "the save and the removal waited on each other: {:?}",
@@ -375,10 +431,17 @@ async fn a_refresh_that_saves_after_a_removal_never_brings_the_sign_in_back() {
     type Removal = fn(&CredentialStore) -> usize;
     let removals: [Removal; 2] = [
         |store| {
-            remove_server_sign_ins_with_in(store, "gh", Duration::from_millis(100), || {
-                Ok::<_, ()>(())
-            })
-            .unwrap()
+            usize::from(
+                remove_sign_in_with_in(
+                    store,
+                    "gh",
+                    Some(&server_url()),
+                    Duration::from_millis(100),
+                    || Ok::<_, ()>(()),
+                    |_| false,
+                )
+                .unwrap(),
+            )
         },
         |store| {
             remove_leftover_sign_ins_in(store, "gh", Duration::from_millis(100))
@@ -585,9 +648,14 @@ fn a_failed_commit_keeps_every_sign_in() {
     sign_in(&store, "gh", &server_url(), &creds("at", None, None)).unwrap();
     let before = std::fs::read(home.path().join(PLAINTEXT_FILE)).unwrap();
 
-    let result = remove_server_sign_ins_with_in(&store, "gh", REMOVAL_REFRESH_WAIT, || {
-        Err("config not written")
-    });
+    let result = remove_sign_in_with_in(
+        &store,
+        "gh",
+        Some(&server_url()),
+        REMOVAL_REFRESH_WAIT,
+        || Err("config not written"),
+        |_| false,
+    );
     assert!(
         matches!(
             result,
@@ -612,10 +680,17 @@ fn an_unreadable_store_never_runs_the_commit() {
     std::fs::write(home.path().join(PLAINTEXT_FILE), b"{").unwrap();
     let store = file_store(home.path());
     let mut ran = false;
-    let result = remove_server_sign_ins_with_in(&store, "gh", REMOVAL_REFRESH_WAIT, || {
-        ran = true;
-        Ok::<_, ()>(())
-    });
+    let result = remove_sign_in_with_in(
+        &store,
+        "gh",
+        Some(&server_url()),
+        REMOVAL_REFRESH_WAIT,
+        || {
+            ran = true;
+            Ok::<_, ()>(())
+        },
+        |_| false,
+    );
     assert!(
         matches!(result, Err(SignInRemovalError::NotRemoved(_))),
         "{result:?}"
@@ -633,10 +708,17 @@ fn a_store_write_that_fails_after_the_commit_is_kept_not_not_removed() {
     let home = tempfile::tempdir().unwrap();
     let store = file_store(home.path());
     sign_in(&store, "gh", &server_url(), &creds("at", None, None)).unwrap();
-    let result = remove_server_sign_ins_with_in(&store, "gh", REMOVAL_REFRESH_WAIT, || {
-        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
-        Ok::<_, ()>(())
-    });
+    let result = remove_sign_in_with_in(
+        &store,
+        "gh",
+        Some(&server_url()),
+        REMOVAL_REFRESH_WAIT,
+        || {
+            std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+            Ok::<_, ()>(())
+        },
+        |_| false,
+    );
     std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(
         matches!(result, Err(SignInRemovalError::Kept(_))),

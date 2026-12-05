@@ -1,7 +1,8 @@
-//! `mlx-agent mcp remove` and the sign-ins a server leaves in the store when a remove's config
-//! write landed and its store write did not. Sign-ins are keyed by name and URL for the whole
-//! agent home, so only `--leftover-sign-ins` removes them, and only for a name no config of the
-//! folder defines. The test env pins the file store; the real keychain is never reached.
+//! `mlx-agent mcp remove` and the sign-ins a server leaves in the store. Sign-ins are keyed by name
+//! and URL for the whole agent home, so a remove takes only the one of the removed definition's URL
+//! that no other definition the folder reads uses, and `--leftover-sign-ins` removes the rest of a
+//! name, only while no config of the folder defines it. The test env pins the file store; the real
+//! keychain is never reached.
 
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -9,17 +10,22 @@ use std::process::{Output, Stdio};
 const SVC_SIGN_IN: &str = "svc:https://svc.example/mcp";
 const SVC_QUERY_SIGN_IN: &str =
     "svc:https://other.example/mcp?api_key=sk-leftover-query-secret-0123456789";
+const SVC_OTHER_SIGN_IN: &str = "svc:https://other.example/mcp";
 const SVCX_SIGN_IN: &str = "svcx:https://svc.example/mcp";
 const KEEP_SIGN_IN: &str = "keep:https://keep.example/mcp";
 const TOKEN: &str = "at-leftover-sentinel-4f2a";
 
 fn mlx_agent(home: &Path, args: &[&str]) -> Output {
+    mlx_agent_in(home, home, args)
+}
+
+fn mlx_agent_in(home: &Path, cwd: &Path, args: &[&str]) -> Output {
     let mut cmd = xai_grok_test_support::agent_command_at(env!("CARGO_BIN_EXE_mlx-agent"));
     cmd.args(args)
         .env("HOME", home)
         .env("USERPROFILE", home)
         .env("GROK_HOME", agent_home(home))
-        .current_dir(home)
+        .current_dir(cwd)
         .stdin(Stdio::null());
     xai_tty_utils::detach_std_command(&mut cmd);
     cmd.output().expect("run mlx-agent")
@@ -47,16 +53,23 @@ fn leftover_sign_ins(home: &Path) -> PathBuf {
         "[mcp_servers.keep]\nurl = \"https://keep.example/mcp\"\n",
     )
     .expect("config");
+    signed_in(
+        home,
+        &[SVC_SIGN_IN, SVC_QUERY_SIGN_IN, SVCX_SIGN_IN, KEEP_SIGN_IN],
+    )
+}
+
+/// A store that holds a sign-in, with an access token, under each of `keys`.
+fn signed_in(home: &Path, keys: &[&str]) -> PathBuf {
     let entry = serde_json::json!({
         "client_id": "c",
         "token_response": {"access_token": TOKEN, "token_type": "bearer"},
     });
-    let oauth: serde_json::Map<String, serde_json::Value> =
-        [SVC_SIGN_IN, SVC_QUERY_SIGN_IN, SVCX_SIGN_IN, KEEP_SIGN_IN]
-            .into_iter()
-            .map(|key| (key.to_string(), entry.clone()))
-            .collect();
-    let store = dir.join("credentials.json");
+    let oauth: serde_json::Map<String, serde_json::Value> = keys
+        .iter()
+        .map(|key| (key.to_string(), entry.clone()))
+        .collect();
+    let store = agent_home(home).join("credentials.json");
     std::fs::write(&store, serde_json::json!({ "oauth": oauth }).to_string()).expect("store");
     store
 }
@@ -88,6 +101,53 @@ fn a_remove_of_a_name_no_config_defines_leaves_the_store_alone() {
         "{said}"
     );
     assert_eq!(std::fs::read(&store).expect("store"), before);
+}
+
+/// A remove takes only the sign-in of the removed definition's own URL, and keeps it while a
+/// definition the folder still reads (another scope, `.mcp.json`) has that name and URL.
+#[test]
+fn a_remove_takes_only_the_sign_in_no_remaining_definition_uses() {
+    let home = tempfile::tempdir().expect("home");
+    let dir = agent_home(home.path());
+    std::fs::create_dir_all(&dir).expect("agent home");
+    std::fs::write(
+        dir.join("config.toml"),
+        "[mcp_servers.svc]\nurl = \"https://svc.example/mcp\"\n",
+    )
+    .expect("user config");
+    let project = home.path().join("project");
+    std::fs::create_dir_all(project.join(".mlx-agent")).expect("project");
+    std::fs::write(
+        project.join(".mlx-agent").join("config.toml"),
+        "[mcp_servers.svc]\nurl = \"https://other.example/mcp\"\n",
+    )
+    .expect("project config");
+    std::fs::write(
+        project.join(".mcp.json"),
+        r#"{"mcpServers":{"svc":{"type":"http","url":"https://svc.example/mcp"}}}"#,
+    )
+    .expect(".mcp.json");
+    let store = signed_in(home.path(), &[SVC_SIGN_IN, SVC_OTHER_SIGN_IN, SVCX_SIGN_IN]);
+
+    let output = mlx_agent_in(
+        home.path(),
+        &project,
+        &["mcp", "remove", "svc", "--scope", "project"],
+    );
+    assert!(output.status.success(), "{}", printed(&output));
+    assert_eq!(
+        stored_keys(&store),
+        vec![SVC_SIGN_IN.to_string(), SVCX_SIGN_IN.to_string()]
+    );
+
+    let output = mlx_agent_in(home.path(), &project, &["mcp", "remove", "svc"]);
+    assert!(output.status.success(), "{}", printed(&output));
+    let config = std::fs::read_to_string(dir.join("config.toml")).expect("config");
+    assert!(!config.contains("[mcp_servers.svc]"), "{config}");
+    assert_eq!(
+        stored_keys(&store),
+        vec![SVC_SIGN_IN.to_string(), SVCX_SIGN_IN.to_string()]
+    );
 }
 
 #[test]
@@ -215,7 +275,7 @@ fn the_command_a_kept_sign_in_error_names_removes_the_sign_ins() {
     let said = printed(&output);
     assert!(!output.status.success(), "{said}");
     assert!(
-        said.contains("MCP server 'svc' was removed, but its sign-ins could not be removed"),
+        said.contains("MCP server 'svc' was removed, but its sign-in could not be removed"),
         "{said}"
     );
     let body = std::fs::read_to_string(&config).expect("config");
@@ -226,7 +286,7 @@ fn the_command_a_kept_sign_in_error_names_removes_the_sign_ins() {
     );
 
     let named = said
-        .rsplit_once("Remove them later with `")
+        .rsplit_once("Remove it later with `")
         .and_then(|(_, rest)| rest.split_once('`'))
         .map(|(command, _)| command)
         .unwrap_or_else(|| panic!("no command named: {said}"));

@@ -1149,7 +1149,14 @@ async fn run_remove(name: &str, requested_scope: Option<McpScope>) -> Result<()>
         }
     };
 
-    let kept = match delete_mcp_server_config_at(&path, name).await? {
+    let plugins = {
+        let cwd = cwd.clone();
+        tokio::task::spawn_blocking(move || {
+            xai_grok_shell::util::config::load_cli_plugin_registry(&cwd)
+        })
+        .await?
+    };
+    let kept = match delete_mcp_server_config_at(&path, name, &cwd, Some(&plugins)).await? {
         McpServerDeletion::NotFound => {
             // Race guard: the entry vanished between the existence check and the delete.
             eprintln!("No MCP server named '{name}' in {} config", scope.label());

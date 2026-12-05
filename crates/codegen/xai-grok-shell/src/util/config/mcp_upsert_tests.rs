@@ -364,7 +364,9 @@ async fn deleting_a_ref_copied_from_another_project_keeps_that_projects_value() 
     let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (id, copy) = ref_copied_into_another_project(&first, &second).await;
 
-    delete_mcp_server_config_at(&copy, "gh").await.unwrap();
+    delete_mcp_server_config_at(&copy, "gh", second.path(), None)
+        .await
+        .unwrap();
     assert!(!std::fs::read_to_string(&copy).unwrap().contains("gh"));
     let store = home.store();
     assert_eq!(
@@ -465,7 +467,9 @@ async fn deleting_a_server_drops_its_stored_values() {
     .await
     .unwrap();
     assert_eq!(2, home.store().values.len());
-    delete_mcp_server_config_at(&path, "gh").await.unwrap();
+    delete_mcp_server_config_at(&path, "gh", home.dir.path(), None)
+        .await
+        .unwrap();
     let store = home.store();
     assert_eq!(1, store.values.len());
     assert!(store.values.values().all(|v| v.server == "other"));

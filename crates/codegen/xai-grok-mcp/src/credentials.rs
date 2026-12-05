@@ -74,27 +74,42 @@ pub fn load_sign_in(server_name: &str, server_url: &Url) -> Result<Option<Stored
     load_sign_in_in(&open_store()?, server_name, server_url)
 }
 
-/// Why [`remove_server_sign_ins_with`] failed, and whether `commit` took effect.
+/// Why [`remove_sign_in_with`] failed, and whether `commit` took effect.
 #[derive(Debug)]
 pub enum SignInRemovalError<E> {
     /// The store could not be locked or read; `commit` did not run and nothing changed.
     NotRemoved(McpCredentialError),
-    /// `commit` failed; the sign-ins are still stored.
+    /// `commit` failed; the sign-in is still stored.
     Commit(E),
-    /// `commit` took effect, but the store could not be written: the sign-ins are still stored.
+    /// `commit` took effect, but the store could not be written: the sign-in is still stored.
     Kept(McpCredentialError),
 }
 
-/// Remove every sign-in of `server_name` (any URL), but only if `commit` succeeds. `commit` runs
-/// under the store lock after the store was read and before it is written, so a failed `commit`
-/// leaves every sign-in in place and no sign-in of that server can be saved in between.
-/// Returns how many were removed.
-pub fn remove_server_sign_ins_with<E>(
+/// Remove the sign-in of a server definition that `commit` removes: the one stored under
+/// `server_name` and `server_url`, and only if `commit` succeeds and `still_used`, asked after it,
+/// finds no other definition of that name at that URL. A sign-in is keyed by name and URL for the
+/// whole agent home, so another config, scope or tool that defines the same server keeps signing in
+/// with it, and sign-ins of the name at other URLs are not this definition's. `server_url` is
+/// `None` for a definition that has no sign-in (not HTTP, or its URL is not known yet).
+///
+/// `commit` runs under the store lock after the store was read and before it is written, so a
+/// failed `commit` leaves the sign-in in place and no sign-in of that server can be saved in
+/// between. Returns whether a sign-in was removed.
+pub fn remove_sign_in_with<E>(
     server_name: &str,
+    server_url: Option<&Url>,
     commit: impl FnOnce() -> Result<(), E>,
-) -> Result<usize, SignInRemovalError<E>> {
+    still_used: impl FnOnce(&Url) -> bool,
+) -> Result<bool, SignInRemovalError<E>> {
     let store = open_store().map_err(SignInRemovalError::NotRemoved)?;
-    remove_server_sign_ins_with_in(&store, server_name, REMOVAL_REFRESH_WAIT, commit)
+    remove_sign_in_with_in(
+        &store,
+        server_name,
+        server_url,
+        REMOVAL_REFRESH_WAIT,
+        commit,
+        still_used,
+    )
 }
 
 /// Remove every sign-in of `server_name` (any URL) that a remove left behind when its config
@@ -229,12 +244,14 @@ fn clear_sign_in_in(
     })
 }
 
-fn remove_server_sign_ins_with_in<E>(
+fn remove_sign_in_with_in<E>(
     store: &CredentialStore,
     server_name: &str,
+    server_url: Option<&Url>,
     refresh_wait: Duration,
     commit: impl FnOnce() -> Result<(), E>,
-) -> Result<usize, SignInRemovalError<E>> {
+    still_used: impl FnOnce(&Url) -> bool,
+) -> Result<bool, SignInRemovalError<E>> {
     enum Step<E> {
         Store(SecretsError),
         Commit(E),
@@ -245,13 +262,30 @@ fn remove_server_sign_ins_with_in<E>(
         }
     }
 
-    let _refreshes = hold_refreshes_of(store, server_name, refresh_wait);
+    let key = server_url.map(|url| oauth_key(server_name, url));
+    let _refreshes = match &key {
+        Some(key) => hold_refreshes(store, server_name, |stored| stored == key, refresh_wait),
+        None => Vec::new(),
+    };
     let mut committed = false;
     let result = store.update(|document| {
-        let removed = drop_sign_ins_of(document, server_name).len();
         commit().map_err(Step::Commit)?;
         committed = true;
-        Ok::<_, Step<E>>(removed)
+        let (Some(url), Some(key)) = (server_url, &key) else {
+            return Ok(false);
+        };
+        if !document.oauth.contains_key(key) {
+            return Ok(false);
+        }
+        if still_used(url) {
+            tracing::info!(
+                server = server_name,
+                "mcp credentials: keeping the sign-in of a removed server that another definition \
+                 of that name and URL still uses"
+            );
+            return Ok(false);
+        }
+        Ok::<_, Step<E>>(document.oauth.remove(key).is_some())
     });
     result.map_err(|step| match step {
         Step::Commit(e) => SignInRemovalError::Commit(e),
@@ -265,18 +299,24 @@ fn remove_leftover_sign_ins_in(
     server_name: &str,
     refresh_wait: Duration,
 ) -> Result<Vec<String>> {
-    let _refreshes = hold_refreshes_of(store, server_name, refresh_wait);
+    let _refreshes = hold_refreshes(
+        store,
+        server_name,
+        |key| sign_in_url_of(key, server_name).is_some(),
+        refresh_wait,
+    );
     Ok(store.update(|document| Ok::<_, SecretsError>(drop_sign_ins_of(document, server_name)))?)
 }
 
-/// The refresh locks of the stored sign-ins of `server_name`, taken before the update that removes
-/// them (refresh lock, then `credentials.lock`, as a refresh takes them), waiting at most `wait` in
-/// all. A refresh in flight saves first; one that is still running when the wait ends, or whose
-/// lock cannot be taken, saves after the removal and finds its entry gone ([`save_sign_in_in`]).
-/// An unreadable store holds nothing: the update reports it.
-fn hold_refreshes_of(
+/// The refresh locks of the stored sign-ins of `server_name` whose keys `removed` picks, taken
+/// before the update that removes them (refresh lock, then `credentials.lock`, as a refresh takes
+/// them), waiting at most `wait` in all. A refresh in flight saves first; one that is still running
+/// when the wait ends, or whose lock cannot be taken, saves after the removal and finds its entry
+/// gone ([`save_sign_in_in`]). An unreadable store holds nothing: the update reports it.
+fn hold_refreshes(
     store: &CredentialStore,
     server_name: &str,
+    removed: impl Fn(&str) -> bool,
     wait: Duration,
 ) -> Vec<RefreshLock> {
     let Ok(document) = store.load() else {
@@ -286,7 +326,7 @@ fn hold_refreshes_of(
     document
         .oauth
         .keys()
-        .filter(|key| sign_in_url_of(key, server_name).is_some())
+        .filter(|key| removed(key))
         .filter_map(|key| {
             let left = deadline.saturating_duration_since(Instant::now());
             match store.lock_oauth_refresh_for_removal(key, left) {

@@ -377,6 +377,71 @@ pub fn non_toml_mcp_servers_with_origin(
     .collect()
 }
 
+/// The URL each definition of `name` in the TOML config files connects to: the user config and
+/// every file in `project_configs`, each on its own, so a definition another file hides counts, and
+/// so does a disabled one. The URL is the one the agent connects to (setup values applied, `${VAR}`
+/// expanded), which keys the server's sign-in. A definition that is not HTTP or still needs setup
+/// has none.
+pub fn toml_definition_urls(name: &str, project_configs: &[PathBuf]) -> Vec<String> {
+    let user_config = crate::effective_config::load_effective_config()
+        .unwrap_or_else(|_| toml::Value::Table(toml::map::Map::new()));
+    let preferences = load_mcp_preferences().file();
+    config_toml::toml_mcp_server_layers(&user_config, project_configs)
+        .into_iter()
+        .filter_map(|(_, mut parsed)| parsed.servers.swap_remove(name))
+        .filter_map(|config| definition_url(name, config, &preferences))
+        .collect()
+}
+
+/// [`toml_definition_urls`] of the one TOML entry `entry` of server `name`.
+pub fn toml_entry_url(name: &str, entry: &toml::Value) -> Option<String> {
+    let mut servers = toml::map::Map::new();
+    servers.insert(name.to_owned(), entry.clone());
+    let mut root = toml::map::Map::new();
+    root.insert("mcp_servers".to_owned(), toml::Value::Table(servers));
+    let config = config_toml::parse_mcp_servers_with_problems(&toml::Value::Table(root))
+        .servers
+        .swap_remove(name)?;
+    definition_url(name, config, &load_mcp_preferences().file())
+}
+
+/// [`toml_definition_urls`] for the definitions of `name` outside the TOML config files: plugins,
+/// `.mcp.json`, `~/.claude.json` and Cursor files, each on its own.
+pub fn non_toml_definition_urls(
+    name: &str,
+    sources: &McpServerSources,
+    plugins: &[PluginMcpServers],
+) -> Vec<String> {
+    non_toml_mcp_servers_with_origin(sources, plugins, &HashSet::new())
+        .into_iter()
+        .filter(|(server, _)| mcp_server_name(server) == name)
+        .filter_map(|(server, _)| connect_url(&server).map(str::to_owned))
+        .collect()
+}
+
+fn definition_url(
+    name: &str,
+    config: McpServerConfig,
+    preferences: &McpPreferencesFile,
+) -> Option<String> {
+    let server = materialize_mcp_config(
+        name,
+        config,
+        preferences,
+        &crate::expand_env_vars_in_string,
+        McpEnabledFilter::Ignore,
+    )?;
+    connect_url(&server).map(str::to_owned)
+}
+
+fn connect_url(server: &acp::McpServer) -> Option<&str> {
+    match server {
+        acp::McpServer::Http(acp::McpServerHttp { url, .. })
+        | acp::McpServer::Sse(acp::McpServerSse { url, .. }) => Some(url),
+        _ => None,
+    }
+}
+
 pub fn mcp_server_name(server: &acp::McpServer) -> &str {
     match server {
         acp::McpServer::Http(acp::McpServerHttp { name, .. })
