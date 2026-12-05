@@ -60,7 +60,7 @@ pub fn load_sources(config: &toml::Value) -> Vec<MarketplaceSource> {
         Some(s) => s,
         None => {
             // Try direct toml deserialization.
-            match sources_val.clone().try_into::<Vec<RawSource>>() {
+            match xai_grok_config::toml_de::from_value::<Vec<RawSource>>(sources_val) {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::warn!("failed to parse marketplace.sources: {e}");

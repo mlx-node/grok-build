@@ -95,9 +95,8 @@ pub fn cache_remote_turn_summary_config(value: Option<serde_json::Value>) {
 }
 
 fn turn_summary_config_from_toml(v: Option<&TomlValue>) -> Option<TurnSummaryConfig> {
-    let table = v?.get("turn_summary")?.clone();
-    table
-        .try_into()
+    let table = v?.get("turn_summary")?;
+    xai_grok_config::toml_de::from_value(table)
         .map_err(|e| tracing::warn!(error = %e, "[turn_summary]: dropped malformed local table"))
         .ok()
 }

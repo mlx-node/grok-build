@@ -108,9 +108,8 @@ pub fn prompt_suggestions_enabled_for_config(config: Option<bool>) -> bool {
 }
 
 fn prompt_suggest_config_from_toml(v: Option<&TomlValue>) -> Option<PromptSuggestConfig> {
-    let table = v?.get("prompt_suggestions")?.clone();
-    table
-        .try_into()
+    let table = v?.get("prompt_suggestions")?;
+    xai_grok_config::toml_de::from_value(table)
         .map_err(
             |e| tracing::warn!(error = %e, "[prompt_suggestions]: dropped malformed local table"),
         )

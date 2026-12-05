@@ -294,3 +294,28 @@ tool_timeout_sec = 60
 command = "npx"
 args = ["-y", "mcp-remote", "https://mcp.buildkite.com/mcp"]
 "#;
+
+/// The problem text is logged and shown by `mcp list` and doctor: it names the server and what is
+/// wrong, never a value of the entry.
+#[test]
+fn an_invalid_mcp_entry_problem_never_holds_a_value() {
+    const SENTINEL: &str = "SENTINEL-sk-mcp-entry-61c3";
+    for entry in [
+        format!("command = \"npx\"\nenv = \"{SENTINEL}\""),
+        format!("command = \"npx\"\nenabled = \"{SENTINEL}\""),
+        format!("url = \"https://mcp.example.com\"\nstartup_timeout_sec = \"{SENTINEL}\""),
+        format!("command = \"npx\"\nargs = [\"{SENTINEL}\", 1]"),
+    ] {
+        let root = toml(&format!("[mcp_servers.gh]\n{entry}\n"));
+        let parsed = parse_mcp_servers_with_problems(&root);
+        assert!(parsed.servers.is_empty(), "{entry}");
+        let messages: Vec<&str> = parsed
+            .problems
+            .iter()
+            .map(|problem| problem.message.as_str())
+            .collect();
+        assert_eq!(1, messages.len(), "{entry}");
+        assert!(messages[0].contains("`mcp_servers.gh`"), "{}", messages[0]);
+        assert!(!messages[0].contains(SENTINEL), "{}", messages[0]);
+    }
+}

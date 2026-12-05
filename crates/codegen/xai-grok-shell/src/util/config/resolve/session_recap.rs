@@ -108,9 +108,8 @@ pub fn cache_remote_session_recap_config(value: Option<serde_json::Value>) {
 }
 
 fn session_recap_config_from_toml(v: Option<&TomlValue>) -> Option<SessionRecapConfig> {
-    let table = v?.get("session_recap")?.clone();
-    table
-        .try_into()
+    let table = v?.get("session_recap")?;
+    xai_grok_config::toml_de::from_value(table)
         .map_err(|e| tracing::warn!(error = %e, "[session_recap]: dropped malformed local table"))
         .ok()
 }

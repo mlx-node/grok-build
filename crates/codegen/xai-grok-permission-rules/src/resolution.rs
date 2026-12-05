@@ -134,9 +134,7 @@ fn parse_toml_permission_section(
         return Ok(rules);
     }
 
-    permission_value
-        .clone()
-        .try_into::<PermissionConfig>()
+    xai_grok_config::toml_de::from_value::<PermissionConfig>(permission_value)
         .map(|config| config.rules)
         .map_err(|e| e.to_string())
 }

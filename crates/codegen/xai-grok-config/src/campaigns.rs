@@ -36,8 +36,7 @@ pub fn take_campaigns(config: &mut toml::Value) -> Vec<ConfigOverrideEntry<Campa
     match take_patch_array::<CampaignMeta>(config, CAMPAIGNS_KEY) {
         Ok(entries) => entries,
         Err(_) => {
-            // Log only the category: a `toml::de::Error` Display echoes the offending value, so `campaigns = "sk-secret"` would leak into logs
-            // Mirrors `VersionOverrideError::redacted`
+            // Log only the category, as `VersionOverrideError::redacted` does
             tracing::warn!("campaigns: failed to deserialize (details omitted); ignoring entries");
             Vec::new()
         }
@@ -205,18 +204,14 @@ mod tests {
             fn exit(&self, _: &tracing::span::Id) {}
         }
 
-        // A scalar where an array is expected: the raw toml error echoes the value, so `take_campaigns` must never log it verbatim
+        // A scalar where an array is expected: neither the error nor what `take_campaigns` logs holds the value
         let secret = "sk-secret-token";
         let mut cfg = parse(&format!("campaigns = \"{secret}\"\n"));
 
-        // Guard: logging the raw error verbatim would leak the secret.
-        assert!(
-            take_patch_array::<CampaignMeta>(&mut cfg.clone(), CAMPAIGNS_KEY)
-                .unwrap_err()
-                .to_string()
-                .contains(secret),
-            "guard: the raw toml error is expected to carry the value"
-        );
+        let error = take_patch_array::<CampaignMeta>(&mut cfg.clone(), CAMPAIGNS_KEY)
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains(secret), "{error}");
 
         // Drive the real `take_campaigns` failure path and capture what it logs.
         let messages = Arc::new(Mutex::new(Vec::new()));

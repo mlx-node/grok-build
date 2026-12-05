@@ -16,7 +16,7 @@ pub struct ConfigOverrideEntry<M> {
 pub fn take_patch_array<M>(
     config: &mut toml::Value,
     key: &str,
-) -> Result<Vec<ConfigOverrideEntry<M>>, toml::de::Error>
+) -> Result<Vec<ConfigOverrideEntry<M>>, crate::toml_de::Error>
 where
     M: DeserializeOwned,
 {
@@ -35,7 +35,7 @@ where
         patch: toml::Table,
     }
 
-    let entries: Vec<FlatEntry<M>> = array_value.try_into()?;
+    let entries: Vec<FlatEntry<M>> = crate::toml_de::from_value(&array_value)?;
     Ok(entries
         .into_iter()
         .map(|e| ConfigOverrideEntry {

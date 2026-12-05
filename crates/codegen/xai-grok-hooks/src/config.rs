@@ -79,12 +79,11 @@ impl HooksMap {
 
     /// Parse a `hooks` table from TOML. Unlike [`Self::from_value`], a malformed event is skipped so one bad event can't drop the layer.
     pub fn from_toml_value(value: toml::Value) -> Result<Self, String> {
-        let entries: HashMap<String, toml::Value> = value
-            .try_into()
-            .map_err(|e: toml::de::Error| format!("invalid hooks structure: {e}"))?;
+        let entries: HashMap<String, toml::Value> = xai_grok_config::toml_de::from_value(&value)
+            .map_err(|e| format!("invalid hooks structure: {e}"))?;
         Self::assemble(
             entries,
-            |v| v.try_into().map_err(|e: toml::de::Error| e.to_string()),
+            |v| xai_grok_config::toml_de::from_value(&v).map_err(|e| e.to_string()),
             GroupErrorPolicy::SkipEvent,
         )
     }

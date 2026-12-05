@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use xai_acp_lib::acp;
 use indexmap::IndexMap;
+use xai_acp_lib::acp;
 
 use crate::compat::CompatConfig;
 use crate::mcp_servers::server_list::{DefinitionResolver, McpServerResolution};
@@ -401,17 +401,18 @@ fn parse_mcp_json_value(value: &serde_json::Value) -> ParsedMcpJson {
     let mut invalid = Vec::new();
     if let Some(entries) = value.get("mcpServers").and_then(|v| v.as_object()) {
         for (name, entry) in entries {
-            match serde_json::from_value::<McpServerConfig>(entry.clone()) {
+            match serde_path_to_error::deserialize::<_, McpServerConfig>(entry) {
                 Ok(config) => {
                     mcp_servers.insert(name.clone(), config);
                 }
                 Err(error) => {
+                    let reason = invalid_entry_reason(error.path());
                     tracing::warn!(
                         server = %name,
-                        error = %error,
+                        error = %reason,
                         "skipping invalid MCP server entry in JSON config"
                     );
-                    invalid.push((name.clone(), error.to_string()));
+                    invalid.push((name.clone(), reason));
                 }
             }
         }
@@ -419,6 +420,15 @@ fn parse_mcp_json_value(value: &serde_json::Value) -> ParsedMcpJson {
     ParsedMcpJson {
         config: McpConfig { mcp_servers },
         invalid,
+    }
+}
+
+/// Where an entry does not fit, never what it holds: serde's message for a JSON value quotes it.
+fn invalid_entry_reason(path: &serde_path_to_error::Path) -> String {
+    if path.iter().next().is_none() {
+        "the entry is not valid".to_owned()
+    } else {
+        format!("`{path}` is not valid")
     }
 }
 

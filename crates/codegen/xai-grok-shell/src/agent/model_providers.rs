@@ -89,11 +89,9 @@ pub(crate) fn parse_model_providers(
         return (providers, warnings);
     };
     for (id, value) in table {
-        let mut unknown = Vec::new();
-        match serde_ignored::deserialize::<_, _, ModelProviderConfig>(value.clone(), |path| {
-            unknown.push(path.to_string());
-        }) {
-            Ok(provider) => {
+        match xai_grok_config::toml_de::from_value_collecting_unknown::<ModelProviderConfig>(value)
+        {
+            Ok((provider, unknown)) => {
                 for key in unknown {
                     warnings.push(ConfigWarning::model_provider(
                         id,

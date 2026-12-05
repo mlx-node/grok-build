@@ -36,8 +36,10 @@ pub(crate) fn resolve_search_tools_enabled(
 pub(crate) fn resolve_shell_env_policy(
     effective_cfg: Option<&TomlValue>,
 ) -> Option<xai_grok_tools::util::ShellEnvironmentPolicy> {
-    let value = effective_cfg?.get("shell_environment_policy")?.clone();
-    match value.try_into::<xai_grok_tools::util::ShellEnvironmentPolicy>() {
+    let value = effective_cfg?.get("shell_environment_policy")?;
+    match xai_grok_config::toml_de::from_value::<xai_grok_tools::util::ShellEnvironmentPolicy>(
+        value,
+    ) {
         Ok(policy) => Some(policy),
         Err(error) => {
             tracing::warn!(

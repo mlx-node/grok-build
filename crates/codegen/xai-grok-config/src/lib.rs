@@ -39,6 +39,7 @@ mod remote_fetch;
 mod remote_settings;
 mod resolved;
 pub mod shell;
+pub mod toml_de;
 mod validation;
 pub mod version_overrides;
 

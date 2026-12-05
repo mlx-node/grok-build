@@ -388,12 +388,8 @@ fn dedupe_aliases(
 /// Deserializes `table`, also returning the unknown field names that serde would otherwise silently discard.
 fn deserialize_with_unknown_fields(
     table: toml::map::Map<String, toml::Value>,
-) -> Result<(ConfigModelOverride, Vec<String>), toml::de::Error> {
-    let mut unknown = Vec::new();
-    let entry = serde_ignored::deserialize(toml::Value::Table(table), |path| {
-        unknown.push(path.to_string());
-    })?;
-    Ok((entry, unknown))
+) -> Result<(ConfigModelOverride, Vec<String>), xai_grok_config::toml_de::Error> {
+    xai_grok_config::toml_de::from_value_collecting_unknown(&toml::Value::Table(table))
 }
 
 fn unknown_field_warnings(model_key: &str, unknown: Vec<String>) -> Vec<ConfigWarning> {
@@ -432,11 +428,10 @@ fn prune_invalid_fields(
 }
 
 /// Parses `field` in isolation, returning the error if it fails.
-fn field_parse_error(field: &str, value: &toml::Value) -> Option<toml::de::Error> {
+fn field_parse_error(field: &str, value: &toml::Value) -> Option<xai_grok_config::toml_de::Error> {
     let mut singleton = toml::map::Map::new();
     singleton.insert(field.to_owned(), value.clone());
-    toml::Value::Table(singleton)
-        .try_into::<ConfigModelOverride>()
+    xai_grok_config::toml_de::from_value::<ConfigModelOverride>(&toml::Value::Table(singleton))
         .err()
 }
 

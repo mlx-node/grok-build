@@ -1235,12 +1235,11 @@ fn parse_auth_providers(
         return (providers, warnings);
     };
     for (name, value) in table {
-        let mut unknown = Vec::new();
-        match serde_ignored::deserialize::<_, _, xai_grok_config_types::AuthProviderConfig>(
-            value.clone(),
-            |path| unknown.push(path.to_string()),
-        ) {
-            Ok(provider) => {
+        match xai_grok_config::toml_de::from_value_collecting_unknown::<
+            xai_grok_config_types::AuthProviderConfig,
+        >(value)
+        {
+            Ok((provider, unknown)) => {
                 for key in unknown {
                     warnings.push(ConfigWarning::auth_provider(
                         name,
@@ -1300,11 +1299,9 @@ impl Config {
         base: toml::Value,
         user_config: &toml::Value,
     ) -> Result<(Self, Vec<String>), String> {
-        let mut unused_keys = Vec::new();
-        let config: Self = serde_ignored::deserialize(base, |path| {
-            unused_keys.push(path.to_string());
-        })
-        .map_err(|e| e.to_string())?;
+        let (config, mut unused_keys) =
+            xai_grok_config::toml_de::from_value_collecting_unknown::<Self>(&base)
+                .map_err(|e| e.to_string())?;
         let entries = &config.features.entries;
         unused_keys.extend(
             entries
@@ -3760,7 +3757,7 @@ where
 {
     let value = Option::<toml::Value>::deserialize(deserializer)?;
     Ok(value.and_then(|v| {
-        v.try_into()
+        xai_grok_config::toml_de::from_value(&v)
             .map_err(|e| tracing::warn!(error = %e, "[goal] role model: dropped malformed value"))
             .ok()
     }))
@@ -3778,7 +3775,7 @@ where
         Some(toml::Value::Array(arr)) => arr
             .into_iter()
             .filter_map(|v| {
-                v.try_into()
+                xai_grok_config::toml_de::from_value(&v)
                     .map_err(|e| {
                         tracing::warn!(error = %e, "[goal] skeptic model: dropped malformed entry");
                     })

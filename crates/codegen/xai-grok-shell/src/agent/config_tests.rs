@@ -7671,3 +7671,89 @@ fn test_model_entry(
         api_base_url: api_base_url.map(|s| s.to_string()),
     }
 }
+
+/// Config load errors and warnings are shown at startup, by `inspect` and in the log: they name the
+/// key and the expected type, never a value from the file. Every node of a full config is set to
+/// a sentinel string in turn.
+#[test]
+fn no_config_load_error_or_warning_holds_a_configured_value() {
+    const SENTINEL: &str = "SENTINEL-sk-config-value-93be";
+    fn node_paths(value: &toml::Value, path: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+        let children: Vec<(String, &toml::Value)> = match value {
+            toml::Value::Table(table) => table.iter().map(|(k, v)| (k.clone(), v)).collect(),
+            toml::Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (i.to_string(), v))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for (key, child) in children {
+            path.push(key);
+            out.push(path.clone());
+            node_paths(child, path, out);
+            path.pop();
+        }
+    }
+    fn set(value: &mut toml::Value, path: &[String]) {
+        let Some((last, parents)) = path.split_last() else {
+            return;
+        };
+        let mut node = value;
+        for key in parents {
+            node = match node {
+                toml::Value::Table(table) => table.get_mut(key).expect("path exists"),
+                toml::Value::Array(items) => &mut items[key.parse::<usize>().expect("index")],
+                _ => unreachable!("a path only goes through tables and arrays"),
+            };
+        }
+        let slot = match node {
+            toml::Value::Table(table) => table.get_mut(last).expect("path exists"),
+            toml::Value::Array(items) => &mut items[last.parse::<usize>().expect("index")],
+            _ => unreachable!("a path only goes through tables and arrays"),
+        };
+        *slot = toml::Value::String(SENTINEL.to_owned());
+    }
+
+    let mut full = toml::Value::try_from(Config::default()).expect("defaults serialize");
+    let samples: toml::Value = toml::from_str(
+        r#"
+        [model.m]
+        model = "m"
+        base_url = "https://x.example/v1"
+        context_window = 200000
+        reasoning_effort = "high"
+        supports_reasoning_effort = true
+
+        [auth_provider.a]
+        command = "printf x"
+        token_ttl_secs = 3600
+        timeout_secs = 5
+
+        [model_providers.p]
+        base_url = "https://x.example/v1"
+        context_window = 1000
+        "#,
+    )
+    .expect("samples parse");
+    xai_grok_config::deep_merge_toml(&mut full, &samples);
+    Config::new_from_toml_cfg(&full).expect("the full config loads");
+
+    let mut paths = Vec::new();
+    node_paths(&full, &mut Vec::new(), &mut paths);
+    let leaks: Vec<String> = paths
+        .iter()
+        .filter_map(|path| {
+            let mut raw = full.clone();
+            set(&mut raw, path);
+            let shown = match Config::new_from_toml_cfg(&raw) {
+                Ok(config) => format!("{:?}", config.config_warnings),
+                Err(error) => error,
+            };
+            shown
+                .contains(SENTINEL)
+                .then(|| format!("{}: {shown}", path.join(".")))
+        })
+        .collect();
+    assert!(leaks.is_empty(), "{leaks:#?}");
+}

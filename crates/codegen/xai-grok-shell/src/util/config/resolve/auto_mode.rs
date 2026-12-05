@@ -104,9 +104,8 @@ fn cached_remote_auto_permission_mode_enabled() -> Option<bool> {
 fn auto_mode_config_from_toml(
     v: Option<&TomlValue>,
 ) -> Option<crate::agent::config::AutoModeConfig> {
-    let table = v?.get("auto_mode")?.clone();
-    table
-        .try_into()
+    let table = v?.get("auto_mode")?;
+    xai_grok_config::toml_de::from_value(table)
         .map_err(|e| tracing::warn!(error = %e, "[auto_mode]: dropped malformed local table"))
         .ok()
 }
