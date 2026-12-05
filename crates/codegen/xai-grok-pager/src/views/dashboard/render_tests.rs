@@ -4475,6 +4475,14 @@ fn render_footer_button_focused_with_prompt_shows_send_and_send_open_no_stop() {
     );
 }
 
+/// The footer's label for Alt: a terminal that may drop Shift+Enter (SSH, VS Code, an unknown
+/// terminal) gets the Alt chord, which macOS names Opt.
+const ALT_ENTER: &str = if cfg!(target_os = "macos") {
+    "Opt+Enter"
+} else {
+    "Alt+Enter"
+};
+
 /// Multiline compose swaps the submit chord in the footer, matching how Enter and Shift/Alt+Enter swap in the agent view's keybar.
 #[test]
 fn render_footer_multiline_mode_send_uses_shift_or_alt_enter() {
@@ -4496,7 +4504,7 @@ fn render_footer_multiline_mode_send_uses_shift_or_alt_enter() {
     );
     let content = buf_to_text(&buf);
     assert!(
-        content.contains("Shift+Enter:send") || content.contains("Alt+Enter:send"),
+        content.contains("Shift+Enter:send") || content.contains(&format!("{ALT_ENTER}:send")),
         "multiline footer must advertise Shift/Alt+Enter as send, got: {content:?}",
     );
     // Bare Enter:send would appear as "  Enter:send" (footer pad); the modified chords contain the substring "Enter:send" so avoid that
@@ -4532,7 +4540,7 @@ fn render_footer_multiline_empty_create_uses_shift_or_alt_enter() {
     );
     let content = buf_to_text(&buf);
     assert!(
-        content.contains("Shift+Enter:create") || content.contains("Alt+Enter:create"),
+        content.contains("Shift+Enter:create") || content.contains(&format!("{ALT_ENTER}:create")),
         "multiline empty footer must advertise Shift/Alt+Enter as create, got: {content:?}",
     );
     assert!(
