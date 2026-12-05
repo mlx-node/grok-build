@@ -581,4 +581,49 @@ fn migrate_summary_names_each_moved_api_key_and_asks_to_rotate_it() {
     assert!(
         migrate_summary(&[], Some(&nothing), &[]).contains("No secret value is written as text"),
     );
+
+    let only_left = ModelKeysMigration {
+        moved: Vec::new(),
+        ..keys
+    };
+    let summary = migrate_summary(&[], Some(&only_left), &[]);
+    assert!(summary.contains("left the api_key of"), "{summary}");
+    assert!(
+        !summary.contains("No secret value") && !summary.contains("rotate"),
+        "a key left as text is still written as text: {summary}"
+    );
+}
+
+#[test]
+fn a_stored_key_that_could_not_be_deleted_is_reported() {
+    let set = ModelKeySet {
+        path: PathBuf::from("/c.toml"),
+        key_ref: ModelKeyRef::new(&gw(), 0x1a2b_3c4d),
+        bound_to: "https://api.example.com:443".to_owned(),
+        replaced: Some(ApiKeyKind::StoredKey),
+        shadowed: Vec::new(),
+        old_key_deleted: Some(Err(SecretsError::Locked)),
+    };
+    let summary = set_summary(&gw(), &set);
+    assert!(
+        summary.ends_with(&format!(
+            "The key the old ref named stays in the credential store, unused: {}\n",
+            SecretsError::Locked
+        )),
+        "{summary}"
+    );
+
+    let removed = ModelKeyRemoved {
+        path: PathBuf::from("/c.toml"),
+        removed: Some(ApiKeyKind::StoredKey),
+        stored_key_deleted: Some(Err(SecretsError::Locked)),
+    };
+    let summary = remove_summary(&gw(), &removed);
+    assert!(
+        summary.ends_with(&format!(
+            "Its key stays in the credential store, unused: {}\n",
+            SecretsError::Locked
+        )),
+        "{summary}"
+    );
 }
