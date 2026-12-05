@@ -5444,6 +5444,27 @@ agent_type = "cursor"
         Some("test-model-fast")
     );
 }
+/// A dropped role model is logged by its type only.
+#[test]
+fn a_dropped_goal_role_model_is_logged_without_its_value() {
+    const SENTINEL: &str = "sk-goal-sentinel-6a0d";
+    let raw: toml::Value = toml::from_str(&format!(
+        "[goal]\nplanner_model = \"{SENTINEL}\"\nskeptic_models = [\"{SENTINEL}\"]\n"
+    ))
+    .unwrap();
+    let (cfg, logs) = crate::test_support::logs_of(|| Config::new_from_toml_cfg(&raw).unwrap());
+    assert!(cfg.goal.planner_model.is_none());
+    assert!(cfg.goal.skeptic_models.is_empty());
+    assert!(
+        logs.contains("role model: dropped malformed value"),
+        "{logs}"
+    );
+    assert!(
+        logs.contains("skeptic model: dropped malformed entry"),
+        "{logs}"
+    );
+    assert!(!logs.contains(SENTINEL), "{logs}");
+}
 /// Acceptance test: a full managed-config `[goal]` block resolves end-to-end, every value sourced from config (not remote/default).
 #[test]
 #[serial]
@@ -5558,7 +5579,10 @@ fn legacy_sandbox_table_deserializes_without_unrecognized_warnings() {
     let config = Config::new_from_toml_cfg(&raw).expect("legacy [sandbox] must parse");
     assert!(config.sandbox.is_some());
     let unused = unused_keys_from_toml(toml_str);
-    assert!(unused.is_empty(), "expected no unused keys, got: {unused:?}");
+    assert!(
+        unused.is_empty(),
+        "expected no unused keys, got: {unused:?}"
+    );
 }
 #[test]
 fn known_non_serde_config_paths_are_not_reported_unused() {

@@ -373,4 +373,22 @@ mod tests {
             prompt_suggest_reasoning_budget(visible_output_tokens, true) > visible_output_tokens
         );
     }
+
+    #[test]
+    fn a_dropped_local_table_is_logged_without_its_values() {
+        const SENTINEL: &str = "sk-suggest-sentinel-9c3f";
+        let local: TomlValue = toml::from_str(&format!(
+            "[prompt_suggestions]\nmax_output_tokens = \"{SENTINEL}\""
+        ))
+        .unwrap();
+        let (parsed, logs) =
+            crate::test_support::logs_of(|| prompt_suggest_config_from_toml(Some(&local)));
+        assert!(parsed.is_none());
+        assert!(
+            logs.contains("[prompt_suggestions]: dropped malformed local table"),
+            "{logs}"
+        );
+        assert!(logs.contains("`max_output_tokens`"), "{logs}");
+        assert!(!logs.contains(SENTINEL), "{logs}");
+    }
 }

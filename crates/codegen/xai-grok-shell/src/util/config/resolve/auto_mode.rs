@@ -592,4 +592,22 @@ mod auto_permission_mode_gate_tests {
         assert_eq!(stored.classify_timeout_ms, Some(45_000));
         cache_remote_auto_mode(None);
     }
+
+    #[test]
+    fn a_dropped_local_table_is_logged_without_its_values() {
+        const SENTINEL: &str = "sk-auto-sentinel-47a8";
+        let local: TomlValue = toml::from_str(&format!(
+            "[auto_mode]\nclassify_timeout_ms = \"{SENTINEL}\""
+        ))
+        .unwrap();
+        let (parsed, logs) =
+            crate::test_support::logs_of(|| auto_mode_config_from_toml(Some(&local)));
+        assert!(parsed.is_none());
+        assert!(
+            logs.contains("[auto_mode]: dropped malformed local table"),
+            "{logs}"
+        );
+        assert!(logs.contains("`classify_timeout_ms`"), "{logs}");
+        assert!(!logs.contains(SENTINEL), "{logs}");
+    }
 }

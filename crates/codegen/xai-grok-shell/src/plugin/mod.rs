@@ -1592,6 +1592,21 @@ mod tests {
     }
 
     #[test]
+    fn a_marketplace_source_add_reports_a_syntax_error_by_place_only() {
+        const SENTINEL: &str = "sk-source-sentinel-81d3";
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, format!("[ui]\napi_key = \"{SENTINEL}\n")).unwrap();
+        let input = MarketplaceAddInput::LocalPath(tmp.path().join("plugins"));
+        let lock = ConfigWriteLock::acquire(tmp.path()).unwrap();
+        let message = add_marketplace_source(&lock, &config_path, "plugins", &input, false)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("line 2, column"), "{message}");
+        assert!(!message.contains(SENTINEL), "{message}");
+    }
+
+    #[test]
     fn expands_github_shorthand() {
         assert_eq!(
             expand_github_shorthand("user/repo"),

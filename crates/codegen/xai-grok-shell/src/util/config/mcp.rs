@@ -1615,6 +1615,24 @@ enabled = false
     }
 
     #[tokio::test]
+    async fn an_unparseable_project_file_is_reported_by_place_only() {
+        const SENTINEL: &str = "sk-project-sentinel-2c71";
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            format!("[mcp_servers.proj]\nenabled = false\napi_key = \"{SENTINEL}\n"),
+        )
+        .unwrap();
+        let message = clear_sticky_project_disabled_at(&path, "proj")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("line 3, column"), "{message}");
+        assert!(!message.contains(SENTINEL), "{message}");
+    }
+
+    #[tokio::test]
     async fn enable_unstick_only_touches_nearest_project_definition() {
         let tmp = tempfile::tempdir().unwrap();
         git2::Repository::init(tmp.path()).unwrap();

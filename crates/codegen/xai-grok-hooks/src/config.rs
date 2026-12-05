@@ -1929,4 +1929,55 @@ mod tests {
             1
         );
     }
+
+    /// A config layer's hooks table that does not fit is reported by type and key only: hook
+    /// commands and their env carry secrets.
+    #[test]
+    fn a_malformed_toml_hooks_table_is_reported_without_its_values() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        #[derive(Clone, Default)]
+        struct Logged(std::sync::Arc<std::sync::Mutex<String>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                struct Fields<'a>(&'a mut String);
+                impl tracing::field::Visit for Fields<'_> {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        use std::fmt::Write as _;
+                        let _ = write!(self.0, " {}={value:?}", field.name());
+                    }
+                }
+                event.record(&mut Fields(&mut self.0.lock().unwrap()));
+            }
+        }
+        const SENTINEL: &str = "sk-hooks-sentinel-3e57";
+
+        let message =
+            HooksMap::from_toml_value(toml::Value::String(SENTINEL.to_owned())).unwrap_err();
+        assert!(
+            message.starts_with("invalid hooks structure: "),
+            "{message}"
+        );
+        assert!(!message.contains(SENTINEL), "{message}");
+
+        let table: toml::Value = toml::from_str(&format!("PreToolUse = \"{SENTINEL}\"")).unwrap();
+        let logged = Logged::default();
+        let map = tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(logged.clone()),
+            || HooksMap::from_toml_value(table),
+        )
+        .unwrap();
+        assert_eq!(vec!["PreToolUse"], map.skipped_events);
+        let logs = logged.0.lock().unwrap().clone();
+        assert!(logs.contains("skipping malformed event"), "{logs}");
+        assert!(!logs.contains(SENTINEL), "{logs}");
+    }
 }

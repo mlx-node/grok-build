@@ -852,4 +852,22 @@ mod shell_env_policy_tests {
             toml::from_str("[shell_environment_policy]\nexclude = \"not-an-array\"\n").unwrap();
         assert!(resolve_shell_env_policy(Some(&bad)).is_none());
     }
+
+    #[test]
+    fn an_unparseable_policy_is_logged_without_its_values() {
+        const SENTINEL: &str = "sk-policy-sentinel-b2e6";
+        let local: TomlValue = toml::from_str(&format!(
+            "[shell_environment_policy]\nignore_default_excludes = \"{SENTINEL}\""
+        ))
+        .unwrap();
+        let (parsed, logs) =
+            crate::test_support::logs_of(|| resolve_shell_env_policy(Some(&local)));
+        assert!(parsed.is_none());
+        assert!(
+            logs.contains("failed to parse [shell_environment_policy]"),
+            "{logs}"
+        );
+        assert!(logs.contains("`ignore_default_excludes`"), "{logs}");
+        assert!(!logs.contains(SENTINEL), "{logs}");
+    }
 }

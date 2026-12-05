@@ -647,6 +647,15 @@ fn load_claude_env_with_project_drops_repo_env_when_untrusted() {
 // ── requirements.toml / managed-settings.json permission tests ────
 
 #[test]
+fn a_malformed_rules_list_is_reported_without_its_value() {
+    const SENTINEL: &str = "sk-rules-sentinel-d09c";
+    let toml_val: toml::Value = toml::from_str(&format!("rules = \"{SENTINEL}\"")).unwrap();
+    let message = parse_toml_permission_section(&toml_val).unwrap_err();
+    assert!(message.contains("`rules`"), "{message}");
+    assert!(!message.contains(SENTINEL), "{message}");
+}
+
+#[test]
 fn parse_toml_compact_deny_rules() {
     let toml_val: toml::Value =
         toml::from_str(r#"deny = ["Read(**/.env*)", "Bash(cat .env*)"]"#).unwrap();

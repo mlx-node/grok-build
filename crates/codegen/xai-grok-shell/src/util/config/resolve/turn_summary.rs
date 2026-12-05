@@ -168,4 +168,20 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn a_dropped_local_table_is_logged_without_its_values() {
+        const SENTINEL: &str = "sk-summary-sentinel-5d21";
+        let local: TomlValue =
+            toml::from_str(&format!("[turn_summary]\ntimeout_ms = \"{SENTINEL}\"")).unwrap();
+        let (parsed, logs) =
+            crate::test_support::logs_of(|| turn_summary_config_from_toml(Some(&local)));
+        assert!(parsed.is_none());
+        assert!(
+            logs.contains("[turn_summary]: dropped malformed local table"),
+            "{logs}"
+        );
+        assert!(logs.contains("`timeout_ms`"), "{logs}");
+        assert!(!logs.contains(SENTINEL), "{logs}");
+    }
 }
