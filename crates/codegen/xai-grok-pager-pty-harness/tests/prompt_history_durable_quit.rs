@@ -95,7 +95,7 @@ async fn run() -> Result<()> {
     drop(first);
 
     // 2) Durability: the prompt must be on disk after the quit.
-    assert_prompt_durable(content.home(), CANARY)?;
+    assert_prompt_durable(content.sandbox().grok_home(), CANARY)?;
 
     // 3) Recall across restart: `--continue` resumes the session and replays it.
     let mut resumed = PtyHarness::spawn_with_content_in_dir(
@@ -175,7 +175,7 @@ async fn run_sigint() -> Result<()> {
     drop(first);
 
     // Durability: the prompt must be on disk despite the signal-driven quit.
-    assert_prompt_durable(content.home(), SIGINT_CANARY)?;
+    assert_prompt_durable(content.sandbox().grok_home(), SIGINT_CANARY)?;
     Ok(())
 }
 
@@ -216,8 +216,8 @@ fn terminal_restored(h: &PtyHarness, since: usize) -> bool {
 }
 
 /// Assert the per-CWD `prompt_history.jsonl` durably recorded `canary`.
-fn assert_prompt_durable(home: &Path, canary: &str) -> Result<()> {
-    let hist = find_prompt_history(home).context("locate prompt_history.jsonl")?;
+fn assert_prompt_durable(grok_home: &Path, canary: &str) -> Result<()> {
+    let hist = find_prompt_history(grok_home).context("locate prompt_history.jsonl")?;
     let body =
         std::fs::read_to_string(&hist).with_context(|| format!("read {}", hist.display()))?;
     eprintln!("[e2e] prompt_history.jsonl @ {}:\n{body}", hist.display());
@@ -228,9 +228,9 @@ fn assert_prompt_durable(home: &Path, canary: &str) -> Result<()> {
     Ok(())
 }
 
-/// The per-CWD history file lives at `<home>/.grok/sessions/<enc-cwd>/prompt_history.jsonl`.
-fn find_prompt_history(home: &Path) -> Result<PathBuf> {
-    let root = home.join(".grok").join("sessions");
+/// The per-CWD history file lives at `$GROK_HOME/sessions/<enc-cwd>/prompt_history.jsonl`.
+fn find_prompt_history(grok_home: &Path) -> Result<PathBuf> {
+    let root = grok_home.join("sessions");
     for cwd_ent in std::fs::read_dir(&root).with_context(|| format!("read {}", root.display()))? {
         let cwd_ent = cwd_ent?;
         if !cwd_ent.file_type()?.is_dir() {

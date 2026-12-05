@@ -33,11 +33,14 @@ fn run_fg_on_row(rows: &[StyledLine], row_marker: &str, needle: &str) -> Option<
     None
 }
 
-/// Seed a user-invocable skill under `dir/.grok/skills`. The workspace must
+/// Seed a user-invocable skill under `dir/.mlx-agent/skills`. The workspace must
 /// be a git repo: the live session advertises workspace-local skills only for git workspaces (offline `grok inspect` scans plain dirs too).
 /// The mid_text_skill_token_echo.yaml scenario sets `git_init: true` for the same reason.
 fn seed_test_skill(dir: &Path) {
-    let skill_dir = dir.join(".grok").join("skills").join("test-skill");
+    let skill_dir = dir
+        .join(xai_dirs::AGENT_DIR_NAME)
+        .join("skills")
+        .join("test-skill");
     std::fs::create_dir_all(&skill_dir).expect("create skill dir");
     std::fs::write(
         skill_dir.join("SKILL.md"),

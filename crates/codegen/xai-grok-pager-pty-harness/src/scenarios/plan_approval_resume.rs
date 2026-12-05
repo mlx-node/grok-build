@@ -75,7 +75,8 @@ pub async fn assert_plan_approval_restored_after_resume() -> Result<()> {
     first.inject_keys(b"\x11").context("ctrl-q confirm")?;
     first.quit().context("reap first pager")?;
 
-    let seeded = seed_parked_approval(content.home()).context("seed parked approval")?;
+    let seeded =
+        seed_parked_approval(content.sandbox().grok_home()).context("seed parked approval")?;
     assert!(seeded > 0, "no session dir seeded");
 
     let mut resumed = PtyHarness::spawn_with_content_in_dir(
@@ -125,9 +126,9 @@ pub async fn assert_plan_approval_restored_after_resume() -> Result<()> {
     Ok(())
 }
 
-/// For every session dir under the sandbox home, write `plan.md` and flip `awaiting_plan_approval` to `true` in `plan_mode.json`.
-fn seed_parked_approval(home: &Path) -> Result<usize> {
-    let sessions_root = home.join(".grok").join("sessions");
+/// For every session dir under the agent home, write `plan.md` and flip `awaiting_plan_approval` to `true` in `plan_mode.json`.
+fn seed_parked_approval(grok_home: &Path) -> Result<usize> {
+    let sessions_root = grok_home.join("sessions");
     if !sessions_root.is_dir() {
         bail!(
             "expected sessions under {} after first turn",

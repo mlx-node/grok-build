@@ -10817,6 +10817,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "xai-acp-lib",
+ "xai-dirs",
  "xai-grok-secrets",
  "xai-tty-utils",
 ]

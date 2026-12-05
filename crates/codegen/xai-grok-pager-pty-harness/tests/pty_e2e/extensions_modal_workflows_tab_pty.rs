@@ -8,7 +8,7 @@ use super::common::*;
 const SEEDED_WORKFLOW: &str = "demo-workflow";
 
 fn seed_user_workflow(content: &ContentController) {
-    let workflows_dir = content.home().join(".grok").join("workflows");
+    let workflows_dir = content.sandbox().grok_home().join("workflows");
     std::fs::create_dir_all(&workflows_dir).expect("create workflows dir");
     std::fs::write(
         workflows_dir.join(format!("{SEEDED_WORKFLOW}.rhai")),
@@ -65,10 +65,10 @@ async fn extensions_modal_workflows_tab_pty() {
         harness.screen_contents()
     );
     dump_screen("workflows tab with seeded row", &harness);
-    // No spawn cwd: portable-pty falls back to the sandbox $HOME
-    // With no git repo there, project_root() == $HOME, so the seeded file is project scope
+    // No spawn cwd: portable-pty falls back to the sandbox $HOME. The home folder is never a project
+    // (xai_dirs::project_agent_dir), so the workflow seeded in the agent home is user scope
     assert!(
-        harness.contains_text("(project)"),
+        harness.contains_text("(user)"),
         "workflow row must show its source as the right label\nscreen:\n{}",
         harness.screen_contents()
     );
