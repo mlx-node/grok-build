@@ -501,6 +501,26 @@ fn an_imported_value_with_a_fallback_is_kept_as_text() {
     );
 }
 
+/// `PATH` is set in every test process, so the server would get its value in place of `$PATH`.
+#[test]
+fn an_imported_value_naming_a_set_variable_is_kept_as_text() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.toml");
+    let items = vec![mcp_item(
+        "api",
+        "url = \"https://mcp.example.com/mcp\"\n[headers]\nX-Key = \"key-$PATH\"\n",
+    )];
+    let count =
+        apply_items_to_config(home.path(), &path, &items, ImportScope::Global, &no_store).unwrap();
+    assert_eq!(count, 1);
+
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        entry_value(&content, "api", "headers", "X-Key"),
+        "key-$PATH"
+    );
+}
+
 /// An imported value is read with one `$VAR` pass, as the server reads it: `Bearer $TOKEN` names a
 /// variable and stays text, and `$$` is one `$` in the stored value.
 #[test]
