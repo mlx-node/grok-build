@@ -1627,7 +1627,9 @@ Authorization = "Bearer org2-token"
         assert_eq!(
             Some(&xai_grok_config::mcp_servers::SecretBinding {
                 origin: xai_grok_config::mcp_servers::SecretOrigin::ProjectToml { root },
-                ref_keys: std::collections::BTreeSet::from(["TOKEN".to_owned()]),
+                ref_places: std::collections::BTreeSet::from([
+                    xai_grok_config::mcp_servers::RefPlace::Value("TOKEN".to_owned()),
+                ]),
             }),
             bindings.binding_for(&loaded)
         );

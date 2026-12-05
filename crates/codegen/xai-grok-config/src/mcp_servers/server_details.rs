@@ -5,7 +5,7 @@ use xai_acp_lib::acp;
 
 use crate::compat::CompatVendor;
 use crate::mcp_bearer_token_file::bearer_token_file_meta;
-use crate::mcp_servers::ConfiguredValue;
+use crate::mcp_servers::{ConfiguredValue, RefPlace};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServerDetails {
@@ -16,12 +16,54 @@ pub struct McpServerDetails {
     pub timeouts: McpServerTimeouts,
     pub disabled_tools: BTreeSet<String>,
     pub oauth: Option<McpServerOAuth>,
-    /// The env or header names whose configured value, before `${VAR}` expansion, is a whole
-    /// `secret:` ref (see [`crate::mcp_servers::SecretRef`]).
-    pub secret_ref_keys: BTreeSet<String>,
+    /// The places whose configured value, before `${VAR}` expansion, is a whole `secret:` ref
+    /// (see [`crate::mcp_servers::SecretRef`]).
+    pub secret_ref_places: BTreeSet<RefPlace>,
     /// The env or header values as configured, before `${VAR}` expansion, described without
     /// their values.
     pub configured_values: Vec<ConfiguredValue>,
+    /// The command and args, or the URL, as configured: `${VAR}` not expanded, refs as ref text.
+    pub written_target: WrittenTarget,
+}
+
+/// What a server runs or connects to, as its definition has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WrittenTarget {
+    Command { command: String, args: Vec<String> },
+    Url(String),
+}
+
+impl WrittenTarget {
+    /// The target of a definition that has no written form other than this one: a server a
+    /// client sent. `None` for a transport this ACP version does not know.
+    pub fn of_loaded(server: &acp::McpServer) -> Option<WrittenTarget> {
+        match server {
+            acp::McpServer::Stdio(acp::McpServerStdio { command, args, .. }) => {
+                Some(WrittenTarget::Command {
+                    command: command.to_string_lossy().into_owned(),
+                    args: args.clone(),
+                })
+            }
+            acp::McpServer::Http(acp::McpServerHttp { url, .. })
+            | acp::McpServer::Sse(acp::McpServerSse { url, .. }) => {
+                Some(WrittenTarget::Url(url.clone()))
+            }
+            // `McpServer` is #[non_exhaustive]; an unknown transport has no target.
+            _ => None,
+        }
+    }
+
+    pub(crate) fn of_transport(transport: &McpServerTransport) -> WrittenTarget {
+        match transport {
+            McpServerTransport::Stdio { command, args, .. } => WrittenTarget::Command {
+                command: command.to_string_lossy().into_owned(),
+                args: args.clone(),
+            },
+            McpServerTransport::Http { url, .. } | McpServerTransport::Sse { url, .. } => {
+                WrittenTarget::Url(url.clone())
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

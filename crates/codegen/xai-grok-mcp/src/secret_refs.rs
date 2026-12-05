@@ -20,8 +20,8 @@ use std::collections::BTreeMap;
 
 use xai_acp_lib::acp;
 use xai_grok_config::mcp_servers::{
-    SecretBinding, SecretBindings, SecretRef, SecretRefKind, has_secret_refs, mcp_server_name,
-    secret_dest,
+    RefPlace, SecretBinding, SecretBindings, SecretRef, SecretRefKind, has_secret_refs,
+    mcp_server_name, secret_dest,
 };
 use xai_grok_secrets::StoredValue;
 use zeroize::Zeroizing;
@@ -94,7 +94,11 @@ fn plan(
         ));
     };
     let refs: Vec<(String, SecretRef)> = values(server)
-        .filter(|(key, _)| binding.ref_keys.contains(*key))
+        .filter(|(key, _)| {
+            binding
+                .ref_places
+                .contains(&RefPlace::Value((*key).to_owned()))
+        })
         .filter_map(|(key, value)| Some((key.to_owned(), SecretRef::parse(value)?)))
         .collect();
     if refs.is_empty() {
@@ -280,7 +284,9 @@ pub async fn stored_secret_refs(slots: Vec<RefSlot>) -> Result<Vec<bool>, McpCre
 fn ref_names_key(kind: SecretRefKind, ref_name: &str, key: &str) -> bool {
     match kind {
         SecretRefKind::Header => ref_name.eq_ignore_ascii_case(key),
-        SecretRefKind::Env | SecretRefKind::Oauth => ref_name == key,
+        SecretRefKind::Env | SecretRefKind::Oauth | SecretRefKind::Arg | SecretRefKind::Query => {
+            ref_name == key
+        }
     }
 }
 

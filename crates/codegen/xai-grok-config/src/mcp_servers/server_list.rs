@@ -7,7 +7,7 @@ use crate::mcp_bearer_token_file::configured_bearer_token_file;
 use crate::mcp_servers::{
     ConfiguredValue, McpServerDetails, McpServerOAuth, McpServerSkipReason, McpServerSource,
     McpServerSources, McpServerTimeouts, McpServerTransport, PluginMcpServers, SkippedMcpServer,
-    config_toml, json_config,
+    WrittenTarget, config_toml, json_config,
 };
 use crate::{McpPreferencesFile, McpServerConfig, McpServerProblemSeverity, McpSetupResolution};
 
@@ -78,7 +78,8 @@ impl<'a> DefinitionResolver<'a> {
                 return skipped(McpServerSkipReason::InvalidSetup { reason });
             }
         };
-        let secret_ref_keys = config.secret_ref_keys();
+        let secret_ref_places = config.secret_ref_places();
+        let written_target = config.written_target();
         let configured_values = config.configured_values();
         config.expand_strings(self.substitute);
         let Some(transport) = config.resolve_transport(name) else {
@@ -94,8 +95,9 @@ impl<'a> DefinitionResolver<'a> {
             timeouts: McpServerTimeouts::default(),
             disabled_tools: BTreeSet::new(),
             oauth: config.oauth_settings(),
-            secret_ref_keys,
+            secret_ref_places,
             configured_values,
+            written_target,
         }))
     }
 }
@@ -226,6 +228,7 @@ impl UserMcpConfig {
                 _ => continue,
             };
             let configured_values = transport_configured_values(&transport);
+            let written_target = WrittenTarget::of_transport(&transport);
             let replaced = list.servers.iter_mut().find(|known| known.name == name);
             let client = McpServerDetails {
                 oauth: replaced.as_ref().and_then(|known| known.oauth.clone()),
@@ -234,8 +237,9 @@ impl UserMcpConfig {
                 source: McpServerSource::Client,
                 timeouts: McpServerTimeouts::default(),
                 disabled_tools: BTreeSet::new(),
-                secret_ref_keys: BTreeSet::new(),
+                secret_ref_places: BTreeSet::new(),
                 configured_values,
+                written_target,
             };
             match replaced {
                 Some(known) => *known = client,

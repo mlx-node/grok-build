@@ -4,7 +4,7 @@ use std::path::Path;
 use super::*;
 use crate::ClaudeImport;
 use crate::compat::{CompatConfig, CompatVendor};
-use crate::mcp_servers::{McpServerOAuth, McpServerScope, PluginMcpServers};
+use crate::mcp_servers::{McpServerOAuth, McpServerScope, PluginMcpServers, RefPlace};
 
 #[test]
 fn stdio_server_carries_its_cwd_timeouts_and_disabled_tools() {
@@ -48,8 +48,12 @@ tool_timeouts = { search = 30 }
             },
             disabled_tools: BTreeSet::from(["delete".to_owned()]),
             oauth: None,
-            secret_ref_keys: BTreeSet::new(),
+            secret_ref_places: BTreeSet::new(),
             configured_values: vec![ConfiguredValue::describe("MODE", "read")],
+            written_target: WrittenTarget::Command {
+                command: "docs-server".to_owned(),
+                args: vec!["--stdio".to_owned()],
+            },
         }],
         list.servers
     );
@@ -331,8 +335,11 @@ fn client_keeps_oauth_and_timeouts_when_the_toml_server_is_skipped() {
                         scopes: None,
                         callback_port: None,
                     }),
-                    secret_ref_keys: BTreeSet::new(),
+                    secret_ref_places: BTreeSet::new(),
                     configured_values: Vec::new(),
+                    written_target: WrittenTarget::Url(
+                        "https://client.example.test/mcp".to_owned()
+                    ),
                 }],
                 vec![skipped("linear", user_source(), reason)],
             ),
@@ -381,8 +388,9 @@ tool_timeout_sec = 600
                 scopes: None,
                 callback_port: None,
             }),
-            secret_ref_keys: BTreeSet::new(),
+            secret_ref_places: BTreeSet::new(),
             configured_values: Vec::new(),
+            written_target: WrittenTarget::Url("https://client.example.test/mcp".to_owned()),
         }],
         list.servers
     );
@@ -519,8 +527,9 @@ fn a_skipped_plugin_file_name_does_not_stay_skipped_when_inline_defines_it() {
                     timeouts: McpServerTimeouts::default(),
                     disabled_tools: BTreeSet::new(),
                     oauth: None,
-                    secret_ref_keys: BTreeSet::new(),
+                    secret_ref_places: BTreeSet::new(),
                     configured_values: Vec::new(),
+                    written_target: WrittenTarget::Url("https://inline.example/mcp".to_owned()),
                 }],
                 Vec::<SkippedMcpServer>::new(),
             ),
@@ -561,9 +570,62 @@ fn a_ref_that_only_appears_after_expansion_is_not_a_ref_key() {
                 ("DIRECT".to_owned(), REF.to_owned()),
                 ("VIA_VAR".to_owned(), REF.to_owned()),
             ],
-            BTreeSet::from(["DIRECT".to_owned()]),
+            BTreeSet::from([RefPlace::Value("DIRECT".to_owned())]),
         ),
-        (env, server.secret_ref_keys)
+        (env, server.secret_ref_places)
+    );
+}
+
+/// An arg or query value is a ref place only when the definition holds the ref itself; one that
+/// a `${VAR}` expands to stays text, and the written target keeps the `${VAR}`.
+#[test]
+fn an_arg_or_query_written_as_a_ref_is_a_ref_place_but_one_from_var_expansion_is_not() {
+    const ARG_REF: &str = "secret:mcp.pg.arg.2.1f2e3d4c";
+    const QUERY_REF: &str = "secret:mcp.search.query.api_key.9a8b7c6d";
+    let stdio: McpServerConfig = toml::from_str(&format!(
+        "command = \"pg\"\nargs = [\"--k\", \"{ARG_REF}\", \"${{REF_VAR}}\"]\n"
+    ))
+    .expect("stdio config");
+    let http: McpServerConfig = toml::from_str(&format!(
+        "url = \"https://h.example/mcp?api_key={QUERY_REF}&other=${{REF_VAR}}\"\n"
+    ))
+    .expect("http config");
+    let preferences = McpPreferencesFile::default();
+    let substitute = |value: &str| value.replace("${REF_VAR}", "secret:mcp.pg.arg.3.00000000");
+    let resolver = DefinitionResolver {
+        preferences: &preferences,
+        substitute: &substitute,
+    };
+
+    let McpServerResolution::Server(pg) = resolver.resolve("pg", &stdio, user_source()) else {
+        panic!("pg resolves");
+    };
+    let McpServerResolution::Server(search) = resolver.resolve("search", &http, user_source())
+    else {
+        panic!("search resolves");
+    };
+
+    assert_eq!(BTreeSet::from([RefPlace::Arg(2)]), pg.secret_ref_places);
+    assert_eq!(
+        BTreeSet::from([RefPlace::Query("api_key".to_owned())]),
+        search.secret_ref_places
+    );
+    assert_eq!(
+        WrittenTarget::Command {
+            command: "pg".to_owned(),
+            args: vec![
+                "--k".to_owned(),
+                ARG_REF.to_owned(),
+                "${REF_VAR}".to_owned()
+            ],
+        },
+        pg.written_target
+    );
+    assert_eq!(
+        WrittenTarget::Url(format!(
+            "https://h.example/mcp?api_key={QUERY_REF}&other=${{REF_VAR}}"
+        )),
+        search.written_target
     );
 }
 

@@ -3,6 +3,7 @@
 //! doctor names where they are and never prints them.
 
 use xai_acp_lib::acp;
+use xai_grok_config::mcp_servers::looks_like_token;
 
 /// What the doctor shows for a server's target, and its warnings.
 #[derive(Debug, PartialEq, Eq)]
@@ -52,35 +53,6 @@ const KEY_QUALIFIERS: &[&str] = &[
     "subscription",
 ];
 
-/// How well-known tokens start; a value with one of these and at least [`MIN_TOKEN_LEN`] bytes
-/// looks like a secret whatever it is named.
-const TOKEN_PREFIXES: &[&str] = &[
-    "sk-",
-    "sk_live_",
-    "sk_test_",
-    "rk_live_",
-    "pk_live_",
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "ghr_",
-    "github_pat_",
-    "glpat-",
-    "xoxb-",
-    "xoxp-",
-    "xoxa-",
-    "xapp-",
-    "AKIA",
-    "ASIA",
-    "AIza",
-    "ya29.",
-    "lin_api_",
-    "ntn_",
-];
-
-const MIN_TOKEN_LEN: usize = 16;
-
 /// Whether a flag, query parameter or header name says its value is a secret.
 pub(crate) fn is_secret_name(name: &str) -> bool {
     let name = name.trim_start_matches('-').to_ascii_lowercase();
@@ -99,11 +71,6 @@ pub(crate) fn is_secret_name(name: &str) -> bool {
                     .and_then(|before| words.get(before))
                     .is_some_and(|before| KEY_QUALIFIERS.contains(before)))
     })
-}
-
-/// Whether a value starts like a well-known token.
-pub(crate) fn looks_like_token(value: &str) -> bool {
-    value.len() >= MIN_TOKEN_LEN && TOKEN_PREFIXES.iter().any(|p| value.starts_with(p))
 }
 
 /// Scan `server`'s args (stdio) or URL (HTTP, SSE).

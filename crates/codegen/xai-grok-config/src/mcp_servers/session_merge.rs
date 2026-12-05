@@ -54,7 +54,7 @@ impl UserMcpConfig {
             let tier = SessionMcpTier::from(&origin);
             let secrets = SecretBinding {
                 origin: SecretOrigin::from_source(&details.source),
-                ref_keys: details.secret_ref_keys.clone(),
+                ref_places: details.secret_ref_places.clone(),
             };
             let server = acp::McpServer::from(details);
             by_name.insert(
@@ -88,7 +88,7 @@ impl UserMcpConfig {
                     tier: SessionMcpTier::Foreign,
                     secrets: SecretBinding {
                         origin: SecretOrigin::Client,
-                        ref_keys: Default::default(),
+                        ref_places: Default::default(),
                     },
                 },
             );

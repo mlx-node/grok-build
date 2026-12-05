@@ -15,7 +15,7 @@ use xai_acp_lib::acp;
 
 use crate::mcp_servers::{
     McpServerSources, McpServerTransport, PluginMcpServers, SecretOrigin, SecretRef, SecretRefKind,
-    ValueClass, config_toml, secret_dest, server_list,
+    ValueClass, WrittenTarget, config_toml, secret_dest, server_list,
 };
 use crate::{McpPreferencesFile, McpServerConfig, McpServerTransportConfig, McpSetupResolution};
 
@@ -152,6 +152,8 @@ pub struct McpServerValues {
     /// `env` for stdio, `header` for HTTP.
     pub ref_kind: SecretRefKind,
     pub values: Vec<ConfiguredValue>,
+    /// The command and args, or the URL, as configured.
+    pub target: WrittenTarget,
 }
 
 /// The described values of every server definition the merge would see, by name, first
@@ -209,6 +211,7 @@ impl server_list::UserMcpConfig {
                     dest: config.secret_dest(&name),
                     ref_kind: config.value_ref_kind(),
                     values: config.configured_values(),
+                    target: config.written_target(),
                 };
                 described.insert(name, values);
             }
@@ -230,6 +233,7 @@ impl server_list::UserMcpConfig {
             };
             let origin = SecretOrigin::from_source(&server.source);
             let values = server.configured_values.clone();
+            let target = server.written_target.clone();
             let name = server.name.clone();
             let dest = secret_dest(&acp::McpServer::from(server));
             described.insert(
@@ -239,6 +243,7 @@ impl server_list::UserMcpConfig {
                     dest,
                     ref_kind,
                     values,
+                    target,
                 },
             );
         }

@@ -373,7 +373,10 @@ fn transport_values_mut(
 fn saved_values(entry: Option<&TomlValue>, kind: SecretRefKind) -> BTreeMap<String, String> {
     let field = match kind {
         SecretRefKind::Env => "env",
-        SecretRefKind::Header | SecretRefKind::Oauth => "headers",
+        SecretRefKind::Header => "headers",
+        SecretRefKind::Oauth | SecretRefKind::Arg | SecretRefKind::Query => {
+            return BTreeMap::new();
+        }
     };
     entry
         .and_then(|entry| entry.get(field))

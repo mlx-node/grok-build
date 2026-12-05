@@ -327,7 +327,10 @@ fn target(
     let kind = config.value_ref_kind();
     let sent = match kind {
         SecretRefKind::Env => "env",
-        SecretRefKind::Header | SecretRefKind::Oauth => "headers",
+        SecretRefKind::Header
+        | SecretRefKind::Oauth
+        | SecretRefKind::Arg
+        | SecretRefKind::Query => "headers",
     };
     if field != sent {
         return Err(McpMigrateSkip::UnusedField);

@@ -5,7 +5,9 @@ use std::convert::Infallible;
 use std::path::PathBuf;
 use xai_acp_lib::acp;
 
-use crate::mcp_servers::{McpServerOAuth, McpServerTransport, SecretRef};
+use crate::mcp_servers::{
+    McpServerOAuth, McpServerTransport, RefPlace, SecretRef, WrittenTarget, query_pairs_raw,
+};
 
 /// The external `acp::McpServer` type has no field for OAuth client settings.
 #[derive(Debug, Clone, Default)]
@@ -298,19 +300,47 @@ impl McpServerConfig {
         }
     }
 
-    /// The env or header names whose value is a whole `secret:` ref. Call it before
-    /// [`Self::expand_strings`]: a ref that only appears after `${VAR}` expansion is a literal.
-    pub fn secret_ref_keys(&self) -> BTreeSet<String> {
-        let values = match &self.transport {
-            McpServerTransportConfig::Stdio { env, .. } => env,
-            McpServerTransportConfig::StreamableHttp { headers, .. } => headers,
+    /// The places whose value is a whole `secret:` ref: env (stdio) or header (HTTP) names, args,
+    /// and the URL's query values. Call it before [`Self::expand_strings`]: a ref that only
+    /// appears after `${VAR}` expansion is a literal.
+    pub fn secret_ref_places(&self) -> BTreeSet<RefPlace> {
+        let is_ref = |value: &str| SecretRef::parse(value).is_some();
+        let (values, places): (_, Vec<RefPlace>) = match &self.transport {
+            McpServerTransportConfig::Stdio { env, args, .. } => (
+                env,
+                args.iter()
+                    .enumerate()
+                    .filter(|(_, arg)| is_ref(arg))
+                    .map(|(index, _)| RefPlace::Arg(index + 1))
+                    .collect(),
+            ),
+            McpServerTransportConfig::StreamableHttp { headers, url, .. } => (
+                headers,
+                query_pairs_raw(url)
+                    .into_iter()
+                    .filter(|pair| pair.value.is_some_and(is_ref))
+                    .map(|pair| RefPlace::Query(pair.name.to_owned()))
+                    .collect(),
+            ),
         };
         values
             .iter()
             .flatten()
-            .filter(|(_, value)| SecretRef::parse(value).is_some())
-            .map(|(key, _)| key.clone())
+            .filter(|(_, value)| is_ref(value))
+            .map(|(key, _)| RefPlace::Value(key.clone()))
+            .chain(places)
             .collect()
+    }
+
+    /// The command and args, or the URL, as this definition holds them.
+    pub fn written_target(&self) -> WrittenTarget {
+        match &self.transport {
+            McpServerTransportConfig::Stdio { command, args, .. } => WrittenTarget::Command {
+                command: command.clone(),
+                args: args.clone(),
+            },
+            McpServerTransportConfig::StreamableHttp { url, .. } => WrittenTarget::Url(url.clone()),
+        }
     }
 
     /// Where `name`'s stored values are sent, as the agent computes it when it starts the server:

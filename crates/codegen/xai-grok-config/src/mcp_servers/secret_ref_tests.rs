@@ -191,6 +191,7 @@ fn only_agent_config_and_plugins_have_a_store_origin() {
             },
             SecretOrigin::Plugin {
                 id: "user/0a1b2c3d/acme".to_owned(),
+                root: PathBuf::from("/plugins/acme"),
             },
             Some("plugin:user/0a1b2c3d/acme".to_owned()),
         ),
@@ -356,7 +357,7 @@ fn has_secret_refs_sees_only_whole_value_refs() {
 }
 
 #[test]
-fn config_ref_keys_come_from_the_value_before_expansion() {
+fn config_ref_places_come_from_the_value_before_expansion() {
     let config: crate::McpServerConfig = toml::from_str(&format!(
         r#"
 command = "srv"
@@ -366,8 +367,8 @@ env = {{ TOKEN = "{REF}", HOME_DIR = "${{HOME}}", PLAIN = "x", VIA_VAR = "${{REF
     .expect("stdio config");
 
     assert_eq!(
-        BTreeSet::from(["TOKEN".to_owned()]),
-        config.secret_ref_keys()
+        BTreeSet::from([RefPlace::Value("TOKEN".to_owned())]),
+        config.secret_ref_places()
     );
 }
 
@@ -416,8 +417,8 @@ fn a_config_toml_variable_that_holds_a_ref_stays_literal() {
         "the variable expanded to a ref"
     );
     assert_eq!(
-        BTreeSet::from(["DIRECT".to_owned()]),
-        entry.secrets.ref_keys
+        BTreeSet::from([RefPlace::Value("DIRECT".to_owned())]),
+        entry.secrets.ref_places
     );
 }
 
@@ -461,11 +462,11 @@ env = {{ LINEAR_TOKEN = "secret:mcp.linear.env.LINEAR_TOKEN.0badc0de" }}
 
     let user_binding = SecretBinding {
         origin: SecretOrigin::UserToml,
-        ref_keys: BTreeSet::from(["GITHUB_TOKEN".to_owned()]),
+        ref_places: BTreeSet::from([RefPlace::Value("GITHUB_TOKEN".to_owned())]),
     };
     let client_binding = SecretBinding {
         origin: SecretOrigin::Client,
-        ref_keys: BTreeSet::new(),
+        ref_places: BTreeSet::new(),
     };
     assert_eq!(
         vec![("github", user_binding.clone()), ("linear", client_binding),],
@@ -532,16 +533,17 @@ fn project_and_plugin_definitions_carry_their_own_origin() {
                 "acme-srv",
                 SecretBinding {
                     origin: SecretOrigin::Plugin {
-                        id: "user/0a1b2c3d/acme".to_owned()
+                        id: "user/0a1b2c3d/acme".to_owned(),
+                        root: workspace.path().join("acme"),
                     },
-                    ref_keys: BTreeSet::from(["K".to_owned()]),
+                    ref_places: BTreeSet::from([RefPlace::Value("K".to_owned())]),
                 }
             ),
             (
                 "proj",
                 SecretBinding {
                     origin: SecretOrigin::ProjectToml { root },
-                    ref_keys: BTreeSet::from(["X-Api-Key".to_owned()]),
+                    ref_places: BTreeSet::from([RefPlace::Value("X-Api-Key".to_owned())]),
                 }
             ),
         ],
@@ -574,4 +576,53 @@ fn stdio_with_env(name: &str, args: &[&str], env: &[(&str, &str)]) -> acp::McpSe
                     .collect(),
             ),
     )
+}
+
+#[test]
+fn arg_and_query_refs_parse_with_their_kinds() {
+    let arg = SecretRef::parse("secret:mcp.x.arg.2.0a1b2c3d").expect("an arg ref");
+    let query = SecretRef::parse("secret:mcp.x.query.api_key.0a1b2c3d").expect("a query ref");
+
+    assert_eq!(
+        (SecretRefKind::Arg, "2", SecretRefKind::Query, "api_key"),
+        (arg.kind(), arg.name(), query.kind(), query.name())
+    );
+}
+
+#[test]
+fn has_secret_refs_sees_an_arg_ref_and_a_query_ref() {
+    let stdio = acp::McpServer::Stdio(acp::McpServerStdio::new("pg", "postgres-mcp").args(vec![
+        "--dsn".to_owned(),
+        "secret:mcp.pg.arg.2.1f2e3d4c".to_owned(),
+    ]));
+    let http = acp::McpServer::Http(acp::McpServerHttp::new(
+        "search",
+        "https://api.example.com/mcp?api_key=secret:mcp.search.query.api_key.9a8b7c6d&region=eu",
+    ));
+    let embedded = acp::McpServer::Stdio(
+        acp::McpServerStdio::new("pg", "postgres-mcp")
+            .args(vec!["--k=secret:mcp.pg.arg.1.1f2e3d4c".to_owned()]),
+    );
+    let encoded = acp::McpServer::Http(acp::McpServerHttp::new(
+        "search",
+        "https://api.example.com/mcp?api_key=secret%3Amcp.search.query.api_key.9a8b7c6d",
+    ));
+
+    assert!(has_secret_refs(&stdio));
+    assert!(has_secret_refs(&http));
+    assert!(
+        !has_secret_refs(&embedded),
+        "a ref inside an argument is text"
+    );
+    assert!(!has_secret_refs(&encoded), "a percent-encoded ref is text");
+}
+
+#[test]
+fn an_http_dest_ignores_query_and_its_refs() {
+    let server = acp::McpServer::Http(acp::McpServerHttp::new(
+        "h",
+        "https://h:8443/mcp?key=secret:mcp.h.query.key.0a1b2c3d",
+    ));
+
+    assert_eq!(Some("url:https://h:8443".to_owned()), secret_dest(&server));
 }

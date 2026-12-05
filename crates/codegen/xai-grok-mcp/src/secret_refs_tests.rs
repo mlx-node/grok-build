@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use xai_acp_lib::acp;
 use xai_grok_config::mcp_servers::{
-    SecretBinding, SecretOrigin, SecretRef, http_secret_dest, stdio_secret_dest,
+    RefPlace, SecretBinding, SecretOrigin, SecretRef, http_secret_dest, stdio_secret_dest,
 };
 use xai_grok_secrets::StoredValue;
 use zeroize::Zeroizing;
@@ -42,9 +42,9 @@ fn http(url: &str, headers: &[(&str, &str)]) -> acp::McpServer {
 fn binding(origin: SecretOrigin, keys: &[&str]) -> SecretBinding {
     SecretBinding {
         origin,
-        ref_keys: keys
+        ref_places: keys
             .iter()
-            .map(|k| (*k).to_owned())
+            .map(|k| RefPlace::Value((*k).to_owned()))
             .collect::<BTreeSet<_>>(),
     }
 }
@@ -200,6 +200,7 @@ fn project_and_plugin_header_refs_resolve_for_their_own_origin() {
         (
             SecretOrigin::Plugin {
                 id: "user/0a1b2c3d/linear".to_owned(),
+                root: PathBuf::from("/plugins/linear"),
             },
             "plugin:user/0a1b2c3d/linear",
         ),

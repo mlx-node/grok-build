@@ -14,6 +14,7 @@ mod secret_ref;
 mod server_details;
 mod server_list;
 mod session_merge;
+mod url_parts;
 mod value_text;
 
 use std::collections::{HashMap, HashSet};
@@ -48,17 +49,22 @@ pub use preferences::{
     McpPreferencesLoad, load_mcp_preferences, load_mcp_preferences_from, mcp_preferences_path,
 };
 pub use secret_ref::{
-    SecretBinding, SecretBindings, SecretOrigin, SecretRef, SecretRefKind, has_secret_refs,
-    http_secret_dest, secret_dest, stdio_secret_dest, value_stays_literal,
+    RefPlace, SecretBinding, SecretBindings, SecretOrigin, SecretRef, SecretRefKind,
+    has_secret_refs, http_secret_dest, place_values, secret_dest, stdio_secret_dest,
+    value_stays_literal,
 };
 pub use server_details::{
     McpServerDetails, McpServerOAuth, McpServerScope, McpServerSkipReason, McpServerSource,
-    McpServerTimeouts, McpServerTransport, SkippedMcpServer,
+    McpServerTimeouts, McpServerTransport, SkippedMcpServer, WrittenTarget,
 };
 pub use server_list::{McpServerList, resolve_mcp_server_list};
 pub use session_merge::{
     SessionMcpServer, SessionMcpTier, canonicalize_mcp_maps, mcp_server_definitions_equal,
     resolve_session_mcp_servers,
+};
+pub use url_parts::{
+    MIN_TOKEN_LEN, QueryPair, TOKEN_PREFIXES, decode_query_value, encode_query_value,
+    looks_like_token, query_pairs_raw, redact_url, redact_urls_in_text, replace_query_values,
 };
 pub use value_text::{ValueClass, literal_value, variable_set_here};
 

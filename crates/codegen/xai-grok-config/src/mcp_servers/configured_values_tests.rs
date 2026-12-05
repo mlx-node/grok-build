@@ -320,3 +320,43 @@ headers = {{ X-Api-Key = "{SENTINEL}", X-Team = "grok", Authorization = "Bearer 
         plaintext_values_in([project.as_path(), user.as_path(), missing.as_path()])
     );
 }
+
+/// The target is the command and args, or the URL, as the file has them: a `${VAR}` set to a
+/// secret stays a variable name, for config.toml and for other tools' files alike.
+#[test]
+fn targets_are_described_as_written() {
+    const VAR: &str = "MLX_AGENT_TEST_WRITTEN_TARGET_TOKEN";
+    // SAFETY: no other test reads or writes this variable.
+    unsafe { std::env::set_var(VAR, "tok-sentinel") };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mcp_json = dir.path().join(".mcp.json");
+    std::fs::write(
+        &mcp_json,
+        format!(
+            r#"{{"mcpServers":{{"linear":{{"url":"https://l.example/mcp?key=${{{VAR}}}"}}}}}}"#
+        ),
+    )
+    .expect("write .mcp.json");
+    let user = user_config(&format!(
+        "[mcp_servers.gh]\ncommand = \"gh\"\nargs = [\"--t\", \"${{{VAR}}}\"]\n"
+    ));
+
+    let values = user.server_values(&sources(dir.path(), Vec::new(), vec![mcp_json]), &[], None);
+
+    assert_eq!(
+        (
+            Some(WrittenTarget::Command {
+                command: "gh".to_owned(),
+                args: vec!["--t".to_owned(), format!("${{{VAR}}}")],
+            }),
+            Some(WrittenTarget::Url(format!(
+                "https://l.example/mcp?key=${{{VAR}}}"
+            ))),
+        ),
+        (
+            values.get("gh").map(|gh| gh.target.clone()),
+            values.get("linear").map(|linear| linear.target.clone()),
+        )
+    );
+    assert!(!format!("{values:?}").contains("tok-sentinel"));
+}

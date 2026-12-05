@@ -1,15 +1,19 @@
-//! `secret:` refs in MCP server env and header values, where a server definition came from, and
-//! where a value is sent. The values themselves live in the agent's credential store; the MCP
-//! client resolves a ref only when it starts the server.
+//! `secret:` refs in MCP server env and header values, args and URL query values, where a server
+//! definition came from, and where a value is sent. The values themselves live in the agent's
+//! credential store; the MCP client resolves a ref only when it starts the server.
 //!
 //! ```text
-//! config value   secret:mcp.<server>.<env|header|oauth>.<NAME>.<8 hex>   (the whole value)
-//! store id                  mcp.<server>.<env|header|oauth>.<NAME>.<8 hex>
+//! config value   secret:mcp.<server>.<kind>.<NAME>.<8 hex>   (the whole value)
+//!   kind env | header   NAME = the env variable or header name
+//!        arg            NAME = the 1-based position in args
+//!        query          NAME = the URL query parameter name as written (the whole raw value)
+//!        oauth          NAME = the OAuth client
+//! store id              mcp.<server>.<kind>.<NAME>.<8 hex>
 //! store value    { value, origin: "user" | "project:<root>" | "plugin:<id>", server, dest }
 //! ```
 //!
 //! A ref is a ref only when the configured value, before `${VAR}` expansion, is the whole ref: a
-//! `${VAR}` whose value looks like a ref stays a literal.
+//! `${VAR}` whose value looks like a ref, `--k=secret:…`, and a percent-encoded ref stay literal.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -19,6 +23,7 @@ use xai_acp_lib::acp;
 
 use crate::mcp_servers::{
     McpServerSource, SessionMcpServer, ValueClass, mcp_server_definitions_equal, mcp_server_name,
+    query_pairs_raw,
 };
 
 const PREFIX: &str = "secret:";
@@ -34,6 +39,10 @@ pub enum SecretRefKind {
     Header,
     /// An OAuth client secret.
     Oauth,
+    /// A stdio server's argument.
+    Arg,
+    /// The value of a query parameter of an HTTP server's URL.
+    Query,
 }
 
 impl SecretRefKind {
@@ -42,6 +51,8 @@ impl SecretRefKind {
             SecretRefKind::Env => "env",
             SecretRefKind::Header => "header",
             SecretRefKind::Oauth => "oauth",
+            SecretRefKind::Arg => "arg",
+            SecretRefKind::Query => "query",
         }
     }
 
@@ -50,6 +61,8 @@ impl SecretRefKind {
             "env" => Some(SecretRefKind::Env),
             "header" => Some(SecretRefKind::Header),
             "oauth" => Some(SecretRefKind::Oauth),
+            "arg" => Some(SecretRefKind::Arg),
+            "query" => Some(SecretRefKind::Query),
             _ => None,
         }
     }
@@ -108,7 +121,7 @@ impl SecretRef {
         self.kind
     }
 
-    /// The env variable or header name the value is for.
+    /// The env variable or header name, argument position or query parameter the value is for.
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -156,6 +169,73 @@ pub fn value_stays_literal(value: &str) -> bool {
     )
 }
 
+/// Where in a server definition a value is configured.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RefPlace {
+    /// An env variable (stdio) or header (HTTP), by name.
+    Value(String),
+    /// An argument, by its 1-based position.
+    Arg(usize),
+    /// A query parameter of the URL, by its name as written.
+    Query(String),
+}
+
+impl RefPlace {
+    /// The NAME a ref for this place holds: the env or header name, the position, or the
+    /// parameter name.
+    pub fn ref_name(&self) -> String {
+        match self {
+            RefPlace::Value(name) | RefPlace::Query(name) => name.clone(),
+            RefPlace::Arg(position) => position.to_string(),
+        }
+    }
+
+    /// How messages name this place: `KEY`, `argument N` or `URL query parameter P`.
+    pub fn label(&self) -> String {
+        match self {
+            RefPlace::Value(name) => name.clone(),
+            RefPlace::Arg(position) => format!("argument {position}"),
+            RefPlace::Query(name) => format!("URL query parameter {name}"),
+        }
+    }
+}
+
+/// Every place of `server` that holds a value, with its text: env then args (stdio), headers then
+/// URL query values (HTTP, SSE). A bare query name has no value and is left out.
+pub fn place_values(server: &acp::McpServer) -> Vec<(RefPlace, &str)> {
+    match server {
+        acp::McpServer::Stdio(stdio) => stdio
+            .env
+            .iter()
+            .map(|variable| {
+                (
+                    RefPlace::Value(variable.name.clone()),
+                    variable.value.as_str(),
+                )
+            })
+            .chain(
+                stdio
+                    .args
+                    .iter()
+                    .enumerate()
+                    .map(|(index, arg)| (RefPlace::Arg(index + 1), arg.as_str())),
+            )
+            .collect(),
+        acp::McpServer::Http(acp::McpServerHttp { url, headers, .. })
+        | acp::McpServer::Sse(acp::McpServerSse { url, headers, .. }) => headers
+            .iter()
+            .map(|header| (RefPlace::Value(header.name.clone()), header.value.as_str()))
+            .chain(
+                query_pairs_raw(url)
+                    .into_iter()
+                    .filter_map(|pair| Some((RefPlace::Query(pair.name.to_owned()), pair.value?))),
+            )
+            .collect(),
+        // `McpServer` is #[non_exhaustive]; an unknown transport carries no values.
+        _ => Vec::new(),
+    }
+}
+
 /// Where a server definition came from. Only the agent's own config files and installed plugins
 /// may use stored values; files other tools write, and servers a client sends, may not.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -166,9 +246,10 @@ pub enum SecretOrigin {
     ProjectToml {
         root: PathBuf,
     },
-    /// An installed plugin, by its stable id.
+    /// An installed plugin, by its stable id; `root` is its folder.
     Plugin {
         id: String,
+        root: PathBuf,
     },
     McpJson,
     ClaudeJson,
@@ -184,7 +265,10 @@ impl SecretOrigin {
             McpServerSource::ProjectConfig { path } => SecretOrigin::ProjectToml {
                 root: project_root_of_config(path),
             },
-            McpServerSource::Plugin { id, .. } => SecretOrigin::Plugin { id: id.clone() },
+            McpServerSource::Plugin { id, path, .. } => SecretOrigin::Plugin {
+                id: id.clone(),
+                root: path.clone(),
+            },
             McpServerSource::ClaudeUser { .. } | McpServerSource::ClaudeProject { .. } => {
                 SecretOrigin::ClaudeJson
             }
@@ -202,7 +286,23 @@ impl SecretOrigin {
         match self {
             SecretOrigin::UserToml => Some("user".to_owned()),
             SecretOrigin::ProjectToml { root } => Some(format!("project:{}", root.display())),
-            SecretOrigin::Plugin { id } => Some(format!("plugin:{id}")),
+            SecretOrigin::Plugin { id, .. } => Some(format!("plugin:{id}")),
+            SecretOrigin::McpJson
+            | SecretOrigin::ClaudeJson
+            | SecretOrigin::Cursor
+            | SecretOrigin::Client => None,
+        }
+    }
+
+    /// The folder a stdio server that gets stored values runs in: the home folder for the user
+    /// config, the project root, or the plugin's folder. `None` for the origins that may not use
+    /// stored values, and for the user config when there is no home folder.
+    pub fn working_dir(&self) -> Option<PathBuf> {
+        match self {
+            SecretOrigin::UserToml => xai_dirs::home_dir(),
+            SecretOrigin::ProjectToml { root } | SecretOrigin::Plugin { root, .. } => {
+                Some(root.clone())
+            }
             SecretOrigin::McpJson
             | SecretOrigin::ClaudeJson
             | SecretOrigin::Cursor
@@ -221,8 +321,9 @@ fn project_root_of_config(config: &Path) -> PathBuf {
     dunce::canonicalize(&root).unwrap_or(root)
 }
 
-/// Where a server sends its values: `url:<scheme>://<host>:<port>` for HTTP, `cmd:<blake3 of the
-/// command and args>` for stdio. `None` when the URL has no host, the command is a relative path
+/// Where a server sends its values: `url:<scheme>://<host>:<port>` for HTTP (the query is not
+/// part of it), `cmd:<blake3 of the command and args>` for stdio (an arg ref counts as its ref
+/// text). `None` when the URL has no host, the command is a relative path
 /// (`./x`, `bin/x`: it runs whatever file is there in the agent's cwd), or the transport is
 /// unknown.
 pub fn secret_dest(server: &acp::McpServer) -> Option<String> {
@@ -260,29 +361,19 @@ pub fn stdio_secret_dest(command: &Path, args: &[String]) -> String {
     format!("cmd:{}", hasher.finalize().to_hex())
 }
 
-/// Whether any env or header value of `server` is a whole `secret:` ref.
+/// Whether any place of `server` (see [`place_values`]) holds a whole `secret:` ref.
 pub fn has_secret_refs(server: &acp::McpServer) -> bool {
-    match server {
-        acp::McpServer::Stdio(stdio) => stdio
-            .env
-            .iter()
-            .any(|variable| SecretRef::parse(&variable.value).is_some()),
-        acp::McpServer::Http(acp::McpServerHttp { headers, .. })
-        | acp::McpServer::Sse(acp::McpServerSse { headers, .. }) => headers
-            .iter()
-            .any(|header| SecretRef::parse(&header.value).is_some()),
-        // `McpServer` is #[non_exhaustive]; an unknown transport carries no values.
-        _ => false,
-    }
+    place_values(server)
+        .into_iter()
+        .any(|(_, value)| SecretRef::parse(value).is_some())
 }
 
 /// What the agent knows about one of its own server definitions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SecretBinding {
     pub origin: SecretOrigin,
-    /// The env (stdio) or header (HTTP) names whose configured value, before `${VAR}`
-    /// expansion, is a whole `secret:` ref.
-    pub ref_keys: BTreeSet<String>,
+    /// The places whose configured value, before `${VAR}` expansion, is a whole `secret:` ref.
+    pub ref_places: BTreeSet<RefPlace>,
 }
 
 /// The server definitions the agent loaded itself, by name, with their [`SecretBinding`].

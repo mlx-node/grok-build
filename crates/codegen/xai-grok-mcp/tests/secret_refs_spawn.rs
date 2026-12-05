@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use serial_test::serial;
 use xai_acp_lib::acp;
 use xai_grok_config::mcp_servers::{
-    SecretBinding, SecretBindings, SecretOrigin, SecretRef, SessionMcpServer, SessionMcpTier,
-    http_secret_dest, stdio_secret_dest,
+    RefPlace, SecretBinding, SecretBindings, SecretOrigin, SecretRef, SessionMcpServer,
+    SessionMcpTier, http_secret_dest, stdio_secret_dest,
 };
 use xai_grok_mcp::servers::{
     McpClient, McpError, McpOauthDiscovery, McpSpawnCtx, OauthInteractivity, start_mcp_server,
@@ -131,7 +131,7 @@ fn agent_loaded(server: &acp::McpServer, origin: SecretOrigin, key: &str) -> Ses
         tier: SessionMcpTier::Native,
         secrets: SecretBinding {
             origin,
-            ref_keys: BTreeSet::from([key.to_owned()]),
+            ref_places: BTreeSet::from([RefPlace::Value(key.to_owned())]),
         },
     }
 }
@@ -513,7 +513,10 @@ async fn a_redirect_to_another_port_gets_neither_a_stored_nor_a_configured_heade
         tier: SessionMcpTier::Native,
         secrets: SecretBinding {
             origin: SecretOrigin::UserToml,
-            ref_keys: BTreeSet::from(["X-Api-Key".to_owned(), "User-Agent".to_owned()]),
+            ref_places: BTreeSet::from([
+                RefPlace::Value("X-Api-Key".to_owned()),
+                RefPlace::Value("User-Agent".to_owned()),
+            ]),
         },
     }]);
 
