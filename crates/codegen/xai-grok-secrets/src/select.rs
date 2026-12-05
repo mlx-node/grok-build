@@ -80,7 +80,7 @@ impl UnavailableReason {
         }
     }
 
-    pub(crate) fn describe(self) -> &'static str {
+    pub fn describe(self) -> &'static str {
         match self {
             Self::Platform => "this platform has no supported keychain",
             Self::NotBuilt => "this build has no keychain support",

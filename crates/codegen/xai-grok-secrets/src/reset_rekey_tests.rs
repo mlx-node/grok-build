@@ -99,6 +99,7 @@ fn reset_deletes_the_encrypted_store_its_orphans_and_the_key_item_and_keeps_the_
     assert_eq!(report.removed.len(), 3, "{:?}", report.removed);
     assert!(matches!(report.key, KeyReset::Deleted), "{:?}", report.key);
     assert_eq!(report.key_account, account(home.path()));
+    assert_eq!(report.kept, None, "a keychain process keeps no file store");
     assert!(!home.path().join(ENCRYPTED_FILE).exists());
     assert!(!orphan.exists() && !orphan_2.exists());
     assert!(unrelated.exists(), "only the store's own files go");
@@ -114,6 +115,59 @@ fn reset_deletes_the_encrypted_store_its_orphans_and_the_key_item_and_keeps_the_
     let doc = keychain_process(home.path(), &keys).load().unwrap();
     assert_eq!(doc.values["b"].value.as_str(), "after-the-reset");
     assert!(!doc.values.contains_key("a"));
+}
+
+#[test]
+fn reset_of_a_file_store_with_no_encrypted_store_deletes_nothing_and_keeps_credentials_json() {
+    let delete_answers = [None, Some(KeyDelete::NoSession), Some(KeyDelete::Locked)];
+    for answer in delete_answers {
+        let home = tempfile::tempdir().unwrap();
+        let keys = FakeKeyStore::new();
+        keys.answer_deletes(answer.clone());
+        let file = file_process(home.path(), Some(&keys));
+        put(&file, "a", SECRET).unwrap();
+        let plaintext = canonical_home(home.path()).unwrap().join(PLAINTEXT_FILE);
+        let before = std::fs::read(&plaintext).unwrap();
+
+        let report = file.reset().unwrap();
+
+        assert!(
+            report.removed.is_empty(),
+            "{answer:?}: {:?}",
+            report.removed
+        );
+        match answer {
+            None => assert!(matches!(report.key, KeyReset::NotFound), "{:?}", report.key),
+            Some(KeyDelete::NoSession) => assert!(
+                matches!(report.key, KeyReset::Failed(SecretsError::NoSession)),
+                "{:?}",
+                report.key
+            ),
+            _ => assert!(
+                matches!(report.key, KeyReset::Failed(SecretsError::Locked)),
+                "{:?}",
+                report.key
+            ),
+        }
+        assert_eq!(report.kept.as_deref(), Some(plaintext.as_path()));
+        assert_eq!(std::fs::read(&plaintext).unwrap(), before);
+        assert_eq!(file.load().unwrap().values["a"].value.as_str(), SECRET);
+    }
+}
+
+#[test]
+fn reset_of_an_empty_home_finds_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let report = file_process(home.path(), Some(&keys)).reset().unwrap();
+    assert!(report.removed.is_empty(), "{:?}", report.removed);
+    assert!(matches!(report.key, KeyReset::NotFound), "{:?}", report.key);
+    assert_eq!(report.kept, None);
+    assert!(
+        std::fs::read_dir(home.path())
+            .unwrap()
+            .all(|entry| { entry.unwrap().file_name() == crate::LOCK_FILE })
+    );
 }
 
 #[test]

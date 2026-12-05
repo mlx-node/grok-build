@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use clap::Subcommand;
 use xai_grok_config::mcp_servers::SecretOrigin;
-use xai_grok_secrets::{CredentialStore, KeyReset, Rekeyed, ResetReport};
+use xai_grok_secrets::{CredentialStore, KeyReset, Rekeyed, ResetReport, UnavailableReason};
 use xai_grok_shell::util::config::{McpSecretsMigration, McpValueName};
 
 use super::{McpScope, current_dir_or_exit};
@@ -299,41 +299,71 @@ async fn run_reset(yes: bool, input: &mut dyn Confirm) -> Result<()> {
         println!("Nothing was deleted.");
         return Ok(());
     }
+    let home = store.home().to_path_buf();
     let report = tokio::task::spawn_blocking(move || store.reset()).await??;
-    print!("{}", reset_summary(&report));
+    print!("{}", reset_summary(&report, &home));
     Ok(())
 }
 
-fn reset_summary(report: &ResetReport) -> String {
-    if report.removed.is_empty()
-        && matches!(report.key, KeyReset::NotFound | KeyReset::Unavailable(_))
-    {
-        return "There was no encrypted credential store to delete.\n".to_owned();
-    }
-    let mut out = String::new();
-    for path in &report.removed {
-        out.push_str(&format!("Deleted {}\n", path.display()));
-    }
+/// What reset deleted, what it could not check, and what it kept. Asks for new sign-ins only when
+/// `credentials.enc` itself was deleted.
+fn reset_summary(report: &ResetReport, home: &Path) -> String {
     let item = format!(
         "service \"{}\", account \"{}\"",
         xai_grok_secrets::os::KEY_SERVICE,
         report.key_account
     );
+    let mut out = String::new();
+    match (report.removed.is_empty(), &report.key) {
+        (true, KeyReset::NotFound) => out.push_str(&format!(
+            "Nothing to reset: {} has no encrypted credential store and the system keychain has \
+             no key item for it.\n",
+            home.display()
+        )),
+        (true, KeyReset::Unavailable(UnavailableReason::Platform)) => out.push_str(&format!(
+            "Nothing to reset: {} has no encrypted credential store.\n",
+            home.display()
+        )),
+        (true, _) => out.push_str(&format!(
+            "{} has no encrypted credential store to delete.\n",
+            home.display()
+        )),
+        (false, _) => {
+            for path in &report.removed {
+                out.push_str(&format!("Deleted {}\n", path.display()));
+            }
+        }
+    }
     match &report.key {
-        KeyReset::Deleted => out.push_str(&format!("Deleted the keychain key ({item}).\n")),
-        KeyReset::NotFound => {}
+        KeyReset::Deleted => out.push_str(&format!("Deleted the keychain key item ({item}).\n")),
+        KeyReset::NotFound if !report.removed.is_empty() => {
+            out.push_str(&format!("There was no keychain key item ({item}).\n"));
+        }
+        KeyReset::NotFound | KeyReset::Unavailable(UnavailableReason::Platform) => {}
         KeyReset::Unavailable(reason) => out.push_str(&format!(
-            "This program does not reach the system keychain ({}); if a key item with {item} \
-             exists, delete it with the system keychain app.\n",
-            reason.as_str()
+            "The keychain key item ({item}) could not be checked: {}; if it exists, delete it \
+             with the system keychain app.\n",
+            reason.describe()
         )),
         KeyReset::Failed(e) => out.push_str(&format!(
-            "The keychain key ({item}) was not deleted: {e}. It no longer seals any file.\n"
+            "The keychain key item ({item}) could not be checked: {e}.\n"
         )),
     }
-    out.push_str(
-        "Sign in to MCP servers again and set their secret values again (mlx agent mcp add).\n",
-    );
+    if let Some(kept) = &report.kept {
+        out.push_str(&format!(
+            "Kept {}, the file store this process uses: its MCP sign-ins and secret values are \
+             unchanged.\n",
+            kept.display()
+        ));
+    }
+    let store_deleted = report.removed.iter().any(|path| {
+        path.file_name() == Some(std::ffi::OsStr::new(xai_grok_secrets::ENCRYPTED_FILE))
+    });
+    if store_deleted {
+        out.push_str(
+            "Sign in to MCP servers again and set their secret values again (mlx agent mcp add).\n",
+        );
+    }
     out
 }
 

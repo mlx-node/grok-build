@@ -198,13 +198,84 @@ fn an_explicit_file_store_beside_an_encrypted_store_names_reset_and_works_after_
     let again = printed(&output);
     assert!(output.status.success(), "{again}");
     assert!(
-        again.contains("There was no encrypted credential store to delete"),
+        again.contains("has no encrypted credential store"),
         "{again}"
     );
+    assert!(again.contains("Kept "), "{again}");
+    assert!(!again.contains("Sign in to MCP servers again"), "{again}");
     assert!(
         agent_home(home.path()).join("credentials.json").exists(),
         "reset leaves the file store alone"
     );
+}
+
+/// `mcp add gh -e TOKEN --secret-stdin -- npx`, with the value on stdin.
+fn add_a_stored_value(home: &Path) -> Output {
+    let input = home.join("stdin.txt");
+    std::fs::write(&input, TOKEN).expect("stdin file");
+    let mut cmd = xai_grok_test_support::agent_command_at(env!("CARGO_BIN_EXE_mlx-agent"));
+    cmd.args([
+        "mcp",
+        "add",
+        "gh",
+        "--secret-stdin",
+        "-e",
+        "TOKEN",
+        "--",
+        "npx",
+    ])
+    .env("HOME", home)
+    .env("USERPROFILE", home)
+    .env("GROK_HOME", agent_home(home))
+    .current_dir(home)
+    .stdin(Stdio::from(std::fs::File::open(&input).expect("stdin")));
+    xai_tty_utils::detach_std_command(&mut cmd);
+    cmd.output().expect("run mlx-agent mcp add")
+}
+
+#[test]
+fn reset_on_a_file_store_keeps_credentials_json_and_asks_for_no_new_sign_in() {
+    let home = tempfile::tempdir().expect("home");
+    let output = add_a_stored_value(home.path());
+    assert!(output.status.success(), "{}", printed(&output));
+    let plaintext = agent_home(home.path()).join("credentials.json");
+    let before = std::fs::read(&plaintext).expect("store");
+    assert!(String::from_utf8_lossy(&before).contains(TOKEN));
+
+    let output = mlx_agent(home.path(), &["mcp", "secrets", "reset", "--yes"]);
+    let reset = printed(&output);
+    assert!(output.status.success(), "{reset}");
+    assert!(
+        reset.contains("has no encrypted credential store"),
+        "{reset}"
+    );
+    // The store names the canonical home (`/private/var` on macOS, `\\?\` dropped on Windows).
+    assert!(
+        reset.contains("credentials.json, the file store this process uses"),
+        "{reset}"
+    );
+    assert!(!reset.contains("Deleted"), "{reset}");
+    assert!(!reset.contains("Sign in to MCP servers again"), "{reset}");
+    assert!(!reset.contains("locked"), "{reset}");
+    assert!(!reset.contains(TOKEN), "{reset}");
+    assert_eq!(before, std::fs::read(&plaintext).expect("store"));
+}
+
+#[test]
+fn reset_with_nothing_to_delete_says_so() {
+    let home = tempfile::tempdir().expect("home");
+    std::fs::create_dir_all(agent_home(home.path())).expect("agent home");
+
+    let output = mlx_agent(home.path(), &["mcp", "secrets", "reset", "--yes"]);
+    let reset = printed(&output);
+    assert!(output.status.success(), "{reset}");
+    assert!(
+        reset.contains("has no encrypted credential store"),
+        "{reset}"
+    );
+    for absent in ["Deleted", "Kept", "Sign in to MCP servers again", "locked"] {
+        assert!(!reset.contains(absent), "{absent}: {reset}");
+    }
 }
 
 #[test]

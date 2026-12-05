@@ -161,61 +161,132 @@ fn migrate_summary_with_nothing_to_move_says_so_and_asks_no_rotation() {
     assert!(!summary.contains("rotate"), "{summary}");
 }
 
-fn report(removed: &[&str], key: KeyReset) -> ResetReport {
+fn report(removed: &[&str], key: KeyReset, kept: Option<&str>) -> ResetReport {
     ResetReport {
         removed: removed.iter().map(PathBuf::from).collect(),
         key,
         key_account: "credentials-key:v1:0123".to_owned(),
+        kept: kept.map(PathBuf::from),
     }
+}
+
+const ITEM: &str = "(service \"mlx-agent\", account \"credentials-key:v1:0123\")";
+const KEPT: &str = "Kept /h/credentials.json, the file store this process uses: its MCP sign-ins \
+                    and secret values are unchanged.\n";
+const SIGN_IN: &str =
+    "Sign in to MCP servers again and set their secret values again (mlx agent mcp add).\n";
+
+fn summary(removed: &[&str], key: KeyReset, kept: Option<&str>) -> String {
+    reset_summary(&report(removed, key, kept), Path::new("/h"))
 }
 
 #[test]
 fn reset_summary_says_what_happened_to_the_files_and_the_key() {
-    let deleted = reset_summary(&report(
-        &["/h/credentials.enc", "/h/credentials.enc.orphan-1"],
-        KeyReset::Deleted,
-    ));
-    assert!(
-        deleted.contains("Deleted /h/credentials.enc\n"),
-        "{deleted}"
+    assert_eq!(
+        summary(
+            &["/h/credentials.enc", "/h/credentials.enc.orphan-1"],
+            KeyReset::Deleted,
+            None
+        ),
+        format!(
+            "Deleted /h/credentials.enc\nDeleted /h/credentials.enc.orphan-1\nDeleted the \
+             keychain key item {ITEM}.\n{SIGN_IN}"
+        )
     );
-    assert!(deleted.contains("Deleted /h/credentials.enc.orphan-1\n"));
-    assert!(deleted.contains(
-        "Deleted the keychain key (service \"mlx-agent\", account \"credentials-key:v1:0123\")"
-    ));
-    assert!(
-        deleted.contains("Sign in to MCP servers again"),
-        "{deleted}"
+    assert_eq!(
+        summary(
+            &["/h/credentials.enc"],
+            KeyReset::Unavailable(UnavailableReason::NotBuilt),
+            None
+        ),
+        format!(
+            "Deleted /h/credentials.enc\nThe keychain key item {ITEM} could not be checked: this \
+             build has no keychain support; if it exists, delete it with the system keychain \
+             app.\n{SIGN_IN}"
+        )
     );
+    assert_eq!(
+        summary(
+            &["/h/credentials.enc"],
+            KeyReset::Failed(SecretsError::Locked),
+            None
+        ),
+        format!(
+            "Deleted /h/credentials.enc\nThe keychain key item {ITEM} could not be checked: the \
+             system keychain is locked; unlock it and try again.\n{SIGN_IN}"
+        )
+    );
+    assert_eq!(
+        summary(&["/h/credentials.enc.orphan-1"], KeyReset::NotFound, None),
+        format!("Deleted /h/credentials.enc.orphan-1\nThere was no keychain key item {ITEM}.\n"),
+        "set-aside copies only: the store in use lost nothing"
+    );
+    assert_eq!(
+        summary(&[], KeyReset::Deleted, None),
+        format!(
+            "/h has no encrypted credential store to delete.\nDeleted the keychain key item \
+             {ITEM}.\n"
+        )
+    );
+}
 
-    let unreachable = reset_summary(&report(
-        &["/h/credentials.enc"],
-        KeyReset::Unavailable(UnavailableReason::NotBuilt),
-    ));
-    assert!(unreachable.contains("(not-built)"), "{unreachable}");
-    assert!(unreachable.contains("account \"credentials-key:v1:0123\""));
+#[test]
+fn reset_with_nothing_to_delete_says_so() {
+    assert_eq!(
+        summary(&[], KeyReset::NotFound, None),
+        "Nothing to reset: /h has no encrypted credential store and the system keychain has no \
+         key item for it.\n"
+    );
+    assert_eq!(
+        summary(
+            &[],
+            KeyReset::Unavailable(UnavailableReason::Platform),
+            None
+        ),
+        "Nothing to reset: /h has no encrypted credential store.\n"
+    );
+}
 
-    let locked = reset_summary(&report(
-        &["/h/credentials.enc"],
-        KeyReset::Failed(SecretsError::Locked),
-    ));
-    assert!(locked.contains("was not deleted"), "{locked}");
-    assert!(locked.contains("no longer seals any file"), "{locked}");
+#[test]
+fn reset_on_a_file_store_says_credentials_json_was_kept_and_asks_for_no_sign_in() {
+    assert_eq!(
+        summary(&[], KeyReset::NotFound, Some("/h/credentials.json")),
+        format!(
+            "Nothing to reset: /h has no encrypted credential store and the system keychain has \
+             no key item for it.\n{KEPT}"
+        )
+    );
+    assert_eq!(
+        summary(
+            &[],
+            KeyReset::Failed(SecretsError::NoSession),
+            Some("/h/credentials.json")
+        ),
+        format!(
+            "/h has no encrypted credential store to delete.\nThe keychain key item {ITEM} could \
+             not be checked: Windows Credential Manager is not available in this logon session \
+             (for example an SSH key logon or a service); run mlx agent from the desktop \
+             session.\n{KEPT}"
+        )
+    );
+}
 
+#[test]
+fn reset_with_no_files_and_an_unreachable_key_store_claims_no_key_and_no_lost_sign_in() {
     for key in [
-        KeyReset::NotFound,
-        KeyReset::Unavailable(UnavailableReason::Platform),
+        KeyReset::Failed(SecretsError::Locked),
+        KeyReset::Failed(SecretsError::NoSession),
+        KeyReset::Unavailable(UnavailableReason::TempHome),
     ] {
-        assert_eq!(
-            "There was no encrypted credential store to delete.\n",
-            reset_summary(&report(&[], key))
+        let summary = summary(&[], key, None);
+        assert!(summary.contains("could not be checked"), "{summary}");
+        assert!(
+            !summary.contains("Sign in to MCP servers again"),
+            "{summary}"
         );
+        assert!(!summary.contains("no longer seals"), "{summary}");
+        assert!(!summary.contains("Nothing to reset"), "{summary}");
     }
-    let only_the_key = reset_summary(&report(&[], KeyReset::Deleted));
-    assert!(
-        only_the_key.contains("Deleted the keychain key"),
-        "{only_the_key}"
-    );
 }
 
 #[test]

@@ -387,7 +387,7 @@ A server whose ref cannot be resolved does not start and reports a status; other
 | Status | Meaning | What to do |
 |--------|---------|------------|
 | `needs_secret` | No stored value matches the ref (other file, server, or destination) | Set the value again with `mlx-agent mcp add` |
-| `credentials_locked` | The keychain is locked, refused access, or did not answer in 8 s | Unlock the keychain and retry |
+| `credentials_locked` | The keychain is locked, refused access, or did not answer in 8 s; on Windows also a logon session with no Credential Manager (an SSH key logon or a service) | Unlock the keychain and retry; on Windows run from the desktop session |
 | `credentials_moved` | `credentials.enc` was written by another agent home (copied or moved) | `mlx-agent mcp secrets rekey` (or `reset` if that home's key is gone) |
 | `credentials_reset` | The keychain lost the key; the unreadable file was set aside as `credentials.enc.orphan-<time>` | Sign in and set the values again |
 | `credentials_store_changed` | `credentials.enc` exists but this process uses the file store | Restart, or `mlx-agent mcp secrets reset` when you chose `file` |
@@ -399,7 +399,7 @@ Servers that use no stored value and offer no OAuth keep working while the store
 
 - `migrate [--scope user|project]` moves env and header values that your own `config.toml` files hold as text (the user file and the project files from the current folder up to the repo root) into the store and writes refs in their place. Values with `${VAR}` and existing refs stay; values it cannot bind (for example a server with no command or URL host, or a server or key name with characters other than letters, digits, `-`, and `_`) stay and are listed. Running it twice changes nothing. Files other tools own (`.mcp.json`, `~/.claude.json`, Cursor, plugins) are listed but never changed; their literal values keep working and count as plaintext. If git tracks a migrated project file, the old values remain in its history: rotate them.
 - `rekey` opens a `credentials.enc` copied or moved from another agent home with that home's key and re-encrypts it with this home's key. The other home's key item is left in place.
-- `reset [-y]` deletes `credentials.enc`, the `credentials.enc.orphan-*` copies, and this home's keychain key, after a `y` answer at the terminal (or with `--yes`). Every MCP sign-in and stored value in them is lost. Without a terminal it needs `--yes`.
+- `reset [-y]` deletes `credentials.enc`, the `credentials.enc.orphan-*` copies, and this home's keychain key, after a `y` answer at the terminal (or with `--yes`). Every MCP sign-in and stored value in them is lost. Without a terminal it needs `--yes`. It never deletes `credentials.json`: on the file store it says that file was kept, and it asks you to sign in again only when it deleted `credentials.enc`. With nothing to delete it prints `Nothing to reset`; when the keychain cannot be reached it says the key item could not be checked, and why.
 
 ACP clients see the same rules: `x.ai/mcp/list` describes env and header values (`kind`, `stored`, `plaintext`) without sending them, `x.ai/mcp/upsert` takes each env or header entry as `"keep"`, `{"set": "<value>"}` (stored), `{"set_plain": "<value>"}` (written as text), or `"delete"`, and `x.ai/credentials/status` returns `{store, reason, locked, protection, plaintextValues}`.
 

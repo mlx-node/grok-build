@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use xai_grok_config::CredentialStoreSetting;
 
-use crate::ENCRYPTED_FILE;
 use crate::backend::{Backend, FileBackend, ForUpdate, KeychainBackend, MemoryBackend};
 use crate::error::{Result, SecretsError};
 use crate::legacy::{LEGACY_RESET_NOTICE, remove_legacy_oauth_file};
@@ -18,6 +17,7 @@ use crate::select::{
     Backing, OsKey, Selection, SelectionReason, StoreKind, UnavailableReason, canonical_home,
     select,
 };
+use crate::{ENCRYPTED_FILE, PLAINTEXT_FILE};
 
 #[cfg(test)]
 #[path = "store_tests.rs"]
@@ -200,6 +200,10 @@ impl CredentialStore {
             },
             Err(reason) => KeyReset::Unavailable(*reason),
         };
+        let plaintext = self.inner.home.join(PLAINTEXT_FILE);
+        let kept = (self.kind() == StoreKind::File
+            && std::fs::symlink_metadata(&plaintext).is_ok())
+        .then_some(plaintext);
         tracing::warn!(
             files = removed.len(),
             "credentials: reset the encrypted store of this agent home"
@@ -208,6 +212,7 @@ impl CredentialStore {
             removed,
             key,
             key_account: key_account(&self.inner.home),
+            kept,
         })
     }
 }
@@ -231,6 +236,9 @@ pub struct ResetReport {
     pub key: KeyReset,
     /// The account of this home's key item (service [`crate::os::KEY_SERVICE`]).
     pub key_account: String,
+    /// `credentials.json` when this process uses the file store and it exists: reset never
+    /// deletes it, so its sign-ins and values stay in use.
+    pub kept: Option<PathBuf>,
 }
 
 /// What happened to the key item.
