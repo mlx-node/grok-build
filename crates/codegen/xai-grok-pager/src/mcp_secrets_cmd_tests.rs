@@ -2,6 +2,7 @@ use super::*;
 use crate::app::{Command, PagerArgs};
 use crate::mcp_cmd::{McpArgs, McpCommand};
 use clap::Parser as _;
+use xai_grok_config::mcp_servers::RefPlace;
 use xai_grok_secrets::{SecretsError, UnavailableReason};
 use xai_grok_shell::util::config::McpMigrateSkip;
 
@@ -101,7 +102,7 @@ fn reset_at_a_terminal_goes_ahead_only_on_yes() {
 fn name(server: &str, name: &str) -> McpValueName {
     McpValueName {
         server: server.to_owned(),
-        name: name.to_owned(),
+        place: RefPlace::Value(name.to_owned()),
     }
 }
 
@@ -113,6 +114,7 @@ fn migrate_summary_names_every_moved_value_and_asks_to_rotate_them() {
             migration: McpSecretsMigration {
                 moved: vec![name("github", "GITHUB_TOKEN")],
                 skipped: vec![(name("srv", "KEY"), McpMigrateSkip::NeedsSetup)],
+                flagged: Vec::new(),
             },
             tracked_by_git: false,
         },
@@ -121,6 +123,7 @@ fn migrate_summary_names_every_moved_value_and_asks_to_rotate_them() {
             migration: McpSecretsMigration {
                 moved: vec![name("linear", "X-Api-Key"), name("linear", "X-Org")],
                 skipped: Vec::new(),
+                flagged: Vec::new(),
             },
             tracked_by_git: true,
         },

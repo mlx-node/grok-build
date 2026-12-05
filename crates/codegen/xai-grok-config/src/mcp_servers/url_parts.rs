@@ -69,7 +69,8 @@ pub fn query_pairs_raw(url: &str) -> Vec<QueryPair<'_>> {
 }
 
 /// `url` with the value of each query pair for which `replace(name, raw value)` gives text
-/// replaced by that text; every other byte stays as it is. A bare `name` has no value to replace.
+/// replaced by that text; every other byte stays as it is. A bare `name` is passed with an empty
+/// raw value, and a replaced one becomes `name=text`.
 pub fn replace_query_values(
     url: &str,
     replace: impl FnMut(&str, &str) -> Option<String>,
@@ -196,19 +197,20 @@ fn split_pair(part: &str) -> QueryPair<'_> {
     }
 }
 
-/// `query` with the values `replace` gives text for replaced, every other byte kept.
+/// `query` with the values `replace` gives text for replaced, every other byte kept. An empty
+/// part is never passed.
 fn rewrite_query(query: &str, mut replace: impl FnMut(&str, &str) -> Option<String>) -> String {
     query
         .split('&')
-        .map(|part| match split_pair(part) {
-            QueryPair {
-                name,
-                value: Some(raw),
-            } => match replace(name, raw) {
+        .map(|part| {
+            let QueryPair { name, value } = split_pair(part);
+            let replaced = (!part.is_empty())
+                .then(|| replace(name, value.unwrap_or_default()))
+                .flatten();
+            match replaced {
                 Some(value) => format!("{name}={value}"),
                 None => part.to_owned(),
-            },
-            QueryPair { value: None, .. } => part.to_owned(),
+            }
         })
         .collect::<Vec<_>>()
         .join("&")

@@ -3,9 +3,9 @@
 //! Callers hold a `SessionHandle` and send `SessionCommand` messages via the internal channel.
 use super::commands::SessionCommand;
 use super::persistence::PersistenceMsg;
-use xai_acp_lib::acp;
 use std::collections::{HashMap, HashSet};
 use tokio::sync::{mpsc, oneshot};
+use xai_acp_lib::acp;
 use xai_grok_sampling_types::ReasoningEffort;
 use xai_hunk_tracker::HunkTrackerHandle;
 /// Coarse lifecycle state of a session as known to the leader/agent.
@@ -524,7 +524,7 @@ impl SessionHandle {
     pub async fn call_mcp_tool(
         &self,
         server_name: String,
-        server_url: Option<String>,
+        server_url: Option<crate::extensions::mcp::McpServerUrl>,
         tool_name: String,
         arguments: serde_json::Value,
     ) -> Result<crate::extensions::mcp::McpCallResponse, String> {

@@ -43,6 +43,16 @@ fn replacing_a_query_value_keeps_every_other_byte() {
 }
 
 #[test]
+fn a_bare_query_name_gets_the_value_it_is_given() {
+    let replaced = replace_query_values("https://h/?a=1&key&&b", |name, raw| {
+        assert!(!name.is_empty(), "an empty part is never passed");
+        (name == "key").then(|| format!("new({raw})"))
+    });
+
+    assert_eq!("https://h/?a=1&key=new()&&b", replaced);
+}
+
+#[test]
 fn a_percent_encoded_name_is_not_the_name() {
     let replaced = replace_query_values("https://h/?ke%79=v", |name, _| {
         (name == "key").then(|| "x".to_owned())

@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::path::PathBuf;
 
 use super::*;
+use crate::mcp_doctor::TargetPlace;
 use xai_grok_secrets::Credentials;
 
 const TOKEN: &str = "ghp_migrate_SENTINEL_7f3a";
@@ -70,7 +71,7 @@ fn value_of(text: &str, server: &str, field: &str, name: &str) -> String {
 fn moved(server: &str, name: &str) -> McpValueName {
     McpValueName {
         server: server.to_owned(),
-        name: name.to_owned(),
+        place: RefPlace::Value(name.to_owned()),
     }
 }
 
@@ -80,7 +81,7 @@ async fn literals_move_into_the_store_and_the_file_keeps_its_comments_and_other_
     let home = Home::new();
     home.write(CONFIG);
 
-    let migration = migrate_mcp_secrets_at(&home.config()).await.unwrap();
+    let migration = migrate_mcp_secrets_at(&home.config(), &[]).await.unwrap();
 
     assert_eq!(
         vec![
@@ -149,11 +150,11 @@ async fn literals_move_into_the_store_and_the_file_keeps_its_comments_and_other_
 async fn a_second_run_moves_nothing_and_writes_nothing() {
     let home = Home::new();
     home.write(CONFIG);
-    migrate_mcp_secrets_at(&home.config()).await.unwrap();
+    migrate_mcp_secrets_at(&home.config(), &[]).await.unwrap();
     let text = home.text();
     let store = std::fs::read(home.store_file()).unwrap();
 
-    let again = migrate_mcp_secrets_at(&home.config()).await.unwrap();
+    let again = migrate_mcp_secrets_at(&home.config(), &[]).await.unwrap();
 
     assert_eq!(McpSecretsMigration::default(), again);
     assert_eq!(text, home.text());
@@ -169,7 +170,7 @@ async fn a_file_without_literals_never_opens_the_store() {
     );
     let text = home.text();
 
-    let migration = migrate_mcp_secrets_at(&home.config()).await.unwrap();
+    let migration = migrate_mcp_secrets_at(&home.config(), &[]).await.unwrap();
 
     assert_eq!(McpSecretsMigration::default(), migration);
     assert_eq!(text, home.text());
@@ -184,7 +185,7 @@ fn the_config_is_written_only_after_the_store_holds_every_value() {
     let path = home.config();
     let seen_at_publish = Cell::new(None);
 
-    migrate_text(&path, CONFIG, &open_store, |text| {
+    migrate_text(&path, CONFIG, &[], &open_store, |text| {
         let store = open_store().unwrap().load().unwrap();
         let held: Vec<String> = store.values.values().map(|v| v.value.to_string()).collect();
         seen_at_publish.set(Some((held, text.contains(TOKEN))));
@@ -206,7 +207,7 @@ fn a_failed_config_write_takes_the_values_out_of_the_store_again() {
     let home = Home::new();
     home.write(CONFIG);
 
-    let err = migrate_text(&home.config(), CONFIG, &open_store, |_| {
+    let err = migrate_text(&home.config(), CONFIG, &[], &open_store, |_| {
         Err(std::io::Error::other("disk full"))
     })
     .unwrap_err();
@@ -227,7 +228,7 @@ fn a_store_that_cannot_be_written_leaves_the_file_as_it_is() {
         Err(McpCredentialError::Store(SecretsError::Locked))
     };
 
-    let err = migrate_text(&home.config(), CONFIG, &unavailable, |_| {
+    let err = migrate_text(&home.config(), CONFIG, &[], &unavailable, |_| {
         published.set(true);
         Ok(())
     })
@@ -265,7 +266,7 @@ env = { KEY = "cwd-dependent" }
 "#;
     home.write(config);
 
-    let migration = migrate_mcp_secrets_at(&home.config()).await.unwrap();
+    let migration = migrate_mcp_secrets_at(&home.config(), &[]).await.unwrap();
 
     assert!(migration.moved.is_empty(), "{:?}", migration.moved);
     let mut skipped = migration.skipped;
@@ -298,7 +299,7 @@ headers = { Authorization = "Bearer ${API_TOKEN:-sk-fallback-SENTINEL}", X-Mode 
 "#;
     home.write(config);
 
-    let migration = migrate_mcp_secrets_at(&home.config()).await.unwrap();
+    let migration = migrate_mcp_secrets_at(&home.config(), &[]).await.unwrap();
 
     assert!(migration.moved.is_empty(), "{:?}", migration.moved);
     assert_eq!(
@@ -320,7 +321,7 @@ async fn a_value_with_a_bare_dollar_is_moved() {
         "[mcp_servers.gh]\ncommand = \"npx\"\nenv = { PASSWORD = \"p@ss$MLX_AGENT_TEST_UNSET_WORD\" }\n",
     );
 
-    let migration = migrate_mcp_secrets_at(&home.config()).await.unwrap();
+    let migration = migrate_mcp_secrets_at(&home.config(), &[]).await.unwrap();
 
     assert_eq!(vec![moved("gh", "PASSWORD")], migration.moved);
     let secret_ref = SecretRef::parse(&value_of(&home.text(), "gh", "env", "PASSWORD")).unwrap();
@@ -336,7 +337,7 @@ async fn an_escaped_dollar_is_moved_as_one_dollar() {
     let home = Home::new();
     home.write("[mcp_servers.gh]\ncommand = \"npx\"\nenv = { PASSWORD = \"a$$b\" }\n");
 
-    let migration = migrate_mcp_secrets_at(&home.config()).await.unwrap();
+    let migration = migrate_mcp_secrets_at(&home.config(), &[]).await.unwrap();
 
     assert_eq!(vec![moved("gh", "PASSWORD")], migration.moved);
     let secret_ref = SecretRef::parse(&value_of(&home.text(), "gh", "env", "PASSWORD")).unwrap();
@@ -354,7 +355,7 @@ async fn a_value_naming_a_set_variable_stays_and_is_reported() {
     );
     home.write(&config);
 
-    let migration = migrate_mcp_secrets_at(&home.config()).await.unwrap();
+    let migration = migrate_mcp_secrets_at(&home.config(), &[]).await.unwrap();
 
     assert!(migration.moved.is_empty(), "{:?}", migration.moved);
     assert_eq!(
@@ -379,7 +380,7 @@ async fn a_project_file_binds_its_values_to_the_project() {
     )
     .unwrap();
 
-    let migration = migrate_mcp_secrets_at(&path).await.unwrap();
+    let migration = migrate_mcp_secrets_at(&path, &[]).await.unwrap();
 
     assert_eq!(vec![moved("gh", "TOKEN")], migration.moved);
     let text = std::fs::read_to_string(&path).unwrap();
@@ -396,11 +397,286 @@ async fn an_unparseable_file_is_refused_and_left_alone() {
     let broken = format!("[mcp_servers.gh]\nenv = {{ T = \"{TOKEN} }}\n");
     home.write(&broken);
 
-    let err = migrate_mcp_secrets_at(&home.config()).await.unwrap_err();
+    let err = migrate_mcp_secrets_at(&home.config(), &[])
+        .await
+        .unwrap_err();
 
     assert!(err.to_string().contains("unparseable"), "{err}");
     assert!(err.to_string().contains("line 2, column"), "{err}");
     assert!(!err.to_string().contains(TOKEN), "{err}");
     assert_eq!(broken, home.text());
     assert!(!home.store_file().exists());
+}
+
+const DSN: &str = "postgres://app:pg_migrate_SENTINEL_5d1e@db.internal/app";
+
+fn selected(server: &str, place: RefPlace) -> McpValueName {
+    McpValueName {
+        server: server.to_owned(),
+        place,
+    }
+}
+
+fn dest_of(text: &str, server: &str) -> String {
+    let configs = parse_mcp_servers_from_toml(&toml::from_str(text).unwrap());
+    configs[server].secret_dest(server).unwrap()
+}
+
+fn arg_ref(text: &str, server: &str, position: usize) -> SecretRef {
+    let root: toml::Value = toml::from_str(text).unwrap();
+    SecretRef::parse(
+        root["mcp_servers"][server]["args"][position - 1]
+            .as_str()
+            .unwrap(),
+    )
+    .expect("an arg ref")
+}
+
+fn is_bound(store: &Credentials, secret_ref: &SecretRef, server: &str, dest: &str) -> bool {
+    store.value_is_bound(
+        secret_ref,
+        ValueBinding {
+            origin: "user",
+            server,
+            dest,
+        },
+    )
+}
+
+/// A stdio destination hashes the args as written, so moving one changes it: the refs the
+/// server already holds move to the new destination with it.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_named_argument_moves_and_the_servers_env_refs_are_rebound() {
+    let home = Home::new();
+    home.write(&format!(
+        "[mcp_servers.pg]\ncommand = \"npx\"\n\
+         args = [\"-y\", \"server-postgres\", \"{DSN}\"] # the database\n\
+         env = {{ TOKEN = \"{TOKEN}\" }}\n"
+    ));
+    migrate_mcp_secrets_at(&home.config(), &[]).await.unwrap();
+    let before = home.text();
+    let token_ref = SecretRef::parse(&value_of(&before, "pg", "env", "TOKEN")).unwrap();
+    assert!(is_bound(
+        &home.store(),
+        &token_ref,
+        "pg",
+        &dest_of(&before, "pg")
+    ));
+
+    let migration = migrate_mcp_secrets_at(&home.config(), &[selected("pg", RefPlace::Arg(3))])
+        .await
+        .unwrap();
+
+    assert_eq!(vec![selected("pg", RefPlace::Arg(3))], migration.moved);
+    assert!(migration.skipped.is_empty(), "{:?}", migration.skipped);
+    let after = home.text();
+    assert!(!after.contains(DSN), "{after}");
+    assert!(after.contains("# the database"), "{after}");
+    let dsn_ref = arg_ref(&after, "pg", 3);
+    assert_eq!((SecretRefKind::Arg, "3"), (dsn_ref.kind(), dsn_ref.name()));
+    let new_dest = dest_of(&after, "pg");
+    assert_ne!(dest_of(&before, "pg"), new_dest);
+    let store = home.store();
+    assert_eq!(DSN, store.values[&dsn_ref.id()].value.as_str());
+    assert!(is_bound(&store, &dsn_ref, "pg", &new_dest));
+    assert!(is_bound(&store, &token_ref, "pg", &new_dest));
+}
+
+/// A query value is stored as the server gets it, decoded, and the rest of the URL keeps its bytes.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_named_query_value_moves_decoded() {
+    let home = Home::new();
+    home.write(
+        "[mcp_servers.api]\n\
+         url = \"https://mcp.example.test/mcp?team=a%20b&api_key=lin_api_migrate%5FSENTINEL_2b9c&x\"\n",
+    );
+
+    let migration = migrate_mcp_secrets_at(
+        &home.config(),
+        &[selected("api", RefPlace::Query("api_key".to_owned()))],
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        vec![selected("api", RefPlace::Query("api_key".to_owned()))],
+        migration.moved
+    );
+    let text = home.text();
+    let root: toml::Value = toml::from_str(&text).unwrap();
+    let url = root["mcp_servers"]["api"]["url"].as_str().unwrap();
+    let (head, rest) = url.split_once("api_key=").unwrap();
+    let (written, tail) = rest.split_once('&').unwrap();
+    assert_eq!(
+        ("https://mcp.example.test/mcp?team=a%20b&", "x"),
+        (head, tail)
+    );
+    let secret_ref = SecretRef::parse(written).expect("a query ref");
+    assert_eq!(
+        (SecretRefKind::Query, "api_key"),
+        (secret_ref.kind(), secret_ref.name())
+    );
+    let store = home.store();
+    assert_eq!(API_KEY, store.values[&secret_ref.id()].value.as_str());
+    assert!(is_bound(&store, &secret_ref, "api", &dest_of(&text, "api")));
+}
+
+/// Without a selection nothing in args or URLs moves; what looks like a secret is reported with
+/// the place a selection names.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_flagged_argument_not_named_is_reported_with_its_flag() {
+    let home = Home::new();
+    let config = format!(
+        "[mcp_servers.pg]\ncommand = \"npx\"\nargs = [\"--token\", \"{TOKEN}\"]\n\n\
+         [mcp_servers.api]\nurl = \"https://user:{API_KEY}@mcp.example.test/mcp\"\n"
+    );
+    home.write(&config);
+
+    let migration = migrate_mcp_secrets_at(&home.config(), &[]).await.unwrap();
+
+    assert_eq!(
+        McpSecretsMigration {
+            moved: Vec::new(),
+            skipped: Vec::new(),
+            flagged: vec![
+                (
+                    "pg".to_owned(),
+                    TargetFinding {
+                        place: TargetPlace::Arg(2),
+                        what: "the value of --token".to_owned(),
+                    }
+                ),
+                (
+                    "api".to_owned(),
+                    TargetFinding {
+                        place: TargetPlace::Password,
+                        what: "password".to_owned(),
+                    }
+                ),
+            ],
+        },
+        migration
+    );
+    assert_eq!(config, home.text());
+    assert!(!home.store_file().exists());
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_named_argument_that_is_not_a_literal_is_skipped() {
+    let home = Home::new();
+    let config = "[mcp_servers.pg]\ncommand = \"npx\"\n\
+                  args = [\"${DB_URL}\", \"secret:mcp.pg.arg.2.0a1b2c3d\", \"\"]\n\n\
+                  [mcp_servers.api]\nurl = \"https://h.test/mcp?k=1&k=2&bad=%ff&bare\"\n";
+    home.write(config);
+    let query = |name: &str| RefPlace::Query(name.to_owned());
+    let selections = [
+        selected("pg", RefPlace::Arg(1)),
+        selected("pg", RefPlace::Arg(2)),
+        selected("pg", RefPlace::Arg(3)),
+        selected("pg", RefPlace::Arg(4)),
+        selected("pg", RefPlace::Arg(0)),
+        selected("pg", query("k")),
+        selected("api", RefPlace::Arg(1)),
+        selected("api", query("k")),
+        selected("api", query("bad")),
+        selected("api", query("bare")),
+        selected("api", query("missing")),
+    ];
+
+    let migration = migrate_mcp_secrets_at(&home.config(), &selections)
+        .await
+        .unwrap();
+
+    assert!(migration.moved.is_empty(), "{:?}", migration.moved);
+    assert_eq!(
+        vec![
+            (
+                selected("api", RefPlace::Arg(1)),
+                McpMigrateSkip::WrongTransport
+            ),
+            (selected("api", query("k")), McpMigrateSkip::NoSuchPlace),
+            (selected("api", query("bad")), McpMigrateSkip::NotALiteral),
+            (selected("api", query("bare")), McpMigrateSkip::NotALiteral),
+            (
+                selected("api", query("missing")),
+                McpMigrateSkip::NoSuchPlace
+            ),
+            (
+                selected("pg", RefPlace::Arg(1)),
+                McpMigrateSkip::NotALiteral
+            ),
+            (
+                selected("pg", RefPlace::Arg(2)),
+                McpMigrateSkip::NotALiteral
+            ),
+            (
+                selected("pg", RefPlace::Arg(3)),
+                McpMigrateSkip::NotALiteral
+            ),
+            (
+                selected("pg", RefPlace::Arg(4)),
+                McpMigrateSkip::NoSuchPlace
+            ),
+            (
+                selected("pg", RefPlace::Arg(0)),
+                McpMigrateSkip::NoSuchPlace
+            ),
+            (selected("pg", query("k")), McpMigrateSkip::WrongTransport),
+        ],
+        {
+            let mut skipped = migration.skipped;
+            skipped.sort_by(|a, b| a.0.server.cmp(&b.0.server));
+            skipped
+        }
+    );
+    assert!(migration.flagged.is_empty(), "{:?}", migration.flagged);
+    assert_eq!(config, home.text());
+    assert!(!home.store_file().exists());
+}
+
+#[test]
+#[serial_test::serial]
+fn a_failed_publish_rebinds_back() {
+    let home = Home::new();
+    home.write(&format!(
+        "[mcp_servers.pg]\ncommand = \"npx\"\nargs = [\"{DSN}\"]\nenv = {{ TOKEN = \"{TOKEN}\" }}\n"
+    ));
+    migrate_text(&home.config(), &home.text(), &[], &open_store, |text| {
+        std::fs::write(home.config(), text)
+    })
+    .unwrap();
+    let before = home.text();
+    let token_ref = SecretRef::parse(&value_of(&before, "pg", "env", "TOKEN")).unwrap();
+    let rebound_at_publish = Cell::new(false);
+
+    let err = migrate_text(
+        &home.config(),
+        &before,
+        &[selected("pg", RefPlace::Arg(1))],
+        &open_store,
+        |text| {
+            let store = open_store().unwrap().load().unwrap();
+            rebound_at_publish.set(is_bound(&store, &token_ref, "pg", &dest_of(text, "pg")));
+            Err(std::io::Error::other("disk full"))
+        },
+    )
+    .unwrap_err();
+
+    assert!(err.to_string().contains("disk full"), "{err}");
+    assert!(
+        rebound_at_publish.get(),
+        "bound to the new destination before publish"
+    );
+    let store = home.store();
+    assert_eq!(
+        1,
+        store.values.len(),
+        "the moved argument is taken out again"
+    );
+    assert!(is_bound(&store, &token_ref, "pg", &dest_of(&before, "pg")));
+    assert_eq!(before, home.text());
 }

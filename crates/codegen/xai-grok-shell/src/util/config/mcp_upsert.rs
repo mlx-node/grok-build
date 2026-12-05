@@ -1,8 +1,11 @@
-//! Write one MCP server definition whose env or header values may be stored secrets.
+//! Write one MCP server definition whose env or header values, args or URL query values may be
+//! stored secrets.
 //!
 //! ```text
+//! target secrets ─► a new ref at each argument / query value ─► destination of the result
 //! config lock ─► read config ─► entry: keep → saved text · set → new ref · set_plain → text
-//!   └► store lock: each kept ref still bound to this origin, server and destination?
+//!   └► store lock: each kept ref (env, header, argument, query value) still bound to this
+//!                  origin, server and destination?
 //!                  new values in ─► publish config (a failed publish takes them out again)
 //!   └► re-read config: old refs no entry uses any more ─► out of the store
 //! ```
@@ -16,7 +19,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use toml::Value as TomlValue;
 use toml::map::Map as TomlMap;
-use xai_grok_config::mcp_servers::{McpServerSource, SecretOrigin, SecretRef, SecretRefKind};
+use xai_grok_config::mcp_servers::{
+    McpServerSource, RefPlace, SecretOrigin, SecretRef, SecretRefKind, query_pairs_raw,
+    replace_query_values,
+};
 use xai_grok_mcp::credentials::{McpCredentialError, open_store};
 use xai_grok_secrets::{CredentialStore, SecretsError, ValueBinding, Zeroizing, new_ref};
 
@@ -50,11 +56,29 @@ impl fmt::Debug for McpValueEdit {
 }
 
 /// A server definition to write. Its env or header map is built from `values` alone (a name not
-/// listed is dropped); whatever `config` holds there is ignored.
-#[derive(Debug)]
+/// listed is dropped); whatever `config` holds there is ignored. Its args and URL are written as
+/// `config` has them, with a new ref at each place of `target_secrets`; a ref already in them is
+/// kept only while its value is bound to the server's destination.
 pub struct McpServerUpsert {
     pub config: McpServerConfig,
     pub values: BTreeMap<String, McpValueEdit>,
+    /// Arguments (stdio) or URL query values (HTTP) to store.
+    pub target_secrets: Vec<(RefPlace, Zeroizing<String>)>,
+}
+
+impl fmt::Debug for McpServerUpsert {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let places: Vec<String> = self
+            .target_secrets
+            .iter()
+            .map(|(place, _)| place.label())
+            .collect();
+        f.debug_struct("McpServerUpsert")
+            .field("config", &self.config)
+            .field("values", &self.values)
+            .field("target_secrets", &places)
+            .finish()
+    }
 }
 
 impl McpServerUpsert {
@@ -66,7 +90,11 @@ impl McpServerUpsert {
             .flatten()
             .map(|(key, value)| (key, McpValueEdit::SetPlain(value)))
             .collect();
-        McpServerUpsert { config, values }
+        McpServerUpsert {
+            config,
+            values,
+            target_secrets: Vec::new(),
+        }
     }
 }
 
@@ -90,6 +118,11 @@ pub enum McpUpsertError {
          absolute path, or a URL with a host); store them as plain values instead"
     )]
     NoDestination,
+    #[error(
+        "{place}: the server has no such place to store a value at (an argument of a stdio \
+         server, or a URL query parameter written once in an HTTP server's URL)"
+    )]
+    NoSuchPlace { place: String },
     #[error("{0}")]
     Store(McpCredentialError),
     #[error(transparent)]
@@ -103,7 +136,8 @@ impl McpUpsertError {
             McpUpsertError::SecretRebindRequired { .. } => "secret_rebind_required",
             McpUpsertError::KeepMissing { .. }
             | McpUpsertError::InvalidSecretName { .. }
-            | McpUpsertError::NoDestination => "invalid_secret_field",
+            | McpUpsertError::NoDestination
+            | McpUpsertError::NoSuchPlace { .. } => "invalid_secret_field",
             McpUpsertError::Store(e) => e.status(),
             McpUpsertError::Config(_) => "config_error",
         }
@@ -133,13 +167,23 @@ pub async fn upsert_mcp_server_at(
     name: &str,
     upsert: McpServerUpsert,
 ) -> Result<McpServerConfig, McpUpsertError> {
-    let McpServerUpsert { mut config, values } = upsert;
+    let McpServerUpsert {
+        mut config,
+        values,
+        target_secrets,
+    } = upsert;
     let kind = match config.transport {
         McpServerTransportConfig::Stdio { .. } => SecretRefKind::Env,
         McpServerTransportConfig::StreamableHttp { .. } => SecretRefKind::Header,
     };
     *transport_values_mut(&mut config.transport) = None;
+    let placed = place_target_secrets(&mut config, name, target_secrets)?;
+    let kept_targets = target_refs(&config)
+        .into_iter()
+        .filter(|(_, secret_ref)| !placed.iter().any(|(new, _)| new == secret_ref))
+        .collect::<Vec<_>>();
     let origin = config_file_origin(path);
+    // After the new refs are in place: a stdio destination hashes the args as written.
     let dest = config.secret_dest(name);
     let plan = Arc::new(Mutex::new(StorePlan::default()));
     let written_config = Arc::new(Mutex::new(None));
@@ -157,8 +201,9 @@ pub async fn upsert_mcp_server_at(
             let old = servers.get(&name);
             let saved = saved_values(old, kind);
             let mut next = StorePlan {
+                kept: kept_targets,
+                new: placed,
                 old_ids: entry_ref_ids(old),
-                ..StorePlan::default()
             };
             let mut written = HashMap::new();
             for (key, edit) in values {
@@ -369,6 +414,75 @@ fn transport_values_mut(
     }
 }
 
+/// Write a new ref of `name` at each place of `targets` in `config`'s args or URL; returns the
+/// refs with the values to store under them.
+pub(super) fn place_target_secrets(
+    config: &mut McpServerConfig,
+    name: &str,
+    targets: Vec<(RefPlace, Zeroizing<String>)>,
+) -> Result<Vec<(SecretRef, Zeroizing<String>)>, McpUpsertError> {
+    let mut placed = Vec::with_capacity(targets.len());
+    for (place, value) in targets {
+        let no_such_place = || McpUpsertError::NoSuchPlace {
+            place: place.label(),
+        };
+        let kind = match (&place, &config.transport) {
+            (RefPlace::Arg(_), McpServerTransportConfig::Stdio { .. }) => SecretRefKind::Arg,
+            (RefPlace::Query(_), McpServerTransportConfig::StreamableHttp { .. }) => {
+                SecretRefKind::Query
+            }
+            _ => return Err(no_such_place()),
+        };
+        let secret_ref = new_ref(name, kind, &place.ref_name())
+            .ok_or_else(|| McpUpsertError::InvalidSecretName { key: place.label() })?;
+        let text = secret_ref.to_string();
+        match (&place, &mut config.transport) {
+            (RefPlace::Arg(position), McpServerTransportConfig::Stdio { args, .. }) => {
+                let arg = position
+                    .checked_sub(1)
+                    .and_then(|index| args.get_mut(index))
+                    .ok_or_else(no_such_place)?;
+                *arg = text;
+            }
+            (RefPlace::Query(param), McpServerTransportConfig::StreamableHttp { url, .. }) => {
+                let written = query_pairs_raw(url)
+                    .iter()
+                    .filter(|pair| pair.name == param)
+                    .count();
+                if written != 1 {
+                    return Err(no_such_place());
+                }
+                *url = replace_query_values(url, |name, _| (name == param).then(|| text.clone()));
+            }
+            _ => return Err(no_such_place()),
+        }
+        placed.push((secret_ref, value));
+    }
+    Ok(placed)
+}
+
+/// Each whole-value ref in `config`'s args or URL query values, labelled by its place.
+fn target_refs(config: &McpServerConfig) -> Vec<(String, SecretRef)> {
+    match &config.transport {
+        McpServerTransportConfig::Stdio { args, .. } => args
+            .iter()
+            .enumerate()
+            .filter_map(|(index, arg)| {
+                Some((RefPlace::Arg(index + 1).label(), SecretRef::parse(arg)?))
+            })
+            .collect(),
+        McpServerTransportConfig::StreamableHttp { url, .. } => query_pairs_raw(url)
+            .into_iter()
+            .filter_map(|pair| {
+                Some((
+                    RefPlace::Query(pair.name.to_owned()).label(),
+                    SecretRef::parse(pair.value?)?,
+                ))
+            })
+            .collect(),
+    }
+}
+
 /// The saved entry's values of `kind`, as written (refs and `${VAR}` unexpanded).
 fn saved_values(entry: Option<&TomlValue>, kind: SecretRefKind) -> BTreeMap<String, String> {
     let field = match kind {
@@ -387,13 +501,35 @@ fn saved_values(entry: Option<&TomlValue>, kind: SecretRefKind) -> BTreeMap<Stri
         .collect()
 }
 
-/// Store ids of every whole-value ref in one server entry's env and headers.
+/// The keys a server entry may write its URL under.
+pub(super) const URL_KEYS: [&str; 3] = ["url", "urlTemplate", "url_template"];
+
+/// Store ids of every whole-value ref in one server entry's env, headers, args and URL query
+/// values.
 pub(super) fn entry_ref_ids(entry: Option<&TomlValue>) -> BTreeSet<String> {
-    ["env", "headers"]
+    let Some(entry) = entry else {
+        return BTreeSet::new();
+    };
+    let values = ["env", "headers"]
         .into_iter()
-        .filter_map(|field| entry?.get(field)?.as_table())
+        .filter_map(|field| entry.get(field)?.as_table())
         .flatten()
-        .filter_map(|(_, value)| SecretRef::parse(value.as_str()?))
+        .filter_map(|(_, value)| value.as_str());
+    let args = entry
+        .get("args")
+        .and_then(TomlValue::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(TomlValue::as_str);
+    let query_values = URL_KEYS
+        .into_iter()
+        .filter_map(|key| entry.get(key)?.as_str())
+        .flat_map(query_pairs_raw)
+        .filter_map(|pair| pair.value);
+    values
+        .chain(args)
+        .chain(query_values)
+        .filter_map(SecretRef::parse)
         .map(|secret_ref| secret_ref.id())
         .collect()
 }

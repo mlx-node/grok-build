@@ -5,7 +5,8 @@ use std::path::Path;
 
 use serde::Serialize;
 use xai_grok_config::mcp_servers::{
-    McpServerOrigin, SecretBindings, SessionMcpTier, has_secret_refs,
+    McpServerOrigin, SecretBindings, SessionMcpTier, WrittenTarget, has_secret_refs,
+    redact_urls_in_text,
 };
 use xai_grok_tools::types::config_source::ConfigSource;
 
@@ -15,10 +16,27 @@ use crate::session::mcp_servers;
 #[path = "mcp_doctor_secrets.rs"]
 mod secrets;
 
+pub use secrets::{TargetFinding, TargetPlace};
+
 /// `url` as the doctor shows it: a password, token-like path segments and secret-looking query
 /// values replaced.
 pub fn displayed_url(url: &str) -> String {
     secrets::scan_url(url).0
+}
+
+/// Where `target` holds text that looks like a secret.
+pub fn target_findings(target: &WrittenTarget) -> Vec<TargetFinding> {
+    secrets::scan_target(target).findings
+}
+
+fn target_line(target: &WrittenTarget) -> String {
+    match target {
+        WrittenTarget::Command { command, args } => std::iter::once(command.as_str())
+            .chain(args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" "),
+        WrittenTarget::Url(url) => url.clone(),
+    }
 }
 
 // ── Report types ────────────────────────────────────────────────
@@ -360,7 +378,11 @@ async fn check_tools_list(server_name: &str, service: &mcp_servers::McpService) 
             server_name,
             result.tools.iter().map(|tool| tool.name.as_ref()),
         ),
-        Err(e) => Check::fail("tools/list failed", e.to_string(), "check server logs"),
+        Err(e) => Check::fail(
+            "tools/list failed",
+            redact_urls_in_text(&e.to_string()),
+            "check server logs",
+        ),
     }
 }
 
@@ -412,13 +434,19 @@ fn format_mcp_error(label: &str, err: &mcp_servers::McpError) -> Check {
         ),
         McpError::SpawnFailed { source, .. } => Check::fail(
             "spawn failed",
-            source.to_string(),
+            redact_urls_in_text(&source.to_string()),
             "check command and permissions",
         ),
-        McpError::HandshakeFailed { source, .. } => {
-            Check::fail("handshake failed", source.to_string(), "check server logs")
-        }
-        _ => Check::fail(label, err.to_string(), "check server logs"),
+        McpError::HandshakeFailed { source, .. } => Check::fail(
+            "handshake failed",
+            redact_urls_in_text(&source.to_string()),
+            "check server logs",
+        ),
+        _ => Check::fail(
+            label,
+            redact_urls_in_text(&err.to_string()),
+            "check server logs",
+        ),
     }
 }
 
@@ -468,24 +496,44 @@ fn skip_verdict_checks(
     checks
 }
 
-/// The transport, the target as shown (secret-looking parts replaced) and its warnings.
-fn describe_server(server: &xai_acp_lib::acp::McpServer) -> (String, String, Vec<String>) {
-    let scan = secrets::scan_target(server);
+/// The transport, the target as written (secret-looking parts replaced) and its warnings.
+/// `written` is the definition as its config file has it; without one the loaded definition is
+/// described.
+fn describe_server(
+    server: &xai_acp_lib::acp::McpServer,
+    written: Option<&WrittenTarget>,
+) -> (String, String, Vec<String>) {
+    let name = mcp_servers::mcp_server_name(server);
+    let scan = written
+        .cloned()
+        .or_else(|| WrittenTarget::of_loaded(server))
+        .map(|target| secrets::scan_target(&target));
+    let (target, warnings) = match scan {
+        Some(scan) => (
+            target_line(&scan.shown),
+            scan.findings
+                .iter()
+                .map(|finding| finding.warning(name))
+                .collect(),
+        ),
+        None => (String::new(), Vec::new()),
+    };
     (
         mcp_servers::mcp_transport_str(server).to_string(),
-        scan.target,
-        scan.warnings,
+        target,
+        warnings,
     )
 }
 
 async fn check_server(
     server: xai_acp_lib::acp::McpServer,
+    written: Option<&WrittenTarget>,
     source_label: &str,
     cwd: &Path,
     secret_bindings: &SecretBindings,
 ) -> McpServerStatus {
     let name = mcp_servers::mcp_server_name(&server).to_string();
-    let (transport, target, warnings) = describe_server(&server);
+    let (transport, target, warnings) = describe_server(&server, written);
 
     let mut checks = Vec::new();
 
@@ -786,6 +834,26 @@ pub async fn run_doctor(cwd: &Path, name_filter: Option<&str>) -> DoctorReport {
     // doctor's verdicts match what actually loads.
     let blocked = policy_blocked_reasons(&to_probe, &project_names, ms);
 
+    // Targets are shown as the config files write them: `${VAR}` unexpanded, refs as refs.
+    let written: HashMap<String, WrittenTarget> = {
+        let cwd = cwd.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            crate::util::config::configured_mcp_server_values(
+                &cwd,
+                &xai_grok_tools::types::compat::CompatConfig::default(),
+            )
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "MCP config description task failed");
+            HashMap::new()
+        })
+        .into_iter()
+        .map(|(name, values)| (name, values.target))
+        .collect()
+    };
+    let written = &written;
+
     use futures::StreamExt;
     let results: Vec<McpServerStatus> = futures::stream::iter(to_probe)
         .map(|d| {
@@ -797,9 +865,10 @@ pub async fn run_doctor(cwd: &Path, name_filter: Option<&str>) -> DoctorReport {
             let disabled = disabled_names.contains(&name);
             let untrusted = untrusted_project.contains(&name);
             async move {
+                let written = written.get(&name);
                 let skip_checks = skip_verdict_checks(block_detail, untrusted, disabled);
                 if !skip_checks.is_empty() {
-                    let (transport, target, warnings) = describe_server(&d.server);
+                    let (transport, target, warnings) = describe_server(&d.server, written);
                     return McpServerStatus {
                         name,
                         transport,
@@ -810,7 +879,7 @@ pub async fn run_doctor(cwd: &Path, name_filter: Option<&str>) -> DoctorReport {
                         warnings,
                     };
                 }
-                check_server(d.server, &label, cwd, secret_bindings).await
+                check_server(d.server, written, &label, cwd, secret_bindings).await
             }
         })
         .buffer_unordered(PROBE_CONCURRENCY)
@@ -1094,7 +1163,7 @@ mod tests {
             xai_acp_lib::acp::McpServerStdio::new("srv", "npx")
                 .args(vec!["--api-key".to_owned(), SENTINEL.to_owned()]),
         );
-        let (transport, target, warnings) = describe_server(&server);
+        let (transport, target, warnings) = describe_server(&server, None);
         let report = McpServerStatus {
             name: "srv".to_owned(),
             transport,

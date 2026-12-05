@@ -68,7 +68,7 @@ async fn run_migrate(scope: Option<McpScope>) -> Result<()> {
         if !path.is_file() {
             continue;
         }
-        let migration = xai_grok_shell::util::config::migrate_mcp_secrets_at(&path)
+        let migration = xai_grok_shell::util::config::migrate_mcp_secrets_at(&path, &[])
             .await
             .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
         let tracked_by_git =
@@ -148,7 +148,7 @@ fn foreign_plaintext(cwd: &Path) -> Vec<(String, &'static str, Vec<String>)> {
 fn qualified(names: &[McpValueName]) -> String {
     names
         .iter()
-        .map(|value| format!("{}.{}", value.server, value.name))
+        .map(McpValueName::qualified)
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -166,7 +166,11 @@ fn migrate_summary(
     let mut out = String::new();
     let mut moved_total = 0;
     for file in files {
-        let McpSecretsMigration { moved, skipped } = &file.migration;
+        let McpSecretsMigration {
+            moved,
+            skipped,
+            flagged: _,
+        } = &file.migration;
         if !moved.is_empty() {
             moved_total += moved.len();
             out.push_str(&format!(
@@ -178,10 +182,9 @@ fn migrate_summary(
         }
         for (value, skip) in skipped {
             out.push_str(&format!(
-                "{}: left {}.{} as text: {}\n",
+                "{}: left {} as text: {}\n",
                 file.path.display(),
-                value.server,
-                value.name,
+                value.qualified(),
                 skip.describe()
             ));
         }

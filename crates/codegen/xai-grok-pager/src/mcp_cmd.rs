@@ -235,13 +235,16 @@ async fn run_list(json: bool, show_values: bool) -> Result<()> {
             })
             .await?
         };
-        let rows = xai_grok_shell::extensions::mcp::value_rows(&described).await;
+        let written = xai_grok_shell::extensions::mcp::written_servers(&described).await;
         let payload: serde_json::Value = servers
             .iter()
             .map(|(name, (config, scope))| {
                 let mut entry = list_json_config(
                     config,
-                    rows.get(name).map(Vec::as_slice).unwrap_or_default(),
+                    written
+                        .get(name)
+                        .map(|server| server.rows.as_slice())
+                        .unwrap_or_default(),
                     show_values,
                 );
                 if let Some(obj) = entry.as_object_mut() {
@@ -645,7 +648,14 @@ fn into_upsert(
             Some((key, edit))
         })
         .collect();
-    (McpServerUpsert { config, values }, stored)
+    (
+        McpServerUpsert {
+            config,
+            values,
+            target_secrets: Vec::new(),
+        },
+        stored,
+    )
 }
 
 /// Validate an `mcp add` request and build the transport config.

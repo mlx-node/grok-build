@@ -4,8 +4,8 @@ use super::acp_types::*;
 use super::plan_mode::PromptMode;
 use crate::extensions::notification::SessionNotification;
 use crate::session::signals::TurnDeltaSnapshot;
-use xai_acp_lib::acp;
 use tokio::sync::oneshot;
+use xai_acp_lib::acp;
 use xai_grok_tools::types::skill_discovery_tracker::SkillUpdateKind;
 /// Structured context for a cancelled turn.
 /// Clients deserialize into this same type.
@@ -683,7 +683,7 @@ pub enum SessionCommand {
     /// Client-driven MCP tool call outside the LLM loop.
     CallMcpTool {
         server_name: String,
-        server_url: Option<String>,
+        server_url: Option<crate::extensions::mcp::McpServerUrl>,
         tool_name: String,
         arguments: serde_json::Value,
         respond_to: oneshot::Sender<Result<crate::extensions::mcp::McpCallResponse, String>>,

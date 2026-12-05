@@ -19,6 +19,8 @@ use xai_grok_mcp::rmcp;
 // `wire::MCP_CALL` is the one cross-SDK contract literal; the agent-only siblings live in `mcp_methods` below
 use xai_grok_mcp::wire;
 
+use xai_grok_config::mcp_servers::WrittenTarget;
+
 use super::{ExtResult, parse_params, to_ext_response};
 
 /// Agent-only `x.ai/mcp/*` ACP method/notification names. Unlike [`wire::MCP_CALL`] (the cross-SDK contract, which stays in `xai_grok_mcp::wire`), these methods are NOT spoken by the SDK.
@@ -94,8 +96,9 @@ pub struct McpServerEntry {
 
 /// MCP server config for the `mcp/list` catalog response.
 /// Distinct from `acp::McpServer` (session/new input): no env or header value is ever sent, only
-/// what each one is ([`McpValueEntry`]); HTTP also has `scope`, `scope_id`, and `scope_name` for
-/// connector selection.
+/// what each one is ([`McpValueEntry`]); the URL, command and args are as the config file writes
+/// them (`${VAR}` unexpanded, refs as refs). HTTP also has `scope`, `scope_id`, and `scope_name`
+/// for connector selection.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum McpServerConfig {
@@ -141,34 +144,63 @@ pub struct McpValueEntry {
     pub env_var: Option<String>,
 }
 
-/// [`McpValueEntry`] rows of each local server, by name.
-pub type McpValueEntries = HashMap<String, Vec<McpValueEntry>>;
+/// One local server as its config file writes it: its command and args or URL (`${VAR}`
+/// unexpanded, refs as refs), and the [`McpValueEntry`] rows of its env or header values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpWrittenServer {
+    pub target: WrittenTarget,
+    pub rows: Vec<McpValueEntry>,
+}
 
-/// The value rows of the local servers `load_mcp_servers` reads for `cwd`; see
-/// [`value_rows`].
-pub(crate) async fn mcp_value_entries(
+/// [`McpWrittenServer`] of each local server, by name.
+pub type McpWrittenServers = HashMap<String, McpWrittenServer>;
+
+/// The local servers `load_mcp_servers` reads for `cwd`, as written; see [`written_servers`].
+pub(crate) async fn mcp_written_servers(
     cwd: std::path::PathBuf,
     compat: xai_grok_tools::types::compat::CompatConfig,
-) -> McpValueEntries {
-    match tokio::task::spawn_blocking(move || {
-        crate::util::config::configured_mcp_server_values(&cwd, &compat)
-    })
-    .await
-    {
-        Ok(described) => value_rows(&described).await,
-        Err(e) => {
-            tracing::warn!(error = %e, "MCP value description task failed");
-            McpValueEntries::new()
-        }
+) -> McpWrittenServers {
+    match described_servers(cwd, compat).await {
+        Some(described) => written_servers(&described).await,
+        None => McpWrittenServers::new(),
     }
 }
 
-/// The rows of `described`. A `secret-ref` is `stored` only when the credential store holds its
-/// value for this definition's origin and destination; the store is read only when some ref could
-/// resolve, and an unreadable store lists every ref as not stored.
-pub async fn value_rows(
+/// The URL each local server `load_mcp_servers` reads for `cwd` has in its config file, by name;
+/// servers that run a command are left out.
+pub(crate) async fn mcp_written_urls(
+    cwd: std::path::PathBuf,
+    compat: xai_grok_tools::types::compat::CompatConfig,
+) -> HashMap<String, String> {
+    described_servers(cwd, compat)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(name, values)| match values.target {
+            WrittenTarget::Url(url) => Some((name, url)),
+            WrittenTarget::Command { .. } => None,
+        })
+        .collect()
+}
+
+async fn described_servers(
+    cwd: std::path::PathBuf,
+    compat: xai_grok_tools::types::compat::CompatConfig,
+) -> Option<HashMap<String, xai_grok_config::mcp_servers::McpServerValues>> {
+    tokio::task::spawn_blocking(move || {
+        crate::util::config::configured_mcp_server_values(&cwd, &compat)
+    })
+    .await
+    .inspect_err(|e| tracing::warn!(error = %e, "MCP config description task failed"))
+    .ok()
+}
+
+/// `described` with the rows of each server. A `secret-ref` is `stored` only when the credential
+/// store holds its value for this definition's origin and destination; the store is read only when
+/// some ref could resolve, and an unreadable store lists every ref as not stored.
+pub async fn written_servers(
     described: &HashMap<String, xai_grok_config::mcp_servers::McpServerValues>,
-) -> McpValueEntries {
+) -> McpWrittenServers {
     let (slots, at) = ref_slots(described);
     let stored = match xai_grok_mcp::stored_secret_refs(slots).await {
         Ok(answers) => at
@@ -185,7 +217,7 @@ pub async fn value_rows(
             HashSet::new()
         }
     };
-    value_entries(described, &stored)
+    written_server_entries(described, &stored)
 }
 
 /// The refs that can resolve (an origin that may use stored values, a known destination), with
@@ -217,10 +249,10 @@ fn ref_slots(
     (slots, at)
 }
 
-fn value_entries(
+fn written_server_entries(
     described: &HashMap<String, xai_grok_config::mcp_servers::McpServerValues>,
     stored: &HashSet<(String, usize)>,
-) -> McpValueEntries {
+) -> McpWrittenServers {
     described
         .iter()
         .map(|(server, values)| {
@@ -236,7 +268,13 @@ fn value_entries(
                     env_var: value.env_var.clone(),
                 })
                 .collect();
-            (server.clone(), rows)
+            (
+                server.clone(),
+                McpWrittenServer {
+                    target: values.target.clone(),
+                    rows,
+                },
+            )
         })
         .collect()
 }
@@ -411,9 +449,9 @@ pub struct McpReadResourceContent {
 pub async fn notify_servers_updated(
     gateway: &xai_acp_lib::AcpAgentGatewaySender,
     local_servers: &[acp::McpServer],
-    values: &McpValueEntries,
+    written: &McpWrittenServers,
 ) {
-    let catalog = build_mcp_catalog(local_servers, values);
+    let catalog = build_mcp_catalog(local_servers, written);
     let payload = McpServersUpdated {
         mcp_servers: catalog,
     };
@@ -489,18 +527,25 @@ fn mcp_server_url(server: &acp::McpServer) -> Option<&str> {
     }
 }
 
+/// The URL `x.ai/mcp/list` shows for `server` and `x.ai/mcp/call` matches a `serverUrl` against:
+/// `written`, the one its config file has, else (a server a client sent) the loaded one. `None`
+/// for a server that runs a command.
+fn listed_url<'a>(server: &'a acp::McpServer, written: Option<&'a str>) -> Option<&'a str> {
+    mcp_server_url(server).map(|loaded| written.unwrap_or(loaded))
+}
+
 /// Build the MCP server catalog: gateway rows and local servers, deduplicated by name.
 /// Pure function, no I/O. Used by `mcp/list`, `InitializeResponse._meta`, and `mcp/servers_updated`.
 pub fn build_mcp_catalog(
     local_servers: &[acp::McpServer],
-    values: &McpValueEntries,
+    written: &McpWrittenServers,
 ) -> Vec<McpServerEntry> {
-    build_mcp_catalog_with_gateway_tools(local_servers, values, None, &Default::default())
+    build_mcp_catalog_with_gateway_tools(local_servers, written, None, &Default::default())
 }
 
 pub(crate) fn build_mcp_catalog_with_gateway_tools(
     local_servers: &[acp::McpServer],
-    values: &McpValueEntries,
+    written: &McpWrittenServers,
     gateway_catalog: Option<&crate::session::managed_mcp::GatewayToolCatalog>,
     disabled_tools: &HashMap<String, HashSet<String>>,
 ) -> Vec<McpServerEntry> {
@@ -595,20 +640,36 @@ pub(crate) fn build_mcp_catalog_with_gateway_tools(
         let name = crate::session::mcp_servers::mcp_server_name(server).to_string();
         if seen.insert(name.clone()) {
             let source = McpServerSource::Local;
-            let rows = values.get(&name).cloned().unwrap_or_default();
+            let written = written.get(&name);
+            let rows = written
+                .map(|server| server.rows.clone())
+                .unwrap_or_default();
+            let target = written.map(|server| &server.target);
             let config = match server {
                 acp::McpServer::Http(acp::McpServerHttp { url, .. })
-                | acp::McpServer::Sse(acp::McpServerSse { url, .. }) => McpServerConfig::Http {
-                    url: url.clone(),
-                    scope: None,
-                    scope_id: None,
-                    scope_name: None,
-                    headers: rows,
-                },
+                | acp::McpServer::Sse(acp::McpServerSse { url, .. }) => {
+                    let written_url = match target {
+                        Some(WrittenTarget::Url(url)) => Some(url.as_str()),
+                        Some(WrittenTarget::Command { .. }) | None => None,
+                    };
+                    McpServerConfig::Http {
+                        url: listed_url(server, written_url).unwrap_or(url).to_owned(),
+                        scope: None,
+                        scope_id: None,
+                        scope_name: None,
+                        headers: rows,
+                    }
+                }
                 acp::McpServer::Stdio(acp::McpServerStdio { command, args, .. }) => {
+                    let (command, args) = match target {
+                        Some(WrittenTarget::Command { command, args }) => {
+                            (std::path::PathBuf::from(command), args.clone())
+                        }
+                        Some(WrittenTarget::Url(_)) | None => (command.clone(), args.clone()),
+                    };
                     McpServerConfig::Stdio {
-                        command: command.clone(),
-                        args: args.clone(),
+                        command,
+                        args,
                         env: rows,
                     }
                 }
@@ -957,12 +1018,21 @@ async fn finish_pool_init(
     drop(init_claim);
 }
 
+/// The `serverUrl` of an `x.ai/mcp/call`, with the URLs `x.ai/mcp/list` showed the client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerUrl {
+    pub url: String,
+    /// The URL each local server's config file writes, by name; a server not in it (one a client
+    /// sent) is listed with its loaded URL.
+    pub written: HashMap<String, String>,
+}
+
 /// Call an MCP tool directly (outside the LLM tool-use loop).
 #[tracing::instrument(name = "mcp.call_tool", skip_all, fields(server_name, tool_name))]
 pub async fn call_mcp_tool(
     mcp_state: &Arc<TokioMutex<McpState>>,
     server_name: &str,
-    server_url: Option<&str>,
+    server_url: Option<&McpServerUrl>,
     tool_name: &str,
     arguments: serde_json::Value,
 ) -> Result<McpCallResponse, String> {
@@ -972,22 +1042,27 @@ pub async fn call_mcp_tool(
         let state = mcp_state.lock().await;
 
         // Resolve: (name + url) > url-only > name-only.
-        let target = if let Some(url) = server_url {
+        let target = if let Some(server_url) = server_url {
             let config_name =
                 |c: &acp::McpServer| crate::session::mcp_servers::mcp_server_name(c).to_string();
+            let is_listed_with_url = |c: &acp::McpServer| {
+                let name = crate::session::mcp_servers::mcp_server_name(c);
+                listed_url(c, server_url.written.get(name).map(String::as_str))
+                    == Some(server_url.url.as_str())
+            };
             state
                 .configs
                 .iter()
                 .find(|c| {
                     crate::session::mcp_servers::mcp_server_name(c) == server_name
-                        && mcp_server_url(c) == Some(url)
+                        && is_listed_with_url(c)
                 })
                 .map(&config_name)
                 .or_else(|| {
                     state
                         .configs
                         .iter()
-                        .find(|c| mcp_server_url(c) == Some(url))
+                        .find(|c| is_listed_with_url(c))
                         .map(&config_name)
                 })
                 .unwrap_or_else(|| server_name.to_string())
@@ -1091,17 +1166,20 @@ async fn spawn_discovery<T: Send + 'static>(
     .await
 }
 
+/// The folder whose MCP definitions `x.ai/mcp/list` reads: the session's, else the agent's.
+fn list_cwd(agent: &MvpAgent, session_id: Option<&str>) -> std::path::PathBuf {
+    session_id
+        .and_then(|sid| agent.get_session_cwd(&acp::SessionId::new(sid)))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+}
+
 async fn handle_list(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     // The gateway catalog fetch and the session-state branch run concurrently via tokio::join!
     // The session-state branch is a conditional `retry_auth_required_servers` followed by `build_mcp_status`
     // OAuth retries only fire on explicit refresh (cache=false); cached opens skip them so the warm path stays fast
     let req = parse_params::<McpListRequest>(args)?;
 
-    let cwd = req
-        .session_id
-        .as_ref()
-        .and_then(|sid| agent.get_session_cwd(&acp::SessionId::new(sid.clone())))
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let cwd = list_cwd(agent, req.session_id.as_deref());
 
     // Resolve the session handle synchronously up front so the session-state future can be polled alongside the gateway catalog fetch
     let session_handle = req.session_id.as_ref().and_then(|sid| {
@@ -1133,11 +1211,11 @@ async fn handle_list(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     let compat = agent.cfg.borrow().compat_resolved;
     let plugin_registry_snapshot = agent.plugin_registry_snapshot();
     let local_servers = crate::util::config::load_mcp_servers(&cwd, &compat);
-    let value_rows = mcp_value_entries(cwd.clone(), compat).await;
+    let written = mcp_written_servers(cwd.clone(), compat).await;
     let disabled_tools = crate::util::config::get_all_mcp_disabled_tools(&cwd);
     let mut servers = build_mcp_catalog_with_gateway_tools(
         &local_servers,
-        &value_rows,
+        &written,
         gateway_catalog.as_ref(),
         &disabled_tools,
     );
@@ -1376,6 +1454,17 @@ async fn handle_list(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
 
 async fn handle_call(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     let req = parse_params::<McpCallRequest>(args)?;
+    let server_url = match req.server_url {
+        Some(url) => {
+            let cwd = list_cwd(agent, req.session_id.as_deref());
+            let compat = agent.cfg.borrow().compat_resolved;
+            Some(McpServerUrl {
+                url,
+                written: mcp_written_urls(cwd, compat).await,
+            })
+        }
+        None => None,
+    };
 
     let result = match req.session_id {
         Some(sid) => {
@@ -1387,7 +1476,7 @@ async fn handle_call(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
                 .await
                 .ok_or_else(|| acp::Error::invalid_params().data("session not found"))?;
             handle
-                .call_mcp_tool(req.server, req.server_url, req.tool, req.arguments)
+                .call_mcp_tool(req.server, server_url, req.tool, req.arguments)
                 .await
         }
         None => {
@@ -1397,7 +1486,7 @@ async fn handle_call(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
             call_mcp_tool(
                 &mcp_state,
                 &req.server,
-                req.server_url.as_deref(),
+                server_url.as_ref(),
                 &req.tool,
                 req.arguments,
             )
@@ -2383,7 +2472,12 @@ fn parse_upsert_request(
     Ok((
         request.session_id,
         request.server_name,
-        crate::util::config::McpServerUpsert { config, values },
+        // A client cannot store an argument or URL query value; refs it sends back are kept.
+        crate::util::config::McpServerUpsert {
+            config,
+            values,
+            target_secrets: Vec::new(),
+        },
     ))
 }
 
@@ -2443,7 +2537,8 @@ fn upsert_error(error: crate::util::config::McpUpsertError) -> acp::Error {
         McpUpsertError::SecretRebindRequired { .. }
         | McpUpsertError::KeepMissing { .. }
         | McpUpsertError::InvalidSecretName { .. }
-        | McpUpsertError::NoDestination => upsert_param_error(code, message),
+        | McpUpsertError::NoDestination
+        | McpUpsertError::NoSuchPlace { .. } => upsert_param_error(code, message),
         McpUpsertError::Store(_) | McpUpsertError::Config(_) => acp::Error::internal_error()
             .data(serde_json::json!({ "code": code, "message": message })),
     }
@@ -3478,7 +3573,7 @@ mod tests {
         };
         let servers = build_mcp_catalog_with_gateway_tools(
             &[],
-            &McpValueEntries::new(),
+            &McpWrittenServers::new(),
             Some(&catalog),
             &Default::default(),
         );
@@ -3533,7 +3628,7 @@ mod tests {
         };
         let servers = build_mcp_catalog_with_gateway_tools(
             &[],
-            &McpValueEntries::new(),
+            &McpWrittenServers::new(),
             Some(&catalog),
             &Default::default(),
         );
@@ -3577,7 +3672,7 @@ mod tests {
         };
         let servers = build_mcp_catalog_with_gateway_tools(
             &[],
-            &McpValueEntries::new(),
+            &McpWrittenServers::new(),
             Some(&catalog),
             &Default::default(),
         );
@@ -3624,7 +3719,7 @@ mod tests {
         };
         let servers = build_mcp_catalog_with_gateway_tools(
             &[],
-            &McpValueEntries::new(),
+            &McpWrittenServers::new(),
             Some(&catalog),
             &Default::default(),
         );
@@ -3658,7 +3753,7 @@ mod tests {
         };
         let servers = build_mcp_catalog_with_gateway_tools(
             &[],
-            &McpValueEntries::new(),
+            &McpWrittenServers::new(),
             Some(&catalog),
             &Default::default(),
         );
@@ -3694,7 +3789,7 @@ mod tests {
         };
         let servers = build_mcp_catalog_with_gateway_tools(
             &[],
-            &McpValueEntries::new(),
+            &McpWrittenServers::new(),
             Some(&catalog),
             &Default::default(),
         );
@@ -3717,7 +3812,7 @@ mod tests {
         };
         let servers = build_mcp_catalog_with_gateway_tools(
             &[],
-            &McpValueEntries::new(),
+            &McpWrittenServers::new(),
             Some(&catalog),
             &Default::default(),
         );
@@ -3742,7 +3837,7 @@ mod tests {
         };
         let servers = build_mcp_catalog_with_gateway_tools(
             &[],
-            &McpValueEntries::new(),
+            &McpWrittenServers::new(),
             Some(&catalog),
             &Default::default(),
         );
@@ -3782,7 +3877,7 @@ mod tests {
 
         let servers = build_mcp_catalog_with_gateway_tools(
             &[local],
-            &McpValueEntries::new(),
+            &McpWrittenServers::new(),
             Some(&catalog),
             &Default::default(),
         );
@@ -3824,7 +3919,7 @@ mod tests {
         );
         let servers = build_mcp_catalog_with_gateway_tools(
             &[local],
-            &McpValueEntries::new(),
+            &McpWrittenServers::new(),
             None,
             &Default::default(),
         );
@@ -3878,7 +3973,7 @@ mod tests {
         ]);
         let servers = build_mcp_catalog_with_gateway_tools(
             &[],
-            &McpValueEntries::new(),
+            &McpWrittenServers::new(),
             Some(&catalog),
             &disabled,
         );
@@ -4243,7 +4338,8 @@ mod tests {
             .unwrap();
         let compat = xai_grok_tools::types::compat::CompatConfig::default();
 
-        let rows = mcp_value_entries(project.path().to_path_buf(), compat).await;
+        let written = mcp_written_servers(project.path().to_path_buf(), compat).await;
+        let rows = |name: &str| written.get(name).map(|server| &server.rows);
         let row =
             |name: &str, kind: &'static str, stored: bool, plaintext: bool, var: Option<&str>| {
                 McpValueEntry {
@@ -4260,15 +4356,15 @@ mod tests {
                 row("LITERAL", "literal", false, true, None),
                 row("TOKEN", "secret-ref", true, false, None),
             ]),
-            rows.get("gh")
+            rows("gh")
         );
         assert_eq!(
             Some(&vec![row("TOKEN", "secret-ref", false, false, None)]),
-            rows.get("other")
+            rows("other")
         );
 
         let local = crate::util::config::load_mcp_servers(project.path(), &compat);
-        let wire = serde_json::to_string(&build_mcp_catalog(&local, &rows)).unwrap();
+        let wire = serde_json::to_string(&build_mcp_catalog(&local, &written)).unwrap();
         assert!(wire.contains("\"envVar\":\"HOME\""), "{wire}");
         assert!(
             !wire.contains(LIST_SENTINEL),
@@ -4279,6 +4375,97 @@ mod tests {
         assert!(
             !wire.contains(&format!("\"{home_dir}\"")),
             "an expanded value reached the list: {wire}"
+        );
+    }
+
+    const WRITTEN_SENTINEL: &str = "expanded-list-sentinel-41c7";
+
+    /// `x.ai/mcp/list` shows each server's command, args and URL as its config file writes them:
+    /// a variable's value never reaches the client, and a ref is sent as the ref.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn listed_servers_carry_their_targets_as_written() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+        let _team = xai_grok_test_support::EnvGuard::set("MLX_LIST_TEAM", WRITTEN_SENTINEL);
+        let project = tempfile::tempdir().unwrap();
+        let agent_dir = project.path().join(xai_dirs::AGENT_DIR_NAME);
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let url = "https://h.test/mcp?team=${MLX_LIST_TEAM}&key=secret:mcp.api.query.key.0a1b2c3d";
+        std::fs::write(
+            agent_dir.join("config.toml"),
+            format!(
+                "[mcp_servers.api]\nurl = \"{url}\"\n\n\
+                 [mcp_servers.db]\ncommand = \"db-mcp\"\nargs = [\"--team\", \"${{MLX_LIST_TEAM}}\"]\n"
+            ),
+        )
+        .unwrap();
+        let compat = xai_grok_tools::types::compat::CompatConfig::default();
+
+        let local = crate::util::config::load_mcp_servers(project.path(), &compat);
+        let written = mcp_written_servers(project.path().to_path_buf(), compat).await;
+        let catalog = build_mcp_catalog(&local, &written);
+
+        let config = |name: &str| {
+            let entry = catalog.iter().find(|entry| entry.name == name).unwrap();
+            serde_json::to_value(&entry.config).unwrap()
+        };
+        assert_eq!(url, config("api")["url"]);
+        assert_eq!(
+            serde_json::json!(["--team", "${MLX_LIST_TEAM}"]),
+            config("db")["args"]
+        );
+        let wire = serde_json::to_string(&catalog).unwrap();
+        assert!(!wire.contains(WRITTEN_SENTINEL), "{wire}");
+    }
+
+    /// `x.ai/mcp/call` names a server by the URL the list showed: the written one, or the loaded
+    /// one for a server with no written URL; never both.
+    #[tokio::test]
+    async fn a_call_names_its_server_by_the_url_the_list_showed() {
+        let loaded =
+            |name: &str, url: &str| acp::McpServer::Http(acp::McpServerHttp::new(name, url));
+        let state = Arc::new(TokioMutex::new(McpState::new(vec![
+            loaded(
+                "api",
+                &format!("https://h.test/mcp?team={WRITTEN_SENTINEL}"),
+            ),
+            loaded("client", "https://client.test/mcp"),
+        ])));
+        let written = HashMap::from([(
+            "api".to_owned(),
+            "https://h.test/mcp?team=${TEAM}".to_owned(),
+        )]);
+        let called = |url: &str| {
+            let server_url = McpServerUrl {
+                url: url.to_owned(),
+                written: written.clone(),
+            };
+            let state = state.clone();
+            async move {
+                call_mcp_tool(
+                    &state,
+                    "other",
+                    Some(&server_url),
+                    "t",
+                    serde_json::json!({}),
+                )
+                .await
+                .err()
+            }
+        };
+
+        assert_eq!(
+            Some("server 'api' not found".to_owned()),
+            called("https://h.test/mcp?team=${TEAM}").await
+        );
+        assert_eq!(
+            Some("server 'other' not found".to_owned()),
+            called(&format!("https://h.test/mcp?team={WRITTEN_SENTINEL}")).await
+        );
+        assert_eq!(
+            Some("server 'client' not found".to_owned()),
+            called("https://client.test/mcp").await
         );
     }
 }

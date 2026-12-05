@@ -1634,7 +1634,7 @@ pub(super) async fn run_session(
                                 let result = crate::extensions::mcp::call_mcp_tool(
                                     &mcp_state,
                                     &server_name,
-                                    server_url.as_deref(),
+                                    server_url.as_ref(),
                                     &tool_name,
                                     arguments,
                                 ).await;

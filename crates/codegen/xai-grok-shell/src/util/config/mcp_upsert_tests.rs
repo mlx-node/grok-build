@@ -88,6 +88,17 @@ fn upsert(config: McpServerConfig, values: Vec<(&str, McpValueEdit)>) -> McpServ
             .into_iter()
             .map(|(key, edit)| (key.to_owned(), edit))
             .collect(),
+        target_secrets: Vec::new(),
+    }
+}
+
+fn with_targets(config: McpServerConfig, targets: Vec<(RefPlace, &str)>) -> McpServerUpsert {
+    McpServerUpsert {
+        target_secrets: targets
+            .into_iter()
+            .map(|(place, value)| (place, Zeroizing::new(value.to_owned())))
+            .collect(),
+        ..upsert(config, Vec::new())
     }
 }
 
@@ -552,4 +563,242 @@ fn a_value_edit_debug_never_shows_the_value() {
         )
     );
     assert!(!shown.contains(SENTINEL), "{shown}");
+}
+
+/// Store `value` under `secret_ref` for `server` in the user config's origin.
+fn store_user_value(secret_ref: &str, server: &str, dest: &str) {
+    let secret_ref = SecretRef::parse(secret_ref).expect("a ref");
+    xai_grok_secrets::open_default()
+        .unwrap()
+        .update(|credentials| {
+            let binding = ValueBinding {
+                origin: "user",
+                server,
+                dest,
+            };
+            assert!(credentials.insert_value(&secret_ref, Zeroizing::new("v".to_owned()), binding));
+            Ok::<_, SecretsError>(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn deleting_a_server_drops_its_arg_and_query_values() {
+    const ARG_REF: &str = "secret:mcp.pg.arg.2.0a1b2c3d";
+    const QUERY_REF: &str = "secret:mcp.search.query.key.0a1b2c3e";
+    const KEPT_REF: &str = "secret:mcp.kept.arg.1.0a1b2c3f";
+    let home = Home::new();
+    let path = home.config();
+    std::fs::write(
+        &path,
+        format!(
+            "[mcp_servers.pg]\ncommand = \"pg-mcp\"\nargs = [\"--dsn\", \"{ARG_REF}\"]\n\n\
+             [mcp_servers.search]\nurlTemplate = \"https://api.example.test/mcp?key={QUERY_REF}\"\n\n\
+             [mcp_servers.kept]\ncommand = \"kept-mcp\"\nargs = [\"{KEPT_REF}\"]\n"
+        ),
+    )
+    .unwrap();
+    store_user_value(ARG_REF, "pg", "cmd:x");
+    store_user_value(QUERY_REF, "search", "url:https://api.example.test");
+    store_user_value(KEPT_REF, "kept", "cmd:y");
+
+    for name in ["pg", "search"] {
+        delete_mcp_server_config_at(&path, name, home.dir.path(), None)
+            .await
+            .unwrap();
+    }
+
+    let store = home.store();
+    let left: Vec<&str> = store.values.values().map(|v| v.server.as_str()).collect();
+    assert_eq!(vec!["kept"], left);
+}
+
+fn args_of(entry: &TomlValue) -> Vec<String> {
+    entry
+        .get("args")
+        .and_then(TomlValue::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|arg| Some(arg.as_str()?.to_owned()))
+        .collect()
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn an_arg_secret_is_stored_and_the_file_holds_its_ref() {
+    let home = Home::new();
+
+    let written = upsert_mcp_server_at(
+        &home.config(),
+        "pg",
+        with_targets(
+            stdio(&["--dsn", "", "--read-only"]),
+            vec![(RefPlace::Arg(2), SENTINEL)],
+        ),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        !home.config_text().contains(SENTINEL),
+        "{}",
+        home.config_text()
+    );
+    let args = args_of(&home.entry("pg"));
+    assert_eq!(
+        ("--dsn", "--read-only"),
+        (args[0].as_str(), args[2].as_str())
+    );
+    let secret_ref = SecretRef::parse(&args[1]).expect("a ref");
+    assert_eq!(
+        ("pg", SecretRefKind::Arg, "2"),
+        (secret_ref.server(), secret_ref.kind(), secret_ref.name())
+    );
+    let store = home.store();
+    let stored = store.values.get(&secret_ref.id()).expect("stored");
+    assert_eq!(SENTINEL, stored.value.as_str());
+    // Bound to the destination of the definition as written, ref text in place.
+    assert_eq!(
+        written.secret_dest("pg").expect("dest"),
+        stored.dest,
+        "{written:?}"
+    );
+    assert_ne!(
+        stdio(&["--dsn", "", "--read-only"]).secret_dest("pg"),
+        Some(stored.dest.clone())
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_query_secret_is_stored_and_the_url_holds_its_ref() {
+    let home = Home::new();
+
+    upsert_mcp_server_at(
+        &home.config(),
+        "search",
+        with_targets(
+            http("https://api.example.test/mcp?api_key&region=eu"),
+            vec![(RefPlace::Query("api_key".to_owned()), SENTINEL)],
+        ),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        !home.config_text().contains(SENTINEL),
+        "{}",
+        home.config_text()
+    );
+    let url = home
+        .entry("search")
+        .get("url")
+        .and_then(TomlValue::as_str)
+        .expect("url")
+        .to_owned();
+    let (before, rest) = url.split_once("api_key=").expect("the parameter");
+    let (secret_text, after) = rest.split_once('&').expect("the next parameter");
+    assert_eq!(
+        ("https://api.example.test/mcp?", "region=eu"),
+        (before, after)
+    );
+    let secret_ref = SecretRef::parse(secret_text).expect("a ref");
+    assert_eq!(
+        ("search", SecretRefKind::Query, "api_key"),
+        (secret_ref.server(), secret_ref.kind(), secret_ref.name())
+    );
+    let store = home.store();
+    let stored = store.values.get(&secret_ref.id()).expect("stored");
+    // The query is not part of the destination.
+    let dest = xai_grok_config::mcp_servers::http_secret_dest("https://api.example.test/mcp")
+        .expect("dest");
+    assert_eq!(
+        (SENTINEL, dest.as_str()),
+        (stored.value.as_str(), stored.dest.as_str())
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_kept_arg_ref_after_an_args_change_needs_a_rebind() {
+    let home = Home::new();
+    let path = home.config();
+    upsert_mcp_server_at(
+        &path,
+        "pg",
+        with_targets(stdio(&["--dsn", ""]), vec![(RefPlace::Arg(2), SENTINEL)]),
+    )
+    .await
+    .unwrap();
+    let saved = args_of(&home.entry("pg"));
+    let saved: Vec<&str> = saved.iter().map(String::as_str).collect();
+
+    // Sent back as saved: the ref stays.
+    upsert_mcp_server_at(&path, "pg", upsert(stdio(&saved), Vec::new()))
+        .await
+        .unwrap();
+    assert_eq!(saved, args_of(&home.entry("pg")));
+
+    let before = home.config_text();
+    let mut more = saved.clone();
+    more.push("--verbose");
+    let err = upsert_mcp_server_at(&path, "pg", upsert(stdio(&more), Vec::new()))
+        .await
+        .unwrap_err();
+    assert_eq!("secret_rebind_required", err.code(), "{err}");
+    assert!(err.to_string().contains("argument 2"), "{err}");
+    assert_eq!(
+        before,
+        home.config_text(),
+        "a refused upsert writes nothing"
+    );
+    assert_eq!(1, home.store().values.len());
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_target_at_no_such_place_is_refused_before_any_write() {
+    let home = Home::new();
+    let cases = [
+        (stdio(&["--dsn"]), RefPlace::Arg(2)),
+        (stdio(&["--dsn"]), RefPlace::Arg(0)),
+        (stdio(&["--dsn"]), RefPlace::Query("key".to_owned())),
+        (http("https://h.test/mcp?key=1"), RefPlace::Arg(1)),
+        (
+            http("https://h.test/mcp?other=1"),
+            RefPlace::Query("key".to_owned()),
+        ),
+        (
+            http("https://h.test/mcp?key=1&key=2"),
+            RefPlace::Query("key".to_owned()),
+        ),
+        (stdio(&["--dsn"]), RefPlace::Value("TOKEN".to_owned())),
+    ];
+    for (config, place) in cases {
+        let label = place.label();
+        let err = upsert_mcp_server_at(
+            &home.config(),
+            "srv",
+            with_targets(config, vec![(place, SENTINEL)]),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!("invalid_secret_field", err.code(), "{label}: {err}");
+        assert!(err.to_string().contains(&label), "{err}");
+        assert!(!err.to_string().contains(SENTINEL), "{err}");
+    }
+    assert!(!home.config().exists());
+    assert!(home.store().values.is_empty());
+}
+
+#[test]
+fn an_upsert_debug_never_shows_a_target_value() {
+    let text = format!(
+        "{:?}",
+        with_targets(stdio(&["--dsn", ""]), vec![(RefPlace::Arg(2), SENTINEL)])
+    );
+
+    assert!(!text.contains(SENTINEL), "{text}");
+    assert!(text.contains("argument 2"), "{text}");
 }
