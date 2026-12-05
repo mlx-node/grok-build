@@ -251,6 +251,63 @@ fn a_link_made_after_the_check_fails_the_open_and_is_never_followed() {
     assert_eq!(0o644, target_mode);
 }
 
+/// A log name that is a second hard link to another file gets a private file of its own: the
+/// other file is neither truncated nor made private, and one warning says so.
+#[cfg(unix)]
+#[test]
+fn a_log_name_with_another_hard_link_is_replaced_and_the_other_file_left_alone() {
+    use std::io::Write as _;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("notes.txt");
+    std::fs::write(&target, "kept as it is").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let path = dir.path().join("server.stderr.log");
+    std::fs::hard_link(&target, &path).unwrap();
+
+    let (opened, warnings) = warnings_of(|| open_private(&path));
+    let mut file = opened.unwrap();
+    file.write_all(b"server output").unwrap();
+    drop(file);
+
+    assert_eq!("kept as it is", std::fs::read_to_string(&target).unwrap());
+    let target_meta = std::fs::metadata(&target).unwrap();
+    assert_eq!(0o644, target_meta.permissions().mode() & 0o777);
+    assert_eq!(1, target_meta.nlink());
+    let log = std::fs::symlink_metadata(&path).unwrap();
+    assert!(log.file_type().is_file());
+    assert_eq!(1, log.nlink());
+    assert_eq!(0o600, log.permissions().mode() & 0o777);
+    assert_eq!("server output", std::fs::read_to_string(&path).unwrap());
+    assert_eq!(1, warnings.lines().count(), "{warnings}");
+    assert!(
+        warnings.contains(&path.display().to_string()),
+        "the warning names the log: {warnings}"
+    );
+}
+
+/// A hard link made at the log name after the link check fails the open: the other file is
+/// neither truncated nor chmodded.
+#[cfg(unix)]
+#[test]
+fn a_hard_link_made_after_the_check_fails_the_open_and_truncates_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("notes.txt");
+    std::fs::write(&target, "kept as it is").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let path = dir.path().join("server.stderr.log");
+    std::fs::hard_link(&target, &path).unwrap();
+
+    assert!(open_no_follow(&path).is_err());
+
+    assert_eq!("kept as it is", std::fs::read_to_string(&target).unwrap());
+    let target_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+    assert_eq!(0o644, target_mode);
+}
+
 #[tokio::test]
 async fn the_copy_scrubs_what_it_writes() {
     let text = format!("Authorization: Bearer {SECRET}\nvalue {SECRET}\n");

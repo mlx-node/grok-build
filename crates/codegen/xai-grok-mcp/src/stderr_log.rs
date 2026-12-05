@@ -1,6 +1,6 @@
 //! A stdio MCP server's stderr, copied to `logs/mcp/<server>.stderr.log` (mode 0600 on unix,
-//! truncated per spawn) with the secret values it was started with, and any `Authorization` value
-//! or bearer token, written as `[REDACTED]`.
+//! truncated per spawn, never shared with another name) with the secret values it was started
+//! with, and any `Authorization` value or bearer token, written as `[REDACTED]`.
 //!
 //! ```text
 //! stderr ─► pending bytes ─► cut at the last newline, never inside a value or before the end of
@@ -62,30 +62,43 @@ pub(crate) fn drain_to_log(
 }
 
 /// Truncated, and 0600 on unix also when the file already existed with another mode. A link at
-/// `path` is replaced by a file of its own: the file it pointed at is never written or chmodded.
+/// `path`, symbolic or a second hard link, is replaced by a file of its own: the file it shares
+/// is never written, truncated or chmodded.
 fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
     remove_link(path)?;
     open_no_follow(path)
 }
 
 /// [`open_private`] after the link check: a link at `path` (one made after the check) fails the
-/// open on unix instead of being followed.
+/// open on unix instead of being followed, truncated or chmodded.
 fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
-    options.create(true).write(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        // Not truncated at open: the link count of the file opened decides first.
+        options
+            .create(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW);
         let file = options.open(path)?;
+        if file.metadata()?.nlink() > 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "the log file has another hard link",
+            ));
+        }
+        file.set_len(0)?;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         Ok(file)
     }
     #[cfg(not(unix))]
-    options.open(path)
+    options.create(true).write(true).truncate(true).open(path)
 }
 
-/// Remove `path` if it is a link, and name the file it pointed at, which stays as it is.
+/// Remove `path` if it is a symbolic link, naming the file it pointed at, or a hard link shared
+/// with another name; the other file stays as it is.
 fn remove_link(path: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -96,6 +109,16 @@ fn remove_link(path: &Path) -> std::io::Result<()> {
                 target = %target.display(),
                 "MCP stderr log: replaced the link with a private file; the file it pointed at was \
                  left as it is"
+            );
+            Ok(())
+        }
+        #[cfg(unix)]
+        Ok(metadata) if std::os::unix::fs::MetadataExt::nlink(&metadata) > 1 => {
+            std::fs::remove_file(path)?;
+            tracing::warn!(
+                log = %path.display(),
+                "MCP stderr log: the log file had another hard link; replaced it with a private \
+                 file and left the other name's file as it is"
             );
             Ok(())
         }
