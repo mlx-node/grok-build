@@ -47,6 +47,7 @@ fn expected_load(meta: serde_json::Value) -> acp::LoadSessionRequest {
 /// The load path drops these, so resume must refuse rather than pretend.
 /// The message is asserted because a test agent has several ways to reach `invalid_params`, and the generic code alone passes without the guard.
 #[test]
+#[serial_test::parallel]
 fn resume_refuses_additional_directories_it_cannot_honor() {
     super::run_local_for_bridge_test(|| async {
         use acp::Agent as _;
@@ -190,6 +191,7 @@ fn the_sweep_still_reaps_a_resident_session_whose_actor_died_mid_attach() {
 /// The drain exists for a session that was evicted and is still flushing.
 /// A resident session's thread is the actor this attach reuses, so it never finishes, and draining it spends the whole budget on every reconnect.
 #[test]
+#[serial_test::parallel]
 fn attaching_to_a_resident_session_does_not_wait_on_its_live_thread() {
     use acp::Agent as _;
     super::run_local_for_bridge_test(|| async {

@@ -1462,6 +1462,7 @@ fn untrusted_workspace_ignores_project_agent_for_grok_agent_and_config_name() {
 /// (so non-session commands don't crash on legacy configs) and fail closed with an actionable
 /// `InvalidParams` error at session spawn instead of silently falling back to `search_replace`.
 #[test]
+#[serial_test::parallel]
 fn file_toolset_hashline_parses_in_config_and_fails_closed_at_session_spawn() {
     let raw: toml::Value = toml::from_str("[toolset]\nfile_toolset = \"hashline\"\n")
         .expect("TOML snippet parses");
@@ -2192,6 +2193,7 @@ fn split_new_session_effort_routes_hint_to_one_slot() {
 /// The chain seeds a `_meta.reasoningEffort` hint into the spawn sampling for a supported model.
 /// It drops the hint (keeping the catalog default) for an unsupported one.
 #[tokio::test]
+#[serial_test::parallel]
 async fn new_session_meta_effort_seeds_spawn_for_supported_model_and_drops_for_unsupported() {
     use crate::agent::config::{EndpointsConfig, ModelEntry};
     use crate::agent::mvp_agent::reasoning_effort::{NewSessionEffort, split_new_session_effort};
@@ -3034,7 +3036,7 @@ async fn shared_plugin_registry_snapshot_reads_plugins_config_from_disk() {
 }
 /// Scaffolding for the session-less `x.ai/plugins/reload` regressions: a hermetic GROK_HOME, the
 /// folder-trust feature in its release-build default (`GROK_FOLDER_TRUST` unset), and an agent whose
-/// launch dir is `repo` (captured from the process cwd at construction, so callers hold `serial`).
+/// launch dir is `repo`. The env is process-wide, so callers hold `serial`.
 struct ReloadHarness {
     _env: Vec<xai_grok_test_support::EnvGuard>,
     _home: tempfile::TempDir,
@@ -3052,20 +3054,15 @@ impl ReloadHarness {
             EnvGuard::unset("GROK_FOLDER_TRUST"),
             EnvGuard::set(xai_grok_version::TEST_VERSION_ENV, "0.0.0-sim"),
         ];
-        let previous_cwd = std::env::current_dir().unwrap();
-        std::env::set_current_dir(repo).unwrap();
         let auth_home = tempfile::tempdir().unwrap();
         let auth_manager =
             std::sync::Arc::new(AuthManager::new(auth_home.path(), GrokComConfig::default()));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let agent = MvpAgent::new(GatewaySender::new(tx), cfg, auth_manager, None, None)
+        let mut agent = MvpAgent::new(GatewaySender::new(tx), cfg, auth_manager, None, None)
             .expect("valid test config");
-        std::env::set_current_dir(previous_cwd).unwrap();
-        assert_eq!(
-            dunce::canonicalize(&agent.launch_cwd).unwrap(),
-            dunce::canonicalize(repo).unwrap(),
-            "agent must have captured the repo as its launch dir"
-        );
+        // Set on the agent, never through the process cwd: an agent another test builds meanwhile
+        // would launch in `repo` and record its own trust verdict for it.
+        agent.launch_cwd = repo.to_path_buf();
         Self {
             _env: env,
             _home: home,
@@ -4420,6 +4417,7 @@ async fn drain_persistence(agent: &MvpAgent, sid: &acp::SessionId) {
         .expect("flush succeeds");
 }
 #[test]
+#[serial_test::parallel]
 fn new_session_registers_root_identity() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
@@ -4501,6 +4499,7 @@ fn new_session_registers_root_identity() {
     });
 }
 #[test]
+#[serial_test::parallel]
 fn new_session_records_setup_phases_for_bisection() {
     xai_grok_telemetry::unified_log::redirect_to_temp_for_tests();
     run_local_for_bridge_test(|| async {
@@ -4531,6 +4530,7 @@ fn new_session_records_setup_phases_for_bisection() {
     });
 }
 #[test]
+#[serial_test::parallel]
 fn cold_load_stamps_identity_exactly_once() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
@@ -4563,6 +4563,7 @@ async fn assert_toolset_released(
     }
 }
 #[test]
+#[serial_test::parallel]
 fn failed_identity_stamp_fails_the_cold_load_closed() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
@@ -4612,6 +4613,7 @@ fn failed_identity_stamp_fails_the_cold_load_closed() {
 /// The binding follows the registry's decision: an install the registry refuses never touches the
 /// workspace map, whether the id was closed or superseded while its actor was spawning.
 #[test]
+#[serial_test::parallel]
 fn stale_install_takes_no_workspace_binding() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
@@ -4676,6 +4678,7 @@ fn stale_install_takes_no_workspace_binding() {
 /// result is acted on. A bind from the loser's spawn would replace the winner's live binding and
 /// its rollback would then unmap it; the loser must never reach the workspace map at all.
 #[test]
+#[serial_test::parallel]
 fn stale_install_never_binds_over_the_winners_workspace_session() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
@@ -4724,6 +4727,7 @@ fn stale_install_never_binds_over_the_winners_workspace_session() {
     });
 }
 #[test]
+#[serial_test::parallel]
 fn stamp_rollback_leaves_an_overlapping_attach_binding_intact() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
@@ -4767,6 +4771,7 @@ fn stamp_rollback_leaves_an_overlapping_attach_binding_intact() {
 /// No second `session/load` can bind here (one that starts before the install refuses it, one that
 /// starts after adopts it), so the re-bind goes through the workspace directly.
 #[test]
+#[serial_test::parallel]
 fn stamp_rollback_leaves_a_binding_taken_during_the_stamp_intact() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
@@ -4892,6 +4897,7 @@ async fn adopting_attach_fails_with_the_stamp(
     agent.remove_session(&sid);
 }
 #[test]
+#[serial_test::parallel]
 fn adopting_attach_waits_for_the_installed_actors_stamp() {
     run_local_for_bridge_test(|| adopting_attach_fails_with_the_stamp(async |_, _| {}));
 }
@@ -4933,6 +4939,7 @@ async fn install_then_settle_ahead_of_the_stamp(
 /// `Failed` against a record a superseding guard already settled: no guard is left, so the record
 /// withdraws itself the way a cold attach that produced nothing does, entry and all.
 #[test]
+#[serial_test::parallel]
 fn stamp_failure_on_a_settled_resident_releases_the_entry() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
@@ -4970,6 +4977,7 @@ fn stamp_failure_on_a_settled_resident_releases_the_entry() {
     });
 }
 #[test]
+#[serial_test::parallel]
 fn stamp_landing_on_a_settled_resident_publishes_it_once() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
@@ -5015,6 +5023,7 @@ fn stamp_landing_on_a_settled_resident_publishes_it_once() {
 /// A load cancelled with its actor installed and its stamp unresolved must withdraw that actor
 /// itself: a `Pending` slot nobody resolves would make every later adopter wait it out.
 #[test]
+#[serial_test::parallel]
 fn a_cancelled_installer_withdraws_its_unstamped_actor() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
@@ -5119,6 +5128,7 @@ fn a_cancelled_installers_thread_stays_tracked_beside_the_displaced_one() {
 /// on the real path, and its install takes that slot: the displaced thread must be retired for the
 /// sweep, not dropped with its `JoinHandle`.
 #[test]
+#[serial_test::parallel]
 fn a_cancelled_installer_retires_its_thread_when_a_reinstall_takes_the_slot() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
@@ -5224,6 +5234,7 @@ fn a_cancelled_installer_retires_its_thread_when_a_reinstall_takes_the_slot() {
     });
 }
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::parallel]
 async fn spawn_seeds_root_conversation_group_in_turn_config() {
     let local = tokio::task::LocalSet::new();
     local
@@ -7605,6 +7616,7 @@ fn user_message_echo_session_meta_outranks_the_client_that_started_the_process()
 /// while `spawn_session_on_thread(...).await` is pending, concurrent ACP requests (e.g. model
 /// reload calling `self.cfg.borrow_mut()`) must succeed without panicking.
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::parallel]
 async fn spawn_and_register_session_releases_cfg_borrow_before_await() {
     let local = tokio::task::LocalSet::new();
     local

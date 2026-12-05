@@ -2888,6 +2888,7 @@ fn validate_hooks_path_rejects_relative_path() {
         );
 }
 #[test]
+#[serial_test::parallel]
 fn validate_hooks_path_rejects_outside_grok_home() {
     let result = validate_hooks_path("/tmp/evil-hooks");
     assert!(result.is_err());
@@ -2896,6 +2897,7 @@ fn validate_hooks_path_rejects_outside_grok_home() {
     assert!(msg.contains(&rule), "should mention {rule}, got: {msg}");
 }
 #[test]
+#[serial_test::parallel]
 fn validate_hooks_path_rejects_traversal_attack() {
     let grok_home = crate::util::grok_home::grok_home();
     let traversal = format!("{}/../evil", grok_home.display());
