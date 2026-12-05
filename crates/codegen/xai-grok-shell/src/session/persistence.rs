@@ -2973,8 +2973,6 @@ impl SessionDeletion {
 pub async fn delete_session_history(
     session_id: &str,
     cwd: Option<&str>,
-    _needs_remote: bool,
-    _auth_manager: Arc<xai_grok_login::AuthManager>,
     search_index: Option<&xai_grok_session_search::SearchIndexManager>,
 ) -> Result<SessionDeletion, DeleteSessionError> {
     let sid = acp::SessionId::new(Arc::from(session_id));

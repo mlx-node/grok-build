@@ -539,7 +539,6 @@ pub enum ServerMessage {
 /// Extension methods injected into the agent, named as the agent matches them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumIter)]
 pub(crate) enum InternalMethod {
-    AuthCleared,
     EvictSessions,
     ReloadAllMcpServers,
     ReloadModels,
@@ -552,7 +551,6 @@ pub(crate) enum InternalMethod {
 impl InternalMethod {
     pub(crate) const fn name(self) -> &'static str {
         match self {
-            Self::AuthCleared => "x.ai/internal/auth_cleared",
             Self::EvictSessions => "x.ai/internal/evict_sessions",
             Self::ReloadAllMcpServers => "x.ai/internal/reload_all_mcp_servers",
             Self::ReloadModels => "x.ai/internal/reload_models",

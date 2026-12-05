@@ -6,7 +6,6 @@ use xai_grok_telemetry::region;
 use xai_grok_telemetry::region::Parent;
 use xai_grok_telemetry::startup;
 use tracing::Instrument;
-use xai_grok_login::{CachedTokenState, SilentRefresh};
 use crate::leader::protocol::InternalMethod;
 use crate::agent::config::ModelInfo;
 use crate::agent::handlers::model_switch::SwitchContextWindow;

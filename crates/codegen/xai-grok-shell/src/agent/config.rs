@@ -1302,12 +1302,10 @@ impl Config {
         }
         Ok(())
     }
-    /// Build an `AuthManager` with the configured proxy URL applied.
     pub fn create_auth_manager(&self) -> AuthManager {
-        AuthManager::new_with_proxy_base_url(
+        AuthManager::new(
             &crate::util::grok_home::grok_home(),
             self.grok_com_config.clone(),
-            self.endpoints.proxy_url(),
         )
     }
     /// Deserialize the merged `base` document, also returning the ignored key paths whose top-level key appears in `user_config`.

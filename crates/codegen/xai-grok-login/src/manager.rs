@@ -7,47 +7,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration as StdDuration;
-
-use tokio_util::sync::CancellationToken;
 
 use crate::config::GrokComConfig;
 use crate::error::AuthError;
 use crate::model::GrokAuth;
 use crate::side_call_bearer::{non_empty_key, resolve_static_api_key};
-use crate::token_type::TokenType;
-
-/// Why a token refresh is being requested.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RefreshReason {
-    PreRequest,
-    ServerRejected,
-}
-
-pub const BEST_EFFORT_REFRESH_TIMEOUT: StdDuration = StdDuration::from_secs(20);
-pub const PROACTIVE_MIN_SLEEP: StdDuration = StdDuration::from_secs(10);
-
-/// Point-in-time classification of the cached credential.
-#[derive(Debug, Clone)]
-pub enum CachedTokenState {
-    None,
-    Valid(Box<GrokAuth>),
-    Expired,
-}
-
-/// Outcome of a silent refresh attempt.
-#[derive(Debug)]
-pub enum SilentRefresh {
-    Renewed(Box<GrokAuth>),
-    Failed(AuthRemedy),
-}
-
-/// Outcome of a bounded refresh attempt.
-#[derive(Debug)]
-pub enum BoundedRefresh {
-    Resolved(Box<Result<GrokAuth, AuthError>>),
-    DeadlineElapsed,
-}
 
 /// Remedy guidance for an auth failure (non-self-healing in the MLX build).
 #[derive(Debug, Clone, Default)]
@@ -114,7 +78,6 @@ pub struct AuthManager {
     grok_com_config: GrokComConfig,
     process_static_api_key: parking_lot::RwLock<Option<String>>,
     first_party_env_api_key_ok: AtomicBool,
-    refresh_notify: Arc<tokio::sync::Notify>,
 }
 
 impl AuthManager {
@@ -124,40 +87,8 @@ impl AuthManager {
             grok_com_config,
             process_static_api_key: parking_lot::RwLock::new(None),
             first_party_env_api_key_ok: AtomicBool::new(true),
-            refresh_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
-
-    pub fn new_with_proxy_base_url(
-        grok_home: &Path,
-        grok_com_config: GrokComConfig,
-        _proxy_base_url: String,
-    ) -> Self {
-        Self::new(grok_home, grok_com_config)
-    }
-
-    pub fn with_proxy_base_url(self, _proxy_base_url: impl Into<String>) -> Self {
-        self
-    }
-
-    pub fn configure_refresher(
-        self: &Arc<Self>,
-        _auth_provider_command: Option<String>,
-        _diagnostic_uploader: Option<crate::refresh::DiagnosticUploader>,
-    ) {
-    }
-
-    pub fn set_refresher(&self, _refresher: Arc<dyn crate::refresh::TokenRefresher>) {}
-
-    pub fn start_system_power_listener(self: &Arc<Self>) {}
-
-    pub fn start_proactive_refresh(self: &Arc<Self>, _cancel: CancellationToken) {}
-
-    pub fn proactive_refresh_started(&self) -> bool {
-        false
-    }
-
-    pub fn prewarm_auth_refresh(self: &Arc<Self>, _cancel: CancellationToken) {}
 
     pub fn current(&self) -> Option<GrokAuth> {
         None
@@ -183,10 +114,6 @@ impl AuthManager {
         false
     }
 
-    pub fn cached_token_state(&self) -> CachedTokenState {
-        CachedTokenState::None
-    }
-
     pub async fn auth(self: &Arc<Self>) -> Result<GrokAuth, AuthError> {
         Err(AuthError::NotLoggedIn)
     }
@@ -195,91 +122,8 @@ impl AuthManager {
         Err(AuthError::NotLoggedIn)
     }
 
-    pub async fn silent_refresh(self: &Arc<Self>) -> SilentRefresh {
-        SilentRefresh::Failed(AuthRemedy)
-    }
-
-    pub async fn refresh_chain(
-        self: &Arc<Self>,
-        _token_type: TokenType,
-        _reason: RefreshReason,
-    ) -> Result<GrokAuth, AuthError> {
-        Err(AuthError::NotLoggedIn)
-    }
-
-    pub async fn refresh_chain_bounded(
-        self: &Arc<Self>,
-        _token_type: TokenType,
-        _reason: RefreshReason,
-        _timeout: StdDuration,
-    ) -> Result<GrokAuth, AuthError> {
-        Err(AuthError::NotLoggedIn)
-    }
-
-    pub async fn refresh_chain_bounded_outcome(
-        self: &Arc<Self>,
-        _token_type: TokenType,
-        _reason: RefreshReason,
-        _timeout: StdDuration,
-    ) -> BoundedRefresh {
-        BoundedRefresh::Resolved(Box::new(Err(AuthError::NotLoggedIn)))
-    }
-
-    pub async fn try_recover_unauthorized(
-        self: &Arc<Self>,
-        _source: crate::recovery::RecoverySource,
-    ) -> bool {
-        false
-    }
-
     pub fn auth_remedy(&self) -> AuthRemedy {
         AuthRemedy
-    }
-
-    pub fn pick_up_sibling_token(&self) -> bool {
-        false
-    }
-
-    pub async fn wait_for_token_refresh(&self, _timeout: StdDuration) -> bool {
-        false
-    }
-
-    pub fn refresh_notifier(&self) -> Arc<tokio::sync::Notify> {
-        self.refresh_notify.clone()
-    }
-
-    pub fn read_disk_auth(&self) -> Option<GrokAuth> {
-        None
-    }
-
-    pub fn force_reload_from_disk(&self) {}
-
-    pub async fn update(&self, _auth: GrokAuth) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    pub async fn save_without_enrichment(&self, _auth: GrokAuth) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    pub async fn hydrate_can_administer_team(
-        &self,
-        _email: Option<&str>,
-        _team_id: Option<&str>,
-    ) -> Option<bool> {
-        None
-    }
-
-    pub fn hot_swap(&self, _auth: GrokAuth) {}
-
-    pub fn clear(&self) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    pub fn clear_in_memory(&self) {}
-
-    pub fn remove_scope(&self, _scope: &str) -> anyhow::Result<()> {
-        Ok(())
     }
 
     pub fn grok_com_config(&self) -> &GrokComConfig {
@@ -313,19 +157,6 @@ impl AuthManager {
     pub fn auth_json_path(&self) -> &Path {
         &self.path
     }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn record_permanent_failure(
-        &self,
-        _token_key: String,
-        _error: crate::error::RefreshTokenFailedError,
-    ) {
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn permanent_failure(&self) -> Option<crate::error::RefreshTokenFailedError> {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -343,10 +174,6 @@ mod tests {
         let mgr = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
         assert!(mgr.current().is_none());
         assert!(mgr.current_or_expired().is_none());
-        assert!(mgr.read_disk_auth().is_none());
-        assert!(matches!(mgr.cached_token_state(), CachedTokenState::None));
-        assert!(matches!(mgr.silent_refresh().await, SilentRefresh::Failed(_)));
         assert!(mgr.auth().await.is_err());
-        assert!(!mgr.proactive_refresh_started());
     }
 }

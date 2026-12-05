@@ -194,56 +194,6 @@ async fn disk_cache_reload_applies_without_fetching() {
         "first real catalog from the disk cache must resolve the configured default",
     );
 }
-#[tokio::test]
-async fn auth_refresh_watcher_refetches_on_notify() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    struct NotifyEndpoint {
-        calls: Arc<AtomicUsize>,
-        catalog: IndexMap<String, ModelEntry>,
-    }
-    impl ModelsEndpoint for NotifyEndpoint {
-        fn fetch_models(
-            &self,
-            _endpoints: config::EndpointsConfig,
-            _auth: Option<GrokAuth>,
-            _fetch_auth: ModelFetchAuth,
-        ) -> ModelsFetchFuture {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            let catalog = self.catalog.clone();
-            Box::pin(async move { Some(catalog) })
-        }
-    }
-    let calls = Arc::new(AtomicUsize::new(0));
-    let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
-    let mgr = ModelsManagerBuilder::new(
-        None,
-        IndexMap::new(),
-        acp::ModelId::new("default"),
-        auth_manager,
-        config::Config::default(),
-    )
-    .endpoint(Arc::new(NotifyEndpoint {
-        calls: calls.clone(),
-        catalog: make_prefetched(&["grok-4"]),
-    }))
-    .build();
-    assert!(!mgr.has_fetched_real_catalog());
-    let notify = Arc::new(tokio::sync::Notify::new());
-    mgr.start_auth_refresh_watcher(notify.clone());
-    notify.notify_one();
-    let mut updated = false;
-    for _ in 0..200 {
-        if mgr.has_fetched_real_catalog() {
-            updated = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(updated, "watcher did not re-fetch the catalog on notify");
-    assert!(mgr.models().contains_key("grok-4"));
-    assert!(calls.load(Ordering::SeqCst) >= 1);
-}
 #[tokio::test(start_paused = true)]
 async fn hanging_fetch_does_not_block_refresh() {
     let mgr = cold_manager(config::Config::default(), Arc::new(HangingEndpoint));
@@ -453,29 +403,6 @@ async fn new_fetch_attempt_supersedes_failed_latch() {
             .await
     );
     assert_eq!(start.elapsed(), std::time::Duration::ZERO);
-}
-#[test]
-fn stale_fetch_result_is_discarded_after_identity_change() {
-    let mgr = test_manager();
-    let cfg = config::Config::default();
-    let stale_generation = mgr.inner.catalog.read().generation;
-    mgr.clear();
-    assert!(!mgr.apply_refresh_result_fenced(
-        &cfg,
-        Some(make_prefetched(&["stale-model"])),
-        None,
-        stale_generation,
-    ));
-    assert!(!mgr.models().contains_key("stale-model"));
-    assert!(!mgr.has_fetched_real_catalog());
-    assert!(!mgr.apply_refresh_result_fenced(&cfg, None, None, stale_generation));
-    assert_eq!(
-        *mgr.inner.catalog_progress.borrow(),
-        CatalogProgress::Pending,
-        "a stale failure must not latch",
-    );
-    assert!(mgr.apply_refresh_result(&cfg, Some(make_prefetched(&["new-model"])), None));
-    assert!(mgr.models().contains_key("new-model"));
 }
 fn config_from_toml(toml: &str) -> config::Config {
     config::Config::new_from_toml_cfg(&toml::from_str(toml).unwrap()).unwrap()
@@ -713,18 +640,6 @@ fn reselect_missing_current_model_bumps_watch() {
     assert!(
         mgr.model_switch_generation() > start,
         "reselecting away from a removed current model must fire the watch",
-    );
-}
-#[test]
-fn rebuild_updates_models_and_available() {
-    let mgr = test_manager();
-    assert!(mgr.models().is_empty());
-    assert!(mgr.available().is_empty());
-    let cfg = config::Config::default();
-    mgr.rebuild(&cfg, Some(make_prefetched(&["test-model"])));
-    assert!(
-        !mgr.models().is_empty(),
-        "models should be populated after rebuild"
     );
 }
 #[test]
@@ -1023,55 +938,6 @@ async fn spawn_background_refresh_never_blocks_on_a_hanging_endpoint() {
     tokio::time::timeout(std::time::Duration::from_secs(30), dispatched.notified())
         .await
         .expect("background refresh was never dispatched");
-}
-#[tokio::test]
-#[serial]
-async fn sign_out_clears_catalog_rebuilds_bundled_without_fetching() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let _no_key = EnvGuard::unset("XAI_API_KEY");
-    let _no_legacy_key = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
-    let calls = Arc::new(AtomicUsize::new(0));
-    let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
-    let mgr = ModelsManagerBuilder::new(
-        None,
-        make_prefetched(&["grok-4", "grok-4.5"]),
-        acp::ModelId::new("grok-4.5"),
-        auth_manager,
-        config_from_toml(
-            "[models]\ndefault = \"grok-4.5\"\n[endpoints]\ncli_chat_proxy_base_url = \"https://cli-chat-proxy.grok.com/v1\"\nxai_api_base_url = \"https://api.x.ai/v1\"\n",
-        ),
-    )
-    .endpoint(Arc::new(CountingEndpoint {
-        calls: calls.clone(),
-    }))
-    .cache(test_cache_manager(tmp.path()))
-    .build();
-    mgr.inner.catalog.write().has_fetched_real_catalog = true;
-    mgr.inner.user_selected_model.store(true, Ordering::Relaxed);
-    mgr.on_auth_changed().await;
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        0,
-        "sign-out must skip the doomed Session-auth fetch",
-    );
-    assert!(
-        !mgr.has_fetched_real_catalog(),
-        "sign-out must drop the prior identity's real catalog",
-    );
-    assert!(
-        !mgr.inner.user_selected_model.load(Ordering::Relaxed),
-        "sign-out must reset the user-pick latch",
-    );
-    assert!(
-        !mgr.models().is_empty(),
-        "sign-out must rebuild the bundled default catalog",
-    );
-    assert_eq!(
-        *mgr.inner.catalog_progress.borrow(),
-        CatalogProgress::Failed,
-        "sign-out publishes an outcome so parked waiters wake",
-    );
 }
 #[test]
 fn from_config_without_prefetch_produces_usable_catalog() {
@@ -1689,24 +1555,6 @@ fn reload_from_disk_cache_ignores_legacy_cache_without_origin() {
     assert!(!mgr.models().contains_key("grok-legacy"));
 }
 #[test]
-fn clear_resets_has_fetched_real_catalog() {
-    let mgr = test_manager();
-    let mut cfg = config::Config::default();
-    cfg.models.default = Some("grok-3".to_string());
-    let prefetched = make_prefetched(&["grok-3", "grok-4"]);
-    mgr.apply_refresh_result(&cfg, Some(prefetched), None);
-    assert!(mgr.has_fetched_real_catalog());
-    mgr.clear();
-    assert!(!mgr.has_fetched_real_catalog());
-    let prefetched = make_prefetched(&["grok-4.5", "grok-4.3"]);
-    mgr.apply_refresh_result(&cfg, Some(prefetched), None);
-    let first_available = mgr.available().keys().next().unwrap().clone();
-    assert_eq!(
-        mgr.current_model_id().0.as_ref(),
-        first_available.0.as_ref()
-    );
-}
-#[test]
 fn campaign_only_flip_does_not_reselect_live_session() {
     let mgr = test_manager();
     let mut cfg = config::Config::default();
@@ -2194,19 +2042,6 @@ async fn explicit_model_pick_survives_first_real_catalog() {
         mgr.current_model_id().0.as_ref(),
         "grok-4",
         "an explicit /model pick must survive the first real catalog",
-    );
-}
-#[tokio::test]
-async fn identity_switch_clears_user_pick_latch() {
-    let mgr = test_manager();
-    let cfg = config_from_toml("[models]\ndefault = \"grok-4.5\"");
-    mgr.set_current_model_id(acp::ModelId::new("grok-4"));
-    mgr.clear();
-    mgr.apply_refresh_result(&cfg, Some(make_prefetched(&["grok-4.5", "grok-4"])), None);
-    assert_eq!(
-        mgr.current_model_id().0.as_ref(),
-        "grok-4.5",
-        "a new identity's first catalog must reselect the default after clear()",
     );
 }
 const EXTERNAL_AUTH: &str = "[auth]\nauth_provider_command = \"/usr/local/bin/my-auth-provider\"\n";

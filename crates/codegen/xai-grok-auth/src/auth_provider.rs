@@ -1,5 +1,5 @@
 //! Credentials for outbound HTTP made by the data-collector.
-//! Shell installs `ShellAuthCredentialProvider` wrapping `AuthManager` + `TokenRefresher`.
+//! Shell installs `ShellAuthCredentialProvider` wrapping `AuthManager`.
 //! Data-collector code holds an `Arc<dyn AuthCredentialProvider>`.
 
 use reqwest::RequestBuilder;

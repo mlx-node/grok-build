@@ -72,7 +72,6 @@ fn new_debouncer_on<W: Watcher, F: notify_debouncer_mini::DebounceEventHandler>(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigChangeEvent {
-    AuthChanged,
     GlobalConfigChanged,
     /// `~/.grok/models_cache.json` changed — the on-disk `/v1/models` catalog cache was rewritten, possibly by **another** grok process sharing the same `~/.grok` (the writer may also be this process; the [`ModelsManager`](crate::agent::remote_config::ModelsManager) dedupes by content before applying).
     ModelsCacheChanged,
@@ -90,9 +89,9 @@ pub enum ConfigChangeEvent {
     HomeClaudeJsonChanged,
 }
 
-/// Watches `~/.grok/` for `auth.json`, `config.toml`, and `models_cache.json` changes, plus any extra paths (project `.mlx-agent/config.toml`, `.mcp.json`, etc.) provided at startup.
+/// Watches `~/.grok/` for `config.toml` and `models_cache.json` changes, plus any extra paths (project `.mlx-agent/config.toml`, `.mcp.json`, etc.) provided at startup.
 /// Uses `notify-debouncer-mini` for built-in debounce that coalesces rapid editor writes (including write-then-rename patterns). Self-write suppression is intentionally omitted.
-/// When the agent writes `auth.json` or `config.toml`, the watcher fires and the [`ConfigReloader`](super::reloader::ConfigReloader) re-reads it. The reloader's own content-based deduplication (auth key hash, toml value comparison) skips the update when nothing actually changed.
+/// When the agent writes `config.toml`, the watcher fires and the [`ConfigReloader`](super::reloader::ConfigReloader) re-reads it. The reloader's own content-based deduplication (toml value comparison) skips the update when nothing actually changed.
 pub struct ConfigFileWatcher {
     debouncer: Debouncer<AccessFilteredWatcher>,
     /// Project cwds currently registered (via [`Self::start`]'s `cwd` argument or [`Self::watch_path`]). Tracked so that [`Self::watch_path`] is idempotent at our layer instead of relying on `notify`'s internal de-dup.
@@ -347,7 +346,6 @@ fn classify_watched_path(
     let name = path.file_name().and_then(|n| n.to_str());
     let parent = path.parent();
     match name {
-        Some("auth.json") if parent == Some(grok_home) => Some(ConfigChangeEvent::AuthChanged),
         Some("config.toml") if parent == Some(grok_home) => {
             Some(ConfigChangeEvent::GlobalConfigChanged)
         }
@@ -2048,6 +2046,16 @@ mod tests {
         assert_eq!(
             classify_watched_path(&slot, grok_home, Some(dest), None),
             Some(ConfigChangeEvent::GlobalConfigChanged)
+        );
+    }
+
+    /// The agent never reads `auth.json`, so a write to it is not a config event.
+    #[test]
+    fn auth_json_change_is_not_a_config_event() {
+        let grok_home = Path::new("/home/u/.mlx-agent");
+        assert_eq!(
+            classify_watched_path(&grok_home.join("auth.json"), grok_home, None, None),
+            None
         );
     }
 

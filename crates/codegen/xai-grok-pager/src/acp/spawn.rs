@@ -245,23 +245,12 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
-/// Auth manager for the embedded shell: construction and refresher wiring
-/// only. The proactive refresh loop starts in [`spawn_grok_shell`]'s body on
-/// `agent_cancel`, so a failed spawn cannot leak it.
+/// Auth manager for the embedded shell.
 pub(crate) fn boot_auth_manager(
     home: &std::path::Path,
     agent_config: &AgentConfig,
 ) -> std::sync::Arc<AuthManager> {
-    let auth_manager = std::sync::Arc::new(AuthManager::new_with_proxy_base_url(
-        home,
-        agent_config.grok_com_config.clone(),
-        agent_config.endpoints.proxy_url(),
-    ));
-    auth_manager.configure_refresher(
-        agent_config.grok_com_config.auth_provider_command.clone(),
-        None,
-    );
-    auth_manager
+    std::sync::Arc::new(AuthManager::new(home, agent_config.grok_com_config.clone()))
 }
 
 /// Spawn a GrokShell agent in a background thread.
@@ -270,21 +259,12 @@ pub async fn spawn_grok_shell(
     cancel: &CancellationToken,
 ) -> Result<SpawnedAgent> {
     let auth_manager = boot_auth_manager(&grok_home(), &agent_config);
-    // Pause token refreshes across system sleep so an OIDC refresh can't
-    // straddle a suspend (which can revoke the refresh token and force
-    // re-login). No-op where the OS listener is unavailable.
-    auth_manager.start_system_power_listener();
 
     let agent_cancel = cancel.child_token();
 
-    // With no leader, this process owns token refresh; a turn parked on the uncharged 401 path never drives refreshes
-    // itself and relies on this loop. On `agent_cancel` so the loop dies with the agent instead of surviving a failed
-    // spawn.
-    auth_manager.start_proactive_refresh(agent_cancel.child_token());
-    auth_manager.prewarm_auth_refresh(agent_cancel.child_token());
     // Dropping a token does not cancel it: a `?` exit below creates no SpawnedAgent and no AgentShutdownGuard, so this
-    // guard cancels the prewarm and the refresh loop instead.
-    let cancel_auth_tasks_unless_spawned = agent_cancel.clone().drop_guard();
+    // guard cancels `agent_cancel` instead.
+    let cancel_unless_spawned = agent_cancel.clone().drop_guard();
 
     // This worker is a current-thread runtime. Resolve settings here so the
     // sync bootstrap below observes a finished wait instead of falling open.
@@ -342,7 +322,7 @@ pub async fn spawn_grok_shell(
         spawn_agent_thread_direct(spawn_fn, acp_agent, agent_cancel.clone(), skills_paths).await?;
 
     // The spawn succeeded: the caller's AgentShutdownGuard owns cancellation now.
-    let agent_cancel = cancel_auth_tasks_unless_spawned.disarm();
+    let agent_cancel = cancel_unless_spawned.disarm();
     Ok(SpawnedAgent {
         thread_handle: handle,
         channel: acp_client,
@@ -555,34 +535,6 @@ mod tests {
             "teardown blocked on the blocking task: {:?}",
             start.elapsed()
         );
-    }
-
-    /// In the local MLX build, proactive OIDC token refresh is a no-op so no
-    /// background refresh loop is spawned and no extra `AuthManager` Arc is held.
-    #[tokio::test]
-    async fn spawn_drop_guard_cancels_proactive_refresh_loop() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let am = boot_auth_manager(dir.path(), &AgentConfig::default());
-        assert!(
-            !am.proactive_refresh_started(),
-            "construction alone must not start the loop"
-        );
-
-        let baseline = std::sync::Arc::strong_count(&am);
-        let cancel = CancellationToken::new();
-        let agent_cancel = cancel.child_token();
-        am.start_proactive_refresh(agent_cancel.child_token());
-        let guard = agent_cancel.clone().drop_guard();
-        assert!(
-            !am.proactive_refresh_started(),
-            "MLX build never spawns a proactive OIDC refresh loop"
-        );
-        assert_eq!(
-            std::sync::Arc::strong_count(&am),
-            baseline,
-            "no background refresh task should retain an AuthManager Arc"
-        );
-        drop(guard);
     }
 
     #[test]

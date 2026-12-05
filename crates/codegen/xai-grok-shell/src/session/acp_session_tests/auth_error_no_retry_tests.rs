@@ -2,48 +2,15 @@ use super::support::*;
 use super::*;
 use crate::session::SwitchContextWindow;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc;
-use xai_grok_login::{AuthManager, AuthMode, GrokAuth, GrokComConfig};
+use xai_grok_login::{AuthManager, GrokComConfig};
 
-/// Test refresher that returns a fresh token and records that it was invoked.
-/// Used to drive the auth-arm success path.
-struct AlwaysSucceedRefresher {
-    called: Arc<AtomicBool>,
-}
-#[async_trait::async_trait]
-impl xai_grok_login::refresh::TokenRefresher for AlwaysSucceedRefresher {
-    async fn refresh(
-        &self,
-        _reason: xai_grok_login::refresh::RefreshReason,
-    ) -> xai_grok_login::refresh::RefreshOutcome {
-        self.called.store(true, Ordering::SeqCst);
-        xai_grok_login::refresh::RefreshOutcome::Success(Box::new(GrokAuth {
-            key: "refreshed-test-token".to_string(),
-            auth_mode: AuthMode::Oidc,
-            refresh_token: Some("rt-new".into()),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
-            ..GrokAuth::test_default()
-        }))
-    }
-}
-
-/// `(tempdir, manager)` with an expired OIDC token loaded so `unauthorized_recovery()` actually dispatches to the refresher.
-/// Tempdir must outlive the manager (auth.json path).
-fn auth_manager_with_refresher(
-    refresher: Arc<dyn xai_grok_login::refresh::TokenRefresher>,
-) -> (tempfile::TempDir, Arc<AuthManager>) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let am = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
-    am.hot_swap(GrokAuth {
-        key: "initial-test-key".into(),
-        auth_mode: AuthMode::Oidc,
-        refresh_token: Some("rt".into()),
-        expires_at: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
-        ..GrokAuth::test_default()
-    });
-    am.set_refresher(refresher);
-    (dir, am)
+/// An `AuthManager` like the agent's: no login, only the config.
+fn auth_manager() -> Arc<AuthManager> {
+    Arc::new(AuthManager::new(
+        &std::env::temp_dir(),
+        GrokComConfig::default(),
+    ))
 }
 
 /// Build a `SamplingErrorInfo` of kind Auth, the same shape the inner `OaiCompatClient` reports after recording its own attribution.
@@ -212,8 +179,7 @@ async fn mid_salvage_credential_less_401_is_not_a_truncated_completion() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let am = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
+            let am = auth_manager();
             let (actor, _rx) = make_actor_with_auth_manager(Some(am)).await;
             // A window the seeded estimate exceeds: only the quiet arm's `Auth` exclusion keeps
             // this 401 out of it.
@@ -245,21 +211,15 @@ async fn mid_salvage_credential_less_401_is_not_a_truncated_completion() {
         .await;
 }
 
-/// Regression: sampler 401 with API-key auth (BYOK `env_key` / `XAI_API_KEY`) must NOT attempt an OIDC session-token refresh.
-/// The bearer on the wire is the static API key, so refreshing the session token reports success but the retry re-sends the same rejected key.
-/// Recovery is skipped and the 401 surfaces as a terminal error.
+/// A sampler 401 with API-key auth (BYOK `env_key` / `XAI_API_KEY`) surfaces as a terminal error:
+/// a retry would re-send the same rejected key.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial(attribution_emit_count)]
 async fn sampler_401_with_api_key_auth_skips_refresh_and_surfaces_error() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
-            let called = Arc::new(AtomicBool::new(false));
-            let refresher: Arc<dyn xai_grok_login::refresh::TokenRefresher> =
-                Arc::new(AlwaysSucceedRefresher {
-                    called: called.clone(),
-                });
-            let (_dir, am) = auth_manager_with_refresher(refresher);
+            let am = auth_manager();
             let (actor, _rx) = make_actor_with_auth_and_credentials(
                 Some(am),
                 xai_chat_state::AuthType::ApiKey,
@@ -275,10 +235,6 @@ async fn sampler_401_with_api_key_auth_skips_refresh_and_surfaces_error() {
                 result.is_err(),
                 "API-key 401 must surface a terminal error, not retry"
             );
-            assert!(
-                !called.load(Ordering::SeqCst),
-                "API-key 401 must NOT trigger an OIDC session-token refresh"
-            );
         })
         .await;
 }
@@ -291,12 +247,7 @@ async fn pre_flight_refresh_skips_api_key_auth_type() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
-            let called = Arc::new(AtomicBool::new(false));
-            let refresher: Arc<dyn xai_grok_login::refresh::TokenRefresher> =
-                Arc::new(AlwaysSucceedRefresher {
-                    called: called.clone(),
-                });
-            let (_dir, am) = auth_manager_with_refresher(refresher);
+            let am = auth_manager();
             let (actor, _rx) = make_actor_with_auth_and_credentials(
                 Some(am),
                 xai_chat_state::AuthType::ApiKey,
@@ -304,10 +255,6 @@ async fn pre_flight_refresh_skips_api_key_auth_type() {
             )
             .await;
             actor.refresh_token_if_expired().await;
-            assert!(
-                !called.load(Ordering::SeqCst),
-                "pre-flight refresh must NOT fire for ApiKey auth_type"
-            );
             assert_eq!(
                 actor
                     .chat_state_handle
@@ -369,8 +316,7 @@ async fn model_404_and_401_errors_carry_model_version_and_available_models() {
                 (model_not_found_error(), "does not exist"),
                 (unauthorized_401_error(), "Unauthorized (401)"),
             ] {
-                let dir = tempfile::tempdir().expect("tempdir");
-                let am = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
+                let am = auth_manager();
                 let (actor, _rx) = make_actor_with_auth_manager(Some(am)).await;
                 let Err(err) = actor
                     .handle_sampling_failure(error, 0, transient_state(0, true), false)
@@ -801,9 +747,7 @@ async fn sampler_401_with_no_key_on_provider_model_mints_and_resubmits() {
         .await;
 }
 
-/// A provider model's 401 goes through the provider, never the session refresher (4a/4b vs 4c exclusivity).
-/// The actor uses a session-based method, so the gate would be active for a non-BYOK model.
-/// The BYOK memo overrides it; that override is the invariant under test.
+/// A provider model's 401 re-mints through the provider even with an `AuthManager` on the session.
 #[tokio::test(flavor = "current_thread")]
 async fn sampler_401_on_provider_model_never_refreshes_session() {
     let local = tokio::task::LocalSet::new();
@@ -813,12 +757,7 @@ async fn sampler_401_on_provider_model_never_refreshes_session() {
             let provider = counting_provider("test-4c-exclusive", dir.path());
             let token = provider.ensure_fresh_token(None).await.rotated().unwrap();
 
-            let called = Arc::new(AtomicBool::new(false));
-            let refresher: Arc<dyn xai_grok_login::refresh::TokenRefresher> =
-                Arc::new(AlwaysSucceedRefresher {
-                    called: called.clone(),
-                });
-            let (_dir, am) = auth_manager_with_refresher(refresher);
+            let am = auth_manager();
             let (actor, _rx) = make_actor_with_method_and_credentials(
                 Some(am),
                 "cached_token",
@@ -842,18 +781,13 @@ async fn sampler_401_on_provider_model_never_refreshes_session() {
                 ),
                 "the provider arm must recover"
             );
-            assert!(
-                !called.load(Ordering::SeqCst),
-                "session refresh must never fire for a provider-backed model"
-            );
             let creds = actor.chat_state_handle.get_credentials().await;
             assert_eq!(creds.api_key.as_deref(), Some("tok-2"));
         })
         .await;
 }
 
-/// The pre-turn mirror of the exclusivity test: a cold cache mints the provider token into chat-state, and the session refresher never fires.
-/// The actor uses a session-based method, so the gate would be active for a non-BYOK model; the BYOK memo is what keeps the refresher silent.
+/// The pre-turn mirror of the test above: a cold cache mints the provider token into chat-state.
 #[tokio::test(flavor = "current_thread")]
 async fn pre_turn_on_provider_model_never_installs_session_token() {
     let local = tokio::task::LocalSet::new();
@@ -862,12 +796,7 @@ async fn pre_turn_on_provider_model_never_installs_session_token() {
             let dir = tempfile::tempdir().unwrap();
             let provider = counting_provider("test-preturn-exclusive", dir.path());
 
-            let called = Arc::new(AtomicBool::new(false));
-            let refresher: Arc<dyn xai_grok_login::refresh::TokenRefresher> =
-                Arc::new(AlwaysSucceedRefresher {
-                    called: called.clone(),
-                });
-            let (_dir, am) = auth_manager_with_refresher(refresher);
+            let am = auth_manager();
             let (actor, _rx) = make_actor_with_method_and_credentials(
                 Some(am),
                 "cached_token",
@@ -888,10 +817,6 @@ async fn pre_turn_on_provider_model_never_installs_session_token() {
                 creds.api_key.as_deref(),
                 Some("tok-1"),
                 "the cold pre-turn hook must mint the provider token"
-            );
-            assert!(
-                !called.load(Ordering::SeqCst),
-                "the session refresher must never fire for a provider-backed model"
             );
         })
         .await;

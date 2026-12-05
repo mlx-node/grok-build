@@ -44,9 +44,7 @@ pub use config::{
 };
 pub use error::{AuthError, RefreshTokenError, RefreshTokenFailedReason};
 pub use jwt::{is_jwt_expired_or_near, parse_jwt_expiration, parse_jwt_subject};
-pub use manager::{
-    AuthManager, AuthRemedy, CachedTokenState, Login, LoginChanges, LoginSnapshot, SilentRefresh,
-};
+pub use manager::{AuthManager, AuthRemedy, Login, LoginChanges, LoginSnapshot};
 pub use meta::{AuthMeta, GateInfo};
 pub use model::{
     AuthMode, GrokAuth, TOKEN_TTL, UserInfo, default_coding_data_retention_opt_out, is_expired,
@@ -58,126 +56,6 @@ pub use xai_grok_config_types::AuthProviderConfig;
 // ---------------------------------------------------------------------------
 // Thin no-op stubs kept only for Phase 4B callers and downstream test targets
 // ---------------------------------------------------------------------------
-
-pub mod recovery {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum RecoverySource {
-        Background,
-        Turn,
-    }
-}
-
-pub mod refresh {
-    use std::sync::Arc;
-
-    pub use crate::manager::RefreshReason;
-    use crate::error::RefreshTokenFailedReason;
-    use crate::model::GrokAuth;
-
-    pub type DiagnosticUploader = Arc<dyn Fn(String) + Send + Sync>;
-
-    #[derive(Debug)]
-    pub enum RefreshOutcome {
-        Success(Box<GrokAuth>),
-        TransientFailure { message: String },
-        PermanentFailure(RefreshTokenFailedReason),
-    }
-
-    impl RefreshOutcome {
-        pub fn success(auth: GrokAuth) -> Self {
-            Self::Success(Box::new(auth))
-        }
-
-        pub fn transient(msg: impl Into<String>) -> Self {
-            Self::TransientFailure {
-                message: msg.into(),
-            }
-        }
-
-        pub fn permanent(reason: RefreshTokenFailedReason, _detail: Option<String>) -> Self {
-            Self::PermanentFailure(reason)
-        }
-    }
-
-    #[async_trait::async_trait]
-    pub trait TokenRefresher: Send + Sync {
-        async fn refresh(&self, reason: RefreshReason) -> RefreshOutcome;
-    }
-}
-
-pub mod storage {
-    use std::path::Path;
-
-    use crate::model::AuthStore;
-
-    pub fn read_auth_json(_path: &Path) -> anyhow::Result<AuthStore> {
-        Ok(AuthStore::new())
-    }
-}
-pub use storage::read_auth_json;
-
-pub mod flow {
-    use std::sync::Arc;
-
-    use crate::config::GrokComConfig;
-    use crate::manager::AuthManager;
-    use crate::model::GrokAuth;
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum AuthUrlMode {
-        Loopback,
-        DeviceCode,
-        ExternalProvider,
-    }
-
-    #[derive(Debug, Clone)]
-    pub struct AuthUrlInfo {
-        pub url: String,
-        pub mode: AuthUrlMode,
-    }
-
-    pub async fn try_ensure_fresh_auth(
-        _config: &GrokComConfig,
-        _proxy_base_url: String,
-    ) -> Option<GrokAuth> {
-        None
-    }
-
-    pub async fn try_noninteractive_auth_no_mint(
-        _config: &GrokComConfig,
-        _proxy_base_url: String,
-    ) -> Option<GrokAuth> {
-        None
-    }
-
-    pub async fn mint_session_noninteractive(_auth_manager: &Arc<AuthManager>) -> Option<GrokAuth> {
-        None
-    }
-
-    pub async fn ensure_authenticated(
-        _config: &GrokComConfig,
-        _config_device_flow: Option<bool>,
-        _proxy_base_url: String,
-        _reauth: bool,
-        _on_url: Option<Box<dyn Fn(AuthUrlInfo) + Send + Sync>>,
-    ) -> anyhow::Result<GrokAuth> {
-        anyhow::bail!("Account login is disabled in the local MLX build.")
-    }
-
-    pub async fn ensure_authenticated_or_noninteractive(
-        _config: &GrokComConfig,
-        _config_device_flow: Option<bool>,
-        _proxy_base_url: String,
-        _allow_noninteractive: bool,
-        _on_url: Option<Box<dyn Fn(AuthUrlInfo) + Send + Sync>>,
-    ) -> anyhow::Result<Option<GrokAuth>> {
-        Ok(None)
-    }
-}
-pub use flow::{
-    AuthUrlInfo, AuthUrlMode, ensure_authenticated, ensure_authenticated_or_noninteractive,
-    mint_session_noninteractive, try_ensure_fresh_auth, try_noninteractive_auth_no_mint,
-};
 
 pub mod attribution {
     use std::sync::Arc;

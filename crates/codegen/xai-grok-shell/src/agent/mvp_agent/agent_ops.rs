@@ -216,16 +216,6 @@ impl MvpAgent {
     ) -> &crate::session::managed_mcp::ManagedMcpStateHandle {
         &self.managed_mcp_cache
     }
-    pub(crate) fn disable_managed_gateway_tools_and_refresh_sessions(&self) {
-        self.disable_managed_gateway_tools_and_refresh_sessions_with_txs({
-            let mut txs = Vec::new();
-            self.session_registry
-                .for_each_resident(|_, handle| {
-                    txs.push(handle.cmd_tx.clone());
-                });
-            txs
-        });
-    }
     fn disable_managed_gateway_tools_and_refresh_sessions_with_txs(
         &self,
         session_txs: Vec<tokio::sync::mpsc::UnboundedSender<SessionCommand>>,
@@ -1728,7 +1718,7 @@ impl MvpAgent {
         }
         let (subagent_event_tx, subagent_event_rx) = crate::agent::subagent::subagent_coordinator_channel();
         let activity = crate::agent::activity::AgentActivity::default();
-        let instance = Self {
+        Self {
             activity,
             session_registry: SessionRegistry::default(),
             resident_roster_titles: RefCell::new(HashMap::new()),
@@ -1802,14 +1792,7 @@ impl MvpAgent {
             supervisor_spawn_count: std::cell::Cell::new(0),
             #[cfg(test)]
             auto_gc_spawn_count: std::cell::Cell::new(0),
-        };
-        instance
-            .auth_manager
-            .configure_refresher(
-                instance.cfg.borrow().grok_com_config.auth_provider_command.clone(),
-                None,
-            );
-        instance
+        }
     }
     /// Client disconnect: keep working sessions resident, idle-unload the rest (never destroy).
     pub(super) async fn handle_evict_sessions(

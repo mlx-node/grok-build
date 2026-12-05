@@ -39,12 +39,7 @@ pub(crate) enum Commit {
 
 pub(crate) fn resolve_disk_auth(grok_com_config: Option<GrokComConfig>) -> Option<GrokAuth> {
     let grok_home = xai_dirs::grok_home();
-    AuthManager::new_with_proxy_base_url(
-        &grok_home,
-        grok_com_config.unwrap_or_default(),
-        xai_grok_config::EndpointsConfig::from_effective_config().proxy_url(),
-    )
-    .current()
+    AuthManager::new(&grok_home, grok_com_config.unwrap_or_default()).current()
 }
 
 /// A hash of the account that stays the same when the bearer token refreshes.

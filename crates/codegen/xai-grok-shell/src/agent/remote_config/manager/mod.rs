@@ -117,7 +117,7 @@ impl Drop for FetchAttemptGuard {
             return;
         }
         // Last attempt out with no outcome: latch so waiters return
-        // The lock makes the generation check atomic against `clear()`
+        // The lock makes the generation check atomic against an identity change
         let cat = self.inner.catalog.read();
         if cat.generation != self.generation
             || self.inner.fetches_in_flight.load(Ordering::Acquire) > 0
@@ -137,11 +137,7 @@ impl Drop for FetchAttemptGuard {
 impl Default for ModelsManager {
     fn default() -> Self {
         let grok_home = crate::util::grok_home::grok_home();
-        let auth_manager = Arc::new(AuthManager::new_with_proxy_base_url(
-            &grok_home,
-            GrokComConfig::default(),
-            crate::agent::config::EndpointsConfig::from_effective_config().proxy_url(),
-        ));
+        let auth_manager = Arc::new(AuthManager::new(&grok_home, GrokComConfig::default()));
         Self::new(
             None,
             IndexMap::new(),
@@ -711,16 +707,6 @@ impl ModelsManager {
         )
     }
 
-    fn rebuild(&self, cfg: &config::Config, prefetched: Option<IndexMap<String, ModelEntry>>) {
-        self.inner.catalog.write().models = resolve_model_catalog(cfg, prefetched);
-    }
-
-    /// Reset to this identity's bundled catalog and reselect a valid default.
-    fn rebuild_bundled(&self, cfg: &config::Config) {
-        self.rebuild(cfg, None);
-        self.reselect_current_model_if_missing(cfg);
-    }
-
     pub(crate) async fn refresh_if_new_etag(&self, etag: String) {
         let same_etag = {
             let cat = self.inner.catalog.read();
@@ -732,68 +718,6 @@ impl ModelsManager {
         }
         tracing::info!(etag = %etag, "models etag changed, refreshing");
         self.spawn_fetch(Some(etag));
-    }
-
-    /// Auth identity changed: invalidate the disk cache and refresh the catalog.
-    pub(crate) async fn on_auth_changed(&self) {
-        let config = self.inner.cfg.read().clone();
-        self.inner.cache.invalidate();
-        // Fetches and the etag from the previous identity are stale now.
-        {
-            let mut cat = self.inner.catalog.write();
-            cat.generation += 1;
-            cat.etag = None;
-        }
-        let has_session = self.inner.auth_manager.current_or_expired().is_some();
-        let fetch_auth = ModelFetchAuth::resolve(&config.endpoints, has_session);
-        *self.inner.fetch_auth.write() = fetch_auth;
-        let remote_fetch_enabled = self.is_models_fetch_enabled();
-        // No session for a session-gated endpoint, or remote fetch is disabled: skip fetching and reset to bundled catalog.
-        if (!has_session && fetch_auth == ModelFetchAuth::Session) || !remote_fetch_enabled {
-            self.clear();
-            self.rebuild_bundled(&config);
-            // No fetch is coming; wake parked waiters. Lock and gate like every other outcome publish.
-            {
-                let _cat = self.inner.catalog.read();
-                self.inner.catalog_progress.send_if_modified(|p| {
-                    let pending = *p == CatalogProgress::Pending;
-                    if pending {
-                        *p = CatalogProgress::Failed;
-                    }
-                    pending
-                });
-            }
-            self.notify_models_updated();
-            return;
-        }
-
-        self.fetch_and_apply_inner(remote_fetch_enabled).await;
-
-        let needs_bundled_fallback = {
-            let cat = self.inner.catalog.read();
-            !cat.has_fetched_real_catalog && cat.prefetched.is_none()
-        };
-        if needs_bundled_fallback {
-            if remote_fetch_enabled {
-                xai_grok_telemetry::unified_log::warn(
-                    "model catalog: falling back to bundled defaults only",
-                    None,
-                    Some(serde_json::json!({
-                        "trigger": "on_auth_changed",
-                        "had_real_catalog": false,
-                    })),
-                );
-            } else {
-                tracing::debug!("model catalog: bundled defaults in use (remote_fetch disabled)");
-            }
-            self.rebuild_bundled(&config);
-
-            if remote_fetch_enabled {
-                self.spawn_catalog_retry(remote_fetch_enabled);
-            }
-        }
-
-        self.notify_models_updated();
     }
 
     fn notify_models_updated(&self) {
@@ -955,83 +879,6 @@ impl ModelsManager {
             return;
         }
         self.spawn_catalog_retry(remote_fetch_enabled);
-    }
-
-    /// Refresh the model catalog on every auth token refresh.
-    pub fn start_auth_refresh_watcher(&self, notify: Arc<tokio::sync::Notify>) {
-        let mgr = self.clone();
-        let had_catalog_at_start = self.inner.catalog.read().has_fetched_real_catalog;
-        xai_grok_telemetry::unified_log::info(
-            "model catalog: auth refresh watcher started",
-            None,
-            Some(serde_json::json!({
-                "had_real_catalog": had_catalog_at_start,
-                "model_count": self.available().len(),
-            })),
-        );
-        tokio::spawn(async move {
-            loop {
-                notify.notified().await;
-                if !mgr.is_models_fetch_enabled() {
-                    tracing::debug!(
-                        "model catalog: auth refresh watcher skipped (remote_fetch disabled)"
-                    );
-                    continue;
-                }
-                let had_catalog = mgr.inner.catalog.read().has_fetched_real_catalog;
-                let old_count = mgr.available().len();
-                xai_grok_telemetry::unified_log::info(
-                    "model catalog: auth refresh watcher triggered",
-                    None,
-                    Some(serde_json::json!({
-                        "had_real_catalog": had_catalog,
-                        "model_count_before": old_count,
-                    })),
-                );
-                mgr.fetch_and_apply().await;
-                let has_catalog = mgr.inner.catalog.read().has_fetched_real_catalog;
-                let new_count = mgr.available().len();
-                if has_catalog {
-                    if !had_catalog || new_count != old_count {
-                        xai_grok_telemetry::unified_log::info(
-                            "model catalog: auth refresh watcher updated catalog",
-                            None,
-                            Some(serde_json::json!({
-                                "model_count_before": old_count,
-                                "model_count_after": new_count,
-                                "was_recovery": !had_catalog,
-                            })),
-                        );
-                    }
-                    mgr.notify_models_updated();
-                } else {
-                    xai_grok_telemetry::unified_log::warn(
-                        "model catalog: auth refresh watcher fetch failed",
-                        None,
-                        Some(serde_json::json!({
-                            "model_count": old_count,
-                        })),
-                    );
-                }
-            }
-        });
-    }
-
-    /// Wipe in-memory state so a previous identity's catalog doesn't leak.
-    fn clear(&self) {
-        {
-            let mut cat = self.inner.catalog.write();
-            let generation = cat.generation + 1;
-            *cat = CatalogState::default();
-            cat.generation = generation;
-            self.inner
-                .catalog_progress
-                .send_replace(CatalogProgress::Pending);
-        }
-        // A new identity starts fresh: drop the prior user's pick so its first catalog reselects that identity's default
-        self.inner
-            .user_selected_model
-            .store(false, Ordering::Relaxed);
     }
 
     /// Build a `SamplingConfig` from the current model and auth state.
@@ -1284,7 +1131,7 @@ impl ModelsManager {
     ) -> bool {
         let Some(new_prefetched) = new_prefetched else {
             tracing::warn!("model refresh failed, leaving existing models unchanged");
-            // Lock held across the send: atomic against a racing `clear()`.
+            // Lock held across the send: atomic against a racing identity change.
             {
                 let cat = self.inner.catalog.read();
                 if cat.generation == generation {

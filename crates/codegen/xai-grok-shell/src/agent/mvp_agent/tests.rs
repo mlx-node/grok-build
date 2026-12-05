@@ -2595,38 +2595,6 @@ async fn drain_respects_deadline() {
     );
     assert!(!thread.is_finished(), "thread should still be running");
 }
-#[tokio::test(flavor = "current_thread")]
-async fn ext_method_routes_auth_cleared_and_refreshes_resident_sessions() {
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
-                key: "eligible".into(),
-                auth_mode: xai_grok_login::AuthMode::WebLogin,
-                ..xai_grok_login::GrokAuth::test_default()
-            });
-            use acp::Agent as _;
-            agent.managed_mcp_cache.lock().await.enable_gateway_tools();
-            let sid = acp::SessionId::new("sess-auth-cleared");
-            let (handle, _tx, mut cmd_rx) = make_live_session_handle(&sid, None);
-            agent.insert_resident(&sid, handle);
-            let params = serde_json::json!({});
-            agent
-                .ext_method(acp::ExtRequest::new(
-                    "x.ai/internal/auth_cleared",
-                    std::sync::Arc::from(serde_json::value::to_raw_value(&params).unwrap()),
-                ))
-                .await
-                .expect("auth_cleared must route through session-admin");
-            let cmd = tokio::time::timeout(std::time::Duration::from_secs(1), cmd_rx.recv())
-                .await
-                .expect("refresh command should be sent")
-                .expect("channel should stay open until command is received");
-            assert!(matches!(cmd, SessionCommand::RefreshMcpSearchIndex));
-            assert!(!agent.managed_mcp_cache.lock().await.gateway_tools_active);
-        })
-        .await;
-}
 fn empty_gateway_catalog() -> crate::session::managed_mcp::GatewayToolCatalog {
     crate::session::managed_mcp::GatewayToolCatalog {
         tools: vec![],
@@ -2650,12 +2618,7 @@ async fn mcp_list_gateway_off_disables_cached_catalog() {
     local
         .run_until(async {
             use crate::session::managed_mcp::GatewayToolCatalogCache;
-            let (agent, _rx) = build_agent_with_auth_and_proxy(
-                xai_grok_login::GrokAuth {
-                    key: "eligible".into(),
-                    auth_mode: xai_grok_login::AuthMode::WebLogin,
-                    ..xai_grok_login::GrokAuth::test_default()
-                },
+            let (agent, _rx) = build_agent_with_proxy(
                 "http://127.0.0.1:1".into(),
                 crate::agent::config::AgentMode::Generic,
             );
@@ -2893,18 +2856,6 @@ async fn session_usage_dead_chat_state_actor_fails_closed() {
             .await
             .expect_err("dead chat-state actor");
     assert_eq!(err.code, acp::Error::internal_error().code);
-}
-fn build_agent_with_auth(auth: xai_grok_login::GrokAuth) -> MvpAgent {
-    use crate::agent::config::Config as AgentConfig;
-    use xai_grok_login::{AuthManager, GrokComConfig};
-    let temp_dir = tempfile::tempdir().unwrap();
-    let auth_manager =
-        std::sync::Arc::new(AuthManager::new(temp_dir.path(), GrokComConfig::default()));
-    auth_manager.hot_swap(auth);
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let gateway = GatewaySender::new(tx);
-    let cfg = AgentConfig::default();
-    MvpAgent::new(gateway, &cfg, auth_manager, None, None).expect("valid test config")
 }
 /// Regression: boot-time plugin discovery is deferred past ACP `initialize`, so the shared plugin registry starts empty. `resolve_mcp_servers` reads that snapshot to merge plugin-contributed MCP servers into a new session.
 /// Without lazy population the servers silently vanished until an explicit `/plugins reload`. `ensure_plugin_registry` must build the snapshot on first use.
@@ -3810,7 +3761,7 @@ fn enable_trace_upload_config(agent: &MvpAgent) {
 }
 #[tokio::test]
 async fn product_analytics_disabled_when_telemetry_off() {
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth::test_default());
+    let agent = build_minimal_agent_for_tests();
     agent.cfg.borrow_mut().features.telemetry = Some(crate::agent::config::TelemetryMode::Disabled);
     assert!(!agent.product_analytics_enabled());
 }
@@ -3833,14 +3784,14 @@ async fn search_index_honors_the_session_search_feature() {
     let (_home, _env) = search_index_env();
     {
         let _off = xai_grok_test_support::EnvGuard::set("GROK_SESSION_SEARCH", "0");
-        let agent = build_agent_with_auth(xai_grok_login::GrokAuth::test_default());
+        let agent = build_minimal_agent_for_tests();
         agent.decide_search_index();
         assert!(
             matches!(agent.search_index(), IndexDecision::Off),
             "the switch is off, so this process keeps no index"
         );
     }
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth::test_default());
+    let agent = build_minimal_agent_for_tests();
     agent.decide_search_index();
     assert!(
         matches!(agent.search_index(), IndexDecision::On(_)),
@@ -3851,7 +3802,7 @@ async fn search_index_honors_the_session_search_feature() {
 #[serial_test::serial]
 async fn search_before_the_decision_asks_the_caller_to_retry() {
     let (_home, _env) = search_index_env();
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth::test_default());
+    let agent = build_minimal_agent_for_tests();
     assert!(
         matches!(agent.search_index(), IndexDecision::Pending),
         "precondition: nothing has decided yet"
@@ -3880,7 +3831,7 @@ async fn search_before_the_decision_asks_the_caller_to_retry() {
 #[serial_test::serial]
 async fn kill_switch_after_the_decision_leaves_the_index_up() {
     let (_home, _env) = search_index_env();
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth::test_default());
+    let agent = build_minimal_agent_for_tests();
     agent.cfg.borrow_mut().remote_settings = Some(crate::util::config::RemoteSettings {
         session_search: Some(true),
         ..Default::default()
@@ -3905,7 +3856,7 @@ async fn kill_switch_after_the_decision_leaves_the_index_up() {
 #[serial_test::serial]
 async fn session_opened_before_the_decision_sees_it_land() {
     let (_home, _env) = search_index_env();
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth::test_default());
+    let agent = build_minimal_agent_for_tests();
     let held_by_a_session = agent.search_index_cell();
     assert!(
         matches!(held_by_a_session.decision(), IndexDecision::Pending),
@@ -6461,9 +6412,8 @@ fn supervisor_reaps_panicked_resident_actor() {
         );
     });
 }
-/// Agent with pre-loaded auth, a gateway receiver (to assert emitted notifications), and the proxy URL pointed at a mock `/v1/settings`.
-pub(super) fn build_agent_with_auth_and_proxy(
-    auth: xai_grok_login::GrokAuth,
+/// Agent with a gateway receiver (to assert emitted notifications) and the proxy URL pointed at a mock `/v1/settings`.
+pub(super) fn build_agent_with_proxy(
     proxy_url: String,
     mode: crate::agent::config::AgentMode,
 ) -> (
@@ -6475,7 +6425,6 @@ pub(super) fn build_agent_with_auth_and_proxy(
     let temp_dir = tempfile::tempdir().unwrap();
     let auth_manager =
         std::sync::Arc::new(AuthManager::new(temp_dir.path(), GrokComConfig::default()));
-    auth_manager.hot_swap(auth);
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let gateway = GatewaySender::new(tx);
     let mut cfg = AgentConfig {

@@ -756,9 +756,7 @@ pub(crate) struct SessionActor {
     /// Threaded into every `SamplerConfig` reconstructed by `reconstruct_full_config`.
     /// `None` when the session was spawned without an `AuthManager` (BYOK direct mode, test fixtures).
     pub(crate) attribution_callback: Option<xai_grok_sampler::SharedAttributionCallback>,
-    /// Owns the token refresher (`configure_refresher()`) and non-sampler 401 attribution. Sampler path uses `attribution_callback`.
-    /// Idle-resume refresh calls `record_auth_401` directly with this handle.
-    /// `None` for tests / BYOK that don't need refresh or the attribution emit.
+    /// `None` for tests and BYOK sessions.
     pub(crate) auth_manager: Option<Arc<AuthManager>>,
     /// Set from the `session/new` / `session/load` `_meta` chat kind and sticky for the session.
     /// Chat-kind ACU/list sources product REST skills, never Build disk skills.

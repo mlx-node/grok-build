@@ -319,10 +319,9 @@ pub async fn connect_via_leader(
         Some(reconnector),
         ReconnectPolicy::unbounded(),
     )?;
-    let auth_manager = std::sync::Arc::new(xai_grok_login::AuthManager::new_with_proxy_base_url(
+    let auth_manager = std::sync::Arc::new(xai_grok_login::AuthManager::new(
         &xai_grok_shell::util::grok_home::grok_home(),
         agent_config.grok_com_config.clone(),
-        agent_config.endpoints.proxy_url(),
     ));
     let endpoint = AgentEndpoint {
         tx: bridge.channel.tx,
