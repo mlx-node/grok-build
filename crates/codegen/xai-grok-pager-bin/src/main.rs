@@ -86,7 +86,7 @@ const HEADLESS_ENTRYPOINT: &str = "headless";
 /// Initialize simple tracing for non-TUI agent modes.
 fn init_tracing_simple(app_entrypoint: &'static str) {
     use tracing_subscriber::{EnvFilter, Layer as _, fmt, layer::SubscriberExt as _};
-    use xai_grok_telemetry::debug_log::RMCP_SSE_NOISE_TARGET;
+    use xai_grok_telemetry::debug_log::{RMCP_SSE_NOISE_TARGET, without_sdk_message_bodies};
     let default_filter = if app_entrypoint == HEADLESS_ENTRYPOINT {
         "off"
     } else {
@@ -105,7 +105,7 @@ fn init_tracing_simple(app_entrypoint: &'static str) {
         .with_ansi(true)
         .with_writer(std::io::stderr);
     let registry = tracing_subscriber::registry()
-        .with(fmt_layer.with_filter(env_filter))
+        .with(fmt_layer.with_filter(without_sdk_message_bodies(env_filter)))
         .with(xai_grok_telemetry::sampling_log::layer())
         .with(xai_grok_telemetry::span_profile::layer(app_entrypoint))
         .with(xai_grok_telemetry::instrumentation::layer())
