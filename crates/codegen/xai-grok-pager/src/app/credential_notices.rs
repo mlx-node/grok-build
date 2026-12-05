@@ -43,6 +43,17 @@ struct ServerStatus {
     reason: Option<String>,
 }
 
+/// Why a keychain store is `credentials_locked` and the way out. macOS answers "locked" also when
+/// the keychain cannot show its access prompt in this session (an SSH login), where unlocking
+/// alone does not help.
+#[cfg(target_os = "macos")]
+const LOCKED: &str = "the system keychain is locked, refused access or cannot show its access \
+                      prompt in this session. Unlock it (security unlock-keychain) or run mlx \
+                      agent from the desktop session, then restart the agent.";
+#[cfg(not(target_os = "macos"))]
+const LOCKED: &str =
+    "the system keychain is locked or refused access. Unlock it and restart the agent.";
+
 /// What to say about servers that did not start for a credential store `status` and its finer
 /// `reason`; `None` for a status shown elsewhere (`needs_auth` in the MCP list) or unknown.
 fn status_text(status: &str, reason: Option<&str>, servers: &str) -> Option<String> {
@@ -66,10 +77,7 @@ fn status_text(status: &str, reason: Option<&str>, servers: &str) -> Option<Stri
              the credential store, so their sign-ins and secret values are gone. Sign in and set \
              them again."
         ),
-        ("credentials_locked", _) => format!(
-            "MCP servers {servers} did not start: the system keychain is locked or refused \
-             access. Unlock it and restart the agent."
-        ),
+        ("credentials_locked", _) => format!("MCP servers {servers} did not start: {LOCKED}"),
         ("needs_secret", _) => format!(
             "MCP servers {servers} did not start: a secret value they refer to is not in the \
              credential store. Set it again with `mlx agent mcp add`."

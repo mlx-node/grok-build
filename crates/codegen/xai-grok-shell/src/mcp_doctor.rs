@@ -927,6 +927,16 @@ fn print_credentials(status: &CredentialsStatus) {
     println!();
 }
 
+/// The doctor's state line for a `credentials_locked` keychain store. macOS answers "locked" also
+/// when the keychain cannot show its access prompt in this session (an SSH login), where
+/// unlocking alone does not help.
+#[cfg(target_os = "macos")]
+const LOCKED_STATE: &str = "locked or cannot show its access prompt in this session: unlock it \
+                            (security unlock-keychain) or run mlx agent from the desktop session, \
+                            then run the doctor again";
+#[cfg(not(target_os = "macos"))]
+const LOCKED_STATE: &str = "locked: unlock the system keychain, then run the doctor again";
+
 /// The doctor's lines for the credential store, with what to do when it cannot be used.
 fn credentials_lines(status: &CredentialsStatus) -> Vec<String> {
     let mut lines = Vec::new();
@@ -948,9 +958,7 @@ fn credentials_lines(status: &CredentialsStatus) -> Vec<String> {
         Some("credentials_locked") if status.error_reason == Some("no_session") => {
             format!("unavailable: {}", xai_grok_secrets::SecretsError::NoSession)
         }
-        Some("credentials_locked") => {
-            "locked: unlock the system keychain, then run the doctor again".to_owned()
-        }
+        Some("credentials_locked") => LOCKED_STATE.to_owned(),
         Some("credentials_moved") => {
             "belongs to another agent home: run `mlx agent mcp secrets rekey`".to_owned()
         }
@@ -1036,13 +1044,16 @@ mod tests {
             credentials_lines(&status(Some("keychain"), None, 0))
         );
         let locked = credentials_lines(&status(Some("keychain"), Some("credentials_locked"), 2));
-        assert!(
-            locked.contains(
-                &"state        locked: unlock the system keychain, then run the doctor again"
-                    .to_owned()
-            ),
-            "{locked:?}"
-        );
+        // macOS answers "locked" also when the keychain cannot show its access prompt in this
+        // session (an SSH login), where unlocking alone does not help.
+        let locked_state = if cfg!(target_os = "macos") {
+            "state        locked or cannot show its access prompt in this session: unlock it \
+             (security unlock-keychain) or run mlx agent from the desktop session, then run the \
+             doctor again"
+        } else {
+            "state        locked: unlock the system keychain, then run the doctor again"
+        };
+        assert!(locked.contains(&locked_state.to_owned()), "{locked:?}");
         assert!(
             locked
                 .iter()

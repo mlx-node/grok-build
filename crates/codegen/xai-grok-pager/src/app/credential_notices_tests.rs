@@ -65,6 +65,29 @@ fn a_store_with_no_logon_session_is_not_told_to_unlock() {
     assert_ne!(no_session.key, locked.key, "each is shown once on its own");
 }
 
+/// macOS answers "locked" also when the keychain cannot show its access prompt in this session (an
+/// SSH login), where unlocking alone does not help: there the notice names both ways out.
+#[test]
+fn a_locked_keychain_notice_names_both_ways_out_on_macos() {
+    let found = notices(serde_json::json!({
+        "servers": [{ "server_name": "gh", "status": "credentials_locked" }],
+        "plaintext_values": 0,
+    }));
+
+    let expected = if cfg!(target_os = "macos") {
+        "MCP servers gh did not start: the system keychain is locked, refused access or cannot \
+         show its access prompt in this session. Unlock it (security unlock-keychain) or run mlx \
+         agent from the desktop session, then restart the agent."
+    } else {
+        "MCP servers gh did not start: the system keychain is locked or refused access. Unlock it \
+         and restart the agent."
+    };
+    assert_eq!(
+        vec![expected],
+        found.iter().map(|n| n.text.as_str()).collect::<Vec<_>>()
+    );
+}
+
 #[test]
 fn store_notices_and_written_values_become_notices() {
     const RESET: &str = "MCP sign-ins were reset by the credential store change; sign in again.";
