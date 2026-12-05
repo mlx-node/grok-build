@@ -585,7 +585,7 @@ npx -y @modelcontextprotocol/server-filesystem /path
 startup_timeout_sec = 30
 ```
 
-For stdio servers, `mlx-agent` captures the process's standard error to `~/.mlx-agent/logs/mcp/<server>.stderr.log`, truncated on each launch, owner-only (`0600`), with the server's stored secret values (8 characters or longer) and `Authorization` / bearer token values replaced by `[REDACTED]`. If that name is a symlink, the link is replaced by a file of its own and the file it pointed to is left as it was (the log names it). Check this file when a server starts but fails to handshake:
+For stdio servers, `mlx-agent` captures the process's standard error to `~/.mlx-agent/logs/mcp/<server>.stderr.log`, truncated on each launch, owner-only (`0600`), with the server's stored secret values (8 characters or longer) and `Authorization` / bearer token values replaced by `[REDACTED]`. If that name is a symlink, the link is replaced by a file of its own and the file it pointed to is left as it was (the log names it). On macOS and Linux, a name that is one of several hard links to a file is replaced the same way, and the file keeps its content under its other names. Check this file when a server starts but fails to handshake:
 
 ```bash
 tail -f ~/.mlx-agent/logs/mcp/filesystem.stderr.log
