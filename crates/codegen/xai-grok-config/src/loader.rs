@@ -553,8 +553,10 @@ fn expand_mcp_server_strings(server: &mut toml::Value) {
         return;
     };
     for (key, item) in fields.iter_mut() {
-        // These strings are expanded when a server is built from them; expanding here too would read `$$` twice
-        if !crate::mcp_server_config::EXPANDED_WHEN_BUILT.contains(&key.as_str()) {
+        // These strings are expanded when a server is built from them, and setup values once they
+        // are put into them; expanding here too would read `$$` twice
+        if key != "setup" && !crate::mcp_server_config::EXPANDED_WHEN_BUILT.contains(&key.as_str())
+        {
             expand_env_vars_in_toml(item);
         }
     }
@@ -947,6 +949,51 @@ oauth_client_id = "${HOME}"
         );
         assert_eq!(written, at(&[&api[..], &["headers", "H"]].concat()));
         assert_eq!(expanded, at(&[&api[..], &["oauth_client_id"]].concat()));
+    }
+
+    /// A setup value is put into the server's URL before the build expands it, so `$$` in it is
+    /// one `$`, as in `.mcp.json`.
+    #[test]
+    fn a_setup_value_in_a_config_file_is_expanded_once() {
+        use crate::{
+            McpServerConfig, McpServerPreferences, McpServerTransportConfig, McpSetupResolution,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(USER_CONFIG_FILENAME);
+        write(
+            dir.path(),
+            USER_CONFIG_FILENAME,
+            r#"
+[mcp_servers.acme]
+urlTemplate = "{{url}}"
+[mcp_servers.acme.setup]
+fields = [{ id = "site", label = "Site", type = "select", options = [{ label = "US1", value = "us1" }] }]
+values = { url = { from = "site", map = { us1 = "https://mcp.example.com/$$HOME" } } }
+"#,
+        );
+        let loaded = load_toml_file(&path).unwrap();
+        let server = loaded
+            .get("mcp_servers")
+            .and_then(|servers| servers.get("acme"))
+            .expect("the server is loaded");
+        let config: McpServerConfig = crate::toml_de::from_value(server).unwrap();
+        let preferences = McpServerPreferences {
+            values: std::collections::HashMap::from([("site".to_owned(), "us1".to_owned())]),
+            source: None,
+            updated_at: None,
+        };
+
+        let McpSetupResolution::Resolved(mut built) = config.resolve_setup(Some(&preferences))
+        else {
+            panic!("the chosen site resolves the setup");
+        };
+        built.expand_strings(&expand_env_vars_in_string);
+
+        let McpServerTransportConfig::StreamableHttp { url, .. } = &built.transport else {
+            panic!("a URL server");
+        };
+        assert_eq!("https://mcp.example.com/$HOME", url);
     }
 
     /// The returned error keeps the parser's kind and location but never the source snippet, which can carry a secret and would reach clients.

@@ -399,7 +399,7 @@ Servers that use no stored value and offer no OAuth keep working while the store
 
 ### Dollar signs in values
 
-The strings a server starts with (`command`, `args`, `env`, `cwd`, `url`, `headers`, `bearer_token_file`) are expanded once, when the server starts, the same way in `config.toml`, `.mcp.json`, and the other tools' files. A variable's value is never expanded again.
+The strings a server starts with (`command`, `args`, `env`, `cwd`, `url`, `headers`, `bearer_token_file`) are expanded once, when the server starts, the same way in `config.toml`, `.mcp.json`, and the other tools' files. A `setup` value is put into these strings first and expanded once with them. A variable's value is never expanded again.
 
 | Written | The server gets |
 |---------|-----------------|
