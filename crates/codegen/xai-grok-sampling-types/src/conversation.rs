@@ -1077,10 +1077,22 @@ pub struct TurnPerf {
     /// Prompt tokens served from the server's prefix cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_prefix_tokens: Option<u32>,
-    /// Turn total prefill time: summed `ttft_ms` of the calls that reported
-    /// both `ttft_ms` and a prefill rate. Unset on a single response.
+    /// Measured prefill time in milliseconds. On a single response, present
+    /// with `prefill_tokens` when the server measured native prefill; on a
+    /// turn, the summed measured `prefill_ms` across measured calls, or
+    /// (legacy TTFT fallback when no call measured prefill) the summed
+    /// `ttft_ms` of calls that reported both `ttft_ms` and a prefill rate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill_ms: Option<f64>,
+    /// Summed tokens processed during the native measured prefill windows
+    /// (`prefill_ms`). Present with `prefill_ms` when native measured it;
+    /// `None` on legacy TTFT-fallback turns and other backends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_tokens: Option<u32>,
+    /// Number of model calls included in the measured `prefill_ms` /
+    /// `prefill_tokens` sums. Unset on a single response and when unmeasured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_calls: Option<u32>,
 }
 
 // mlx-node fork: below this many prefill work tokens a prefill rate is the
@@ -1093,15 +1105,31 @@ impl TurnPerf {
         self.prefill_ms.or(self.ttft_ms)
     }
 
-    /// Prefill work tokens: rate × prefill time. Can exceed
+    /// Prefill work tokens: `prefill_tokens` when natively measured (paired
+    /// with a positive `prefill_ms`), else `rate × prefill time`. Can exceed
     /// `prefill_input_tokens` when the engine re-prefills the full prompt.
     pub fn prefill_work_tokens(&self) -> Option<f64> {
+        if let (Some(tokens), Some(_)) = (
+            self.prefill_tokens.filter(|&n| n > 0),
+            finite_positive(self.prefill_ms),
+        ) {
+            return Some(f64::from(tokens));
+        }
         Some(self.prefill_tokens_per_second? * self.prefill_time_ms()? / 1000.0)
     }
 
     /// `(work tokens, prefill ms)` when the prefill is below
-    /// [`TURN_PERF_MIN_PREFILL_RATE_TOKENS`] and its rate is not throughput.
+    /// [`TURN_PERF_MIN_PREFILL_RATE_TOKENS`] (per measured call when
+    /// `prefill_tokens` and `prefill_ms` are measured) and its rate is not throughput.
     pub fn small_prefill(&self) -> Option<(f64, f64)> {
+        if let (Some(tokens), Some(ms)) = (
+            self.prefill_tokens.filter(|&n| n > 0),
+            finite_positive(self.prefill_ms),
+        ) {
+            let work = f64::from(tokens);
+            let calls = f64::from(self.prefill_calls.filter(|&c| c > 0).unwrap_or(1));
+            return (work / calls < TURN_PERF_MIN_PREFILL_RATE_TOKENS).then_some((work, ms));
+        }
         let work = self.prefill_work_tokens()?;
         (work < TURN_PERF_MIN_PREFILL_RATE_TOKENS)
             .then(|| (work, self.prefill_time_ms().unwrap_or(0.0)))
@@ -1110,13 +1138,18 @@ impl TurnPerf {
 
 // mlx-node fork: sums one turn's per-call `TurnPerf`s (across agentic-loop
 // rounds) into the turn's totals; `finish` builds the `TurnCompleted` perf.
+// Keeps native measured prefill and legacy TTFT prefill in separate
+// accumulators so they are never mixed across calls or `merge()` orders.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TurnPerfTotals {
     calls: u32,
     first_ttft_ms: Option<f64>,
-    prefill_ms: f64,
-    prefill_work_tokens: f64,
-    prefill_calls: u32,
+    measured_prefill_ms: f64,
+    measured_prefill_tokens: u32,
+    measured_prefill_calls: u32,
+    ttft_prefill_ms: f64,
+    ttft_prefill_work_tokens: f64,
+    ttft_prefill_calls: u32,
     prefill_input_tokens: Option<u32>,
     cached_prefix_tokens: Option<u32>,
     decode_tokens: f64,
@@ -1125,6 +1158,10 @@ pub struct TurnPerfTotals {
 
 fn finite_non_negative(v: Option<f64>) -> Option<f64> {
     v.filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+fn finite_positive(v: Option<f64>) -> Option<f64> {
+    v.filter(|v| v.is_finite() && *v > 0.0)
 }
 
 fn add_count(total: Option<u32>, n: Option<u32>) -> Option<u32> {
@@ -1142,13 +1179,21 @@ impl TurnPerfTotals {
         if self.calls == 0 {
             self.first_ttft_ms = ttft;
         }
-        self.calls += 1;
+        self.calls = self.calls.saturating_add(1);
+        if let (Some(ms), Some(tokens)) = (
+            finite_positive(perf.prefill_ms),
+            perf.prefill_tokens.filter(|&n| n > 0),
+        ) {
+            self.measured_prefill_ms += ms;
+            self.measured_prefill_tokens = self.measured_prefill_tokens.saturating_add(tokens);
+            self.measured_prefill_calls = self.measured_prefill_calls.saturating_add(1);
+        }
         if let (Some(ttft), Some(rate)) =
             (ttft, finite_non_negative(perf.prefill_tokens_per_second))
         {
-            self.prefill_ms += ttft;
-            self.prefill_work_tokens += rate * ttft / 1000.0;
-            self.prefill_calls += 1;
+            self.ttft_prefill_ms += ttft;
+            self.ttft_prefill_work_tokens += rate * ttft / 1000.0;
+            self.ttft_prefill_calls = self.ttft_prefill_calls.saturating_add(1);
         }
         self.prefill_input_tokens = add_count(self.prefill_input_tokens, perf.prefill_input_tokens);
         self.cached_prefix_tokens = add_count(self.cached_prefix_tokens, perf.cached_prefix_tokens);
@@ -1168,10 +1213,19 @@ impl TurnPerfTotals {
         if self.calls == 0 {
             self.first_ttft_ms = later.first_ttft_ms;
         }
-        self.calls += later.calls;
-        self.prefill_ms += later.prefill_ms;
-        self.prefill_work_tokens += later.prefill_work_tokens;
-        self.prefill_calls += later.prefill_calls;
+        self.calls = self.calls.saturating_add(later.calls);
+        self.measured_prefill_ms += later.measured_prefill_ms;
+        self.measured_prefill_tokens = self
+            .measured_prefill_tokens
+            .saturating_add(later.measured_prefill_tokens);
+        self.measured_prefill_calls = self
+            .measured_prefill_calls
+            .saturating_add(later.measured_prefill_calls);
+        self.ttft_prefill_ms += later.ttft_prefill_ms;
+        self.ttft_prefill_work_tokens += later.ttft_prefill_work_tokens;
+        self.ttft_prefill_calls = self
+            .ttft_prefill_calls
+            .saturating_add(later.ttft_prefill_calls);
         self.prefill_input_tokens =
             add_count(self.prefill_input_tokens, later.prefill_input_tokens);
         self.cached_prefix_tokens =
@@ -1182,16 +1236,42 @@ impl TurnPerfTotals {
 
     /// The turn's totals; `None` when no call reported any counter.
     pub fn finish(&self) -> Option<TurnPerf> {
-        let has_prefill = self.prefill_calls > 0;
+        let (prefill_ms, prefill_tokens, prefill_calls, prefill_tokens_per_second) =
+            if self.measured_prefill_calls > 0
+                && self.measured_prefill_ms.is_finite()
+                && self.measured_prefill_ms > 0.0
+                && self.measured_prefill_tokens > 0
+            {
+                (
+                    Some(self.measured_prefill_ms),
+                    Some(self.measured_prefill_tokens),
+                    Some(self.measured_prefill_calls),
+                    Some(
+                        f64::from(self.measured_prefill_tokens)
+                            / (self.measured_prefill_ms / 1000.0),
+                    ),
+                )
+            } else if self.ttft_prefill_calls > 0 {
+                (
+                    Some(self.ttft_prefill_ms),
+                    None,
+                    None,
+                    (self.ttft_prefill_ms > 0.0)
+                        .then(|| self.ttft_prefill_work_tokens / (self.ttft_prefill_ms / 1000.0)),
+                )
+            } else {
+                (None, None, None, None)
+            };
         let perf = TurnPerf {
             ttft_ms: self.first_ttft_ms,
-            prefill_ms: has_prefill.then_some(self.prefill_ms),
-            prefill_tokens_per_second: (has_prefill && self.prefill_ms > 0.0)
-                .then(|| self.prefill_work_tokens / (self.prefill_ms / 1000.0)),
+            prefill_tokens_per_second,
             decode_tokens_per_second: (self.decode_secs > 0.0)
                 .then(|| self.decode_tokens / self.decode_secs),
             prefill_input_tokens: self.prefill_input_tokens,
             cached_prefix_tokens: self.cached_prefix_tokens,
+            prefill_ms,
+            prefill_tokens,
+            prefill_calls,
         };
         (perf != TurnPerf::default()).then_some(perf)
     }
