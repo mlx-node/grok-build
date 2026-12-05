@@ -349,6 +349,10 @@ fn a_test_marker_is_seen_only_by_its_own_thread() {
     set_marker_for_test(true);
     assert!(is_claude_import_marked());
     assert!(!std::thread::spawn(is_claude_import_marked).join().unwrap());
+
+    reset_marker_cache_for_test();
+    refresh_marker_cache(false);
+    assert!(!is_claude_import_marked());
 }
 
 #[test]
