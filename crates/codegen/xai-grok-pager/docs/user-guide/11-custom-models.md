@@ -107,7 +107,7 @@ model = "model-id"                                    # Model identifier sent to
 base_url = "https://api.example.com/v1"               # Endpoint base URL
 name = "Display Name"                                 # Shown in the model picker
 description = "Model description"                     # Optional description
-api_key = "sk-..."                                    # API key for this provider (optional)
+api_key = "secret:model.my-model.api_key.3f9a1c07"    # Stored key ref from `mlx-agent secrets set-api-key` (optional)
 env_key = "MY_PROVIDER_API_KEY"                       # Env var holding the API key (optional; string or array)
 api_backend = "chat_completions"                      # "chat_completions", "responses", or "messages"
 reasoning_summary = "concise"                         # Responses API only: "none", "auto", "concise", or "detailed"
@@ -124,12 +124,34 @@ env_http_headers = { "X-Tenant" = "TENANT_TOKEN" }    # Headers from env vars, r
 
 `mlx-agent` resolves the API key for a model in this order:
 
-1. The `api_key` field in the model config
+1. The `api_key` field in the model config: a ref written by `mlx-agent secrets set-api-key` (see [Storing an API key](#storing-an-api-key)) or a key written as text
 2. The environment variable(s) named by `env_key` — a single string or an array of names. The first set, non-empty value wins (for example `env_key = ["ANTHROPIC_AUTH_TOKEN", "LC_ANTHROPIC_AUTH_TOKEN"]` for SSH `LC_*` forwarding)
 3. A named `[auth_provider.<name>]` referenced by `auth_provider` on the model or its `[model_providers.<id>]` block
 4. The `XAI_API_KEY` environment variable (global fallback; `mlx-agent` also accepts `GROK_CODE_XAI_API_KEY` for backward compatibility)
 
 Local endpoints that do not enforce authentication (such as `mlx serve`, Ollama, or llama.cpp) do not require any API key.
+
+### Storing an API key
+
+`mlx-agent secrets set-api-key --provider <id>` (or `--model <key>`) asks for the key without echo, or reads it from stdin with `--secret-stdin`; a key is never taken from the command line. It puts the key in the [credential store](07-mcp-servers.md#secrets-and-the-credential-store) and writes a ref as the table's `api_key` in `~/.mlx-agent/config.toml`:
+
+```toml
+[model_providers.corp-gateway]
+base_url = "https://llm.internal.example.com/v1"
+api_key = "secret:model_providers.corp-gateway.api_key.3f9a1c07"
+```
+
+The table must already be in the user `config.toml`. The stored key belongs to that table and is bound to the scheme, host, and port of its `base_url` (for a `[model.<key>]` table, the model's own `base_url`, which may come from its provider). It is read from the store just before each request and sent only there:
+
+- A ref works only where `set-api-key` wrote it: in that table of the user `config.toml`. A ref copied into another table or a project config, or one that comes from an environment variable or another config layer, is refused.
+- A model that inherits a provider's stored key gets it only when its `base_url` has the same scheme, host, and port. After you change a `base_url`, run `set-api-key` again.
+- When the store has no key for the ref, the key is bound to another host, or the store cannot be read, the turn stops with an error before any request is sent; the error says what to do (for a missing or rebound key, the `set-api-key` command to run).
+- Setting a key again writes a new ref, and deletes the old stored key once `config.toml` is written. A key that was written as text is reported, so you can rotate it.
+- `env_key` and `auth_provider` in the same table, and a provider's inline `auth`, are not used while `api_key` is set; `set-api-key` says so.
+
+`mlx-agent secrets remove-api-key --provider <id>` (or `--model <key>`) deletes the table's `api_key` and the stored key its ref names. `mlx-agent secrets migrate` moves the `api_key` values written as text in the user `config.toml` into the store (see [`mlx-agent secrets`](07-mcp-servers.md#mlx-agent-secrets)).
+
+A model without an `api_key`, such as a local `mlx serve` model, works as before.
 
 ### Context Window
 
@@ -218,7 +240,7 @@ env_http_headers = { "X-Tenant-Token" = "GATEWAY_TENANT_TOKEN" }
 
 `mlx-agent` reads each variable when it builds the client for a session and places the value in the request headers only, never on disk. A header is skipped when its variable is unset or blank, and a resolved value overrides an `extra_headers` entry of the same name. Use `extra_headers` for a static value and `env_http_headers` for one that comes from the environment.
 
-> **Security note:** Point `base_url` at a trusted `https://` endpoint that does not redirect cross-origin. Non-standard headers such as `x-api-key`, `env_http_headers`, and `extra_headers` are not stripped on HTTP redirects.
+> **Security note:** Point `base_url` at a trusted `https://` endpoint. Model requests follow a redirect only within the scheme, host, and port of the first request; a redirect to another origin is not followed (the request fails with its 3xx), so no key or header reaches another host.
 
 Both fields also work on a shared `[model_providers.<id>]` block. A model that points at a provider with `model_provider = "<id>"` inherits the provider's `query_params` and `env_http_headers` when it sets none of its own, matching how `extra_headers` is inherited.
 
@@ -439,10 +461,10 @@ xai_api_base_url = "https://api.acme.com/v1"
 
 # Override only the API key for a specific model
 [model.my-model]
-api_key = "my-api-key"
+env_key = "ACME_API_KEY"
 ```
 
-When you use `[endpoints]` with partial model overrides, `mlx-agent` inherits the `base_url` from the endpoints config, so you do not need to repeat it in each `[model.*]` section. A per-model `api_key`, `env_key`, or `auth_provider` authenticates inference requests for that model; the startup `/v1/models` fetch uses `XAI_API_KEY` when set.
+When you use `[endpoints]` with partial model overrides, `mlx-agent` inherits the `base_url` from the endpoints config, so you do not need to repeat it in each `[model.*]` section. A per-model `api_key` (stored with `mlx-agent secrets set-api-key --model my-model`), `env_key`, or `auth_provider` authenticates inference requests for that model; the startup `/v1/models` fetch uses `XAI_API_KEY` when set.
 
 ### Auth Behavior
 

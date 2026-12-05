@@ -279,7 +279,7 @@ description = "Model description"      # optional
 # model_provider = "corp-gateway"      # optional template reference
 api_backend = "chat_completions"       # "chat_completions" | "responses" | "messages"
 auth_scheme = "bearer"                 # "bearer" (default) | "x_api_key"
-api_key = "sk-..."                     # static API key for this model
+api_key = "secret:model.my-model.api_key.3f9a1c07" # stored key, written by `mlx-agent secrets set-api-key --model my-model`
 env_key = "OPENAI_API_KEY"             # env var(s) holding the API key; string or array (first set, non-empty wins)
 # auth_provider = "corp-sso"           # named [auth_provider.<name>] helper
 # mtls_cert_dir = "/etc/certs/client"  # directory with client.crt+client.key or tls.crt+tls.key (HTTPS base_url only)
@@ -291,7 +291,7 @@ query_params = { api-version = "2026-07-22" } # query params appended to every r
 env_http_headers = { "X-Tenant" = "TENANT_TOKEN" } # request headers from env vars, resolved at client build
 ```
 
-Credential resolution: `api_key` > `env_key` > `auth_provider` > `XAI_API_KEY` > placeholder bearer (`mlx-local`) on non-xAI endpoints. See [Authentication](02-authentication.md) for `[auth_provider.<name>]` and `mtls_cert_dir` details, [Custom Models](11-custom-models.md) for provider templates and `query_params`/`env_http_headers`, and [Configuration Reference](26-config-reference.md) for `[shell_environment_policy]`, which restricts the environment variables tool subprocesses inherit.
+Credential resolution: `api_key` > `env_key` > `auth_provider` > `XAI_API_KEY` > placeholder bearer (`mlx-local`) on non-xAI endpoints. `mlx-agent secrets set-api-key --provider <id>` / `--model <key>` keeps the key in the credential store and writes a ref as `api_key` (see [Storing an API key](11-custom-models.md#storing-an-api-key)). See [Authentication](02-authentication.md) for `[auth_provider.<name>]` and `mtls_cert_dir` details, [Custom Models](11-custom-models.md) for provider templates and `query_params`/`env_http_headers`, and [Configuration Reference](26-config-reference.md) for `[shell_environment_policy]`, which restricts the environment variables tool subprocesses inherit.
 
 ### MCP servers
 
@@ -316,7 +316,7 @@ url = "https://mcp.example.com/api/mcp" # HTTP/SSE transport
 headers = { "x-mcp-session-id" = "{{session_id}}" }
 ```
 
-`mlx-agent mcp add -e KEY` / `-H NAME` / `--secret-arg N` / `--secret-query PARAM` put the value in the credential store and write a `secret:` ref like the ones above; `mlx-agent secrets migrate` moves values already written as text (arguments and query values only when named with `--arg` / `--query`). See [Secrets and the credential store](07-mcp-servers.md#secrets-and-the-credential-store).
+`mlx-agent mcp add -e KEY` / `-H NAME` / `--secret-arg N` / `--secret-query PARAM` put the value in the credential store and write a `secret:` ref like the ones above; `mlx-agent secrets migrate` moves values already written as text (arguments and query values only when named with `--arg` / `--query`), and the model `api_key` values written as text in the user `config.toml`. See [Secrets and the credential store](07-mcp-servers.md#secrets-and-the-credential-store).
 
 Remote (HTTP/SSE) servers receive a default `User-Agent: grok-cli/<version>` header; a valid `User-Agent` entry in `headers` overrides it (Figma servers receive bare `grok-cli`). See [MCP servers](07-mcp-servers.md) for details.
 
