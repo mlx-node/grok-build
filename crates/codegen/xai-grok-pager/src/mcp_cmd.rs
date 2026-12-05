@@ -192,7 +192,7 @@ pub struct AddArgs {
 }
 
 pub async fn run(mcp_args: McpArgs) -> Result<()> {
-    match mcp_args.command {
+    let result = match mcp_args.command {
         McpCommand::List { json, show_values } => run_list(json, show_values).await,
         McpCommand::Add(args) => run_add(*args).await,
         McpCommand::Remove {
@@ -205,6 +205,16 @@ pub async fn run(mcp_args: McpArgs) -> Result<()> {
         McpCommand::Disable { name } => run_set_enabled(&name, false).await,
         McpCommand::Secrets { command } => secrets::run(command).await,
         McpCommand::Doctor { json, name } => run_doctor(json, name).await,
+    };
+    print_store_notices();
+    result
+}
+
+/// What the credential store this command opened did that the user has not been told yet, on
+/// stderr: stdout is the command's own output, which scripts read.
+pub fn print_store_notices() {
+    for notice in xai_grok_mcp::credentials::take_store_notices() {
+        crate::best_effort_stderr::eprint_line(&notice.to_string());
     }
 }
 
@@ -1205,6 +1215,7 @@ async fn run_remove_leftover_sign_ins(name: &str) -> Result<()> {
         Ok(removed) => removed,
         Err(e) => {
             eprintln!("The sign-ins of '{name}' could not be removed: {e}");
+            print_store_notices();
             std::process::exit(1);
         }
     };
@@ -1234,6 +1245,9 @@ async fn run_doctor(json: bool, name: Option<String>) -> Result<()> {
         eprintln!("MCP server '{}' not found.", filter);
         if !report.all_server_names.is_empty() {
             eprintln!("Available servers: {}", report.all_server_names.join(", "));
+        }
+        for notice in &report.credentials.notices {
+            eprintln!("{notice}");
         }
         std::process::exit(1);
     }

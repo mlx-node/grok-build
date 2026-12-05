@@ -66,21 +66,23 @@ fn a_store_with_no_logon_session_is_not_told_to_unlock() {
 }
 
 #[test]
-fn the_reset_notice_and_written_values_become_notices() {
+fn store_notices_and_written_values_become_notices() {
+    const RESET: &str = "MCP sign-ins were reset by the credential store change; sign in again.";
+    const COPY: &str =
+        "A plaintext copy of your MCP sign-ins remains at /elsewhere/old.json; delete it.";
     let found = notices(serde_json::json!({
         "servers": [],
-        "notice": "MCP sign-ins were reset by the credential store change; sign in again.",
+        "notices": [RESET, COPY],
         "plaintext_values": 2,
     }));
 
-    assert_eq!(2, found.len(), "{found:?}");
-    assert_eq!(
-        "MCP sign-ins were reset by the credential store change; sign in again.",
-        found[0].text
-    );
-    assert_eq!("plaintext_values", found[1].key);
-    assert!(found[1].text.starts_with("2 MCP env or header values are"));
-    assert!(found[1].text.contains("mlx agent mcp secrets migrate"));
+    assert_eq!(3, found.len(), "{found:?}");
+    assert_eq!(RESET, found[0].text);
+    assert_eq!(COPY, found[1].text);
+    assert_ne!(found[0].key, found[1].key, "each is shown once on its own");
+    assert_eq!("plaintext_values", found[2].key);
+    assert!(found[2].text.starts_with("2 MCP env or header values are"));
+    assert!(found[2].text.contains("mlx agent mcp secrets migrate"));
 }
 
 #[test]

@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use crate::error::Result;
 use crate::lock::StoreLock;
 use crate::model::Credentials;
+use crate::notice::StoreNotice;
 use crate::select::StoreKind;
 use crate::store::Rekeyed;
 
@@ -46,6 +47,11 @@ pub(crate) trait Backend: Send + Sync + std::fmt::Debug {
 
     /// The encrypted store files were deleted: forget what was read from them.
     fn forget_encrypted(&self) {}
+
+    /// What reads and writes did that the user has not been told yet; each only once.
+    fn take_notices(&self) -> Vec<StoreNotice> {
+        Vec::new()
+    }
 }
 
 /// What [`Backend::read_for_update`] found.

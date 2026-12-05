@@ -1,6 +1,7 @@
 //! `x.ai/credentials/status`: which credential store the agent uses and why, whether it can be
-//! read now, what protects it, and how many env and header values the agent's own config files
-//! hold as text. The answer never holds a value.
+//! read now, what protects it, how many env and header values the agent's own config files hold
+//! as text, and what the store did that the user has not been told yet. The answer never holds a
+//! value.
 
 use std::path::Path;
 
@@ -47,20 +48,29 @@ pub struct CredentialsStatus {
     /// `credentials_error`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<&'static str>,
+    /// What the store did that the user has not been told yet (old sign-ins reset, a plaintext
+    /// copy left behind), each once per agent process: the first surface that asks reports it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
 }
 
 /// The status for a session in `cwd`. Blocks (store lock, disk, keychain): call it from
 /// `spawn_blocking` in async code.
 pub fn credentials_status(cwd: &Path) -> CredentialsStatus {
     let plaintext_values = crate::util::config::own_config_plaintext_values(cwd);
-    let (store, reason, protection, read) = match xai_grok_secrets::open_default() {
-        Ok(store) => (
-            Some(store.kind().as_str()),
-            Some(store.selection().reason.as_str()),
-            Some(protection(store.kind())),
-            store.load().map(drop),
-        ),
-        Err(e) => (None, None, None, Err(e)),
+    let (store, reason, protection, read, notices) = match xai_grok_secrets::open_default() {
+        Ok(store) => {
+            // Before the notices: a read can move `credentials.json` in and leave one.
+            let read = store.load().map(drop);
+            (
+                Some(store.kind().as_str()),
+                Some(store.selection().reason.as_str()),
+                Some(protection(store.kind())),
+                read,
+                store.take_notices(),
+            )
+        }
+        Err(e) => (None, None, None, Err(e), Vec::new()),
     };
     let error = read.err().map(|e| e.status());
     CredentialsStatus {
@@ -70,6 +80,7 @@ pub fn credentials_status(cwd: &Path) -> CredentialsStatus {
         protection,
         plaintext_values,
         error,
+        notices: notices.iter().map(ToString::to_string).collect(),
     }
 }
 

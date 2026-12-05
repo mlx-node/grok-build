@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use rmcp::transport::auth::{AuthError, CredentialRefreshGuard, StoredCredentials};
 use url::Url;
-use xai_grok_secrets::{CredentialStore, OAuthEntry, RefreshLock, SecretsError};
+use xai_grok_secrets::{CredentialStore, OAuthEntry, RefreshLock, SecretsError, StoreNotice};
 use zeroize::Zeroizing;
 
 use crate::rmcp;
@@ -70,11 +70,13 @@ pub fn open_store() -> Result<CredentialStore> {
     Ok(xai_grok_secrets::open_default()?)
 }
 
-/// The notice owed to the user after this process reset sign-ins (deleted the old OAuth file, or
-/// set aside a store whose key is gone), once. Only a store this process opened can owe one, so
-/// this never opens the store.
-pub fn take_reset_notice() -> Option<&'static str> {
-    xai_grok_secrets::opened_default()?.take_reset_notice()
+/// What this process did to the credential store that the user has not been told yet (sign-ins
+/// reset, a plaintext copy left behind), each once ([`CredentialStore::take_notices`]). Only a
+/// store this process opened can owe one, so this never opens the store.
+pub fn take_store_notices() -> Vec<StoreNotice> {
+    xai_grok_secrets::opened_default()
+        .map(|store| store.take_notices())
+        .unwrap_or_default()
 }
 
 /// The stored sign-in of one server; `None` when it has none.

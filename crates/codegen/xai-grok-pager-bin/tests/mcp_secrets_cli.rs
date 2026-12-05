@@ -1,5 +1,5 @@
 //! `mlx-agent mcp secrets migrate|rekey|reset` against the file store (the test env pins it; the
-//! real keychain is never reached).
+//! real keychain is never reached), and the store notices that commands opening the store print.
 
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -286,4 +286,75 @@ fn rekey_without_an_encrypted_store_has_nothing_to_do() {
     let said = printed(&output);
     assert!(output.status.success(), "{said}");
     assert!(said.contains("nothing to rekey"), "{said}");
+}
+
+const LEGACY_RESET: &str = "MCP sign-ins were reset by the credential store change; sign in again.";
+
+/// The old OAuth file of `home`, left as a link to (or another name of) `target`.
+#[cfg(unix)]
+fn legacy_oauth_file_elsewhere(home: &Path, target: &Path) -> PathBuf {
+    std::fs::write(target, "{\"s:https://x/\": \"legacy-token-SENTINEL\"}").expect("old file");
+    std::fs::create_dir_all(agent_home(home)).expect("agent home");
+    agent_home(home).join("mcp_credentials.json")
+}
+
+/// Deleting a linked old OAuth file removes only the link: a command that opens the store tells
+/// the user once, on stderr (stdout is the command's own output), where the plaintext stays.
+#[cfg(unix)]
+#[test]
+fn a_command_that_opens_the_store_names_the_plaintext_copy_a_linked_old_file_leaves() {
+    let home = tempfile::tempdir().expect("home");
+    let outside = tempfile::tempdir().expect("outside");
+    let target = outside.path().join("old-sign-ins.json");
+    let legacy = legacy_oauth_file_elsewhere(home.path(), &target);
+    std::os::unix::fs::symlink(&target, &legacy).expect("link");
+
+    let output = mlx_agent(home.path(), &["mcp", "secrets", "rekey"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}{stderr}");
+    let copy = format!(
+        "A plaintext copy of your MCP sign-ins remains at {}; delete it.",
+        dunce::canonicalize(&target).expect("target").display()
+    );
+    assert_eq!(1, stderr.matches(&copy).count(), "{stderr}");
+    assert_eq!(1, stderr.matches(LEGACY_RESET).count(), "{stderr}");
+    assert!(!stdout.contains("plaintext copy"), "{stdout}");
+    assert!(stdout.contains("nothing to rekey"), "{stdout}");
+    assert!(
+        target.exists(),
+        "the file the link pointed at is never deleted"
+    );
+
+    let again = printed(&mlx_agent(home.path(), &["mcp", "secrets", "rekey"]));
+    assert!(!again.contains("plaintext copy"), "told once: {again}");
+    assert!(!again.contains(LEGACY_RESET), "told once: {again}");
+}
+
+/// `credentials-store` keeps stdout to its one machine-read line; the notices of the store it
+/// opened go to stderr.
+#[cfg(unix)]
+#[test]
+fn credentials_store_prints_the_notices_of_the_store_it_opens_on_stderr() {
+    let home = tempfile::tempdir().expect("home");
+    let other_name = home.path().join("kept-name.json");
+    let legacy = legacy_oauth_file_elsewhere(home.path(), &other_name);
+    std::fs::hard_link(&other_name, &legacy).expect("hard link");
+
+    let output = mlx_agent(home.path(), &["credentials-store"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}{stderr}");
+    assert_eq!("storage=file reason=env", stdout.trim());
+    let copy = format!(
+        "A plaintext copy of your MCP sign-ins remains under another name (a hard link) of {}; \
+         delete it.",
+        dunce::canonicalize(agent_home(home.path()))
+            .expect("agent home")
+            .join("mcp_credentials.json")
+            .display()
+    );
+    assert_eq!(1, stderr.matches(&copy).count(), "{stderr}");
+    assert_eq!(1, stderr.matches(LEGACY_RESET).count(), "{stderr}");
+    assert!(other_name.exists());
 }

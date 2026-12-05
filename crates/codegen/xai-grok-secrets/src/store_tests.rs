@@ -11,6 +11,7 @@ use crate::error::SecretsError;
 use crate::legacy::{LEGACY_OAUTH_FILE, LEGACY_RESET_NOTICE};
 use crate::lock::{LOCK_FILE, REFRESH_LOCK_DIR, RefreshLock, StoreLock, refresh_lock_name};
 use crate::model::{OAuthEntry, StoredValue};
+use crate::notice::StoreNotice;
 use crate::select::{Selection, SelectionReason, StoreKind, UnavailableReason};
 use crate::{ENCRYPTED_FILE, PLAINTEXT_FILE};
 
@@ -274,21 +275,24 @@ fn the_first_open_deletes_the_legacy_oauth_file_unread_and_reports_it_once() {
         home.path().join(LOCK_FILE).exists(),
         "deleted under the store lock"
     );
-    assert_eq!(store.take_reset_notice(), Some(LEGACY_RESET_NOTICE));
-    assert_eq!(store.take_reset_notice(), None);
+    let notices = store.take_notices();
+    assert_eq!(notices, vec![StoreNotice::LegacyReset]);
+    assert_eq!(notices[0].to_string(), LEGACY_RESET_NOTICE);
+    assert_eq!(store.take_notices(), vec![], "reported once");
 
     // A file an old binary writes after the first open stays until the next process.
     std::fs::write(&legacy, b"{}").unwrap();
     let again = open_at(home.path(), CredentialStoreSetting::File).unwrap();
-    assert_eq!(again.take_reset_notice(), None);
+    assert_eq!(again.take_notices(), vec![]);
     assert!(legacy.exists());
 }
 
 /// Deleting the name of a linked legacy file leaves its tokens in the file it shares: the warning
-/// names that copy, which is never deleted here.
+/// and a notice for the user name that copy, which is never deleted here.
 #[cfg(unix)]
 #[test]
 fn a_linked_legacy_oauth_file_names_the_copy_its_delete_leaves() {
+    use crate::notice::{PlaintextCopy, PlaintextHeld};
     use crate::test_logs::warnings_of;
 
     const TOKEN: &str = "legacy-refresh-token-SENTINEL";
@@ -310,18 +314,58 @@ fn a_linked_legacy_oauth_file_names_the_copy_its_delete_leaves() {
         "the copy left behind is named: {warnings}"
     );
     assert!(!warnings.contains(TOKEN), "{warnings}");
-    assert_eq!(store.take_reset_notice(), Some(LEGACY_RESET_NOTICE));
+    let notices = store.take_notices();
+    assert_eq!(
+        notices,
+        vec![
+            StoreNotice::LegacyReset,
+            StoreNotice::PlaintextCopyLeft {
+                held: PlaintextHeld::SignIns,
+                copy: PlaintextCopy::At(target.clone()),
+            },
+        ]
+    );
+    assert_eq!(
+        notices[1].to_string(),
+        format!(
+            "A plaintext copy of your MCP sign-ins remains at {}; delete it.",
+            target.display()
+        )
+    );
+    assert_eq!(store.take_notices(), vec![], "reported once");
 
     let other_home = tempfile::tempdir().unwrap();
     let other_name = other_home.path().join("old-copy.json");
     std::fs::write(&other_name, TOKEN).unwrap();
     std::fs::hard_link(&other_name, other_home.path().join(LEGACY_OAUTH_FILE)).unwrap();
-    let (_store, warnings) = warnings_of(|| file_store(other_home.path()));
+    let (store, warnings) = warnings_of(|| file_store(other_home.path()));
     assert!(!other_home.path().join(LEGACY_OAUTH_FILE).exists());
     assert!(other_name.exists());
     assert!(
         warnings.contains("other_names=1"),
         "the other name is reported: {warnings}"
+    );
+    let removed = dunce::canonicalize(other_home.path())
+        .unwrap()
+        .join(LEGACY_OAUTH_FILE);
+    let notices = store.take_notices();
+    assert_eq!(
+        notices[1..],
+        [StoreNotice::PlaintextCopyLeft {
+            held: PlaintextHeld::SignIns,
+            copy: PlaintextCopy::OtherNames {
+                of: removed.clone(),
+                names: 1,
+            },
+        }]
+    );
+    assert_eq!(
+        notices[1].to_string(),
+        format!(
+            "A plaintext copy of your MCP sign-ins remains under another name (a hard link) of \
+             {}; delete it.",
+            removed.display()
+        )
     );
 }
 
@@ -329,7 +373,7 @@ fn a_linked_legacy_oauth_file_names_the_copy_its_delete_leaves() {
 fn an_open_with_no_legacy_file_has_no_notice() {
     let home = tempfile::tempdir().unwrap();
     let store = file_store(home.path());
-    assert_eq!(store.take_reset_notice(), None);
+    assert_eq!(store.take_notices(), vec![]);
     assert!(!home.path().join(LOCK_FILE).exists());
 }
 
@@ -344,7 +388,7 @@ fn a_legacy_file_that_cannot_be_deleted_fails_the_open_and_pins_nothing() {
 
     std::fs::remove_dir_all(&legacy).unwrap();
     let store = file_store(home.path());
-    assert_eq!(store.take_reset_notice(), None);
+    assert_eq!(store.take_notices(), vec![]);
 }
 
 #[test]

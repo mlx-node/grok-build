@@ -87,6 +87,53 @@ fn a_store_that_cannot_be_opened_names_no_store() {
     );
 }
 
+/// The store this status opens deleted an old OAuth file that was a link: the reply tells the
+/// client the reset and where the plaintext stays, once.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn a_status_reply_carries_the_notices_of_the_store_once() {
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("old-sign-ins.json");
+    std::fs::write(&target, "{}").unwrap();
+    std::os::unix::fs::symlink(
+        &target,
+        home.path().join(xai_grok_secrets::LEGACY_OAUTH_FILE),
+    )
+    .unwrap();
+    let _home = EnvGuard::set("GROK_HOME", home.path());
+    let _store = EnvGuard::set(xai_grok_secrets::STORE_ENV, "file");
+
+    let status = credentials_status(home.path());
+
+    let copy = format!(
+        "A plaintext copy of your MCP sign-ins remains at {}; delete it.",
+        dunce::canonicalize(&target).unwrap().display()
+    );
+    assert_eq!(
+        vec![
+            xai_grok_secrets::LEGACY_RESET_NOTICE.to_owned(),
+            copy.clone()
+        ],
+        status.notices
+    );
+    let wire = serde_json::to_value(&status).unwrap();
+    assert_eq!(
+        serde_json::json!([xai_grok_secrets::LEGACY_RESET_NOTICE, copy]),
+        wire["notices"]
+    );
+    let again = credentials_status(home.path());
+    assert!(again.notices.is_empty(), "told once: {again:?}");
+    assert!(
+        serde_json::to_value(&again)
+            .unwrap()
+            .get("notices")
+            .is_none(),
+        "a reply with nothing to tell sends no notices"
+    );
+}
+
 #[test]
 fn protection_names_what_guards_the_values() {
     assert_eq!("file", protection(StoreKind::File));

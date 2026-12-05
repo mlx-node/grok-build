@@ -1,6 +1,7 @@
-//! Credential store notices in the terminal UI: sign-ins reset, a store that moved or changed,
-//! a locked keychain, values written as text. Each kind is shown once per pager process, as a
-//! system line in the transcript of the session whose MCP init brought it up.
+//! Credential store notices in the terminal UI: sign-ins reset, a plaintext copy left behind, a
+//! store that moved or changed, a locked keychain, values written as text. Each kind is shown once
+//! per pager process, as a system line in the transcript of the session whose MCP init brought it
+//! up.
 //!
 //! ```text
 //! x.ai/mcp_initialized (root session) ─► x.ai/mcp/auth_status ─► notices ─► not shown yet?
@@ -26,7 +27,7 @@ struct AuthStatus {
     #[serde(default)]
     servers: Vec<ServerStatus>,
     #[serde(default)]
-    notice: Option<String>,
+    notices: Vec<String>,
     #[serde(default)]
     plaintext_values: usize,
 }
@@ -85,13 +86,15 @@ pub(crate) fn notices_from_auth_status(
     result: &serde_json::Value,
 ) -> Option<Vec<CredentialNotice>> {
     let status: AuthStatus = serde_json::from_value(result.clone()).ok()?;
-    let mut notices = Vec::new();
-    if let Some(text) = status.notice.filter(|text| !text.is_empty()) {
-        notices.push(CredentialNotice {
+    let mut notices: Vec<CredentialNotice> = status
+        .notices
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .map(|text| CredentialNotice {
             key: format!("notice:{text}"),
             text,
-        });
-    }
+        })
+        .collect();
     let mut by_status: BTreeMap<(String, Option<String>), Vec<String>> = BTreeMap::new();
     for server in status.servers {
         by_status

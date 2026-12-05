@@ -1716,9 +1716,10 @@ pub(crate) fn auth_status_entries(
 #[derive(serde::Serialize)]
 struct McpAuthStatusResponse {
     servers: Vec<McpAuthStatusEntry>,
-    /// Shown once per agent process, e.g. after old sign-ins were reset by a store change.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    notice: Option<&'static str>,
+    /// What the credential store did that the user has not been told yet (old sign-ins reset by
+    /// a store change, a plaintext copy left behind), each once per agent process.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notices: Vec<String>,
     /// Non-empty literal env and header values in the user and the session's project
     /// `config.toml` files. Counted from the files; the credential store is not read.
     plaintext_values: usize,
@@ -1732,9 +1733,12 @@ async fn handle_auth_status(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResu
         .ok_or_else(|| acp::Error::invalid_params().data("session not found"))?;
     let entries = handle.mcp_auth_status().await;
     let cwd = agent.get_session_cwd(&acp_id);
-    let (notice, plaintext_values) = tokio::task::spawn_blocking(move || {
+    let (notices, plaintext_values) = tokio::task::spawn_blocking(move || {
         (
-            xai_grok_mcp::credentials::take_reset_notice(),
+            xai_grok_mcp::credentials::take_store_notices()
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
             cwd.map_or(0, |cwd| {
                 crate::util::config::own_config_plaintext_values(&cwd)
             }),
@@ -1744,7 +1748,7 @@ async fn handle_auth_status(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResu
     .unwrap_or_default();
     to_ext_response(Ok(McpAuthStatusResponse {
         servers: entries,
-        notice,
+        notices,
         plaintext_values,
     }))
 }

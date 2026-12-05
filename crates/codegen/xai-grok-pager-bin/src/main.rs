@@ -1255,6 +1255,7 @@ fn dispatch_credentials_store_if_requested(args: &PagerArgs) -> bool {
                 selection.kind.as_str(),
                 selection.reason.as_str()
             );
+            xai_grok_pager::mcp_cmd::print_store_notices();
         }
         Err(error) => {
             eprintln!("Error: {error}");

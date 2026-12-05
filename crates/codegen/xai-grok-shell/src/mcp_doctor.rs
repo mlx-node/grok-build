@@ -834,6 +834,7 @@ pub async fn run_doctor(cwd: &Path, name_filter: Option<&str>) -> DoctorReport {
                 protection: None,
                 plaintext_values: 0,
                 error: Some("credentials_error"),
+                notices: Vec::new(),
             }
         })
     };
@@ -956,6 +957,12 @@ fn credentials_lines(status: &CredentialsStatus) -> Vec<String> {
         Some(code) => format!("unreadable ({code})"),
     };
     lines.push(format!("{:<12} {state}", "state"));
+    lines.extend(
+        status
+            .notices
+            .iter()
+            .map(|notice| format!("{:<12} ! {notice}", "notice")),
+    );
     if status.plaintext_values > 0 {
         lines.push(format!(
             "{:<12} ! {} env or header value{} written in config.toml as text: run `mlx agent \
@@ -989,6 +996,7 @@ mod tests {
             protection: store.map(|_| "acl"),
             plaintext_values,
             error,
+            notices: Vec::new(),
         }
     }
 
@@ -1015,6 +1023,18 @@ mod tests {
                 .iter()
                 .any(|line| line.starts_with("plaintext    ! 2 env or header values written")),
             "{locked:?}"
+        );
+        let told = credentials_lines(&CredentialsStatus {
+            notices: vec!["A plaintext copy of your MCP sign-ins remains at /x; delete it.".into()],
+            ..status(Some("file"), None, 0)
+        });
+        assert_eq!(
+            Some(
+                &"notice       ! A plaintext copy of your MCP sign-ins remains at /x; delete it."
+                    .to_owned()
+            ),
+            told.get(3),
+            "{told:?}"
         );
         let closed = credentials_lines(&status(None, Some("credentials_error"), 1));
         assert_eq!(

@@ -12,6 +12,7 @@ use crate::error::SecretsError;
 use crate::key::KeyFetcher;
 use crate::lock::{REFRESH_LOCK_DIR, refresh_lock_name};
 use crate::model::{Credentials, OAuthEntry, StoredValue};
+use crate::notice::StoreNotice;
 use crate::os::fake::FakeKeyStore;
 use crate::os::{DataKey, KeyAdd, KeyRead, key_account};
 use crate::select::{Selection, SelectionReason, StoreKind, canonical_home};
@@ -167,7 +168,7 @@ fn a_lost_key_sets_the_file_aside_on_the_first_read_and_reports_it_once() {
     keys.remove(&account(home.path()));
 
     let store = process(home.path(), &keys);
-    assert_eq!(store.take_reset_notice(), None, "nothing was reset yet");
+    assert_eq!(store.take_notices(), vec![], "nothing was reset yet");
     assert!(
         store.load().unwrap().is_empty(),
         "a read starts the store empty, so a sign-in can follow"
@@ -185,8 +186,10 @@ fn a_lost_key_sets_the_file_aside_on_the_first_read_and_reports_it_once() {
     );
     assert_eq!(std::fs::read(&orphan).unwrap(), sealed);
     assert!(!home.path().join(ENCRYPTED_FILE).exists());
-    assert_eq!(store.take_reset_notice(), Some(KEY_RESET_NOTICE));
-    assert_eq!(store.take_reset_notice(), None, "reported once");
+    let notices = store.take_notices();
+    assert_eq!(notices, vec![StoreNotice::KeyReset]);
+    assert_eq!(notices[0].to_string(), KEY_RESET_NOTICE);
+    assert_eq!(store.take_notices(), vec![], "reported once");
 
     let other = process(home.path(), &keys);
     assert!(other.load().unwrap().is_empty());
@@ -195,7 +198,7 @@ fn a_lost_key_sets_the_file_aside_on_the_first_read_and_reports_it_once() {
         None,
         "only one process sets the file aside"
     );
-    assert_eq!(other.take_reset_notice(), None);
+    assert_eq!(other.take_notices(), vec![]);
 
     put(&store, "new", "fresh").unwrap();
     assert_eq!(keys.adds(), 2, "a new key for the new file");
@@ -216,7 +219,7 @@ fn a_lost_key_found_by_an_update_sets_the_file_aside_before_writing() {
     put(&store, "new", "fresh").unwrap();
     let orphan = store.set_aside().expect("set aside by the update");
     assert_eq!(std::fs::read(&orphan).unwrap(), sealed);
-    assert_eq!(store.take_reset_notice(), Some(KEY_RESET_NOTICE));
+    assert_eq!(store.take_notices(), vec![StoreNotice::KeyReset]);
     let doc = process(home.path(), &keys).load().unwrap();
     assert!(!doc.values.contains_key("old"));
     assert_eq!(doc.values["new"].value.as_str(), "fresh");
@@ -976,8 +979,50 @@ fn a_symlinked_plaintext_store_moves_and_names_the_copy_it_leaves() {
         "the copy left behind is named: {warnings}"
     );
     assert!(!warnings.contains(SECRET), "{warnings}");
-    let doc = process(home.path(), &keys).load().unwrap();
+    let other = process(home.path(), &keys);
+    let doc = other.load().unwrap();
     assert_eq!(access_token(&doc, "s:https://s/"), SECRET);
+    assert_eq!(
+        other.take_notices(),
+        vec![],
+        "only the process that moved it tells"
+    );
+}
+
+/// The user, not only the log, hears where the plaintext a moved-in link shared stays: once, from
+/// the process that moved it.
+#[cfg(unix)]
+#[test]
+fn a_moved_in_linked_plaintext_store_tells_the_user_where_its_copy_stays() {
+    use crate::notice::{PlaintextCopy, PlaintextHeld};
+
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let target = plaintext_elsewhere(outside.path());
+    std::os::unix::fs::symlink(&target, home.path().join(PLAINTEXT_FILE)).unwrap();
+    let store = process(home.path(), &keys);
+
+    put(&store, "a", "fresh").unwrap();
+
+    let target = dunce::canonicalize(&target).unwrap();
+    let notices = store.take_notices();
+    assert_eq!(
+        notices,
+        vec![StoreNotice::PlaintextCopyLeft {
+            held: PlaintextHeld::SignInsAndValues,
+            copy: PlaintextCopy::At(target.clone()),
+        }]
+    );
+    assert_eq!(
+        notices[0].to_string(),
+        format!(
+            "A plaintext copy of your MCP sign-ins and secret values remains at {}; delete it.",
+            target.display()
+        )
+    );
+    assert_eq!(store.take_notices(), vec![], "reported once");
+    assert!(std::fs::read_to_string(&target).unwrap().contains(SECRET));
 }
 
 #[cfg(unix)]
@@ -999,14 +1044,51 @@ fn a_hard_linked_plaintext_store_moves_and_warns_of_its_other_name() {
     assert!(!warnings.contains(SECRET), "{warnings}");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_moved_in_hard_linked_plaintext_store_tells_the_user_of_its_other_name() {
+    use crate::notice::{PlaintextCopy, PlaintextHeld};
+
+    let home = tempfile::tempdir().unwrap();
+    let keys = FakeKeyStore::new();
+    let other = plaintext_elsewhere(home.path());
+    std::fs::hard_link(&other, home.path().join(PLAINTEXT_FILE)).unwrap();
+    let store = process(home.path(), &keys);
+
+    store.load().unwrap();
+
+    let removed = canonical_home(home.path()).unwrap().join(PLAINTEXT_FILE);
+    let notices = store.take_notices();
+    assert_eq!(
+        notices,
+        vec![StoreNotice::PlaintextCopyLeft {
+            held: PlaintextHeld::SignInsAndValues,
+            copy: PlaintextCopy::OtherNames {
+                of: removed.clone(),
+                names: 1,
+            },
+        }]
+    );
+    assert_eq!(
+        notices[0].to_string(),
+        format!(
+            "A plaintext copy of your MCP sign-ins and secret values remains under another name \
+             (a hard link) of {}; delete it.",
+            removed.display()
+        )
+    );
+}
+
 #[test]
 fn a_plain_plaintext_store_moves_without_a_warning() {
     let home = tempfile::tempdir().unwrap();
     let keys = FakeKeyStore::new();
     sign_in(&file_process(home.path()), "s:https://s/", 1, SECRET);
-    let (doc, warnings) = warnings_of(|| process(home.path(), &keys).load().unwrap());
+    let store = process(home.path(), &keys);
+    let (doc, warnings) = warnings_of(|| store.load().unwrap());
     assert_eq!(access_token(&doc, "s:https://s/"), SECRET);
     assert_eq!(warnings, "");
+    assert_eq!(store.take_notices(), vec![], "no copy stays");
 }
 
 /// Each sealed write syncs the directory its file was renamed into before the update returns:

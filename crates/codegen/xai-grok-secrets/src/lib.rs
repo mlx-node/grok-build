@@ -27,6 +27,8 @@
 //! - Errors and `Debug` output never carry a secret value.
 //! - The old `mcp_credentials.json` is deleted, unread, on the first open of a home; the store
 //!   reports that reset once.
+//! - A deleted or moved-in plaintext file whose name was a link (or had other names) is never
+//!   followed to its other copy; the store reports once where that copy stays.
 //! - OAuth refreshes of one entry run one at a time across processes (`locks/mcp-refresh/`).
 //! - `rekey` and `reset` run only on request (`mlx agent mcp secrets`), under the lock. `reset`
 //!   deletes the encrypted files before the key item, so no file outlives its key by its doing.
@@ -41,6 +43,7 @@ mod legacy;
 mod linked;
 mod lock;
 mod model;
+mod notice;
 pub mod os;
 mod select;
 mod store;
@@ -52,6 +55,7 @@ pub use error::{Result, SecretsError};
 pub use legacy::{LEGACY_OAUTH_FILE, LEGACY_RESET_NOTICE};
 pub use lock::{LOCK_FILE, REFRESH_LOCK_DIR, RefreshLock};
 pub use model::{Credentials, OAuthEntry, StoredValue};
+pub use notice::{PlaintextCopy, PlaintextHeld, StoreNotice};
 pub use select::{
     STORE_ENV, Selection, SelectionReason, StoreKind, UnavailableReason, allow_os_store,
 };

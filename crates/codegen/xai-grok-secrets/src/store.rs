@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -9,9 +8,10 @@ use xai_grok_config::CredentialStoreSetting;
 
 use crate::backend::{Backend, FileBackend, ForUpdate, KeychainBackend, MemoryBackend};
 use crate::error::{Result, SecretsError};
-use crate::legacy::{LEGACY_RESET_NOTICE, remove_legacy_oauth_file};
+use crate::legacy::remove_legacy_oauth_file;
 use crate::lock::{FILE_STORE_SAVE_WAIT, RefreshLock, StoreLock, wait_for_file_store_save};
 use crate::model::Credentials;
+use crate::notice::{Notices, StoreNotice};
 use crate::os::{KeyDelete, key_account};
 use crate::select::{
     Backing, OsKey, Selection, SelectionReason, StoreKind, UnavailableReason, canonical_home,
@@ -49,10 +49,8 @@ struct Inner {
     backend: Box<dyn Backend>,
     /// The home's key item, whichever backend is in use, or why this process cannot reach it.
     os_key: OsKey,
-    /// This process deleted the old OAuth file and has not reported it yet.
-    legacy_reset: AtomicBool,
-    /// [`KEY_RESET_NOTICE`] was handed out.
-    key_reset_reported: AtomicBool,
+    /// What the open did (the old OAuth file deleted) and has not been reported yet.
+    notices: Notices,
     /// How long an update waits in all for file-store refreshes to save.
     file_store_save_wait: Duration,
 }
@@ -80,8 +78,7 @@ impl CredentialStore {
                 selection,
                 backend,
                 os_key,
-                legacy_reset: AtomicBool::new(false),
-                key_reset_reported: AtomicBool::new(false),
+                notices: Notices::default(),
                 file_store_save_wait: FILE_STORE_SAVE_WAIT,
             }),
         }
@@ -115,15 +112,15 @@ impl CredentialStore {
         self.inner.backend.set_aside()
     }
 
-    /// A reset this process caused and has not reported yet, each once: [`LEGACY_RESET_NOTICE`]
-    /// after it deleted the old OAuth file, [`KEY_RESET_NOTICE`] after it set aside an encrypted
-    /// store whose key is gone. `None` once both are reported and in every other process.
-    pub fn take_reset_notice(&self) -> Option<&'static str> {
-        if self.inner.legacy_reset.swap(false, Ordering::SeqCst) {
-            return Some(LEGACY_RESET_NOTICE);
-        }
-        (self.set_aside().is_some() && !self.inner.key_reset_reported.swap(true, Ordering::SeqCst))
-            .then_some(KEY_RESET_NOTICE)
+    /// What this process did to the store that the user has not been told yet, each once:
+    /// [`StoreNotice::LegacyReset`] after it deleted the old OAuth file, [`StoreNotice::KeyReset`]
+    /// after it set aside an encrypted store whose key is gone, [`StoreNotice::PlaintextCopyLeft`]
+    /// when the old OAuth file or a `credentials.json` it moved in shared its contents with
+    /// another name. Empty once all were handed out, and in every other process.
+    pub fn take_notices(&self) -> Vec<StoreNotice> {
+        let mut notices = self.inner.notices.take();
+        notices.extend(self.inner.backend.take_notices());
+        notices
     }
 
     /// Serialize OAuth refreshes of one `"<server>:<url>"` entry across processes. Hold it from
@@ -323,7 +320,8 @@ fn open_with(
     }
     let (backing, selection, os_key) = select(&home, setting)?;
     // Before pinning: a failed delete leaves the home unpinned, so the next open tries again.
-    let legacy_reset = remove_legacy_oauth_file(&home)?;
+    let notices = Notices::default();
+    notices.extend(remove_legacy_oauth_file(&home)?);
     let backend: Box<dyn Backend> = match backing {
         Backing::Keychain(key) => Box::new(KeychainBackend::new(&home, key)),
         Backing::File => Box::new(FileBackend::new(
@@ -341,8 +339,7 @@ fn open_with(
             selection,
             backend,
             os_key,
-            legacy_reset: AtomicBool::new(legacy_reset),
-            key_reset_reported: AtomicBool::new(false),
+            notices,
             file_store_save_wait: FILE_STORE_SAVE_WAIT,
         }),
     };

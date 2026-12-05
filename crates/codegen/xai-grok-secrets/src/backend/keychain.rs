@@ -14,6 +14,7 @@ use crate::key::KeyFetcher;
 use crate::linked::{Links, OtherCopy, other_copy, write_store_file};
 use crate::lock::{FileStoreSave, StoreLock, try_hold_file_store_save};
 use crate::model::Credentials;
+use crate::notice::{Notices, PlaintextCopy, PlaintextHeld, StoreNotice};
 use crate::os::{DataKey, is_key_account};
 use crate::select::StoreKind;
 use crate::store::Rekeyed;
@@ -36,6 +37,8 @@ mod tests;
 ///        key Found ─► decrypt (tag fails ─► corrupt, left as it is)
 ///        key NotFound ─► under the lock the file is set aside and the store starts empty;
 ///                        the store reports the reset once
+///        a moved-in credentials.json that was a link or had other names ─► its contents stay
+///                        there in plaintext; the store reports where, once
 ///        Locked / NoSession / Denied / TimedOut ─► credentials_locked, never the file store
 /// write  file exists ─► its key as the OS holds it now; item gone ─► the held key added back
 ///                       (another key there ─► credentials_reset, file left); Locked / NoSession /
@@ -55,6 +58,7 @@ pub(crate) struct KeychainBackend {
     key: Arc<KeyFetcher>,
     cache: Mutex<Option<Cached>>,
     set_aside: Mutex<Option<PathBuf>>,
+    notices: Notices,
 }
 
 /// What identifies one write of the file: the envelope's counter plus the file's own stamp, so a
@@ -111,6 +115,7 @@ impl KeychainBackend {
             key,
             cache: Mutex::new(None),
             set_aside: Mutex::new(None),
+            notices: Notices::default(),
         }
     }
 
@@ -200,6 +205,7 @@ impl KeychainBackend {
         );
         *self.cache.lock() = None;
         *self.set_aside.lock() = Some(orphan.clone());
+        self.notices.push(StoreNotice::KeyReset);
         Ok(orphan)
     }
 
@@ -255,7 +261,7 @@ impl KeychainBackend {
             Err(e) => return Err(SecretsError::io(&self.plaintext, e)),
         }
         drop(saves);
-        match copy {
+        match &copy {
             None => tracing::info!(
                 from = %self.plaintext.display(),
                 to = %self.path.display(),
@@ -275,6 +281,12 @@ impl KeychainBackend {
                 "credentials: moved the file store into the encrypted store; the plaintext file \
                  has other names (hard links) that still hold the sign-ins and values: delete them"
             ),
+        }
+        if let Some(copy) = copy {
+            self.notices.push(StoreNotice::PlaintextCopyLeft {
+                held: PlaintextHeld::SignInsAndValues,
+                copy: PlaintextCopy::of_removed(&self.plaintext, copy),
+            });
         }
         Ok(Moved::Done(document))
     }
@@ -380,6 +392,10 @@ impl Backend for KeychainBackend {
     fn forget_encrypted(&self) {
         *self.cache.lock() = None;
         *self.set_aside.lock() = None;
+    }
+
+    fn take_notices(&self) -> Vec<StoreNotice> {
+        self.notices.take()
     }
 }
 
