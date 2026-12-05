@@ -143,13 +143,14 @@ impl<'de> Deserialize<'de> for OAuthEntry {
     }
 }
 
-/// A secret env or header value and what it is bound to.
+/// A secret MCP value or model API key, and what it is bound to.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredValue {
     pub value: Zeroizing<String>,
     /// Where the config that refers to it came from: `user`, `project:<root>` or `plugin:<id>`.
     pub origin: String,
-    /// The MCP server name.
+    /// The MCP server name, or for a model key the table that holds it (`model.<key>` /
+    /// `model_providers.<id>`).
     pub server: String,
     /// Fingerprint of where the value is sent: scheme+host+port, or a hash of command and args.
     pub dest: String,

@@ -1,10 +1,12 @@
-//! Secret values of MCP servers (env, headers, args, URL query values): new refs and their
-//! stored values.
+//! Secret values of MCP servers (env, headers, args, URL query values) and the API keys of model
+//! providers and models: new refs and their stored values.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ring::rand::{SecureRandom, SystemRandom};
 use xai_grok_config::mcp_servers::{SecretRef, SecretRefKind};
+use xai_grok_config::model_keys::{ModelKeyRef, ModelKeySlot};
+use xai_grok_config::secret_refs::StoredRef;
 use zeroize::Zeroizing;
 
 use crate::model::{Credentials, StoredValue};
@@ -17,9 +19,18 @@ mod tests;
 /// character a ref cannot (anything but ASCII letters, digits, `-` and `_`), or the system random
 /// source failed.
 pub fn new_ref(server: &str, kind: SecretRefKind, name: &str) -> Option<SecretRef> {
+    SecretRef::new(server, kind, name, random_nonce()?)
+}
+
+/// A fresh ref for the API key of `slot`. `None` only when the system random source failed.
+pub fn new_model_key_ref(slot: &ModelKeySlot) -> Option<ModelKeyRef> {
+    Some(ModelKeyRef::new(slot, random_nonce()?))
+}
+
+fn random_nonce() -> Option<u32> {
     let mut nonce = [0u8; 4];
     SystemRandom::new().fill(&mut nonce).ok()?;
-    SecretRef::new(server, kind, name, u32::from_le_bytes(nonce))
+    Some(u32::from_le_bytes(nonce))
 }
 
 /// What a stored value is bound to; a ref resolves only where all three match.
@@ -27,7 +38,8 @@ pub fn new_ref(server: &str, kind: SecretRefKind, name: &str) -> Option<SecretRe
 pub struct ValueBinding<'a> {
     /// `user`, `project:<root>` or `plugin:<id>`.
     pub origin: &'a str,
-    /// The MCP server name.
+    /// The MCP server name, or for a model key the table that holds it (`model.<key>` /
+    /// `model_providers.<id>`).
     pub server: &'a str,
     /// Where the value is sent: scheme+host+port, or a hash of command and args.
     pub dest: &'a str,
@@ -38,7 +50,7 @@ impl Credentials {
     /// when the id is taken.
     pub fn insert_value(
         &mut self,
-        secret_ref: &SecretRef,
+        secret_ref: &impl StoredRef,
         value: Zeroizing<String>,
         binding: ValueBinding<'_>,
     ) -> bool {
@@ -63,7 +75,7 @@ impl Credentials {
     }
 
     /// Whether the value `secret_ref` names is stored and bound to `binding`.
-    pub fn value_is_bound(&self, secret_ref: &SecretRef, binding: ValueBinding<'_>) -> bool {
+    pub fn value_is_bound(&self, secret_ref: &impl StoredRef, binding: ValueBinding<'_>) -> bool {
         self.values.get(&secret_ref.id()).is_some_and(|value| {
             value.origin == binding.origin
                 && value.server == binding.server

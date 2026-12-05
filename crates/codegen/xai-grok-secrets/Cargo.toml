@@ -3,7 +3,7 @@ license = "Apache-2.0"
 name = "xai-grok-secrets"
 version = "0.1.0"
 edition.workspace = true
-description = "The agent's credential store for MCP secrets: one backend pinned per process (OS keychain, 0600 file, or memory for tests), written only under $GROK_HOME/credentials.lock"
+description = "The agent's credential store for MCP secrets and model API keys: one backend pinned per process (OS keychain, 0600 file, or memory for tests), written only under $GROK_HOME/credentials.lock"
 
 [dependencies]
 base64 = { workspace = true }

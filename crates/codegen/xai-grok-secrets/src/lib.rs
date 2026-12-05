@@ -1,4 +1,4 @@
-//! The agent's credential store for MCP secrets: OAuth state and secret env/header values.
+//! The agent's credential store: MCP OAuth state, secret MCP values and model API keys.
 //!
 //! ```text
 //! open_default() ─► pinned per agent home ─► CredentialStore ─► load()            (no lock)
@@ -63,7 +63,7 @@ pub use store::{
     CredentialStore, KEY_RESET_NOTICE, KeyReset, Rekeyed, ResetReport, open_at, open_default,
     opened_default,
 };
-pub use values::{ValueBinding, new_ref};
+pub use values::{ValueBinding, new_model_key_ref, new_ref};
 pub use zeroize::Zeroizing;
 
 /// The plaintext document of the file backend, inside the agent home.

@@ -196,3 +196,51 @@ fn rebind_moves_only_values_bound_to_that_origin_server_and_dest() {
         );
     }
 }
+
+#[test]
+fn a_model_key_value_is_bound_to_its_table_owner() {
+    use xai_grok_config::model_keys::{ModelKeyRef, ModelKeySlot};
+    let slot = ModelKeySlot::model("gpt-5.1");
+    let made = new_model_key_ref(&slot).expect("random source");
+    assert!(made.names(&slot));
+    assert_eq!(Some(&made), ModelKeyRef::parse(&made.to_string()).as_ref());
+    assert_ne!(
+        made,
+        new_model_key_ref(&slot).expect("random source"),
+        "each new ref gets its own nonce"
+    );
+
+    let owner = slot.owner();
+    let binding = ValueBinding {
+        origin: "user",
+        server: &owner,
+        dest: "url:https://api.example.com:443",
+    };
+    let mut credentials = Credentials::default();
+    assert!(credentials.insert_value(&made, Zeroizing::new("sk-model".into()), binding));
+    let stored = credentials
+        .values
+        .get(&made.id())
+        .expect("stored under the ref's id");
+    assert_eq!(
+        ("sk-model", "user", "model.gpt-5.1"),
+        (
+            stored.value.as_str(),
+            stored.origin.as_str(),
+            stored.server.as_str()
+        )
+    );
+    assert!(credentials.value_is_bound(&made, binding));
+    let copied_table = ModelKeySlot::model("gpt-5_1").owner();
+    assert!(
+        !credentials.value_is_bound(
+            &made,
+            ValueBinding {
+                server: &copied_table,
+                ..binding
+            }
+        ),
+        "a table with the same label is another owner"
+    );
+    assert!(!credentials.insert_value(&made, Zeroizing::new("other".into()), binding));
+}
