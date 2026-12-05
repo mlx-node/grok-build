@@ -184,6 +184,7 @@ fn foreign_plaintext(cwd: &Path) -> Vec<(String, &'static str, Vec<String>)> {
     let described = xai_grok_shell::util::config::configured_mcp_server_values(
         cwd,
         &xai_grok_tools::types::compat::CompatConfig::default(),
+        Some(&xai_grok_shell::util::config::load_cli_plugin_registry(cwd)),
     );
     let mut foreign: Vec<(String, &'static str, Vec<String>)> = described
         .into_iter()

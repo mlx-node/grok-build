@@ -187,8 +187,9 @@ async fn described_servers(
     cwd: std::path::PathBuf,
     compat: xai_grok_tools::types::compat::CompatConfig,
 ) -> Option<HashMap<String, xai_grok_config::mcp_servers::McpServerValues>> {
+    // No plugins: the local servers these describe come from `load_mcp_servers`, which reads none.
     tokio::task::spawn_blocking(move || {
-        crate::util::config::configured_mcp_server_values(&cwd, &compat)
+        crate::util::config::configured_mcp_server_values(&cwd, &compat, None)
     })
     .await
     .inspect_err(|e| tracing::warn!(error = %e, "MCP config description task failed"))

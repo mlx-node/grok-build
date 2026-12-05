@@ -108,14 +108,17 @@ pub fn load_mcp_servers(cwd: &std::path::Path, compat: &CompatConfig) -> Vec<acp
 }
 
 /// The env and header values of the definitions [`load_mcp_servers`] reads (and of disabled
-/// `config.toml` ones), by name, described from the config as written and never holding a value.
+/// `config.toml` ones), plus those of `plugin_registry`'s active plugins, by name, described from
+/// the config as written and never holding a value. A plugin's server wins its name over
+/// `.mcp.json` and the other tools' files, as it does in a session.
 pub fn configured_mcp_server_values(
     cwd: &std::path::Path,
     compat: &CompatConfig,
+    plugin_registry: Option<&xai_grok_agent::plugins::PluginRegistry>,
 ) -> std::collections::HashMap<String, xai_grok_config::mcp_servers::McpServerValues> {
     xai_grok_config::mcp_servers::configured_mcp_server_values(
         &mcp_server_sources(cwd, compat, "configured_mcp_server_values"),
-        &[],
+        &crate::session::managed_mcp::plugin_mcp_servers(plugin_registry),
     )
 }
 

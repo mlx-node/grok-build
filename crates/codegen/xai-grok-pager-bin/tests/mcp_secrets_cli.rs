@@ -97,12 +97,20 @@ fn migrate_moves_a_written_value_once_and_asks_to_rotate_it() {
 #[test]
 fn migrate_lists_values_in_other_tools_files_and_leaves_those_files_alone() {
     let home = tempfile::tempdir().expect("home");
-    write_config(home.path(), "");
+    write_config(home.path(), "[plugins]\nenabled = [\"vendor\"]\n");
     let mcp_json = home.path().join(".mcp.json");
     let original = format!(
         "{{\"mcpServers\":{{\"other\":{{\"command\":\"npx\",\"env\":{{\"API_KEY\":\"{TOKEN}\"}}}}}}}}"
     );
     std::fs::write(&mcp_json, &original).expect(".mcp.json");
+    let plugin = agent_home(home.path()).join("plugins").join("vendor");
+    std::fs::create_dir_all(&plugin).expect("plugin dir");
+    std::fs::write(plugin.join("plugin.json"), r#"{"name": "vendor"}"#).expect("plugin.json");
+    let plugin_json = plugin.join(".mcp.json");
+    let plugin_original = format!(
+        "{{\"mcpServers\":{{\"plugged\":{{\"command\":\"npx\",\"args\":[\"--token\",\"{TOKEN}\"]}}}}}}"
+    );
+    std::fs::write(&plugin_json, &plugin_original).expect("plugin .mcp.json");
 
     let output = mlx_agent(home.path(), &["mcp", "secrets", "migrate"]);
     let summary = printed(&output);
@@ -111,8 +119,19 @@ fn migrate_lists_values_in_other_tools_files_and_leaves_those_files_alone() {
         summary.contains("other (.mcp.json): 1 value is written as text there"),
         "{summary}"
     );
+    assert!(
+        summary.contains(
+            "plugged (a plugin): 1 value is written as text there; that file is not changed: \
+             argument 2 (the value of --token)"
+        ),
+        "{summary}"
+    );
     assert!(!summary.contains(TOKEN), "{summary}");
     assert_eq!(original, std::fs::read_to_string(&mcp_json).expect("json"));
+    assert_eq!(
+        plugin_original,
+        std::fs::read_to_string(&plugin_json).expect("plugin json")
+    );
 }
 
 /// An encrypted store as a keychain build leaves it, plus one copy set aside.

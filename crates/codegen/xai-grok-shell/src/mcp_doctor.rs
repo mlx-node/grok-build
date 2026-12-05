@@ -845,13 +845,15 @@ pub async fn run_doctor(cwd: &Path, name_filter: Option<&str>) -> DoctorReport {
     // doctor's verdicts match what actually loads.
     let blocked = policy_blocked_reasons(&to_probe, &project_names, ms);
 
-    // Targets are shown as the config files write them: `${VAR}` unexpanded, refs as refs.
+    // Targets are shown as the config files write them: `${VAR}` unexpanded, refs as refs. The
+    // plugins are the ones `discover_servers` probes.
     let written: HashMap<String, WrittenTarget> = {
         let cwd = cwd.to_path_buf();
         tokio::task::spawn_blocking(move || {
             crate::util::config::configured_mcp_server_values(
                 &cwd,
                 &xai_grok_tools::types::compat::CompatConfig::default(),
+                Some(&crate::util::config::load_cli_plugin_registry(&cwd)),
             )
         })
         .await
