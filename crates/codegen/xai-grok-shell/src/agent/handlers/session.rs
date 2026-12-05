@@ -30,7 +30,7 @@ pub(crate) async fn handle(
     match args.method.as_ref() {
         "x.ai/session/info" => handle_session_info(agent, args).await,
         "x.ai/session/close" => handle_session_close(agent, args).await,
-        "x.ai/session/list" => handle_session_list(agent, args).await,
+        "x.ai/session/list" => handle_session_list(args).await,
         "x.ai/sessions/list" => handle_roster_list(agent, args).await,
         m if m.starts_with("x.ai/session_summaries/") => {
             handle_session_summaries(agent, args).await
@@ -248,10 +248,7 @@ fn summaries_to_overview_response(summaries: Vec<Summary>) -> Result<acp::ExtRes
 }
 // ── Merged session list (local + remote) ─────────────────────────────
 
-async fn handle_session_list(
-    agent: &MvpAgent,
-    args: &acp::ExtRequest,
-) -> Result<acp::ExtResponse, acp::Error> {
+async fn handle_session_list(args: &acp::ExtRequest) -> Result<acp::ExtResponse, acp::Error> {
     use crate::session::unified_list;
 
     // Under chat mode `parse_list_req` rewrites `kind` to conversations unless `local-workspace` is compiled in and the client sent chat or build
@@ -272,7 +269,6 @@ async fn handle_session_list(
 /// Build sessions in exactly the requested directory.
 /// A page walk cannot reach past `over_fetch(limit)` rows per cwd: the local scan re-reads that window each page instead of seeking to the cursor.
 pub(crate) async fn handle_list_sessions(
-    agent: &MvpAgent,
     args: acp::ListSessionsRequest,
 ) -> Result<acp::ListSessionsResponse, acp::Error> {
     use crate::session::unified_list;

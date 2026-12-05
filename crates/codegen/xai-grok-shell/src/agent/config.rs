@@ -1292,10 +1292,7 @@ impl Config {
         Ok(())
     }
     pub fn create_auth_manager(&self) -> AuthManager {
-        AuthManager::new(
-            &crate::util::grok_home::grok_home(),
-            self.grok_com_config.clone(),
-        )
+        AuthManager::new(self.grok_com_config.clone())
     }
     /// Deserialize the merged `base` document, also returning the ignored key paths whose top-level key appears in `user_config`.
     /// Paths outside it can only come from the serialized-defaults half of the merge and must not be blamed on the user.

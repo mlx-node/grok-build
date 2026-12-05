@@ -21,27 +21,14 @@ pub use xai_grok_login::auth_method::{
     LEGACY_XAI_API_KEY_ENV_VAR, XAI_API_KEY_ENV_VAR, has_xai_api_key_env, read_xai_api_key_env,
 };
 
-/// Whether `xai.api_key` should be advertised (and pushed FIRST) when building the `auth_methods` list at `initialize()` time.
+/// Whether `xai.api_key` should be advertised (and pushed FIRST) when building the `auth_methods` list at `initialize()` time: a model with its own credentials (BYOK) or the `XAI_API_KEY` env key.
 /// Regression: `xai.api_key` must stay first when only per-model credentials exist (no global `XAI_API_KEY`).
-/// Deferring it made BYOK users hit the login screen because the pager uses `auth_methods.first()` for startup metadata. Both inputs can change between calls, so the result is not cached. Presence-only for the first-party env key (treats it as usable).
+/// Deferring it made BYOK users hit the login screen because the pager uses `auth_methods.first()` for startup metadata. Both inputs can change between calls, so the result is not cached.
 pub(crate) fn should_advertise_xai_api_key<'a, I>(models: I) -> bool
 where
     I: IntoIterator<Item = &'a ModelEntry>,
 {
-    should_advertise_xai_api_key_with_env_ok(models, true)
-}
-
-/// Single advertise policy for `xai.api_key`: BYOK and the first-party env key.
-/// The env key is gated by `first_party_env_ok` (probe result, or `true` for presence-only); BYOK still advertises without a probe.
-pub(crate) fn should_advertise_xai_api_key_with_env_ok<'a, I>(
-    models: I,
-    first_party_env_ok: bool,
-) -> bool
-where
-    I: IntoIterator<Item = &'a ModelEntry>,
-{
-    let has_byok = models.into_iter().any(ModelEntry::has_own_credentials);
-    has_byok || (has_xai_api_key_env() && first_party_env_ok)
+    models.into_iter().any(ModelEntry::has_own_credentials) || has_xai_api_key_env()
 }
 
 /// Output of [`api_key_auth_methods`].
@@ -266,63 +253,6 @@ mod tests {
         assert!(has_external_api_key);
         let built = api_key_auth_methods(has_external_api_key);
         assert_eq!(first_kind(&built.methods), Some(AuthMethodKind::XaiApiKey));
-    }
-
-    #[test]
-    #[serial]
-    fn env_key_probe_unusable_suppresses_advertise_without_byok() {
-        let _set = EnvGuard::set(XAI_API_KEY_ENV_VAR, "xai-dead-key");
-        let _legacy = EnvGuard::unset(LEGACY_XAI_API_KEY_ENV_VAR);
-        let cfg = Config::default();
-        let models = resolve_model_list(&cfg, None);
-        assert!(
-            should_advertise_xai_api_key(models.values()),
-            "presence-only helper still sees the env key"
-        );
-        assert!(
-            !should_advertise_xai_api_key_with_env_ok(models.values(), false),
-            "probe-unusable env key alone must not advertise"
-        );
-        assert!(api_key_auth_methods(false).methods.is_empty());
-    }
-
-    #[test]
-    #[serial]
-    fn env_key_probe_ok_still_advertises() {
-        let _set = EnvGuard::set(XAI_API_KEY_ENV_VAR, "xai-live-key");
-        let cfg = Config::default();
-        let models = resolve_model_list(&cfg, None);
-        assert!(should_advertise_xai_api_key_with_env_ok(
-            models.values(),
-            true
-        ));
-    }
-
-    #[test]
-    #[serial]
-    fn byok_advertises_even_when_env_probe_unusable() {
-        const TEST_ENV_VAR: &str = "TEST_BYOK_PROBE_INDEPENDENT_TOKEN";
-        let _unset = EnvGuard::unset(XAI_API_KEY_ENV_VAR);
-        let _legacy = EnvGuard::unset(LEGACY_XAI_API_KEY_ENV_VAR);
-        let _byok = EnvGuard::set(TEST_ENV_VAR, "enterprise-secret-token");
-
-        let dm = xai_grok_models::default_model();
-        let toml: toml::Value = toml::from_str(&format!(
-            r#"
-            [model."{dm}"]
-            model = "{dm}"
-            base_url = "https://inference.example.com/v1"
-            context_window = 200000
-            env_key = "{TEST_ENV_VAR}"
-            "#,
-        ))
-        .unwrap();
-        let cfg = Config::new_from_toml_cfg(&toml).expect("config should parse");
-        let models = resolve_model_list(&cfg, None);
-        assert!(
-            should_advertise_xai_api_key_with_env_ok(models.values(), false),
-            "BYOK must not depend on the first-party env probe"
-        );
     }
 
     /// Legacy `GROK_CODE_XAI_API_KEY` env var is accepted as a fallback when `XAI_API_KEY` is not set, so existing deployments keep working.

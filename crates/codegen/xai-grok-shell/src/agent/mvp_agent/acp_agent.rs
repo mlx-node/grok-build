@@ -219,17 +219,12 @@ impl acp::Agent for MvpAgent {
             tracing::info!("Initialize called on reconnect (already initialized)");
         }
         let xai_api_base_url = self.cfg.borrow().endpoints.xai_api_base_url.clone();
-        let first_party_env_ok = true;
-        self.auth_manager.set_first_party_env_api_key_ok(first_party_env_ok);
         // mlx-node fork: any non-xAI endpoint (local loopback, LAN MLX host,
         // Tailscale, etc.) ignores xAI OAuth, so advertise xai.api_key even
         // without XAI_API_KEY or BYOK; authenticate() stamps a placeholder bearer.
         let non_xai_endpoint = !xai_grok_shell_base::util::is_xai_api_url(&xai_api_base_url);
         let has_external_api_key = non_xai_endpoint
-            || auth_method::should_advertise_xai_api_key_with_env_ok(
-                self.models_manager.models().values(),
-                first_party_env_ok,
-            );
+            || auth_method::should_advertise_xai_api_key(self.models_manager.models().values());
         let built = {
             let _t = xai_grok_telemetry::instrumentation::timer(
                 "startup.acp_initialize.auth_methods",
@@ -246,7 +241,6 @@ impl acp::Agent for MvpAgent {
                 "grok_home": crate::util::grok_home::grok_home().display().to_string(),
                 "HOME": std::env::var("HOME").unwrap_or_else(|_| "(unset)".into()),
                 "has_external_api_key": has_external_api_key,
-                "first_party_env_api_key_ok": first_party_env_ok,
                 "methods": auth_methods.iter().map(|m| m.id().0.as_ref()).collect::<Vec<_>>(),
                 "default_auth_method_id": built.default_auth_method_id.as_ref().map(|id| id.0.as_ref()),
             }),
@@ -443,7 +437,7 @@ impl acp::Agent for MvpAgent {
         &self,
         args: acp::ListSessionsRequest,
     ) -> Result<acp::ListSessionsResponse, acp::Error> {
-        crate::agent::handlers::session::handle_list_sessions(self, args).await
+        crate::agent::handlers::session::handle_list_sessions(args).await
     }
     async fn resume_session(
         &self,

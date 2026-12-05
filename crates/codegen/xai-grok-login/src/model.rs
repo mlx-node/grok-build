@@ -1,18 +1,8 @@
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use xai_grok_auth::bearer_suffix;
 
 use super::is_xai_oauth2_issuer;
-
-pub const TOKEN_TTL: Duration = Duration::days(30);
-const DEFAULT_EARLY_INVALIDATION_SECS: u64 = 300; // 5 minutes
-
-/// Legacy auth.json scope key. Fallback for old devbox auth files.
-pub(super) const LEGACY_SCOPE: &str = "https://accounts.x.ai/sign-in";
-
-/// auth.json scope key for plain API key auth (desktop login, `grok login --api-key`).
-pub(super) const API_KEY_SCOPE: &str = "xai::api_key";
 
 const BLOCKED_REASON_NO_LOGS: &str = "BLOCKED_REASON_NO_LOGS";
 const BLOCKED_REASON_NO_LOGS_MODERATED: &str = "BLOCKED_REASON_NO_LOGS_MODERATED";
@@ -92,7 +82,6 @@ pub struct GrokAuth {
     pub refresh_token: Option<String>,
 
     /// Server-provided expiration (from OIDC `expires_in`).
-    /// When present, takes precedence over the hardcoded `TOKEN_TTL`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<DateTime<Utc>>,
 
@@ -122,34 +111,7 @@ impl std::fmt::Debug for GrokAuth {
     }
 }
 
-/// Identifies one issuance of a credential.
-/// The bearer alone is not enough: an authority may re-issue the same opaque token with a later `expires_at`, and every mint stamps a fresh `create_time`.
-/// Two credentials with equal generations are the same issuance; anything else counts as progress (proactive loop) or a new scope for failure budgets (refreshers).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CredentialGeneration {
-    key: String,
-    create_time: DateTime<Utc>,
-    expires_at: Option<DateTime<Utc>>,
-}
-
 impl GrokAuth {
-    pub(crate) fn generation(&self) -> CredentialGeneration {
-        CredentialGeneration {
-            key: self.key.clone(),
-            create_time: self.create_time,
-            expires_at: self.expires_at,
-        }
-    }
-
-    /// Seconds since this credential was minted.
-    /// Negative when the clock stepped back past `create_time` (NTP correction, VM restore, or a sibling machine's clock via an adopted auth.json).
-    /// `create_time` is always stamped from the minting machine's local clock.
-    pub fn mint_age_seconds(&self) -> i64 {
-        Utc::now()
-            .signed_duration_since(self.create_time)
-            .num_seconds()
-    }
-
     /// `true` when the token comes from a first-party xAI account. That is either an OIDC login against https://auth.x.ai (or the local-dev equivalent), or an external auth provider declaring an xAI issuer.
     /// The issuer is a client-side hint, not a trust assertion. Everything it unlocks still authenticates the actual token server-side, and it never influences endpoints.
     pub fn is_xai_auth(&self) -> bool {
@@ -193,24 +155,6 @@ impl GrokAuth {
     /// Product analytics (`telemetry_enabled`) and user-facing sync features should use `is_zdr_team()` directly.
     pub fn is_data_collection_disabled(&self) -> bool {
         self.is_zdr_team() || self.coding_data_retention_opt_out
-    }
-
-    /// Carry `/user`-derived fields from a previous auth so refresh rebuilds don't drop them.
-    pub fn carry_user_profile_from(&mut self, prev: &GrokAuth) {
-        self.user_id = prev.user_id.clone();
-        self.email = prev.email.clone();
-        self.principal_type = prev.principal_type.clone();
-        self.principal_id = prev.principal_id.clone();
-        self.team_id = prev.team_id.clone();
-        self.team_name = prev.team_name.clone();
-        self.team_role = prev.team_role.clone();
-        self.organization_id = prev.organization_id.clone();
-        self.organization_name = prev.organization_name.clone();
-        self.organization_role = prev.organization_role.clone();
-        self.user_blocked_reason = prev.user_blocked_reason.clone();
-        self.team_blocked_reasons = prev.team_blocked_reasons.clone();
-        self.coding_data_retention_opt_out = prev.coding_data_retention_opt_out;
-        self.can_administer_team = prev.can_administer_team;
     }
 }
 
@@ -261,100 +205,6 @@ impl GrokAuth {
     }
 }
 
-pub type AuthStore = BTreeMap<String, GrokAuth>;
-
-/// User information from the cli-chat-proxy `GET /v1/user` endpoint.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UserInfo {
-    pub user_id: String,
-    #[serde(default)]
-    pub(super) email: Option<String>,
-    #[serde(default)]
-    pub(super) first_name: Option<String>,
-    #[serde(default)]
-    pub(super) last_name: Option<String>,
-    #[serde(default)]
-    pub(super) profile_image_asset_id: Option<String>,
-    #[serde(default)]
-    pub(super) principal_type: Option<String>,
-    #[serde(default)]
-    pub(super) principal_id: Option<String>,
-    #[serde(default)]
-    pub(super) team_id: Option<String>,
-    #[serde(default)]
-    pub(super) team_name: Option<String>,
-    #[serde(default)]
-    pub(super) team_role: Option<String>,
-    #[serde(default)]
-    pub(super) organization_id: Option<String>,
-    #[serde(default)]
-    pub(super) organization_name: Option<String>,
-    #[serde(default)]
-    pub(super) organization_role: Option<String>,
-    #[serde(default)]
-    pub(super) user_blocked_reason: Option<String>,
-    #[serde(default)]
-    pub(super) team_blocked_reasons: Option<Vec<String>>,
-    #[serde(default)]
-    pub(super) coding_data_retention_opt_out: Option<bool>,
-    #[serde(default)]
-    pub(super) can_administer_team: Option<bool>,
-    /// Live subscription tier from the backend (only present when `?include=subscription` is passed to `/user`).
-    #[serde(default)]
-    pub subscription_tier: Option<String>,
-}
-
-/// Look up auth from the store by scope key. Legacy `WebLogin` tokens (from the pre-OIDC `grok login --legacy` flow) are skipped. They are validated via a per-request DB lookup server-side, which fails at high volume.
-/// Skipping them here forces affected users to re-authenticate via OIDC on next launch.
-pub fn lookup_auth(map: &AuthStore, scope: &str) -> Option<GrokAuth> {
-    let auth = map
-        .get(scope)
-        .cloned()
-        .or_else(|| inherited_lookup(map, scope))?;
-    if auth.auth_mode == AuthMode::WebLogin {
-        tracing::info!("auth: ignoring legacy WebLogin token — re-authentication required");
-        return None;
-    }
-    Some(auth)
-}
-
-/// Falls back to a scope the active backend inherits, skipping the one already tried.
-fn inherited_lookup(map: &AuthStore, scope: &str) -> Option<GrokAuth> {
-    use crate::backend::{ActiveAuthBackend, AuthBackend};
-
-    ActiveAuthBackend::default()
-        .inherited_scopes()
-        .iter()
-        .filter(|inherited| **inherited != scope)
-        .find_map(|inherited| map.get(*inherited).cloned())
-}
-
-/// Early-invalidation buffer.
-/// Override with `GROK_AUTH_EARLY_INVALIDATION_SECS` for testing (e.g. `=5` to shrink the buffer to 5 seconds).
-pub(super) fn early_invalidation() -> Duration {
-    std::env::var("GROK_AUTH_EARLY_INVALIDATION_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(|s| Duration::seconds(s as i64))
-        .unwrap_or_else(|| Duration::seconds(DEFAULT_EARLY_INVALIDATION_SECS as i64))
-}
-
-pub fn is_expired(auth: &GrokAuth) -> bool {
-    is_expired_with_buffer(auth, early_invalidation())
-}
-
-/// Like [`is_expired`] but with an explicit pre-expiry buffer.
-/// Pass `Duration::zero()` for actual (hard) expiry: the instant the token would really be rejected on the wire, with no early-invalidation margin.
-pub fn is_expired_with_buffer(auth: &GrokAuth, buffer: Duration) -> bool {
-    if let Some(expires_at) = auth.expires_at {
-        Utc::now() >= (expires_at - buffer)
-    } else {
-        let age = Utc::now().signed_duration_since(auth.create_time);
-        age >= (TOKEN_TTL - buffer)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,43 +216,6 @@ mod tests {
             user_id: "u".into(),
             coding_data_retention_opt_out: false,
             ..GrokAuth::default()
-        }
-    }
-
-    #[test]
-    fn carry_user_profile_from_keeps_can_administer_team() {
-        for (prev_value, next_value) in [
-            (Some(true), Some(false)),
-            (Some(false), Some(true)),
-            (None, Some(true)),
-        ] {
-            let prev = GrokAuth {
-                can_administer_team: prev_value,
-                ..make_auth(AuthMode::Oidc)
-            };
-            let mut next = GrokAuth {
-                can_administer_team: next_value,
-                ..make_auth(AuthMode::Oidc)
-            };
-            next.carry_user_profile_from(&prev);
-            assert_eq!(prev_value, next.can_administer_team);
-        }
-    }
-
-    #[test]
-    fn can_administer_team_serde_tri_state() {
-        let unknown = serde_json::to_string(&make_auth(AuthMode::Oidc)).unwrap();
-        assert!(!unknown.contains("can_administer_team"));
-        for (json, expected) in [
-            (r#"{"userId": "u1"}"#, None),
-            (r#"{"userId": "u1", "canAdministerTeam": null}"#, None),
-            (
-                r#"{"userId": "u1", "canAdministerTeam": false}"#,
-                Some(false),
-            ),
-        ] {
-            let info: UserInfo = serde_json::from_str(json).unwrap();
-            assert_eq!(expected, info.can_administer_team, "{json}");
         }
     }
 
@@ -449,70 +262,6 @@ mod tests {
 
         // Plain API keys never do.
         assert!(!with_issuer(AuthMode::ApiKey, Some(XAI_OAUTH2_ISSUER)).is_session_auth());
-    }
-
-    #[test]
-    fn lookup_auth_skips_weblogin_on_primary_scope() {
-        let mut map = AuthStore::new();
-        map.insert("scope".into(), make_auth(AuthMode::WebLogin));
-        assert!(lookup_auth(&map, "scope").is_none());
-    }
-
-    #[test]
-    fn lookup_auth_skips_weblogin_on_legacy_fallback() {
-        let mut map = AuthStore::new();
-        map.insert(LEGACY_SCOPE.into(), make_auth(AuthMode::WebLogin));
-        assert!(lookup_auth(&map, "other-scope").is_none());
-    }
-
-    #[test]
-    fn lookup_auth_returns_oidc_token() {
-        let mut map = AuthStore::new();
-        map.insert("scope".into(), make_auth(AuthMode::Oidc));
-        assert!(lookup_auth(&map, "scope").is_some());
-    }
-
-    #[test]
-    fn lookup_auth_returns_api_key_token() {
-        let mut map = AuthStore::new();
-        map.insert("scope".into(), make_auth(AuthMode::ApiKey));
-        assert!(lookup_auth(&map, "scope").is_some());
-    }
-
-    /// subscriptionTier present deserializes to Some.
-    #[test]
-    fn user_info_subscription_tier_present() {
-        let json = r#"{
-            "userId": "u1",
-            "subscriptionTier": "SuperGrokPro"
-        }"#;
-        let info: UserInfo = serde_json::from_str(json).unwrap();
-        assert_eq!(info.subscription_tier.as_deref(), Some("SuperGrokPro"));
-    }
-
-    /// subscriptionTier absent deserializes to None (backwards compat).
-    #[test]
-    fn user_info_subscription_tier_absent() {
-        let json = r#"{"userId": "u1"}"#;
-        let info: UserInfo = serde_json::from_str(json).unwrap();
-        assert!(info.subscription_tier.is_none());
-    }
-
-    /// subscriptionTier null deserializes to None.
-    #[test]
-    fn user_info_subscription_tier_null() {
-        let json = r#"{"userId": "u1", "subscriptionTier": null}"#;
-        let info: UserInfo = serde_json::from_str(json).unwrap();
-        assert!(info.subscription_tier.is_none());
-    }
-
-    /// subscriptionTier empty string deserializes to Some("").
-    /// The paywall poller treats this as "no subscription" (its guard is `Some(tier) if !tier.is_empty()`) and keeps polling.
-    #[test]
-    fn user_info_subscription_tier_empty_string() {
-        let json = r#"{"userId": "u1", "subscriptionTier": ""}"#;
-        let info: UserInfo = serde_json::from_str(json).unwrap();
-        assert_eq!(info.subscription_tier.as_deref(), Some(""));
     }
 
     /// A pre-default auth.json (no coding_data_retention_opt_out key) must deserialize as opted-out, not the old fail-open false.

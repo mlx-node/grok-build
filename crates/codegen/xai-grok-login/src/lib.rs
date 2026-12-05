@@ -37,13 +37,10 @@ pub use config::{
     CLI_CHAT_PROXY_BASE_URL_DEFAULT, GrokComConfig, XAI_OAUTH2_ISSUER, is_xai_oauth2_issuer,
     xai_oauth2_issuer,
 };
-pub use error::{AuthError, RefreshTokenError, RefreshTokenFailedReason};
+pub use error::AuthError;
 pub use jwt::{is_jwt_expired_or_near, parse_jwt_expiration, parse_jwt_subject};
-pub use manager::{AuthManager, AuthRemedy, Login, LoginChanges, LoginSnapshot};
+pub use manager::AuthManager;
 pub use meta::{AuthMeta, GateInfo};
-pub use model::{
-    AuthMode, GrokAuth, TOKEN_TTL, UserInfo, default_coding_data_retention_opt_out, is_expired,
-    lookup_auth,
-};
+pub use model::{AuthMode, GrokAuth, default_coding_data_retention_opt_out};
 pub use side_call_bearer::{SharedAuthKeyProvider, shared_api_key_provider};
 pub use xai_grok_config_types::AuthProviderConfig;

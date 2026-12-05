@@ -21,7 +21,6 @@ use xai_grok_login::AuthManager;
 use xai_grok_shell::{
     agent::{MvpAgent, activity::SESSION_FLUSH_GRACE, config::Config as AgentConfig},
     config::watcher::{DiscoveryChange, SkillsFileWatcher},
-    util::grok_home::grok_home,
 };
 
 /// Extra slack when joining the agent OS thread after cancel so the flush
@@ -246,11 +245,8 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 }
 
 /// Auth manager for the embedded shell.
-pub(crate) fn boot_auth_manager(
-    home: &std::path::Path,
-    agent_config: &AgentConfig,
-) -> std::sync::Arc<AuthManager> {
-    std::sync::Arc::new(AuthManager::new(home, agent_config.grok_com_config.clone()))
+pub(crate) fn boot_auth_manager(agent_config: &AgentConfig) -> std::sync::Arc<AuthManager> {
+    std::sync::Arc::new(AuthManager::new(agent_config.grok_com_config.clone()))
 }
 
 /// Spawn a GrokShell agent in a background thread.
@@ -258,7 +254,7 @@ pub async fn spawn_grok_shell(
     agent_config: AgentConfig,
     cancel: &CancellationToken,
 ) -> Result<SpawnedAgent> {
-    let auth_manager = boot_auth_manager(&grok_home(), &agent_config);
+    let auth_manager = boot_auth_manager(&agent_config);
 
     let agent_cancel = cancel.child_token();
 

@@ -14,7 +14,7 @@ fn test_manager() -> ModelsManager {
         .with_test_writer()
         .try_init();
     let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
+    let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
     ModelsManagerBuilder::new(
         None,
         IndexMap::new(),
@@ -28,7 +28,7 @@ fn test_manager() -> ModelsManager {
 /// Cold manager (no prefetch, isolated cache and auth) over `endpoint`.
 fn cold_manager(cfg: config::Config, endpoint: Arc<dyn ModelsEndpoint>) -> ModelsManager {
     let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
+    let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
     ModelsManagerBuilder::new(
         None,
         IndexMap::new(),
@@ -119,8 +119,7 @@ async fn catalog_retry_recovers_after_endpoint_returns() {
         }
     }
     let calls = Arc::new(AtomicUsize::new(0));
-    let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
+    let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
     let mgr = ModelsManagerBuilder::new(
         None,
         IndexMap::new(),
@@ -159,7 +158,7 @@ async fn disk_cache_reload_applies_without_fetching() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let calls = Arc::new(AtomicUsize::new(0));
     let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
+    let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
     let mgr = ModelsManagerBuilder::new(
         None,
         IndexMap::new(),
@@ -241,8 +240,7 @@ async fn etag_refresh_is_bounded_and_single_flighted() {
         }
     }
     let calls = Arc::new(AtomicUsize::new(0));
-    let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
+    let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
     let mgr = ModelsManagerBuilder::new(
         None,
         IndexMap::new(),
@@ -513,8 +511,7 @@ fn validate_selectable_rejects_bad_allowlists() {
 }
 #[test]
 fn from_config_defers_validate_without_prefetch() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
+    let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
     let mut cfg = config::Config::default();
     cfg.requirements.allowed_models.pin(
         crate::agent::config::AllowlistPin::List(vec!["nomatch-*".into()]),
@@ -652,8 +649,7 @@ fn current_reasoning_effort_round_trip() {
 }
 #[test]
 fn current_reasoning_effort_seeded_from_config() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
+    let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
     let mut cfg = config::Config::default();
     cfg.models.default_reasoning_effort = Some(ReasoningEffort::Xhigh);
     let mgr = ModelsManager::new(
@@ -792,8 +788,7 @@ fn config_menu_only_model_derives_support_and_default() {
     };
     assert!(!plain.info.supports_reasoning_effort);
     assert_eq!(plain.info.reasoning_effort, None);
-    let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
+    let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
     let mgr = ModelsManager::new(
         None,
         catalog,
@@ -915,7 +910,7 @@ async fn spawn_background_refresh_never_blocks_on_a_hanging_endpoint() {
     let polled = Arc::new(AtomicBool::new(false));
     let dispatched = Arc::new(Notify::new());
     let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
+    let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
     let mgr = ModelsManagerBuilder::new(
         None,
         make_prefetched(&["grok-4", "grok-4.5"]),
@@ -940,8 +935,7 @@ async fn spawn_background_refresh_never_blocks_on_a_hanging_endpoint() {
 }
 #[test]
 fn from_config_without_prefetch_produces_usable_catalog() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
+    let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
     let cfg = config::Config::default();
     let mgr = ModelsManager::from_config(&cfg, None, auth_manager).unwrap();
     let cat = mgr.inner.catalog.read();

@@ -7,10 +7,7 @@ use xai_grok_login::{AuthManager, GrokComConfig};
 
 /// An `AuthManager` like the agent's: no login, only the config.
 fn auth_manager() -> Arc<AuthManager> {
-    Arc::new(AuthManager::new(
-        &std::env::temp_dir(),
-        GrokComConfig::default(),
-    ))
+    Arc::new(AuthManager::new(GrokComConfig::default()))
 }
 
 /// Build a `SamplingErrorInfo` of kind Auth, the same shape the inner `OaiCompatClient` reports for a 401.

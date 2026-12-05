@@ -116,8 +116,7 @@ pub struct AcpConnection {
     /// poll and the manual `/recap` on this so a disabled feature produces zero `x.ai/recap` traffic.
     pub session_recap_available: bool,
     /// `AuthManager` for pager-side authenticated channels (voice STT and TTS).
-    /// In-process mode shares the agent's instance (single token cache); leader mode builds a dedicated one off the same local `auth.json`.
-    /// Either way it resolves a fresh bearer per request via the refresh chain.
+    /// In-process mode shares the agent's instance; leader mode builds a dedicated one from the same config.
     pub auth_manager: std::sync::Arc<xai_grok_login::AuthManager>,
 }
 /// CLI flags that affect agent configuration, threaded from PagerArgs.
@@ -320,7 +319,6 @@ pub async fn connect_via_leader(
         ReconnectPolicy::unbounded(),
     )?;
     let auth_manager = std::sync::Arc::new(xai_grok_login::AuthManager::new(
-        &xai_grok_shell::util::grok_home::grok_home(),
         agent_config.grok_com_config.clone(),
     ));
     let endpoint = AgentEndpoint {

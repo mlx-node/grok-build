@@ -2738,9 +2738,7 @@ fn assert_root_views(
 fn build_minimal_agent_for_tests() -> MvpAgent {
     use crate::agent::config::Config as AgentConfig;
     use xai_grok_login::{AuthManager, GrokComConfig};
-    let temp_dir = tempfile::tempdir().unwrap();
-    let auth_manager =
-        std::sync::Arc::new(AuthManager::new(temp_dir.path(), GrokComConfig::default()));
+    let auth_manager = std::sync::Arc::new(AuthManager::new(GrokComConfig::default()));
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let gateway = GatewaySender::new(tx);
     let cfg = AgentConfig::default();
@@ -2920,9 +2918,7 @@ async fn ensure_plugin_registry_lazily_populates_snapshot() {
         r#"{"mcpServers":{"regr-srv":{"command":"echo","args":["hi"]}}}"#,
     )
     .unwrap();
-    let auth_home = tempfile::tempdir().unwrap();
-    let auth_manager =
-        std::sync::Arc::new(AuthManager::new(auth_home.path(), GrokComConfig::default()));
+    let auth_manager = std::sync::Arc::new(AuthManager::new(GrokComConfig::default()));
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let gateway = GatewaySender::new(tx);
     let mut cfg = AgentConfig::default();
@@ -2995,9 +2991,7 @@ async fn shared_plugin_registry_snapshot_reads_plugins_config_from_disk() {
     git2::Repository::init(repo.path()).unwrap();
     let project_config_dir = repo.path().join(".mlx-agent");
     std::fs::create_dir_all(&project_config_dir).unwrap();
-    let auth_home = tempfile::tempdir().unwrap();
-    let auth_manager =
-        std::sync::Arc::new(AuthManager::new(auth_home.path(), GrokComConfig::default()));
+    let auth_manager = std::sync::Arc::new(AuthManager::new(GrokComConfig::default()));
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let gateway = GatewaySender::new(tx);
     let mut cfg = AgentConfig::default();
@@ -3048,8 +3042,7 @@ impl ReloadHarness {
             EnvGuard::set(xai_grok_version::TEST_VERSION_ENV, "0.0.0-sim"),
         ];
         let auth_home = tempfile::tempdir().unwrap();
-        let auth_manager =
-            std::sync::Arc::new(AuthManager::new(auth_home.path(), GrokComConfig::default()));
+        let auth_manager = std::sync::Arc::new(AuthManager::new(GrokComConfig::default()));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let mut agent = MvpAgent::new(GatewaySender::new(tx), cfg, auth_manager, None, None)
             .expect("valid test config");
@@ -3371,9 +3364,7 @@ async fn headless_residents_are_excluded_from_snapshots_and_deltas() {
     use crate::agent::config::Config as AgentConfig;
     use crate::agent::roster::RosterActivity;
     use xai_grok_login::{AuthManager, GrokComConfig};
-    let temp_dir = tempfile::tempdir().unwrap();
-    let auth_manager =
-        std::sync::Arc::new(AuthManager::new(temp_dir.path(), GrokComConfig::default()));
+    let auth_manager = std::sync::Arc::new(AuthManager::new(GrokComConfig::default()));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let gateway = GatewaySender::new(tx);
     let agent = MvpAgent::new(gateway, &AgentConfig::default(), auth_manager, None, None)
@@ -3392,9 +3383,7 @@ async fn push_roster_activity_delta_broadcasts_overridden_activity() {
     use crate::agent::config::Config as AgentConfig;
     use crate::agent::roster::RosterActivity;
     use xai_grok_login::{AuthManager, GrokComConfig};
-    let temp_dir = tempfile::tempdir().unwrap();
-    let auth_manager =
-        std::sync::Arc::new(AuthManager::new(temp_dir.path(), GrokComConfig::default()));
+    let auth_manager = std::sync::Arc::new(AuthManager::new(GrokComConfig::default()));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let gateway = GatewaySender::new(tx);
     let cfg = AgentConfig::default();
@@ -6346,9 +6335,7 @@ pub(super) fn build_agent_with_proxy(
 ) {
     use crate::agent::config::Config as AgentConfig;
     use xai_grok_login::{AuthManager, GrokComConfig};
-    let temp_dir = tempfile::tempdir().unwrap();
-    let auth_manager =
-        std::sync::Arc::new(AuthManager::new(temp_dir.path(), GrokComConfig::default()));
+    let auth_manager = std::sync::Arc::new(AuthManager::new(GrokComConfig::default()));
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let gateway = GatewaySender::new(tx);
     let mut cfg = AgentConfig {
@@ -6414,9 +6401,7 @@ fn build_agent_with_gateway_rx() -> (
 ) {
     use crate::agent::config::Config as AgentConfig;
     use xai_grok_login::{AuthManager, GrokComConfig};
-    let temp_dir = tempfile::tempdir().unwrap();
-    let auth_manager =
-        std::sync::Arc::new(AuthManager::new(temp_dir.path(), GrokComConfig::default()));
+    let auth_manager = std::sync::Arc::new(AuthManager::new(GrokComConfig::default()));
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let gateway = GatewaySender::new(tx);
     let cfg = AgentConfig::default();
@@ -7231,11 +7216,7 @@ mod soft_default_settings_emit {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                let temp_dir = tempfile::tempdir().unwrap();
-                let auth_manager = std::sync::Arc::new(AuthManager::new(
-                    temp_dir.path(),
-                    GrokComConfig::default(),
-                ));
+                let auth_manager = std::sync::Arc::new(AuthManager::new(GrokComConfig::default()));
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                 let gateway = GatewaySender::new(tx);
                 let cfg = AgentConfig {

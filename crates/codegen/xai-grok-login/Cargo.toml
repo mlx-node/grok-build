@@ -30,7 +30,6 @@ tokio = { workspace = true, features = [
     "sync",
     "time",
 ] }
-tokio-util = { workspace = true }
 tracing = { workspace = true }
 xai-grok-auth = { workspace = true, features = ["middleware"] }
 xai-grok-config = { workspace = true }

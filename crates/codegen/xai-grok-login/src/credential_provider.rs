@@ -34,7 +34,7 @@ impl xai_grok_sampler::BearerResolver for WireValidBearerResolver {
         if !ActiveAuthBackend::default().is_xai_authority() {
             return None;
         }
-        self.0.current_wire_valid().map(|a| a.key)
+        self.0.current().map(|a| a.key)
     }
 
     fn prepare_for_send(
@@ -96,14 +96,7 @@ impl std::fmt::Debug for ShellAuthCredentialProvider {
 
 impl HttpAuth for ShellAuthCredentialProvider {
     fn apply(&self, builder: RequestBuilder, base_url: &str) -> RequestBuilder {
-        let mut creds = self.static_credentials.clone();
-        if creds.deployment_key.is_none()
-            && ActiveAuthBackend::default().is_xai_authority()
-            && let Some(auth) = self.auth_manager.current_wire_valid()
-        {
-            creds.user_token = Some(auth.key);
-        }
-        creds.apply(builder, base_url)
+        self.static_credentials.apply(builder, base_url)
     }
 }
 
@@ -122,12 +115,8 @@ impl AuthCredentialProvider for ShellAuthCredentialProvider {
         let team_id = identity.as_ref().and_then(|a| a.team_id.clone());
         let organization_id = identity.as_ref().and_then(|a| a.organization_id.clone());
         let api_key_id = api_key_id_for(identity.as_ref());
-        let token = ActiveAuthBackend::default()
-            .is_xai_authority()
-            .then(|| self.auth_manager.current_wire_valid().map(|a| a.key))
-            .flatten();
         CredentialSnapshot {
-            token,
+            token: None,
             user_id,
             team_id,
             deployment_id: None,
@@ -163,22 +152,20 @@ mod tests {
     use xai_grok_auth::AuthCredentialProvider;
     use xai_grok_sampler::BearerResolver;
 
-    fn make_manager(dir: &tempfile::TempDir) -> Arc<AuthManager> {
-        Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()))
+    fn make_manager() -> Arc<AuthManager> {
+        Arc::new(AuthManager::new(GrokComConfig::default()))
     }
 
     #[test]
     fn wire_valid_resolver_returns_none_in_mlx_build() {
-        let dir = tempfile::tempdir().unwrap();
-        let mgr = make_manager(&dir);
+        let mgr = make_manager();
         let resolver = WireValidBearerResolver(mgr);
         assert_eq!(resolver.current_bearer(), None);
     }
 
     #[test]
     fn no_token_when_auth_manager_is_empty() {
-        let dir = tempfile::tempdir().unwrap();
-        let mgr = make_manager(&dir);
+        let mgr = make_manager();
         let provider = ShellAuthCredentialProvider::new(mgr, None, None);
 
         let snap = provider.snapshot();
@@ -188,8 +175,7 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_after_unauthorized_is_noop() {
-        let dir = tempfile::tempdir().unwrap();
-        let mgr = make_manager(&dir);
+        let mgr = make_manager();
         let provider =
             ShellAuthCredentialProvider::new(mgr, Some("deployment-key".to_string()), None);
         assert!(!provider.refresh_after_unauthorized().await);
@@ -198,9 +184,8 @@ mod tests {
     #[test]
     fn snapshot_populates_deployment_id() {
         use xai_grok_telemetry::config::deployment_id_from_key;
-        let dir = tempfile::tempdir().unwrap();
         let dep = ShellAuthCredentialProvider::with_deployment_id_resolver(
-            make_manager(&dir),
+            make_manager(),
             Some("xai-token-EX".into()),
             None,
             std::sync::Arc::new(|k: Option<&str>| {

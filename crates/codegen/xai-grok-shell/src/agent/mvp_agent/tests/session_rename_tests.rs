@@ -393,9 +393,7 @@ async fn rename_fanout_stamps_title_is_manual_meta() {
     };
     seed_session(&info).await;
 
-    let temp_dir = tempfile::tempdir().unwrap();
-    let auth_manager =
-        std::sync::Arc::new(AuthManager::new(temp_dir.path(), GrokComConfig::default()));
+    let auth_manager = std::sync::Arc::new(AuthManager::new(GrokComConfig::default()));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let gateway = GatewaySender::new(tx);
     let agent = crate::agent::mvp_agent::MvpAgent::new(
@@ -675,9 +673,7 @@ async fn reset_fanout_stamps_title_is_manual_false() {
         .await
         .unwrap();
 
-    let temp_dir = tempfile::tempdir().unwrap();
-    let auth_manager =
-        std::sync::Arc::new(AuthManager::new(temp_dir.path(), GrokComConfig::default()));
+    let auth_manager = std::sync::Arc::new(AuthManager::new(GrokComConfig::default()));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let gateway = GatewaySender::new(tx);
     let agent = crate::agent::mvp_agent::MvpAgent::new(
@@ -786,9 +782,7 @@ async fn reset_already_auto_is_idempotent_and_skips_persistence_msg() {
         .await
         .unwrap();
 
-    let temp_dir = tempfile::tempdir().unwrap();
-    let auth_manager =
-        std::sync::Arc::new(AuthManager::new(temp_dir.path(), GrokComConfig::default()));
+    let auth_manager = std::sync::Arc::new(AuthManager::new(GrokComConfig::default()));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let gateway = GatewaySender::new(tx);
     let agent = crate::agent::mvp_agent::MvpAgent::new(

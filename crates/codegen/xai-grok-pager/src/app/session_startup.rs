@@ -805,7 +805,6 @@ pub(crate) fn pre_acp_auth_manager(
     agent_config: &xai_grok_shell::agent::config::Config,
 ) -> std::sync::Arc<xai_grok_login::AuthManager> {
     std::sync::Arc::new(xai_grok_login::AuthManager::new(
-        &xai_grok_shell::util::grok_home::grok_home(),
         agent_config.grok_com_config.clone(),
     ))
 }
@@ -1142,12 +1141,8 @@ async fn restore_session_from_remote(
     use xai_grok_login::AuthManager;
     use xai_grok_shell::agent::session_registry_client::SessionRegistryClient;
     use xai_grok_shell::session::restore::{RestoreSessionOpts, restore_session_with_storage};
-    use xai_grok_shell::util::grok_home::grok_home;
     let deployment_key = agent_config.endpoints.deployment_key.clone();
-    let auth_manager = std::sync::Arc::new(AuthManager::new(
-        &grok_home(),
-        agent_config.grok_com_config.clone(),
-    ));
+    let auth_manager = std::sync::Arc::new(AuthManager::new(agent_config.grok_com_config.clone()));
     let registry_client =
         SessionRegistryClient::new(agent_config.endpoints.proxy_url(), String::new())
             .with_deployment_key(deployment_key)

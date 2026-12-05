@@ -34,10 +34,7 @@ enum SessionsCommand {
 }
 
 pub async fn run(args: SessionsArgs, agent_config: &AgentConfig) -> Result<()> {
-    let auth_manager = std::sync::Arc::new(AuthManager::new(
-        &grok_home(),
-        agent_config.grok_com_config.clone(),
-    ));
+    let auth_manager = std::sync::Arc::new(AuthManager::new(agent_config.grok_com_config.clone()));
 
     let client = xai_grok_shell::agent::session_registry_client::SessionRegistryClient::new(
         agent_config.endpoints.proxy_url(),

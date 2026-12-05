@@ -136,8 +136,7 @@ impl Drop for FetchAttemptGuard {
 
 impl Default for ModelsManager {
     fn default() -> Self {
-        let grok_home = crate::util::grok_home::grok_home();
-        let auth_manager = Arc::new(AuthManager::new(&grok_home, GrokComConfig::default()));
+        let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
         Self::new(
             None,
             IndexMap::new(),

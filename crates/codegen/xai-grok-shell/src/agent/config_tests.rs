@@ -7639,8 +7639,7 @@ async fn process_key_from_model_env_key() {
         .get(dm)
         .and_then(|m| m.own_credential())
         .unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let mgr = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
+    let mgr = Arc::new(AuthManager::new(GrokComConfig::default()));
     assert!(mgr.current().is_none());
     mgr.set_process_static_api_key(Some(key));
     assert_eq!(
