@@ -166,7 +166,7 @@ fn env_request(raw: Option<OsString>) -> Result<Option<Request>> {
 pub(crate) type OsKey = Result<Arc<KeyFetcher>, UnavailableReason>;
 
 /// Decide the backend for `canonical_home`. `setting` is read only when [`STORE_ENV`] is unset.
-/// Also returns the home's key item access whatever the backend, for `mcp secrets reset`.
+/// Also returns the home's key item access whatever the backend, for `secrets reset`.
 pub(crate) fn select(
     canonical_home: &Path,
     setting: impl FnOnce() -> Result<CredentialStoreSetting>,

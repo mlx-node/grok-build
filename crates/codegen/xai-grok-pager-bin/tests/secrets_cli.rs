@@ -1,4 +1,4 @@
-//! `mlx-agent mcp secrets migrate|rekey|reset` against the file store (the test env pins it; the
+//! `mlx-agent secrets migrate|rekey|reset` against the file store (the test env pins it; the
 //! real keychain is never reached), and the store notices that commands opening the store print.
 
 use std::path::{Path, PathBuf};
@@ -39,6 +39,18 @@ fn write_config(home: &Path, text: &str) -> PathBuf {
 }
 
 #[test]
+fn the_old_mcp_secrets_command_is_gone() {
+    let home = tempfile::tempdir().expect("home");
+    for args in [
+        &["mcp", "secrets", "migrate"][..],
+        &["mcp", "secrets", "reset", "--yes"],
+    ] {
+        let output = mlx_agent(home.path(), args);
+        assert_eq!(Some(2), output.status.code(), "{}", printed(&output));
+    }
+}
+
+#[test]
 fn migrate_moves_a_written_value_once_and_asks_to_rotate_it() {
     let home = tempfile::tempdir().expect("home");
     let config = write_config(
@@ -58,7 +70,7 @@ fn migrate_moves_a_written_value_once_and_asks_to_rotate_it() {
     );
     assert!(!listed.contains(TOKEN), "{listed}");
 
-    let output = mlx_agent(home.path(), &["mcp", "secrets", "migrate"]);
+    let output = mlx_agent(home.path(), &["secrets", "migrate"]);
     let first = printed(&output);
     assert!(output.status.success(), "{first}");
     assert!(
@@ -76,7 +88,7 @@ fn migrate_moves_a_written_value_once_and_asks_to_rotate_it() {
         std::fs::read_to_string(agent_home(home.path()).join("credentials.json")).expect("store");
     assert!(store.contains(TOKEN), "the value is in the file store");
 
-    let output = mlx_agent(home.path(), &["mcp", "secrets", "migrate"]);
+    let output = mlx_agent(home.path(), &["secrets", "migrate"]);
     let second = printed(&output);
     assert!(output.status.success(), "{second}");
     assert!(
@@ -112,7 +124,7 @@ fn migrate_lists_values_in_other_tools_files_and_leaves_those_files_alone() {
     );
     std::fs::write(&plugin_json, &plugin_original).expect("plugin .mcp.json");
 
-    let output = mlx_agent(home.path(), &["mcp", "secrets", "migrate"]);
+    let output = mlx_agent(home.path(), &["secrets", "migrate"]);
     let summary = printed(&output);
     assert!(output.status.success(), "{summary}");
     assert!(
@@ -150,7 +162,7 @@ fn reset_without_a_terminal_or_yes_deletes_nothing() {
     let home = tempfile::tempdir().expect("home");
     let (enc, orphan) = leave_an_encrypted_store(home.path());
 
-    let output = mlx_agent(home.path(), &["mcp", "secrets", "reset"]);
+    let output = mlx_agent(home.path(), &["secrets", "reset"]);
     let said = printed(&output);
     assert!(!output.status.success(), "{said}");
     assert!(said.contains("pass --yes to confirm"), "{said}");
@@ -188,16 +200,16 @@ fn an_explicit_file_store_beside_an_encrypted_store_names_reset_and_works_after_
     let output = add_with_stdin(home.path());
     let refused = printed(&output);
     assert!(!output.status.success(), "{refused}");
-    assert!(refused.contains("mlx agent mcp secrets reset"), "{refused}");
+    assert!(refused.contains("mlx agent secrets reset"), "{refused}");
     assert!(!refused.contains("restart the agent"), "{refused}");
     assert!(!refused.contains(TOKEN), "{refused}");
 
-    let output = mlx_agent(home.path(), &["mcp", "secrets", "rekey"]);
+    let output = mlx_agent(home.path(), &["secrets", "rekey"]);
     let rekey = printed(&output);
     assert!(!output.status.success(), "{rekey}");
-    assert!(rekey.contains("mlx agent mcp secrets reset"), "{rekey}");
+    assert!(rekey.contains("mlx agent secrets reset"), "{rekey}");
 
-    let output = mlx_agent(home.path(), &["mcp", "secrets", "reset", "--yes"]);
+    let output = mlx_agent(home.path(), &["secrets", "reset", "--yes"]);
     let reset = printed(&output);
     assert!(output.status.success(), "{reset}");
     assert!(reset.contains("credentials.enc\n"), "{reset}");
@@ -213,7 +225,7 @@ fn an_explicit_file_store_beside_an_encrypted_store_names_reset_and_works_after_
         std::fs::read_to_string(agent_home(home.path()).join("credentials.json")).expect("store");
     assert!(store.contains(TOKEN));
 
-    let output = mlx_agent(home.path(), &["mcp", "secrets", "reset", "--yes"]);
+    let output = mlx_agent(home.path(), &["secrets", "reset", "--yes"]);
     let again = printed(&output);
     assert!(output.status.success(), "{again}");
     assert!(
@@ -261,7 +273,7 @@ fn reset_on_a_file_store_keeps_credentials_json_and_asks_for_no_new_sign_in() {
     let before = std::fs::read(&plaintext).expect("store");
     assert!(String::from_utf8_lossy(&before).contains(TOKEN));
 
-    let output = mlx_agent(home.path(), &["mcp", "secrets", "reset", "--yes"]);
+    let output = mlx_agent(home.path(), &["secrets", "reset", "--yes"]);
     let reset = printed(&output);
     assert!(output.status.success(), "{reset}");
     assert!(
@@ -285,7 +297,7 @@ fn reset_with_nothing_to_delete_says_so() {
     let home = tempfile::tempdir().expect("home");
     std::fs::create_dir_all(agent_home(home.path())).expect("agent home");
 
-    let output = mlx_agent(home.path(), &["mcp", "secrets", "reset", "--yes"]);
+    let output = mlx_agent(home.path(), &["secrets", "reset", "--yes"]);
     let reset = printed(&output);
     assert!(output.status.success(), "{reset}");
     assert!(
@@ -301,7 +313,7 @@ fn reset_with_nothing_to_delete_says_so() {
 fn rekey_without_an_encrypted_store_has_nothing_to_do() {
     let home = tempfile::tempdir().expect("home");
     std::fs::create_dir_all(agent_home(home.path())).expect("agent home");
-    let output = mlx_agent(home.path(), &["mcp", "secrets", "rekey"]);
+    let output = mlx_agent(home.path(), &["secrets", "rekey"]);
     let said = printed(&output);
     assert!(output.status.success(), "{said}");
     assert!(said.contains("nothing to rekey"), "{said}");
@@ -328,7 +340,7 @@ fn a_command_that_opens_the_store_names_the_plaintext_copy_a_linked_old_file_lea
     let legacy = legacy_oauth_file_elsewhere(home.path(), &target);
     std::os::unix::fs::symlink(&target, &legacy).expect("link");
 
-    let output = mlx_agent(home.path(), &["mcp", "secrets", "rekey"]);
+    let output = mlx_agent(home.path(), &["secrets", "rekey"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stdout}{stderr}");
@@ -345,7 +357,7 @@ fn a_command_that_opens_the_store_names_the_plaintext_copy_a_linked_old_file_lea
         "the file the link pointed at is never deleted"
     );
 
-    let again = printed(&mlx_agent(home.path(), &["mcp", "secrets", "rekey"]));
+    let again = printed(&mlx_agent(home.path(), &["secrets", "rekey"]));
     assert!(!again.contains("plaintext copy"), "told once: {again}");
     assert!(!again.contains(LEGACY_RESET), "told once: {again}");
 }
@@ -387,7 +399,7 @@ fn migrate_with_an_unknown_selection_exits_1_and_writes_nothing() {
     let config = write_config(home.path(), &text);
     let store = agent_home(home.path()).join("credentials.json");
 
-    let output = mlx_agent(home.path(), &["mcp", "secrets", "migrate"]);
+    let output = mlx_agent(home.path(), &["secrets", "migrate"]);
     let summary = printed(&output);
     assert!(output.status.success(), "{summary}");
     assert!(
@@ -400,9 +412,7 @@ fn migrate_with_an_unknown_selection_exits_1_and_writes_nothing() {
 
     let output = mlx_agent(
         home.path(),
-        &[
-            "mcp", "secrets", "migrate", "--arg", "gh:2", "--query", "nope:key",
-        ],
+        &["secrets", "migrate", "--arg", "gh:2", "--query", "nope:key"],
     );
     let refused = printed(&output);
     assert_eq!(Some(1), output.status.code(), "{refused}");
@@ -414,7 +424,7 @@ fn migrate_with_an_unknown_selection_exits_1_and_writes_nothing() {
     assert_eq!(text, std::fs::read_to_string(&config).expect("config"));
     assert!(!store.exists());
 
-    let output = mlx_agent(home.path(), &["mcp", "secrets", "migrate", "--arg", "gh:2"]);
+    let output = mlx_agent(home.path(), &["secrets", "migrate", "--arg", "gh:2"]);
     let moved = printed(&output);
     assert!(output.status.success(), "{moved}");
     assert!(

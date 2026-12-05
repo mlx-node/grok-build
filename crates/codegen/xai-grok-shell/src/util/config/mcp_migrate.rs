@@ -165,7 +165,7 @@ struct Plan {
 pub fn plaintext_values_warning(count: usize) -> Option<String> {
     (count > 0).then(|| {
         format!(
-            "{count} MCP env or header value{} written in config.toml as text; run `mlx agent mcp \
+            "{count} MCP env or header value{} written in config.toml as text; run `mlx agent \
              secrets migrate` to move {} into the credential store.",
             if count == 1 { " is" } else { "s are" },
             if count == 1 { "it" } else { "them" }

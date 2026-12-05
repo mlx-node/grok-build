@@ -1042,11 +1042,11 @@ fn credentials_lines(status: &CredentialsStatus) -> Vec<String> {
         }
         Some("credentials_locked") => LOCKED_STATE.to_owned(),
         Some("credentials_moved") => {
-            "belongs to another agent home: run `mlx agent mcp secrets rekey`".to_owned()
+            "belongs to another agent home: run `mlx agent secrets rekey`".to_owned()
         }
         Some("credentials_store_changed") => {
             "the keychain store exists, but this process uses the file store: restart, or run \
-             `mlx agent mcp secrets reset`"
+             `mlx agent secrets reset`"
                 .to_owned()
         }
         Some(code) => format!("unreadable ({code})"),
@@ -1061,7 +1061,7 @@ fn credentials_lines(status: &CredentialsStatus) -> Vec<String> {
     if status.plaintext_values > 0 {
         lines.push(format!(
             "{:<12} ! {} env or header value{} written in config.toml as text: run `mlx agent \
-             mcp secrets migrate` to move them into the store",
+             secrets migrate` to move them into the store",
             "plaintext",
             status.plaintext_values,
             if status.plaintext_values == 1 {
@@ -1160,7 +1160,7 @@ mod tests {
                 "store        cannot be opened".to_owned(),
                 "state        unreadable (credentials_error)".to_owned(),
                 "plaintext    ! 1 env or header value written in config.toml as text: run `mlx \
-                 agent mcp secrets migrate` to move them into the store"
+                 agent secrets migrate` to move them into the store"
                     .to_owned(),
             ],
             closed

@@ -28,8 +28,8 @@ fn store_statuses_are_grouped_into_one_notice_each_with_what_to_run() {
             .text
             .contains("MCP servers alpha, zeta did not start")
     );
-    assert!(found[0].text.contains("mlx agent mcp secrets rekey"));
-    assert!(found[1].text.contains("mlx agent mcp secrets reset"));
+    assert!(found[0].text.contains("mlx agent secrets rekey"));
+    assert!(found[1].text.contains("mlx agent secrets reset"));
 }
 
 /// A Windows logon session with no Credential Manager (an SSH key logon) fails closed as
@@ -105,7 +105,7 @@ fn store_notices_and_written_values_become_notices() {
     assert_ne!(found[0].key, found[1].key, "each is shown once on its own");
     assert_eq!("plaintext_values", found[2].key);
     assert!(found[2].text.starts_with("2 MCP env or header values are"));
-    assert!(found[2].text.contains("mlx agent mcp secrets migrate"));
+    assert!(found[2].text.contains("mlx agent secrets migrate"));
 }
 
 #[test]

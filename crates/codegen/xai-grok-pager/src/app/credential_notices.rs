@@ -65,12 +65,12 @@ fn status_text(status: &str, reason: Option<&str>, servers: &str) -> Option<Stri
         ),
         ("credentials_moved", _) => format!(
             "MCP servers {servers} did not start: the credential store belongs to another agent \
-             home. Run `mlx agent mcp secrets rekey` to use it here."
+             home. Run `mlx agent secrets rekey` to use it here."
         ),
         ("credentials_store_changed", _) => format!(
             "MCP servers {servers} did not start: credentials.enc exists, but this agent uses the \
              file store. Restart the agent; if the file store is set on purpose, run `mlx agent \
-             mcp secrets reset`."
+             secrets reset`."
         ),
         ("credentials_reset", _) => format!(
             "MCP servers {servers} did not start: the system keychain no longer holds the key of \

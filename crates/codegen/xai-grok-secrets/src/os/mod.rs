@@ -117,7 +117,7 @@ pub trait OsKeyStore: Send + Sync {
     fn read(&self, account: &str) -> KeyRead;
     /// Create the item; never overwrite an existing one.
     fn add(&self, account: &str, key: &DataKey) -> KeyAdd;
-    /// Delete the item. Only `mcp secrets reset` calls this, with the store lock held.
+    /// Delete the item. Only `secrets reset` calls this, with the store lock held.
     fn delete(&self, account: &str) -> KeyDelete;
     fn protection(&self) -> Protection;
 }

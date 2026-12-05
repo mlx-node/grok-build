@@ -18,9 +18,6 @@ use xai_grok_shell::util::config::{
 
 use crate::util::display_user_grok_path;
 
-#[path = "mcp_secrets_cmd.rs"]
-mod secrets;
-
 const ADD_AFTER_HELP: &str = "\
 Examples:
   # Add a stdio server (everything after -- is the server command)
@@ -126,11 +123,6 @@ pub enum McpCommand {
         /// Server name
         name: String,
     },
-    /// Manage the MCP secret values in the credential store
-    Secrets {
-        #[command(subcommand)]
-        command: secrets::SecretsCommand,
-    },
     /// Diagnose MCP server configuration and connectivity
     Doctor {
         /// Emit machine-readable JSON output
@@ -226,7 +218,6 @@ pub async fn run(mcp_args: McpArgs) -> Result<()> {
         McpCommand::Remove { name, scope, .. } => run_remove(&name, scope).await,
         McpCommand::Enable { name } => run_set_enabled(&name, true).await,
         McpCommand::Disable { name } => run_set_enabled(&name, false).await,
-        McpCommand::Secrets { command } => secrets::run(command).await,
         McpCommand::Doctor { json, name } => run_doctor(json, name).await,
     };
     print_store_notices();
@@ -1148,7 +1139,7 @@ fn looks_like_env_pair(s: &str) -> bool {
 }
 
 /// Current working directory, exiting loudly when it cannot be determined.
-fn current_dir_or_exit() -> PathBuf {
+pub(crate) fn current_dir_or_exit() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|e| {
         eprintln!("Cannot determine working directory: {e}");
         std::process::exit(1);

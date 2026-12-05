@@ -30,7 +30,7 @@
 //! - A deleted or moved-in plaintext file whose name was a link (or had other names) is never
 //!   followed to its other copy; the store reports once where that copy stays.
 //! - OAuth refreshes of one entry run one at a time across processes (`locks/mcp-refresh/`).
-//! - `rekey` and `reset` run only on request (`mlx agent mcp secrets`), under the lock. `reset`
+//! - `rekey` and `reset` run only on request (`mlx agent secrets`), under the lock. `reset`
 //!   deletes the encrypted files before the key item, so no file outlives its key by its doing.
 
 #![deny(clippy::indexing_slicing)]

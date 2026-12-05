@@ -316,7 +316,7 @@ url = "https://mcp.example.com/api/mcp" # HTTP/SSE transport
 headers = { "x-mcp-session-id" = "{{session_id}}" }
 ```
 
-`mlx-agent mcp add -e KEY` / `-H NAME` / `--secret-arg N` / `--secret-query PARAM` put the value in the credential store and write a `secret:` ref like the ones above; `mlx-agent mcp secrets migrate` moves values already written as text (arguments and query values only when named with `--arg` / `--query`). See [Secrets and the credential store](07-mcp-servers.md#secrets-and-the-credential-store).
+`mlx-agent mcp add -e KEY` / `-H NAME` / `--secret-arg N` / `--secret-query PARAM` put the value in the credential store and write a `secret:` ref like the ones above; `mlx-agent secrets migrate` moves values already written as text (arguments and query values only when named with `--arg` / `--query`). See [Secrets and the credential store](07-mcp-servers.md#secrets-and-the-credential-store).
 
 Remote (HTTP/SSE) servers receive a default `User-Agent: grok-cli/<version>` header; a valid `User-Agent` entry in `headers` overrides it (Figma servers receive bare `grok-cli`). See [MCP servers](07-mcp-servers.md) for details.
 

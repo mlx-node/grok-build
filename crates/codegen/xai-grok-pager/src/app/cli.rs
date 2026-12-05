@@ -20,6 +20,8 @@ pub enum Command {
     Leader(LeaderMgmtArgs),
     /// Manage MCP server configurations
     Mcp(crate::mcp_cmd::McpArgs),
+    /// Manage the credential store and the secret values in it
+    Secrets(crate::secrets_cmd::SecretsArgs),
     /// Manage plugins and marketplace sources
     Plugin(crate::plugin_cmd::PluginArgs),
     /// Reserved compatibility subcommand; cross-session memory is not supported

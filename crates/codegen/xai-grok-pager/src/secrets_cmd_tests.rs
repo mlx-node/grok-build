@@ -1,6 +1,5 @@
 use super::*;
 use crate::app::{Command, PagerArgs};
-use crate::mcp_cmd::{McpArgs, McpCommand};
 use clap::Parser as _;
 use xai_grok_secrets::{SecretsError, UnavailableReason};
 use xai_grok_shell::mcp_doctor::{TargetFinding, TargetPlace};
@@ -9,36 +8,34 @@ use xai_grok_shell::util::config::McpMigrateSkip;
 fn parse(argv: &[&str]) -> SecretsCommand {
     let args = PagerArgs::try_parse_from(argv).expect("args should parse");
     match args.command {
-        Some(Command::Mcp(McpArgs {
-            command: McpCommand::Secrets { command },
-        })) => command,
-        other => panic!("expected mcp secrets, got {other:?}"),
+        Some(Command::Secrets(SecretsArgs { command })) => command,
+        other => panic!("expected secrets, got {other:?}"),
     }
 }
 
 #[test]
 fn the_secrets_commands_parse() {
     assert!(matches!(
-        parse(&["grok", "mcp", "secrets", "migrate"]),
+        parse(&["grok", "secrets", "migrate"]),
         SecretsCommand::Migrate { scope: None, ref arg, ref query } if arg.is_empty() && query.is_empty()
     ));
     assert!(matches!(
-        parse(&["grok", "mcp", "secrets", "migrate", "--scope", "project"]),
+        parse(&["grok", "secrets", "migrate", "--scope", "project"]),
         SecretsCommand::Migrate {
             scope: Some(McpScope::Project),
             ..
         }
     ));
     assert!(matches!(
-        parse(&["grok", "mcp", "secrets", "rekey"]),
+        parse(&["grok", "secrets", "rekey"]),
         SecretsCommand::Rekey
     ));
     assert!(matches!(
-        parse(&["grok", "mcp", "secrets", "reset"]),
+        parse(&["grok", "secrets", "reset"]),
         SecretsCommand::Reset { yes: false }
     ));
     assert!(matches!(
-        parse(&["grok", "mcp", "secrets", "reset", "--yes"]),
+        parse(&["grok", "secrets", "reset", "--yes"]),
         SecretsCommand::Reset { yes: true }
     ));
 }
@@ -305,8 +302,7 @@ fn rekey_messages_follow_the_outcome() {
 #[test]
 fn migrate_takes_argument_and_query_selections() {
     let SecretsCommand::Migrate { arg, query, .. } = parse(&[
-        "grok", "mcp", "secrets", "migrate", "--arg", "pg:2", "--arg", "a:b:3", "--query",
-        "api:key",
+        "grok", "secrets", "migrate", "--arg", "pg:2", "--arg", "a:b:3", "--query", "api:key",
     ]) else {
         panic!("expected migrate");
     };
@@ -336,7 +332,7 @@ fn migrate_takes_argument_and_query_selections() {
         &["--arg", "pg:x"][..],
         &["--query", "api:"][..],
     ] {
-        let argv = [&["grok", "mcp", "secrets", "migrate"][..], bad].concat();
+        let argv = [&["grok", "secrets", "migrate"][..], bad].concat();
         assert!(PagerArgs::try_parse_from(argv).is_err(), "{bad:?}");
     }
 }

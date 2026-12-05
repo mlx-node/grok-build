@@ -56,12 +56,12 @@ impl TargetFinding {
             TargetPlace::Arg(position) => format!(
                 "argument {position} ({}) looks like a secret; args are plain text in the config \
                  and visible to other programs: move it into the credential store with `mlx agent \
-                 mcp secrets migrate --arg {server}:{position}`, or pass it as an env value",
+                 secrets migrate --arg {server}:{position}`, or pass it as an env value",
                 self.what
             ),
             TargetPlace::Query(param) => format!(
                 "the URL {} looks like a secret; URLs are plain text in the config: move it into \
-                 the credential store with `mlx agent mcp secrets migrate --query {server}:{param}`, \
+                 the credential store with `mlx agent secrets migrate --query {server}:{param}`, \
                  or send it in a header",
                 self.what
             ),

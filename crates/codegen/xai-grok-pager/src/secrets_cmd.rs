@@ -1,5 +1,5 @@
-//! `mlx agent mcp secrets`: move written values into the credential store, and repair or reset
-//! the store itself.
+//! `mlx agent secrets`: move written values into the credential store, and repair or reset the
+//! store itself.
 
 use std::path::{Path, PathBuf};
 
@@ -10,7 +10,13 @@ use xai_grok_secrets::{CredentialStore, KeyReset, Rekeyed, ResetReport, Unavaila
 use xai_grok_shell::mcp_doctor::{TargetFinding, TargetPlace};
 use xai_grok_shell::util::config::{McpSecretsMigration, McpValueName};
 
-use super::{McpScope, current_dir_or_exit};
+use crate::mcp_cmd::{McpScope, current_dir_or_exit, print_store_notices};
+
+#[derive(Debug, clap::Args, Clone)]
+pub struct SecretsArgs {
+    #[command(subcommand)]
+    pub command: SecretsCommand,
+}
 
 #[derive(Debug, Subcommand, Clone)]
 pub enum SecretsCommand {
@@ -42,14 +48,16 @@ pub enum SecretsCommand {
     },
 }
 
-pub(super) async fn run(command: SecretsCommand) -> Result<()> {
-    match command {
+pub async fn run(args: SecretsArgs) -> Result<()> {
+    let result = match args.command {
         SecretsCommand::Migrate { scope, arg, query } => {
             run_migrate(scope, &[arg, query].concat()).await
         }
         SecretsCommand::Rekey => run_rekey().await,
         SecretsCommand::Reset { yes } => run_reset(yes, &mut Terminal).await,
-    }
+    };
+    print_store_notices();
+    result
 }
 
 async fn open_store() -> Result<CredentialStore> {
@@ -377,8 +385,8 @@ fn reset_confirmed(yes: bool, home: &Path, input: &mut dyn Confirm) -> Result<bo
     }
     if !input.is_terminal() {
         bail!(
-            "`mcp secrets reset` deletes every MCP sign-in and secret value in the encrypted \
-             credential store; pass --yes to confirm"
+            "`mlx agent secrets reset` deletes every MCP sign-in and secret value in the \
+             encrypted credential store; pass --yes to confirm"
         );
     }
     let answer = input.ask(&format!(
@@ -467,5 +475,5 @@ fn reset_summary(report: &ResetReport, home: &Path) -> String {
 }
 
 #[cfg(test)]
-#[path = "mcp_secrets_cmd_tests.rs"]
+#[path = "secrets_cmd_tests.rs"]
 mod tests;

@@ -44,7 +44,7 @@ pub enum SecretsError {
     TimedOut { after: Duration },
     #[error(
         "the encrypted credential file belongs to another agent home; run \
-         `mlx agent mcp secrets rekey` to use it here"
+         `mlx agent secrets rekey` to use it here"
     )]
     Moved,
     #[error(
@@ -57,7 +57,7 @@ pub enum SecretsError {
     KeyStore { detail: String },
     #[error(
         "the system keychain holds no key for the agent home that wrote {}, so it cannot be read \
-         here; run `mlx agent mcp secrets reset` to start an empty store",
+         here; run `mlx agent secrets reset` to start an empty store",
         .enc.display()
     )]
     MovedKeyMissing { enc: PathBuf },
@@ -125,7 +125,7 @@ impl SecretsError {
 fn store_changed_message(enc: &std::path::Path, explicit: bool) -> String {
     if explicit {
         format!(
-            "{} exists, but the credential store is set to \"file\"; run `mlx agent mcp secrets \
+            "{} exists, but the credential store is set to \"file\"; run `mlx agent secrets \
              reset` to delete the encrypted store and the sign-ins and values in it, or remove \
              the \"file\" setting ([credentials] store, {STORE_ENV}) to use it",
             enc.display()

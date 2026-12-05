@@ -1442,6 +1442,10 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                 init_tracing_simple("cli");
                 return xai_grok_pager::mcp_cmd::run(mcp_args).await;
             }
+            Command::Secrets(secrets_args) => {
+                init_tracing_simple("cli");
+                return xai_grok_pager::secrets_cmd::run(secrets_args).await;
+            }
             Command::Plugin(plugin_args) => {
                 init_tracing_simple("cli");
                 return xai_grok_pager::plugin_cmd::run(plugin_args).await;

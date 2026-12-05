@@ -181,7 +181,7 @@ fn reset_lets_an_explicit_file_store_write_again_beside_a_deleted_encrypted_stor
     assert_eq!(err.status(), "credentials_store_changed");
     let message = err.to_string();
     assert!(
-        message.contains("mlx agent mcp secrets reset"),
+        message.contains("mlx agent secrets reset"),
         "an explicit file store names the way out: {message}"
     );
     assert!(!message.contains("restart"), "{message}");

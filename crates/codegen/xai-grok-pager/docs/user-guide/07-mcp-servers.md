@@ -156,10 +156,10 @@ mlx-agent mcp doctor github        # Check one server
 mlx-agent mcp doctor --json        # Machine-readable output
 
 # Manage secret values and the credential store
-mlx-agent mcp secrets migrate      # Move env/header text in config.toml into the store
-mlx-agent mcp secrets migrate --arg postgres:3 --query search:api_key   # Also move these
-mlx-agent mcp secrets rekey        # Use a store copied from another agent home
-mlx-agent mcp secrets reset        # Delete the encrypted store and its key
+mlx-agent secrets migrate          # Move env/header text in config.toml into the store
+mlx-agent secrets migrate --arg postgres:3 --query search:api_key   # Also move these
+mlx-agent secrets rekey            # Use a store copied from another agent home
+mlx-agent secrets reset            # Delete the encrypted store and its key
 ```
 
 The transport defaults to `stdio`; pass `--transport http` or `--transport sse` for remote servers.
@@ -352,7 +352,7 @@ OAuth tokens and the secret values of `env` and `headers` live in one credential
 
 The old `mcp_credentials.json` is not read. The first time the store opens, it deletes that file and tells you once: "MCP sign-ins were reset by the credential store change; sign in again." If that file was a symlink or had other hard links, only that name is removed, and you are also told once where the old tokens stay in plaintext: "A plaintext copy of your MCP sign-ins remains at <path>; delete it." (for hard links: "remains under another name (a hard link) of <path>"). Delete it yourself.
 
-Each of these store notices is told once per process, by whichever surface asks first: the terminal UI shows it in the session, a `-p` run prints it on stderr as it ends, `mlx-agent` commands that open the store (`mcp add`, `mcp remove`, `mcp secrets ...`, `mcp doctor`, `credentials-store`) print it on stderr (stdout stays the command's own output), and ACP clients get it in `x.ai/mcp/auth_status` (`notices`) or `x.ai/credentials/status` (`notices`).
+Each of these store notices is told once per process, by whichever surface asks first: the terminal UI shows it in the session, a `-p` run prints it on stderr as it ends, `mlx-agent` commands that open the store (`mcp add`, `mcp remove`, `secrets ...`, `mcp doctor`, `credentials-store`) print it on stderr (stdout stays the command's own output), and ACP clients get it in `x.ai/mcp/auth_status` (`notices`) or `x.ai/credentials/status` (`notices`).
 
 ### Choosing the store
 
@@ -364,7 +364,7 @@ store = "auto"        # "auto" (default), "keychain", or "file"
 
 - `auto` uses the keychain on macOS and Windows and `credentials.json` on Linux. On the first run, when the keychain does not answer (for example a locked keychain over SSH), `auto` uses `credentials.json`; once the keychain answers later, the entries in `credentials.json` are moved into `credentials.enc` and the plain file is deleted. If `credentials.json` was a symlink or had other hard links, only that name is removed; the file it pointed to (or its other names) still holds the plaintext, and you are told once: "A plaintext copy of your MCP sign-ins and secret values remains at <path>; delete it." Delete it yourself.
 - `keychain` fails with an error when the keychain cannot be used (Linux, a build without `os-keychain`, a temp-dir home). It never falls back to a file.
-- `file` keeps everything in `credentials.json`. While a `credentials.enc` exists, a `file` store refuses to read or write and asks you to run `mlx-agent mcp secrets reset`; reset (or remove the setting) first.
+- `file` keeps everything in `credentials.json`. While a `credentials.enc` exists, a `file` store refuses to read or write and asks you to run `mlx-agent secrets reset`; reset (or remove the setting) first.
 - The environment variable `MLX_AGENT_CREDENTIALS_STORE=keychain|file` overrides the setting (`memory` exists for tests). Project `.mlx-agent/config.toml` files and `GROK_CONFIG` cannot set the store.
 
 Once `credentials.enc` exists, a locked keychain or a refused access prompt is an error (`credentials_locked`), never a quiet switch to a plaintext file. Unlock the keychain and retry. On macOS the keychain answers "locked" also when it cannot show its access prompt in this session (an SSH login): run `security unlock-keychain`, or run `mlx-agent` from the desktop session.
@@ -413,9 +413,9 @@ A server whose ref cannot be resolved does not start and reports a status; other
 |--------|---------|------------|
 | `needs_secret` | No stored value matches the ref (other file, server, or destination) | Set the value again with `mlx-agent mcp add` |
 | `credentials_locked` | The keychain is locked, refused access, or did not answer in 8 s; on macOS also a keychain that cannot show its access prompt (an SSH login, no GUI session); on Windows also a logon session with no Credential Manager (an SSH key logon or a service) | Unlock the keychain and retry (on macOS over SSH, `security unlock-keychain`); otherwise run `mlx-agent` from the desktop session |
-| `credentials_moved` | `credentials.enc` was written by another agent home (copied or moved) | `mlx-agent mcp secrets rekey` (or `reset` if that home's key is gone) |
+| `credentials_moved` | `credentials.enc` was written by another agent home (copied or moved) | `mlx-agent secrets rekey` (or `reset` if that home's key is gone) |
 | `credentials_reset` | The keychain lost the key; the unreadable file was set aside as `credentials.enc.orphan-<time>` | Sign in and set the values again |
-| `credentials_store_changed` | `credentials.enc` exists but this process uses the file store | Restart, or `mlx-agent mcp secrets reset` when you chose `file` |
+| `credentials_store_changed` | `credentials.enc` exists but this process uses the file store | Restart, or `mlx-agent secrets reset` when you chose `file` |
 | `credentials_error` | Any other store failure (an invalid setting, an unreadable file, the keychain failed) | Read the message: it names the file or setting |
 
 Servers that use no stored value and offer no OAuth keep working while the store cannot be read. `mlx-agent mcp doctor` prints a **Credential store** section (store, protection, state, and how many values are still written as text). It shows each server's command and arguments, or its URL, as `mcp list` does, and warns about each argument or URL part that looks like a secret, without printing it, with the `migrate` flag that moves it.
@@ -434,7 +434,7 @@ The strings a server starts with (`command`, `args`, `env`, `cwd`, `url`, `heade
 
 `$NAME` takes the letters, digits, and `_` after the `$`; `${...}` ends at the first `}`.
 
-`mcp add -e` / `-H`, `mcp secrets migrate`, `mcp list`, and the import from Claude read an env or header value the same way:
+`mcp add -e` / `-H`, `secrets migrate`, `mcp list`, and the import from Claude read an env or header value the same way:
 
 | Value | What happens | `mcp list` kind |
 |-------|--------------|-----------------|
@@ -447,7 +447,7 @@ The auth schemes are `Basic`, `Bearer`, `Bot`, `DPoP`, `GNAP`, `Negotiate`, and 
 
 A stored value is not expanded. So when a value of the last row names a variable that is set where you run the command, a stored value would differ from what the server gets: `mcp add` refuses it, `migrate` leaves it in the file and lists it, and the import keeps it as text. Write each `$` that belongs to the value as `$$`, or pass the value with `--env-plain` / `--header-plain` to keep it expanding.
 
-### `mlx-agent mcp secrets`
+### `mlx-agent secrets`
 
 - `migrate [--scope user|project]` moves env and header values that your own `config.toml` files hold as text (the user file and the project files from the current folder up to the repo root) into the store and writes refs in their place, each stored as the server got it (`$$` becomes `$`). Values made only of variables and existing refs stay. Values with a `${VAR:-text}` fallback, or that name a variable set where `migrate` runs, stay and are listed, and so do values it cannot bind (for example a server with no command or URL host, or a server or key name with characters other than letters, digits, `-`, and `_`). Running it twice changes nothing. Files other tools own (`.mcp.json`, `~/.claude.json`, Cursor, plugins) are listed but never changed; their literal values, and the arguments and URL parts in them that look like secrets, keep working and count as plaintext. If git tracks a migrated project file, the old values remain in its history: rotate them.
   - Arguments and URL query values move only when you name them: `--arg SERVER:N` moves argument `N` (counted from 1 after the command) and `--query SERVER:PARAM` the value of the query parameter `PARAM`; both are repeatable. A run lists each argument or URL part that looks like a secret with the flag that moves it. A URL password or a token in the URL path cannot be stored: send it in a header instead. A named value stays and is listed when the server has no such argument, its URL does not have the parameter exactly once, the server has the other transport, or the value has no text of its own (empty, `${VAR}`, a ref, or a query value that does not decode), and for the `$` reasons above. When no file the run reads defines a named server, `migrate` exits 1 and changes nothing.
