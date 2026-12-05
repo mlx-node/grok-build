@@ -2033,6 +2033,48 @@ enabled = false
         assert!(stored_sign_ins(&store).is_empty());
     }
 
+    /// Removing the user definition while the folder's project config still defines the server at
+    /// the same URL: the project definition signs in with the entry, which stays.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn deleting_a_server_keeps_a_sign_in_a_project_config_still_uses() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+        std::fs::write(home.path().join("config.toml"), SVC_AT_A).unwrap();
+        project_config(project.path(), SVC_AT_A);
+        let store = store_with_sign_ins(home.path(), &[SIGN_IN_A]);
+
+        assert!(matches!(
+            delete_in(&config_path(), "svc", project.path()).await,
+            McpServerDeletion::Removed
+        ));
+        assert_eq!(stored_sign_ins(&store), vec![SIGN_IN_A]);
+    }
+
+    /// A disabled definition is still a definition: turned back on, it signs in with the entry. So
+    /// it keeps the sign-in of another definition's removal, and its own removal takes it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_disabled_definition_counts_for_the_sign_in_of_its_url() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+        std::fs::write(home.path().join("config.toml"), SVC_AT_A).unwrap();
+        let disabled = format!("{SVC_AT_A}enabled = false\n");
+        let project_path = project_config(project.path(), &disabled);
+        let store = store_with_sign_ins(home.path(), &[SIGN_IN_A]);
+
+        delete_in(&config_path(), "svc", project.path()).await;
+        assert_eq!(stored_sign_ins(&store), vec![SIGN_IN_A]);
+
+        assert!(matches!(
+            delete_in(&project_path, "svc", project.path()).await,
+            McpServerDeletion::Removed
+        ));
+        assert!(stored_sign_ins(&store).is_empty());
+    }
+
     /// A project `.mcp.json` (read as it is, never written) still defines the server at that URL.
     #[tokio::test]
     #[serial_test::serial]
