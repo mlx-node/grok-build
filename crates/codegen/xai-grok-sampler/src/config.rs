@@ -171,13 +171,21 @@ pub trait BearerResolver: Send + Sync + std::fmt::Debug {
     fn current_bearer(&self) -> Option<String>;
 
     /// Awaited by the client right before it stamps a request; [`Self::current_bearer`] is read afterwards.
-    /// A resolver that can renew its bearer does so here when the cached one would not survive the send, so the request never leaves with no credential.
-    /// Default: no-op.
-    fn prepare_for_send(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-        Box::pin(async {})
+    /// An `Err` stops the request before it is sent: the client returns it as an auth error, so a request never leaves without the credential it needs.
+    /// Default: `Ok(())`.
+    fn prepare_for_send(&self) -> PrepareForSend<'_> {
+        Box::pin(async { Ok(()) })
     }
+}
+
+/// What [`BearerResolver::prepare_for_send`] returns.
+pub type PrepareForSend<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), BearerUnavailable>> + Send + 'a>>;
+
+/// Why a [`BearerResolver`] has no bearer for the next request. The message is the request's auth error; it never holds a credential.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BearerUnavailable {
+    pub message: String,
 }
 
 pub type SharedBearerResolver = std::sync::Arc<dyn BearerResolver>;

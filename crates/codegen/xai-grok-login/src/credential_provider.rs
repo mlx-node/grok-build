@@ -36,12 +36,6 @@ impl xai_grok_sampler::BearerResolver for WireValidBearerResolver {
         }
         self.0.current().map(|a| a.key)
     }
-
-    fn prepare_for_send(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-        Box::pin(async {})
-    }
 }
 
 /// Resolves a snapshot's `deployment_id` from an enterprise deployment key.
