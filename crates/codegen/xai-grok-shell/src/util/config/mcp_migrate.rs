@@ -4,16 +4,20 @@
 //!
 //! ```text
 //! config lock ─► read file ─► per server:
-//!   selected args / query values ─► new refs ─► destination of the edited definition
+//!   selected args / query values ─► new refs
+//!   destination changed (a stdio one hashes the args) ─► each env or argument ref it holds
+//!     gets a new ref ─► destination of the edited definition
 //!   literal env (stdio) or header (HTTP) values ─► new refs bound to that destination
-//!   destination changed (a stdio one hashes the args) ─► its existing refs follow it
 //!   (comments and layout kept by toml_edit)
-//!   ─► store lock: values in, refs rebound ─► publish config
-//!      (a failed publish takes the values out and binds the refs back)
+//!   ─► store lock: each old ref bound to the old destination? (no ─► nothing written)
+//!      values in, old refs' values copied under their new refs ─► publish config
+//!      (a failed publish takes the new values out)
+//!   ─► old refs' values still bound to the old destination out of the store
 //! ```
 //!
-//! The config file is written only after the store holds every value, so a crash in between
-//! leaves the literals in place (and unused values in the store); running again moves them.
+//! The config file is written only after the store holds every value, and the values of the
+//! refs it replaces stay until it is written, so a crash in between leaves a file whose refs
+//! still resolve (and unused values in the store); running again moves the literals.
 //! Files other tools own (`.mcp.json`, `~/.claude.json`, Cursor, plugins) are never written.
 //! An argument or query value moves only when selected: a stored value makes a stdio server run in
 //! its config's folder, so a guess must never move one.
@@ -30,7 +34,7 @@ use xai_grok_config::mcp_servers::{
 use xai_grok_mcp::credentials::{McpCredentialError, open_store};
 use xai_grok_secrets::{CredentialStore, SecretsError, ValueBinding, Zeroizing, new_ref};
 
-use super::upsert::{URL_KEYS, config_file_origin, entry_ref_ids, place_target_secrets};
+use super::upsert::{URL_KEYS, config_file_origin, place_target_secrets};
 use super::{
     McpServerConfig, McpServerTransportConfig, McpUpsertError, parse_mcp_servers_from_toml,
 };
@@ -143,12 +147,15 @@ struct Staged {
     dest: String,
 }
 
-/// Refs a server already holds, bound to its destination from before its args changed.
-struct Rebind {
-    server: String,
+/// A ref a server holds whose destination changes: its value is copied under `new`, bound to
+/// `to`, and the value under `old` stays bound to `from` until the edited file is written.
+struct CopiedRef {
+    old: SecretRef,
+    new: SecretRef,
+    /// Where `old` is written, for messages.
+    name: McpValueName,
     from: String,
     to: String,
-    ids: Vec<String>,
 }
 
 /// The edited file and what goes into the store.
@@ -156,7 +163,7 @@ struct Rebind {
 struct Plan {
     text: String,
     staged: Vec<Staged>,
-    rebinds: Vec<Rebind>,
+    copies: Vec<CopiedRef>,
     report: McpSecretsMigration,
 }
 
@@ -249,7 +256,7 @@ fn migrate_text(
     let Plan {
         text,
         staged,
-        rebinds,
+        copies,
         report,
     } = plan(path, original, selections)?;
     if staged.is_empty() {
@@ -262,8 +269,32 @@ fn migrate_text(
         ))
     })?;
     let store = open_store().map_err(McpUpsertError::Store)?;
-    let ids: Vec<String> = staged.iter().map(|s| s.secret_ref.id()).collect();
+    let new_ids: Vec<String> = staged
+        .iter()
+        .map(|staged| staged.secret_ref.id())
+        .chain(copies.iter().map(|copied| copied.new.id()))
+        .collect();
+    let id_taken = || {
+        McpUpsertError::Config(anyhow::anyhow!(
+            "a new secret id is already taken; try again"
+        ))
+    };
     store.update(|credentials| {
+        for copied in &copies {
+            let from = ValueBinding {
+                origin: &origin,
+                server: &copied.name.server,
+                dest: &copied.from,
+            };
+            if !credentials.value_is_bound(&copied.old, from) {
+                return Err(McpUpsertError::SecretRebindRequired {
+                    key: copied.name.qualified(),
+                });
+            }
+            if !credentials.copy_value(&copied.old, from, &copied.new, &copied.to) {
+                return Err(id_taken());
+            }
+        }
         for staged in staged {
             let binding = ValueBinding {
                 origin: &origin,
@@ -271,48 +302,49 @@ fn migrate_text(
                 dest: &staged.dest,
             };
             if !credentials.insert_value(&staged.secret_ref, staged.value, binding) {
-                return Err(McpUpsertError::Config(anyhow::anyhow!(
-                    "a new secret id is already taken; try again"
-                )));
+                return Err(id_taken());
             }
-        }
-        for rebind in &rebinds {
-            credentials.rebind_values(
-                rebind.ids.iter().map(String::as_str),
-                ValueBinding {
-                    origin: &origin,
-                    server: &rebind.server,
-                    dest: &rebind.from,
-                },
-                &rebind.to,
-            );
         }
         Ok(())
     })?;
     if let Err(e) = publish(&text) {
         if let Err(cleanup) = store.update(|credentials| {
-            credentials.remove_values(ids.iter().map(String::as_str));
-            for rebind in &rebinds {
-                credentials.rebind_values(
-                    rebind.ids.iter().map(String::as_str),
-                    ValueBinding {
-                        origin: &origin,
-                        server: &rebind.server,
-                        dest: &rebind.to,
-                    },
-                    &rebind.from,
-                );
-            }
+            credentials.remove_values(new_ids.iter().map(String::as_str));
             Ok::<_, SecretsError>(())
         }) {
-            tracing::warn!(error = %cleanup, "moved MCP values and new bindings stay stored after the failed config write");
+            tracing::warn!(error = %cleanup, "moved MCP values stay stored after the failed config write");
         }
         return Err(McpUpsertError::Config(anyhow::anyhow!(
             "failed to write {}: {e}",
             path.display()
         )));
     }
+    retire_copied(&store, &origin, &copies);
     Ok(report)
+}
+
+/// After the edited file is written: drop the value of each copied ref's old ref that is still
+/// bound to the old destination. Best effort: a value left behind is unreachable without a ref,
+/// and is only logged.
+fn retire_copied(store: &CredentialStore, origin: &str, copies: &[CopiedRef]) {
+    if copies.is_empty() {
+        return;
+    }
+    if let Err(e) = store.update(|credentials| {
+        for copied in copies {
+            let from = ValueBinding {
+                origin,
+                server: &copied.name.server,
+                dest: &copied.from,
+            };
+            if credentials.value_is_bound(&copied.old, from) {
+                credentials.remove_values([copied.old.id().as_str()]);
+            }
+        }
+        Ok::<_, SecretsError>(())
+    }) {
+        tracing::warn!(error = %e, "the values of replaced MCP refs stay stored after the config write");
+    }
 }
 
 fn plan(path: &Path, original: &str, selections: &[McpValueName]) -> Result<Plan, McpUpsertError> {
@@ -346,10 +378,7 @@ fn plan(path: &Path, original: &str, selections: &[McpValueName]) -> Result<Plan
                 places.push(&selection.place);
             }
         }
-        let written = root
-            .get("mcp_servers")
-            .and_then(|servers| servers.get(&server));
-        plan_server(&server, config, entry, written, &places, &mut plan);
+        plan_server(&server, config, entry, &places, &mut plan);
         if selections.is_empty()
             && let Some(config) = config
         {
@@ -366,11 +395,12 @@ fn plan(path: &Path, original: &str, selections: &[McpValueName]) -> Result<Plan
 
 /// Stage `server`'s selected args and query values, then its literal env or header values, each
 /// bound to the destination of the definition with its new refs, and write the refs into `entry`.
+/// When the selected args change the destination, each ref the server holds is copied under a
+/// new ref written in its place.
 fn plan_server(
     server: &str,
     config: Option<&McpServerConfig>,
     entry: &mut dyn TableLike,
-    written: Option<&TomlValue>,
     places: &[&RefPlace],
     plan: &mut Plan,
 ) {
@@ -402,6 +432,34 @@ fn plan_server(
             Err(skip) => plan.report.skipped.push((name_of(place), skip)),
         }
     }
+    // Only a stdio destination changes here: it hashes the args, while an HTTP one is the URL's
+    // origin, which no selection edits.
+    let mut copies = Vec::new();
+    if let (Some(from), Some(edited)) = (&old_dest, edited.as_mut())
+        && !chosen.is_empty()
+        && edited.secret_dest(server).is_some_and(|to| to != *from)
+    {
+        match new_refs_for(stdio_refs(&*entry)) {
+            Some(pairs) => {
+                if let McpServerTransportConfig::Stdio { args, .. } = &mut edited.transport {
+                    for (old, new, _) in &pairs {
+                        let (old, new) = (old.to_string(), new.to_string());
+                        args.iter_mut()
+                            .filter(|arg| **arg == old)
+                            .for_each(|arg| new.clone_into(arg));
+                    }
+                }
+                copies = pairs;
+            }
+            None => {
+                for (place, ..) in chosen.drain(..) {
+                    plan.report
+                        .skipped
+                        .push((name_of(place), McpMigrateSkip::InvalidName));
+                }
+            }
+        }
+    }
     let dest = if chosen.is_empty() {
         old_dest.clone()
     } else {
@@ -425,16 +483,15 @@ fn plan_server(
         });
         plan.report.moved.push(name_of(place));
     }
-    if let (Some(from), Some(to)) = (&old_dest, &dest)
-        && from != to
-    {
-        let ids: Vec<String> = entry_ref_ids(written).into_iter().collect();
-        if !ids.is_empty() {
-            plan.rebinds.push(Rebind {
-                server: server.to_owned(),
+    if let (Some(from), Some(to)) = (&old_dest, &dest) {
+        for (old, new, place) in copies {
+            replace_stdio_ref(entry, &old.to_string(), &new.to_string());
+            plan.copies.push(CopiedRef {
+                old,
+                new,
+                name: name_of(&place),
                 from: from.clone(),
                 to: to.clone(),
-                ids,
             });
         }
     }
@@ -532,6 +589,64 @@ fn select(
             .map(Zeroizing::new)
             .ok_or(McpMigrateSkip::NotALiteral),
         RefPlace::Arg(_) | RefPlace::Value(_) => Ok(value),
+    }
+}
+
+/// Each whole-value ref of a stdio entry's env values and args, with where it is written.
+fn stdio_refs(entry: &dyn TableLike) -> Vec<(RefPlace, SecretRef)> {
+    let env = entry
+        .get("env")
+        .and_then(Item::as_table_like)
+        .into_iter()
+        .flat_map(|values| values.iter())
+        .filter_map(|(name, item)| {
+            Some((
+                RefPlace::Value(name.to_owned()),
+                SecretRef::parse(item.as_str()?)?,
+            ))
+        });
+    let args = entry
+        .get("args")
+        .and_then(Item::as_array)
+        .into_iter()
+        .flat_map(|args| args.iter().enumerate())
+        .filter_map(|(index, arg)| {
+            Some((RefPlace::Arg(index + 1), SecretRef::parse(arg.as_str()?)?))
+        });
+    env.chain(args).collect()
+}
+
+/// A new ref, with a fresh nonce, for each distinct ref of `held`, with where the old one is
+/// first written. `None` when the system random source failed.
+fn new_refs_for(held: Vec<(RefPlace, SecretRef)>) -> Option<Vec<(SecretRef, SecretRef, RefPlace)>> {
+    let mut pairs: Vec<(SecretRef, SecretRef, RefPlace)> = Vec::new();
+    for (place, old) in held {
+        if pairs.iter().any(|(seen, ..)| *seen == old) {
+            continue;
+        }
+        let new = new_ref(old.server(), old.kind(), old.name())?;
+        pairs.push((old, new, place));
+    }
+    Some(pairs)
+}
+
+/// Write `new` at each env value and argument of a stdio `entry` that is the whole value `old`.
+fn replace_stdio_ref(entry: &mut dyn TableLike, old: &str, new: &str) {
+    if let Some(env) = entry.get_mut("env").and_then(Item::as_table_like_mut) {
+        for (_, item) in env.iter_mut() {
+            if let Some(slot) = item.as_value_mut()
+                && slot.as_str() == Some(old)
+            {
+                replace_keeping_decor(slot, new.to_owned());
+            }
+        }
+    }
+    if let Some(args) = entry.get_mut("args").and_then(Item::as_array_mut) {
+        for slot in args.iter_mut() {
+            if slot.as_str() == Some(old) {
+                replace_keeping_decor(slot, new.to_owned());
+            }
+        }
     }
 }
 

@@ -443,11 +443,12 @@ fn is_bound(store: &Credentials, secret_ref: &SecretRef, server: &str, dest: &st
     )
 }
 
-/// A stdio destination hashes the args as written, so moving one changes it: the refs the
-/// server already holds move to the new destination with it.
+/// A stdio destination hashes the args as written, so moving one changes it: each value the
+/// server already holds is copied under a new ref bound to the new destination, and the old one
+/// goes once the file is written.
 #[tokio::test]
 #[serial_test::serial]
-async fn a_named_argument_moves_and_the_servers_env_refs_are_rebound() {
+async fn a_named_argument_moves_and_the_servers_other_values_follow_under_new_refs() {
     let home = Home::new();
     home.write(&format!(
         "[mcp_servers.pg]\ncommand = \"npx\"\n\
@@ -456,10 +457,10 @@ async fn a_named_argument_moves_and_the_servers_env_refs_are_rebound() {
     ));
     migrate_mcp_secrets_at(&home.config(), &[]).await.unwrap();
     let before = home.text();
-    let token_ref = SecretRef::parse(&value_of(&before, "pg", "env", "TOKEN")).unwrap();
+    let old_token = SecretRef::parse(&value_of(&before, "pg", "env", "TOKEN")).unwrap();
     assert!(is_bound(
         &home.store(),
-        &token_ref,
+        &old_token,
         "pg",
         &dest_of(&before, "pg")
     ));
@@ -477,10 +478,90 @@ async fn a_named_argument_moves_and_the_servers_env_refs_are_rebound() {
     assert_eq!((SecretRefKind::Arg, "3"), (dsn_ref.kind(), dsn_ref.name()));
     let new_dest = dest_of(&after, "pg");
     assert_ne!(dest_of(&before, "pg"), new_dest);
+    let new_token = SecretRef::parse(&value_of(&after, "pg", "env", "TOKEN")).unwrap();
+    assert_ne!(old_token, new_token);
+    assert_eq!(
+        ("pg", SecretRefKind::Env, "TOKEN"),
+        (new_token.server(), new_token.kind(), new_token.name())
+    );
     let store = home.store();
     assert_eq!(DSN, store.values[&dsn_ref.id()].value.as_str());
     assert!(is_bound(&store, &dsn_ref, "pg", &new_dest));
-    assert!(is_bound(&store, &token_ref, "pg", &new_dest));
+    assert_eq!(TOKEN, store.values[&new_token.id()].value.as_str());
+    assert!(is_bound(&store, &new_token, "pg", &new_dest));
+    assert!(
+        !store.values.contains_key(&old_token.id()),
+        "the old ref's value is gone once the file is written"
+    );
+    assert_eq!(2, store.values.len());
+}
+
+/// An argument ref is part of the destination: its new ref's text is what the destination
+/// hashes.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_argument_ref_the_server_holds_gets_a_new_ref_the_destination_hashes() {
+    let home = Home::new();
+    home.write(&format!(
+        "[mcp_servers.pg]\ncommand = \"npx\"\nargs = [\"--key\", \"{API_KEY}\", \"{DSN}\"]\n"
+    ));
+    migrate_mcp_secrets_at(&home.config(), &[selected("pg", RefPlace::Arg(3))])
+        .await
+        .unwrap();
+    let old_dsn = arg_ref(&home.text(), "pg", 3);
+
+    let migration = migrate_mcp_secrets_at(&home.config(), &[selected("pg", RefPlace::Arg(2))])
+        .await
+        .unwrap();
+
+    assert_eq!(vec![selected("pg", RefPlace::Arg(2))], migration.moved);
+    let after = home.text();
+    let key_ref = arg_ref(&after, "pg", 2);
+    let new_dsn = arg_ref(&after, "pg", 3);
+    assert_ne!(old_dsn, new_dsn);
+    assert_eq!((SecretRefKind::Arg, "3"), (new_dsn.kind(), new_dsn.name()));
+    let dest = dest_of(&after, "pg");
+    let store = home.store();
+    for (secret_ref, value) in [(&key_ref, API_KEY), (&new_dsn, DSN)] {
+        assert_eq!(value, store.values[&secret_ref.id()].value.as_str());
+        assert!(is_bound(&store, secret_ref, "pg", &dest));
+    }
+    assert_eq!(2, store.values.len());
+}
+
+/// A ref whose value is not bound to the server's destination as the file has it cannot be
+/// copied to the new one: the run changes nothing and names it.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_ref_bound_elsewhere_stops_the_run_before_anything_is_written() {
+    let home = Home::new();
+    home.write(&format!(
+        "[mcp_servers.pg]\ncommand = \"npx\"\nargs = [\"{DSN}\"]\nenv = {{ TOKEN = \"{TOKEN}\" }}\n"
+    ));
+    migrate_mcp_secrets_at(&home.config(), &[]).await.unwrap();
+    let before = home.text();
+    let token_id = SecretRef::parse(&value_of(&before, "pg", "env", "TOKEN"))
+        .unwrap()
+        .id();
+    open_store()
+        .unwrap()
+        .update(|credentials| {
+            if let Some(stored) = credentials.values.get_mut(&token_id) {
+                "cmd:elsewhere".clone_into(&mut stored.dest);
+            }
+            Ok::<_, SecretsError>(())
+        })
+        .unwrap();
+    let stored_before = std::fs::read(home.store_file()).unwrap();
+
+    let err = migrate_mcp_secrets_at(&home.config(), &[selected("pg", RefPlace::Arg(1))])
+        .await
+        .unwrap_err();
+
+    assert_eq!("secret_rebind_required", err.code());
+    assert!(err.to_string().contains("pg.TOKEN"), "{err}");
+    assert_eq!(before, home.text());
+    assert_eq!(stored_before, std::fs::read(home.store_file()).unwrap());
 }
 
 /// A query value is stored as the server gets it, decoded, and the rest of the URL keeps its bytes.
@@ -722,10 +803,8 @@ async fn a_place_named_twice_moves_once() {
     assert_eq!(DSN, store.values[&dsn_ref.id()].value.as_str());
 }
 
-#[test]
-#[serial_test::serial]
-fn a_failed_publish_rebinds_back() {
-    let home = Home::new();
+/// `pg` with a literal argument and a stored `TOKEN`; returns the file and its `TOKEN` ref.
+fn pg_with_a_stored_token(home: &Home) -> (String, SecretRef) {
     home.write(&format!(
         "[mcp_servers.pg]\ncommand = \"npx\"\nargs = [\"{DSN}\"]\nenv = {{ TOKEN = \"{TOKEN}\" }}\n"
     ));
@@ -733,9 +812,18 @@ fn a_failed_publish_rebinds_back() {
         std::fs::write(home.config(), text)
     })
     .unwrap();
-    let before = home.text();
-    let token_ref = SecretRef::parse(&value_of(&before, "pg", "env", "TOKEN")).unwrap();
-    let rebound_at_publish = Cell::new(false);
+    let text = home.text();
+    let token_ref = SecretRef::parse(&value_of(&text, "pg", "env", "TOKEN")).unwrap();
+    (text, token_ref)
+}
+
+#[test]
+#[serial_test::serial]
+fn a_failed_config_write_leaves_the_old_refs_resolvable() {
+    let home = Home::new();
+    let (before, token_ref) = pg_with_a_stored_token(&home);
+    let old_dest = dest_of(&before, "pg");
+    let at_publish = Cell::new(None);
 
     let err = migrate_text(
         &home.config(),
@@ -744,23 +832,62 @@ fn a_failed_publish_rebinds_back() {
         &open_store,
         |text| {
             let store = open_store().unwrap().load().unwrap();
-            rebound_at_publish.set(is_bound(&store, &token_ref, "pg", &dest_of(text, "pg")));
+            let new_token = SecretRef::parse(&value_of(text, "pg", "env", "TOKEN")).unwrap();
+            at_publish.set(Some((
+                is_bound(&store, &token_ref, "pg", &old_dest),
+                is_bound(&store, &new_token, "pg", &dest_of(text, "pg")),
+            )));
             Err(std::io::Error::other("disk full"))
         },
     )
     .unwrap_err();
 
     assert!(err.to_string().contains("disk full"), "{err}");
-    assert!(
-        rebound_at_publish.get(),
-        "bound to the new destination before publish"
+    assert_eq!(
+        Some((true, true)),
+        at_publish.take(),
+        "(old ref on the old destination, its copy on the new one) while the file is written"
     );
     let store = home.store();
-    assert_eq!(
-        1,
-        store.values.len(),
-        "the moved argument is taken out again"
-    );
-    assert!(is_bound(&store, &token_ref, "pg", &dest_of(&before, "pg")));
+    assert_eq!(1, store.values.len(), "the new values are taken out again");
+    assert!(is_bound(&store, &token_ref, "pg", &old_dest));
     assert_eq!(before, home.text());
+}
+
+/// A process that dies after the store write and before the config write leaves the file it had,
+/// whose refs still resolve; running again moves the argument.
+#[test]
+#[serial_test::serial]
+fn a_crash_before_the_config_write_leaves_the_old_file_working_and_a_retry_moves_the_argument() {
+    let home = Home::new();
+    let (before, token_ref) = pg_with_a_stored_token(&home);
+    let old_dest = dest_of(&before, "pg");
+    let selections = [selected("pg", RefPlace::Arg(1))];
+
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        migrate_text(&home.config(), &before, &selections, &open_store, |_| {
+            panic!("the process dies before the config is written")
+        })
+    }));
+
+    assert!(crashed.is_err());
+    assert_eq!(before, home.text());
+    assert!(is_bound(&home.store(), &token_ref, "pg", &old_dest));
+
+    let migration = migrate_text(&home.config(), &before, &selections, &open_store, |text| {
+        std::fs::write(home.config(), text)
+    })
+    .unwrap();
+
+    assert_eq!(selections.to_vec(), migration.moved);
+    let after = home.text();
+    let new_dest = dest_of(&after, "pg");
+    let new_token = SecretRef::parse(&value_of(&after, "pg", "env", "TOKEN")).unwrap();
+    let dsn_ref = arg_ref(&after, "pg", 1);
+    let store = home.store();
+    for (secret_ref, value) in [(&new_token, TOKEN), (&dsn_ref, DSN)] {
+        assert_eq!(value, store.values[&secret_ref.id()].value.as_str());
+        assert!(is_bound(&store, secret_ref, "pg", &new_dest));
+    }
+    assert!(!store.values.contains_key(&token_ref.id()));
 }

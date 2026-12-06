@@ -83,26 +83,34 @@ impl Credentials {
         })
     }
 
-    /// Bind the values with these ids that are bound to exactly `from` to `to_dest` instead: a
-    /// server whose destination changed keeps them. Returns how many moved.
-    pub fn rebind_values<'a>(
+    /// Store a copy of the value `old` names under `new`'s id, bound to `from`'s origin and server
+    /// and to `to_dest`; the value under `old` stays as it is. `false`, and nothing changes, when
+    /// `old` is not bound to exactly `from` or `new`'s id is taken.
+    pub fn copy_value(
         &mut self,
-        ids: impl IntoIterator<Item = &'a str>,
+        old: &impl StoredRef,
         from: ValueBinding<'_>,
+        new: &impl StoredRef,
         to_dest: &str,
-    ) -> usize {
-        let mut moved = 0;
-        for id in ids {
-            if let Some(value) = self.values.get_mut(id)
-                && value.origin == from.origin
-                && value.server == from.server
-                && value.dest == from.dest
-            {
-                to_dest.clone_into(&mut value.dest);
-                moved += 1;
-            }
+    ) -> bool {
+        if !self.value_is_bound(old, from) {
+            return false;
         }
-        moved
+        let Some(value) = self
+            .values
+            .get(&old.id())
+            .map(|stored| stored.value.clone())
+        else {
+            return false;
+        };
+        self.insert_value(
+            new,
+            value,
+            ValueBinding {
+                dest: to_dest,
+                ..from
+            },
+        )
     }
 
     /// Drop the values with these ids; returns how many were stored.

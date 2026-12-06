@@ -117,84 +117,69 @@ fn removing_values_of_an_origin_leaves_other_origins_values() {
 }
 
 #[test]
-fn rebind_moves_only_values_bound_to_that_origin_server_and_dest() {
+fn a_copy_is_bound_to_the_new_destination_and_the_old_value_stays() {
     let mut credentials = Credentials::default();
-    let at = |binding: ValueBinding<'_>, credentials: &mut Credentials| {
-        let secret_ref = new_ref("x", SecretRefKind::Env, "T").unwrap();
-        assert!(credentials.insert_value(&secret_ref, Zeroizing::new("v".into()), binding));
-        secret_ref
-    };
+    let old = new_ref("x", SecretRefKind::Env, "T").unwrap();
     let from = ValueBinding {
         origin: "user",
         server: "x",
         dest: "cmd:old",
     };
-    let moves = at(from, &mut credentials);
-    let other_dest = at(
-        ValueBinding {
-            dest: "cmd:other",
-            ..from
-        },
-        &mut credentials,
-    );
-    let other_origin = at(
-        ValueBinding {
-            origin: "project:/r",
-            ..from
-        },
-        &mut credentials,
-    );
-    let other_server = at(
-        ValueBinding {
-            server: "y",
-            ..from
-        },
-        &mut credentials,
-    );
-    let ids: Vec<String> = [&moves, &other_dest, &other_origin, &other_server]
-        .iter()
-        .map(|secret_ref| secret_ref.id())
-        .chain(["mcp.x.env.T.00000000".to_owned()])
-        .collect();
+    assert!(credentials.insert_value(&old, Zeroizing::new("v".into()), from));
+    let new = new_ref("x", SecretRefKind::Env, "T").unwrap();
 
-    let moved = credentials.rebind_values(ids.iter().map(String::as_str), from, "cmd:new");
+    assert!(credentials.copy_value(&old, from, &new, "cmd:new"));
 
-    assert_eq!(1, moved);
+    assert!(credentials.value_is_bound(&old, from));
     assert!(credentials.value_is_bound(
-        &moves,
+        &new,
         ValueBinding {
             dest: "cmd:new",
             ..from
         }
     ));
-    for (secret_ref, binding) in [
-        (
-            &other_dest,
-            ValueBinding {
-                dest: "cmd:other",
-                ..from
-            },
-        ),
-        (
-            &other_origin,
-            ValueBinding {
-                origin: "project:/r",
-                ..from
-            },
-        ),
-        (
-            &other_server,
-            ValueBinding {
-                server: "y",
-                ..from
-            },
-        ),
+    assert_eq!("v", credentials.values[&new.id()].value.as_str());
+}
+
+#[test]
+fn a_value_bound_elsewhere_or_a_taken_id_is_never_copied() {
+    let mut credentials = Credentials::default();
+    let from = ValueBinding {
+        origin: "user",
+        server: "x",
+        dest: "cmd:old",
+    };
+    let old = new_ref("x", SecretRefKind::Env, "T").unwrap();
+    assert!(credentials.insert_value(&old, Zeroizing::new("v".into()), from));
+    let taken = new_ref("x", SecretRefKind::Env, "T").unwrap();
+    assert!(credentials.insert_value(&taken, Zeroizing::new("w".into()), from));
+    let unstored = new_ref("x", SecretRefKind::Env, "T").unwrap();
+    let before = credentials.clone();
+
+    for other in [
+        ValueBinding {
+            dest: "cmd:other",
+            ..from
+        },
+        ValueBinding {
+            origin: "project:/r",
+            ..from
+        },
+        ValueBinding {
+            server: "y",
+            ..from
+        },
     ] {
+        let new = new_ref("x", SecretRefKind::Env, "T").unwrap();
         assert!(
-            credentials.value_is_bound(secret_ref, binding),
-            "{binding:?}"
+            !credentials.copy_value(&old, other, &new, "cmd:new"),
+            "{other:?}"
         );
     }
+    let new = new_ref("x", SecretRefKind::Env, "T").unwrap();
+    assert!(!credentials.copy_value(&unstored, from, &new, "cmd:new"));
+    assert!(!credentials.copy_value(&old, from, &taken, "cmd:new"));
+    assert!(before == credentials, "nothing changed");
 }
 
 #[test]
