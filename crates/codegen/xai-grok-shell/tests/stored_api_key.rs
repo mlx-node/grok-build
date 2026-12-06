@@ -273,6 +273,24 @@ async fn turn_authorizations(
     sent
 }
 
+/// Each request sends the stored key of the table whose [`TABLE_HEADER`] it sends.
+fn assert_each_request_sends_its_tables_key(requests: &[LogEntry]) {
+    for request in requests {
+        let key = match request.header(TABLE_HEADER) {
+            Some("work") => WORK_KEY,
+            Some("home") => HOME_KEY,
+            other => panic!("{TABLE_HEADER}: {other:?}"),
+        };
+        assert_eq!(
+            Some(format!("Bearer {key}")),
+            request.authorization,
+            "conversation {:?} on {:?}",
+            request.conversation,
+            request.header(TABLE_HEADER)
+        );
+    }
+}
+
 /// Two `[model.*]` tables send the same model id to the same host, each with its own stored key.
 /// A session started on either table, or switched to it, sends that table's key: never the key of
 /// the other table that sends the same id.
@@ -326,6 +344,27 @@ fn a_session_on_the_default_model_sends_the_default_tables_stored_key() {
     }
 }
 
+/// A session switched to the model id two tables send, rather than to a table's key, runs on one
+/// of them and sends that table's stored key.
+#[test]
+fn a_session_switched_to_a_shared_model_id_sends_the_key_of_the_table_it_runs_on() {
+    run_agent_test(|cwd, server| async move {
+        let config = two_tables_on_one_model_id(&server, "");
+        let (conn, _init) =
+            connect_and_auth_with_config(AutoApproveClient, "test-client", config).await;
+        for start in ["gpt-work", "gpt-home"] {
+            let session = new_session_on(&conn, &cwd, Some(start)).await;
+            switch_model(&conn, &session, SHARED_MODEL).await;
+            let before = model_requests(&server, SHARED_MODEL).len();
+            prompt_turn(&conn, &session, "hi").await;
+            let sent = model_requests(&server, SHARED_MODEL).split_off(before);
+            assert!(!sent.is_empty(), "{}", server.request_log_summary());
+            assert_each_request_sends_its_tables_key(&sent);
+        }
+        assert_no_ref_text_sent(&server);
+    });
+}
+
 /// A subagent pinned by `[subagents.models]` to the model id two tables send runs on one of them:
 /// each of its requests carries the stored key of the table whose settings it sends.
 #[test]
@@ -363,20 +402,7 @@ fn a_subagent_pinned_to_a_shared_model_id_sends_the_key_of_the_table_it_runs_on(
             server.request_log_summary(),
             server.script_violations()
         );
-        for request in &requests {
-            let key = match request.header(TABLE_HEADER) {
-                Some("work") => WORK_KEY,
-                Some("home") => HOME_KEY,
-                other => panic!("{TABLE_HEADER}: {other:?}"),
-            };
-            assert_eq!(
-                Some(format!("Bearer {key}")),
-                request.authorization,
-                "conversation {:?} on {:?}",
-                request.conversation,
-                request.header(TABLE_HEADER)
-            );
-        }
+        assert_each_request_sends_its_tables_key(&requests);
         assert_no_ref_text_sent(&server);
     });
 }
