@@ -50,8 +50,10 @@ jobs:
             features: --features os-keychain
             expected_store: storage=keychain reason=default
           # Linux (ARM64 musl only — the static musl build runs on gnu and musl
-          # hosts alike, so the gnu matrix slot is unnecessary). No OS key
-          # store on Linux: MCP secrets stay in credentials.json.
+          # hosts alike, so the gnu matrix slot is unnecessary). The OS key
+          # store is the Secret Service of the desktop session (GNOME Keyring on
+          # DGX OS), reached over D-Bus by zbus, which is pure Rust and already
+          # in this binary through dark-light.
           # musl drops jemalloc: tikv-jemalloc-sys 0.7.1 fails to detect C11
           # atomics under musl-gcc on aarch64 (and jemalloc is only a perf win —
           # main.rs falls back to the system allocator when the feature is off).
@@ -60,8 +62,8 @@ jobs:
             asset_platform: linux-musl
             asset_arch: aarch64
             musl: true
-            features: --no-default-features --features stock
-            expected_store: storage=file reason=platform
+            features: --no-default-features --features stock,os-keychain
+            expected_store: storage=keychain reason=default
           # Windows
           - os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -225,6 +227,7 @@ jobs:
       # store, main() allowed it and the OS store answered. A build without
       # `os-keychain` reports `file reason=not-built`.
       - name: Check credential store selection
+        if: runner.os != 'Linux'
         shell: bash
         env:
           EXPECTED_STORE: ${{ matrix.expected_store }}
@@ -246,6 +249,73 @@ jobs:
             exit 1
           fi
           rm -rf "$AGENT_HOME"
+
+      - name: Install a Secret Service for the store check (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y --no-install-recommends dbus-daemon gnome-keyring libglib2.0-bin
+
+      # Linux runs the check on a private session bus (dbus-run-session) with a
+      # gnome-keyring whose login keyring is created, unlocked, under
+      # $RUNNER_TEMP, so no real keyring is touched. Then one full write:
+      # `mcp add` must create one key item and credentials.enc, and
+      # `secrets reset --yes` must remove both. Last, with no session bus at
+      # all, a fresh home must fall back to the file store.
+      - name: Check credential store selection (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          EXPECTED_STORE: ${{ matrix.expected_store }}
+        run: |
+          set -euo pipefail
+          export BIN="$PWD/target/${{ matrix.target }}/release/mlx-agent"
+          export AGENT_HOME="$GITHUB_WORKSPACE/.ci-credentials-home"
+          export EXPECTED_STORE
+          SCRATCH="$(mktemp -d "$RUNNER_TEMP/secret-service.XXXXXX")"
+          mkdir -m 0700 "$SCRATCH/run" "$SCRATCH/data" "$SCRATCH/no-bus"
+          export XDG_RUNTIME_DIR="$SCRATCH/run" XDG_DATA_HOME="$SCRATCH/data"
+          unset MLX_AGENT_CREDENTIALS_STORE
+          rm -rf "$AGENT_HOME"
+          cat > "$SCRATCH/session.sh" <<'SESSION'
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          items() {
+            gdbus call --session --dest org.freedesktop.secrets \
+              --object-path /org/freedesktop/secrets \
+              --method org.freedesktop.Secret.Service.SearchItems "{'service': 'mlx-agent'}" \
+              | tr ',' '\n' | grep -cF /org/freedesktop/secrets/collection/ || true
+          }
+          printf %s ci-throwaway-password \
+            | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+          # --unlock returns before the daemon is on the bus.
+          for _ in $(seq 50); do
+            [ "$(gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+                 --method org.freedesktop.DBus.NameHasOwner org.freedesktop.secrets)" = "(true,)" ] && break
+            sleep 0.2
+          done
+          GOT="$(GROK_HOME="$AGENT_HOME" "$BIN" credentials-store </dev/null)"
+          echo "credentials-store: $GOT"
+          [ "$GOT" = "$EXPECTED_STORE" ] || fail "expected '$EXPECTED_STORE', got '$GOT'"
+          [ ! -e "$AGENT_HOME/credentials.enc" ] || fail "reporting the store created credentials.enc"
+          [ "$(items)" = 0 ] || fail "reporting the store created a key item"
+          printf %s ci-sentinel-value \
+            | GROK_HOME="$AGENT_HOME" "$BIN" mcp add ci-probe -e TOKEN --secret-stdin -- /bin/true
+          [ -e "$AGENT_HOME/credentials.enc" ] || fail "mcp add wrote no credentials.enc"
+          [ ! -e "$AGENT_HOME/credentials.json" ] || fail "mcp add used the file store"
+          ! grep -rqF ci-sentinel-value "$AGENT_HOME" || fail "the value is on disk as text"
+          [ "$(items)" = 1 ] || fail "expected one key item, found $(items)"
+          GROK_HOME="$AGENT_HOME" "$BIN" secrets reset --yes </dev/null
+          [ ! -e "$AGENT_HOME/credentials.enc" ] || fail "reset left credentials.enc"
+          [ "$(items)" = 0 ] || fail "reset left the key item"
+          SESSION
+          # gnome-keyring exits when its bus closes, so nothing outlives this.
+          dbus-run-session -- bash "$SCRATCH/session.sh"
+          rm -rf "$AGENT_HOME"
+          GOT="$(env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="$SCRATCH/no-bus" \
+            GROK_HOME="$AGENT_HOME" "$BIN" credentials-store </dev/null)"
+          echo "credentials-store without a session bus: $GOT"
+          [ "$GOT" = "storage=file reason=keychain-unreachable" ] \
+            || { echo "::error::expected 'storage=file reason=keychain-unreachable', got '$GOT'"; exit 1; }
+          rm -rf "$AGENT_HOME" "$SCRATCH"
 
       # The notary takes an archive. A bare Mach-O cannot carry a stapled
       # ticket; Gatekeeper looks the ticket up online on first run.
