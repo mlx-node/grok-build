@@ -593,22 +593,38 @@ async fn an_issuer_change_clears_the_sign_in_it_loaded() {
     );
 }
 
+/// Pairs of a loaded sign-in and a different one saved after the load, each told apart by one
+/// stored field alone. rmcp stamps `token_received_at` in whole seconds, and a provider may issue
+/// no refresh token, so two sign-ins made in one second differ only in their access tokens.
+fn sign_ins_saved_after_a_load() -> [(StoredCredentials, StoredCredentials); 4] {
+    [
+        (
+            creds("at-1", Some("rt-1"), Some(10)),
+            creds("at-2", Some("rt-2"), Some(10)),
+        ),
+        (
+            creds("at-1", Some("rt-1"), Some(10)),
+            creds("at-2", Some("rt-1"), Some(20)),
+        ),
+        (
+            creds("at-1", Some("rt-1"), Some(10)),
+            creds("at-2", None, Some(10)),
+        ),
+        (creds("at-1", None, Some(10)), creds("at-2", None, Some(10))),
+    ]
+}
+
 /// The clear after an issuer change comes after its load and a discovery round trip: a sign-in
 /// saved in between (another process, or this one's browser flow) is not the entry it found
 /// stale, and stays. Each stored field that tells two sign-ins apart is checked on its own.
 #[tokio::test]
 async fn a_clear_keeps_a_sign_in_made_after_its_load() {
-    let home = tempfile::tempdir().unwrap();
-    let store = file_store(home.path());
-    let loaded = creds("at-1", Some("rt-1"), Some(10));
-    for newer in [
-        creds("at-2", Some("rt-2"), Some(10)),
-        creds("at-2", Some("rt-1"), Some(20)),
-        creds("at-2", None, Some(10)),
-    ] {
+    for (loaded, newer) in sign_ins_saved_after_a_load() {
+        let home = tempfile::tempdir().unwrap();
+        let store = file_store(home.path());
         sign_in(&store, "gh", &server_url(), &loaded).unwrap();
         let clearing = adapter(&store, "gh");
-        assert!(clearing.load().await.unwrap().is_some());
+        assert_eq!(access(&clearing.load().await.unwrap().unwrap()), "at-1");
         store
             .update(|document| {
                 document.oauth.insert(
@@ -627,6 +643,15 @@ async fn a_clear_keeps_a_sign_in_made_after_its_load() {
         assert_eq!(access(&stored), "at-2");
     }
 
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    sign_in(
+        &store,
+        "gh",
+        &server_url(),
+        &creds("at-1", Some("rt-1"), Some(10)),
+    )
+    .unwrap();
     let never_loaded = adapter(&store, "gh");
     never_loaded.clear().await.unwrap();
     assert!(
@@ -691,17 +716,13 @@ async fn an_issuer_change_drops_the_tokens_it_loaded_and_keeps_a_portable_client
 /// written back as a client ID alone.
 #[tokio::test]
 async fn an_issuer_change_keeps_a_sign_in_made_after_its_load() {
-    let home = tempfile::tempdir().unwrap();
-    let store = file_store(home.path());
-    let loaded = with_client_id(creds("at-1", Some("rt-1"), Some(10)), PORTABLE_CLIENT_ID);
-    for newer in [
-        creds("at-2", Some("rt-2"), Some(10)),
-        creds("at-2", Some("rt-1"), Some(20)),
-        creds("at-2", None, Some(10)),
-    ] {
+    for (loaded, newer) in sign_ins_saved_after_a_load() {
+        let home = tempfile::tempdir().unwrap();
+        let store = file_store(home.path());
+        let loaded = with_client_id(loaded, PORTABLE_CLIENT_ID);
         sign_in(&store, "gh", &server_url(), &loaded).unwrap();
         let dropping = adapter(&store, "gh");
-        assert!(dropping.load().await.unwrap().is_some());
+        assert_eq!(access(&dropping.load().await.unwrap().unwrap()), "at-1");
         store
             .update(|document| {
                 document.oauth.insert(
@@ -720,6 +741,9 @@ async fn an_issuer_change_keeps_a_sign_in_made_after_its_load() {
         assert_eq!(access(&stored), "at-2");
     }
 
+    let home = tempfile::tempdir().unwrap();
+    let store = file_store(home.path());
+    let loaded = with_client_id(creds("at-1", Some("rt-1"), Some(10)), PORTABLE_CLIENT_ID);
     sign_in(&store, "gh", &server_url(), &loaded).unwrap();
     let dropping = adapter(&store, "gh");
     assert!(dropping.load().await.unwrap().is_some());

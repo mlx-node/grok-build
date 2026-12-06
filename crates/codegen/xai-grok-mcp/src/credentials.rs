@@ -462,8 +462,11 @@ fn refresh_token_secret(creds: &StoredCredentials) -> Option<Zeroizing<String>> 
         .map(|t| Zeroizing::new(t.secret().clone()))
 }
 
-/// What tells one stored sign-in from the next: its refresh token and when its token was received.
+/// What tells one stored sign-in from the next: its tokens and when they were received.
+/// `token_received_at` is in whole seconds and a provider may issue no refresh token, so two
+/// sign-ins made in one second can differ in their access tokens alone.
 struct LoadedSignIn {
+    access_token: Option<Zeroizing<String>>,
     refresh_token: Option<Zeroizing<String>>,
     token_received_at: Option<u64>,
 }
@@ -471,15 +474,25 @@ struct LoadedSignIn {
 impl LoadedSignIn {
     fn of(creds: &StoredCredentials) -> Self {
         Self {
+            access_token: access_token_of(creds).map(|t| Zeroizing::new(t.to_owned())),
             refresh_token: refresh_token_secret(creds),
             token_received_at: creds.token_received_at,
         }
     }
 
     fn is(&self, stored: &StoredCredentials) -> bool {
-        refresh_token_secret(stored).as_deref() == self.refresh_token.as_deref()
+        access_token_of(stored) == self.access_token.as_deref().map(String::as_str)
+            && refresh_token_secret(stored).as_deref() == self.refresh_token.as_deref()
             && stored.token_received_at == self.token_received_at
     }
+}
+
+fn access_token_of(creds: &StoredCredentials) -> Option<&str> {
+    use oauth2::TokenResponse as _;
+    creds
+        .token_response
+        .as_ref()
+        .map(|t| t.access_token().secret().as_str())
 }
 
 /// The refresh behind the guard rmcp holds now.
