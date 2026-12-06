@@ -225,7 +225,9 @@ jobs:
       # credentials.enc, `auto` reads the key item once (never creates it) and
       # reports `keychain reason=default` only when the binary links the OS
       # store, main() allowed it and the OS store answered. A build without
-      # `os-keychain` reports `file reason=not-built`.
+      # `os-keychain` reports `file reason=not-built`. A key item query that
+      # fails is a failed check, never "no item": `security` exits 44 when no
+      # item matches, `cmdkey` non-zero when it cannot list.
       - name: Check credential store selection
         if: runner.os != 'Linux'
         shell: bash
@@ -244,9 +246,21 @@ jobs:
             || { echo "::error::expected '$EXPECTED_STORE', got '$GOT'"; exit 1; }
           [ ! -e "$AGENT_HOME/credentials.enc" ] \
             || { echo "::error::reporting the store created credentials.enc"; exit 1; }
-          if [ "$RUNNER_OS" = macOS ] && security find-generic-password -s mlx-agent >/dev/null 2>&1; then
-            echo "::error::reporting the store created a keychain item"
-            exit 1
+          if [ "$RUNNER_OS" = macOS ]; then
+            QUERY_RC=0
+            QUERY_ERROR="$(security find-generic-password -s mlx-agent 2>&1 >/dev/null)" || QUERY_RC=$?
+            case "$QUERY_RC" in
+              0) echo "::error::reporting the store created a keychain item"; exit 1 ;;
+              44) ;;
+              *) echo "::error::the keychain query failed (security exit $QUERY_RC): $QUERY_ERROR"; exit 1 ;;
+            esac
+          else
+            LISTED="$(MSYS_NO_PATHCONV=1 cmdkey /list)" \
+              || { echo "::error::the Credential Manager query failed: $LISTED"; exit 1; }
+            if grep -qF 'mlx-agent:credentials-key:' <<<"$LISTED"; then
+              echo "::error::reporting the store created a Credential Manager item"
+              exit 1
+            fi
           fi
           rm -rf "$AGENT_HOME"
 
