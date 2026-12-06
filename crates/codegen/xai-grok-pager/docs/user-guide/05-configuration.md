@@ -331,7 +331,7 @@ Priority for `[mcp_servers]` and `[plugins]`: `.mlx-agent/config.toml` (current 
 store = "auto"   # "auto" (default), "keychain", or "file"
 ```
 
-Where MCP OAuth tokens and stored env/header values live. `auto` uses `credentials.enc` with its key in the macOS keychain or Windows Credential Manager, and `credentials.json` (`0600`) on Linux. `keychain` fails instead of falling back to a file; `file` always uses `credentials.json`. Read from the user `config.toml`, `managed_config.toml`, and `requirements.toml`, never from project files or `GROK_CONFIG`. `MLX_AGENT_CREDENTIALS_STORE` overrides it. Details: [Secrets and the credential store](07-mcp-servers.md#secrets-and-the-credential-store).
+Where MCP OAuth tokens and stored env/header values live. `auto` uses `credentials.enc` with its key in the macOS keychain, Windows Credential Manager, or the Linux Secret Service (GNOME Keyring), and `credentials.json` (`0600`) when the keychain does not answer on a first run. `keychain` fails instead of falling back to a file; `file` always uses `credentials.json`. Read from the user `config.toml`, `managed_config.toml`, and `requirements.toml`, never from project files or `GROK_CONFIG`. `MLX_AGENT_CREDENTIALS_STORE` overrides it. Details: [Secrets and the credential store](07-mcp-servers.md#secrets-and-the-credential-store).
 
 ### Subagents
 
@@ -749,8 +749,8 @@ The runtime binary preserves `GROK_*` and `XAI_API_KEY` environment variable nam
 | `~/.mlx-agent/requirements.toml` | Optional local policy constraints (user home) |
 | `/etc/grok/managed_config.toml` | Optional system-wide local defaults (Unix) |
 | `/etc/grok/requirements.toml` | Optional system-wide local policy constraints (Unix) |
-| `~/.mlx-agent/credentials.enc` | MCP OAuth tokens and secret env/header values, encrypted with a key in the macOS keychain or Windows Credential Manager |
-| `~/.mlx-agent/credentials.json` | The same, as plaintext (`0600`), on Linux or with `[credentials] store = "file"` |
+| `~/.mlx-agent/credentials.enc` | MCP OAuth tokens and secret env/header values, encrypted with a key in the macOS keychain, Windows Credential Manager, or the Linux Secret Service |
+| `~/.mlx-agent/credentials.json` | The same, as plaintext (`0600`), with `[credentials] store = "file"`, in a build without `os-keychain`, or when the keychain did not answer on the first run |
 | `~/.mlx-agent/credentials.lock` | Lock that serializes credential store writes across processes |
 | `~/.mlx-agent/sessions/` | Persisted sessions (organized by working directory) |
 | `~/.mlx-agent/skills/` | User-scoped skill definitions |

@@ -348,9 +348,9 @@ OAuth tokens, the secret values of `env` and `headers`, and model API keys (`mlx
 |----------|---------------|-------|
 | macOS | Keychain | `credentials.enc`, encrypted (ChaCha20-Poly1305) with a 32-byte key kept in the login keychain (service `mlx-agent`, account `credentials-key:v1:<id of this agent home>`, not synced to iCloud) |
 | Windows | Keychain | `credentials.enc`, with the key in Windows Credential Manager (generic credential `mlx-agent:credentials-key:v1:<id>`, local machine) |
-| Linux | File | `credentials.json`, plaintext JSON with owner-only permissions (`0600`) |
+| Linux | Keychain | `credentials.enc`, with the key in the Secret Service of your desktop session (GNOME Keyring on DGX OS: an item in the default keyring, normally "Login", labeled `mlx-agent credentials key`, attributes `service=mlx-agent`, `account=credentials-key:v1:<id>`) |
 
-`credentials.lock` beside them serializes every write across processes. When `credentials.json` or `credentials.enc` is a symlink, a write goes through it only when the file it points to is inside the same agent home; any other link is replaced by a file of this home, and the log names the file it pointed to, which is left as it was (it may be another agent home's store, which that home's lock guards). The keychain store needs a build with the `os-keychain` cargo feature: the released macOS and Windows binaries have it, a plain `cargo build` does not, and such a build uses `credentials.json` on every platform. An agent home inside a temp directory (the system temp dir such as `$TMPDIR` or `%TEMP%`, `/tmp`, `/var/folders`) never uses the keychain.
+`credentials.lock` beside them serializes every write across processes. When `credentials.json` or `credentials.enc` is a symlink, a write goes through it only when the file it points to is inside the same agent home; any other link is replaced by a file of this home, and the log names the file it pointed to, which is left as it was (it may be another agent home's store, which that home's lock guards). The keychain store needs a build with the `os-keychain` cargo feature: the released macOS, Windows and Linux binaries have it, a plain `cargo build` does not, and such a build uses `credentials.json` on every platform. An agent home inside a temp directory (the system temp dir such as `$TMPDIR` or `%TEMP%`, `/tmp`, `/var/folders`) never uses the keychain.
 
 The old `mcp_credentials.json` is not read. The first time the store opens, it deletes that file and tells you once: "MCP sign-ins were reset by the credential store change; sign in again." If that file was a symlink or had other hard links, only that name is removed, and you are also told once where the old tokens stay in plaintext: "A plaintext copy of your MCP sign-ins remains at <path>; delete it." (for hard links: "remains under another name (a hard link) of <path>"). Delete it yourself.
 
@@ -364,14 +364,16 @@ Each of these store notices is told once per process, by whichever surface asks 
 store = "auto"        # "auto" (default), "keychain", or "file"
 ```
 
-- `auto` uses the keychain on macOS and Windows and `credentials.json` on Linux. On the first run, when the keychain does not answer (for example a locked keychain over SSH), `auto` uses `credentials.json`; once the keychain answers later, the entries in `credentials.json` are moved into `credentials.enc` and the plain file is deleted. If `credentials.json` was a symlink or had other hard links, only that name is removed; the file it pointed to (or its other names) still holds the plaintext, and you are told once: "A plaintext copy of your MCP sign-ins and secret values remains at <path>; delete it." Delete it yourself.
-- `keychain` fails with an error when the keychain cannot be used (Linux, a build without `os-keychain`, a temp-dir home). It never falls back to a file.
+- `auto` uses the keychain. On the first run, when the keychain does not answer (for example a locked keychain over SSH, or on Linux an SSH login with no desktop session), `auto` uses `credentials.json`; once the keychain answers later, the entries in `credentials.json` are moved into `credentials.enc` and the plain file is deleted. If `credentials.json` was a symlink or had other hard links, only that name is removed; the file it pointed to (or its other names) still holds the plaintext, and you are told once: "A plaintext copy of your MCP sign-ins and secret values remains at <path>; delete it." Delete it yourself.
+- `keychain` fails with an error when the keychain cannot be used (a build without `os-keychain`, a temp-dir home). It never falls back to a file.
 - `file` keeps everything in `credentials.json`. While a `credentials.enc` exists, a `file` store refuses to read or write and asks you to run `mlx-agent secrets reset`; reset (or remove the setting) first.
 - The environment variable `MLX_AGENT_CREDENTIALS_STORE=keychain|file` overrides the setting (`memory` exists for tests). Project `.mlx-agent/config.toml` files and `GROK_CONFIG` cannot set the store.
 
 Once `credentials.enc` exists, a locked keychain or a refused access prompt is an error (`credentials_locked`), never a quiet switch to a plaintext file. Unlock the keychain and retry. On macOS the keychain answers "locked" also when it cannot show its access prompt in this session (an SSH login): run `security unlock-keychain`, or run `mlx-agent` from the desktop session.
 
 On macOS the key item's access list names the `mlx-agent` program that created it, by its code signature; another program that asks for the key gets a keychain prompt.
+
+Windows Credential Manager and the Linux Secret Service have no per-program access list: any program you run can read the key item while you are logged in (`mcp doctor` shows `user-readable`). On Linux a locked login keyring (for example after an automatic login) shows the desktop's unlock prompt the first time the store needs the key; over SSH, the keyring of your logged-in desktop session is used.
 
 ### Secret refs
 
@@ -414,7 +416,7 @@ A server whose ref cannot be resolved does not start and reports a status; other
 | Status | Meaning | What to do |
 |--------|---------|------------|
 | `needs_secret` | No stored value matches the ref (other file, server, or destination) | Set the value again with `mlx-agent mcp add` |
-| `credentials_locked` | The keychain is locked, refused access, or did not answer in 8 s; on macOS also a keychain that cannot show its access prompt (an SSH login, no GUI session); on Windows also a logon session with no Credential Manager (an SSH key logon or a service) | Unlock the keychain and retry (on macOS over SSH, `security unlock-keychain`); otherwise run `mlx-agent` from the desktop session |
+| `credentials_locked` | The keychain is locked, refused access, or did not answer in 8 s; on macOS also a keychain that cannot show its access prompt (an SSH login, no GUI session); on Windows also a logon session with no Credential Manager (an SSH key logon or a service); on Linux also an unlock prompt that was dismissed or could not show, or a login with no Secret Service (no session bus or no login keyring, for example SSH with no desktop session) | Unlock the keychain and retry (on macOS over SSH, `security unlock-keychain`; on Linux, unlock the login keyring in the desktop session); otherwise run `mlx-agent` from the desktop session |
 | `credentials_moved` | `credentials.enc` was written by another agent home (copied or moved) | `mlx-agent secrets rekey` (or `reset` if that home's key is gone) |
 | `credentials_reset` | The keychain lost the key; the unreadable file was set aside as `credentials.enc.orphan-<time>` | Sign in and set the values again |
 | `credentials_store_changed` | `credentials.enc` exists but this process uses the file store | Restart, or `mlx-agent secrets reset` when you chose `file` |

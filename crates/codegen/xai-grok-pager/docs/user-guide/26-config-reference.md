@@ -85,7 +85,7 @@ User-level configuration lives in `$GROK_HOME/config.toml` (default `$HOME/.mlx-
 
 | Key | Type / Values | Requirements | Managed | Details |
 | --- | --- | --- | --- | --- |
-| `credentials.store` | `auto / keychain / file` | `yes` | `user` | Where MCP OAuth tokens and secret env/header values live: `auto` (default) = `credentials.enc` with its key in the macOS keychain / Windows Credential Manager, `credentials.json` on Linux; `keychain` errors instead of falling back; `file` = `credentials.json` (`0600`). `MLX_AGENT_CREDENTIALS_STORE` overrides it. Not read from project files or `GROK_CONFIG`. |
+| `credentials.store` | `auto / keychain / file` | `yes` | `user` | Where MCP OAuth tokens and secret env/header values live: `auto` (default) = `credentials.enc` with its key in the macOS keychain / Windows Credential Manager / Linux Secret Service, `credentials.json` when that keychain does not answer on a first run; `keychain` errors instead of falling back; `file` = `credentials.json` (`0600`). `MLX_AGENT_CREDENTIALS_STORE` overrides it. Not read from project files or `GROK_CONFIG`. |
 
 ### `dashboard`
 

@@ -244,7 +244,7 @@ Remote HTTP and SSE MCP servers configured under `[mcp_servers.<name>]` support 
 - **Token file (`bearer_token_file`):** Points to an absolute or `~/` file path that `mlx-agent` re-reads on every request (whitespace trimmed), allowing an external credential helper or sidecar to rotate short-lived tokens atomically without restarting.
 - **MCP OAuth:** For OAuth-enabled remote MCP servers, `mlx-agent` keeps tokens in the credential store.
 
-The credential store is `credentials.enc` in the agent home, encrypted with a key held in the macOS keychain or Windows Credential Manager, and `credentials.json` (owner-only, `0600`) on Linux. `[credentials] store` and `MLX_AGENT_CREDENTIALS_STORE` choose it. Configured headers are not sent on a redirect to another scheme, host, or port. See [Secrets and the credential store](07-mcp-servers.md#secrets-and-the-credential-store).
+The credential store is `credentials.enc` in the agent home, encrypted with a key held in the macOS keychain, Windows Credential Manager, or the Linux Secret Service (GNOME Keyring); `credentials.json` (owner-only, `0600`) is the file store, used when the keychain cannot be. `[credentials] store` and `MLX_AGENT_CREDENTIALS_STORE` choose it. Configured headers are not sent on a redirect to another scheme, host, or port. See [Secrets and the credential store](07-mcp-servers.md#secrets-and-the-credential-store).
 
 See [MCP Servers](07-mcp-servers.md) for full MCP authentication examples.
 
