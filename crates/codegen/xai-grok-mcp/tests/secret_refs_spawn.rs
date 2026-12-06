@@ -648,17 +648,22 @@ async fn spawn_echoing_server(echo: Echo) -> String {
     format!("http://{addr}/mcp")
 }
 
+/// [`ECHOED`] as written, percent-encoded, and with `+` for its spaces.
+fn echoed_forms() -> [String; 3] {
+    [
+        ECHOED.to_owned(),
+        encode_query_value(ECHOED),
+        encode_query_value(ECHOED).replace("%20", "+"),
+    ]
+}
+
 /// A server's error text that repeats the request, or the stored value itself, reaches no log,
 /// no status and no error with the value in it.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn an_error_text_that_repeats_a_stored_value_never_shows_it() {
     captured_logs();
-    let forms = [
-        ECHOED.to_owned(),
-        encode_query_value(ECHOED),
-        encode_query_value(ECHOED).replace("%20", "+"),
-    ];
+    let forms = echoed_forms();
     for echo in [Echo::BadRequest, Echo::Unchallenged, Echo::JsonRpcError] {
         let base = spawn_echoing_server(echo).await;
         let url = format!("{base}?key={QUERY_REF}&region=eu");
@@ -693,6 +698,66 @@ async fn an_error_text_that_repeats_a_stored_value_never_shows_it() {
                 text.contains("/mcp?key=REDACTED&region=REDACTED"),
                 "{echo:?}: the URL is not redacted: {text}"
             );
+            for form in &forms {
+                assert!(!text.contains(form.as_str()), "{echo:?}: {text}");
+            }
+        }
+    }
+    let logs = String::from_utf8_lossy(&captured_logs().lock().expect("log buffer")).into_owned();
+    for form in &forms {
+        assert!(!logs.contains(form.as_str()), "{form} reached the log");
+    }
+}
+
+/// A server with a stored OAuth sign-in runs on the OAuth transport; the stored header value it
+/// is sent stays out of the error text it writes there too.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_signed_in_server_never_shows_its_stored_header_value_in_error_text() {
+    use xai_grok_mcp::rmcp::transport::auth::CredentialStore as _;
+
+    captured_logs();
+    let forms = echoed_forms();
+    for echo in [Echo::BadRequest, Echo::JsonRpcError] {
+        let url = spawn_echoing_server(echo).await;
+        store_text(
+            KEY_REF,
+            ECHOED,
+            "linear",
+            "user",
+            &http_secret_dest(&url).expect("dest"),
+        );
+        let sign_in: xai_grok_mcp::rmcp::transport::auth::StoredCredentials =
+            serde_json::from_value(json!({
+                "client_id": "c",
+                "token_response": {"access_token": "at-echo", "token_type": "bearer"},
+            }))
+            .expect("stored credentials");
+        xai_grok_mcp::credentials::McpCredentialStoreAdapter::new(
+            "linear".to_owned(),
+            url::Url::parse(&url).expect("url"),
+        )
+        .save(sign_in)
+        .await
+        .expect("seed the sign-in");
+        let server = http(&url, &[("X-Api-Key", KEY_REF)]);
+        let bindings =
+            SecretBindings::new([agent_loaded(&server, SecretOrigin::UserToml, "X-Api-Key")]);
+        let client = start(server, &bindings).await.expect("resolves");
+        assert!(client.has_auth(), "{echo:?}: not on the OAuth transport");
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        client.set_event_tx(Some(events));
+
+        let error = client
+            .ensure_initialized()
+            .await
+            .expect_err("the server refuses the handshake");
+        drop(client);
+
+        let Some(McpClientEvent::HandshakeFailed { reason, .. }) = received.recv().await else {
+            panic!("{echo:?}: no handshake failure was reported");
+        };
+        for text in [reason, error.to_string(), format!("{error:?}")] {
             for form in &forms {
                 assert!(!text.contains(form.as_str()), "{echo:?}: {text}");
             }
