@@ -59,9 +59,9 @@ fn parses_the_vocabulary_a_user_writes() {
 #[test]
 fn value_it_cannot_read_is_named_and_the_ui_table_survives() {
     for (section, expect) in [
-        (r#"{"type": "enabled"}"#, r#"type = "enabled""#),
+        (r#"{"type": "enabled"}"#, "ignored type"),
         (r#"{"type": 7}"#, "ignored type"),
-        (r#"{"items": ["cwd", "brnach"]}"#, r#"items = "brnach""#),
+        (r#"{"items": ["cwd", "brnach"]}"#, "ignored items[1]"),
         (r#"{"items": "cwd"}"#, "ignored items"),
         (r#"{"padding": "2"}"#, "ignored padding"),
         (r#"{"padding": 70000}"#, "ignored padding"),
@@ -73,7 +73,7 @@ fn value_it_cannot_read_is_named_and_the_ui_table_survives() {
     }
 
     for (section, expect) in [
-        ("[status_line]\ntype = \"buitlin\"\n", "type = \"buitlin\""),
+        ("[status_line]\ntype = \"buitlin\"\n", "ignored type"),
         ("status_line = \"builtin\"\n", "must be a table"),
         ("[status_line]\npadding = 2\n", "needs type"),
     ] {
@@ -202,8 +202,21 @@ fn each_problem_is_reported_once_however_the_bad_values_interleave() {
     let ui = ui(r#"{"type": "builtin", "padding": "x", "items": [7, "brnach", 8]}"#).status_line;
     assert_eq!(
         ui.problem(),
-        Some("[ui.status_line] ignored items, items = \"brnach\", padding"),
+        Some("[ui.status_line] ignored items[0], items[1], items[2], padding"),
         "one report per problem, in the order they were found"
+    );
+}
+
+/// A problem names the key, and an `items` entry by its index, never the value it could not use:
+/// the text reaches the log, `inspect` and the row, and a value pasted into the wrong key can be a
+/// credential.
+#[test]
+fn a_problem_never_shows_the_value_it_rejected() {
+    const PASTED: &str = "sk-live-pasted-into-the-wrong-key";
+    let section = format!(r#"{{"type": "{PASTED}", "items": ["cwd", "{PASTED}"]}}"#);
+    assert_eq!(
+        ui(&section).status_line.problem(),
+        Some("[ui.status_line] ignored type, items[1]")
     );
 }
 

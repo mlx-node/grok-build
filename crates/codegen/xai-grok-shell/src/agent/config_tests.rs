@@ -7961,6 +7961,11 @@ fn no_config_load_error_or_warning_holds_a_configured_value() {
         [model_providers.p]
         base_url = "https://x.example/v1"
         context_window = 1000
+
+        [ui.status_line]
+        type = "builtin"
+        items = ["cwd"]
+        command = "x"
         "#,
     )
     .expect("samples parse");
