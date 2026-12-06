@@ -382,7 +382,7 @@ mlx-agent -p "Generate a README" > README.md
 mlx-agent -p "List files" --output-format json | jq -r '.text'
 ```
 
-Credential store notices go to stderr, never stdout, as the run ends, each once: MCP sign-ins reset, a plaintext copy of sign-ins left behind, MCP servers the credential store kept from starting, and secret values still written as text (the same notices the terminal UI shows; see [MCP Servers](07-mcp-servers.md#secrets-and-the-credential-store)). A run that a signal ends prints fewer of them; see [Interrupted Headless Runs](#interrupted-headless-runs).
+Credential store notices go to stderr, never stdout, as the run ends, each once: MCP sign-ins reset, a plaintext copy of sign-ins left behind, MCP servers the credential store kept from starting, and secret values still written as text (the same notices the terminal UI shows; see [MCP Servers](07-mcp-servers.md#secrets-and-the-credential-store)). A run that a signal ends prints fewer of them; see [Interrupted Headless Runs](#interrupted-headless-runs). So does a run that fails before its turn (an unknown `--model`, a session it cannot open) or whose connection to its agent closes: it prints what the credential store did in this run (MCP sign-ins reset, a plaintext copy of secrets left behind), waiting at most 1 second for the store, since the next run could not report it again; MCP servers the store kept from starting and values written as text show on the next run.
 
 ### Standard Input
 

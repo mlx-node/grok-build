@@ -1,7 +1,8 @@
 //! The credential notices of a `-p` run: what the terminal UI shows in the session (sign-ins
 //! reset, a plaintext copy left behind, servers the credential store kept from starting, values
-//! written as text), each once on stderr. Stdout is the run's machine output. A run a signal ends
-//! prints only the notices of its own credential store.
+//! written as text), each once on stderr. Stdout is the run's machine output. A run a signal ends,
+//! that fails before its turn, or that loses its agent connection prints only the notices of its
+//! own credential store.
 
 use std::io::Write;
 use std::time::Duration;
@@ -40,10 +41,10 @@ pub(crate) async fn write_credential_notices_until(
     }
 }
 
-/// Print the notices of this process's own credential store on stderr, without asking the agent:
-/// for a run a signal ends. A plaintext copy of secrets that a store move left behind is told
-/// nowhere else, and the next run cannot find it again; servers that did not start and values
-/// written as text show again on the next run.
+/// Print the notices of this process's own credential store that are still owed on stderr, without
+/// asking the agent: for a run that did not end with [`print_credential_notices`]. A plaintext copy
+/// of secrets that a store move left behind is told nowhere else, and the next run cannot find it
+/// again; servers that did not start and values written as text show again on the next run.
 pub(crate) async fn print_store_notices() {
     let deadline = tokio::time::Instant::now() + CREDENTIAL_NOTICES_TIMEOUT;
     write_store_notices_until(

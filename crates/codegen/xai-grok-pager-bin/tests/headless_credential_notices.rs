@@ -1,6 +1,6 @@
 //! A `-p` run prints the credential notices of its session on stderr as it ends, also when a signal
-//! ends it; stdout stays the run's own output. The test env pins the file store; the real keychain
-//! is never reached.
+//! ends it or it fails before its turn; stdout stays the run's own output. The test env pins the
+//! file store; the real keychain is never reached.
 
 use xai_grok_test_support::{
     MockInferenceServer, TestSandbox, agent_tokio_command_at, run_headless_in_sandbox_borrowed,
@@ -101,7 +101,7 @@ impl StoreMovingRun {
 
     /// Sends `signal` once the store has deleted the old file; the exit code, stdout and stderr.
     async fn signal_once_the_store_opened(
-        mut self,
+        self,
         signal: libc::c_int,
     ) -> (Option<i32>, String, String) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -115,13 +115,17 @@ impl StoreMovingRun {
         let pid = libc::pid_t::try_from(self.run.pid().expect("the run is still going"))
             .expect("pid fits");
         assert_eq!(0, unsafe { libc::kill(pid, signal) });
+        self.exit().await
+    }
 
+    /// Waits for the run to exit; the exit code, stdout and stderr.
+    async fn exit(mut self) -> (Option<i32>, String, String) {
         let status = self
             .run
             .wait_with_deadline(std::time::Duration::from_secs(60))
             .await
             .expect("wait")
-            .expect("the run exits on the signal");
+            .expect("the run exits");
         let stdout = self.stdout.await.expect("stdout task").expect("stdout");
         let stderr = self.stderr.await.expect("stderr task").expect("stderr");
         (status.code(), stdout, stderr)
@@ -184,6 +188,30 @@ async fn a_p_run_ended_by_a_signal_before_its_turn_prints_the_credential_store_n
     let (code, stdout, stderr) = run.signal_once_the_store_opened(libc::SIGTERM).await;
 
     assert_eq!(Some(143), code, "stderr:\n{stderr}");
+    assert_the_store_notice_once(&stdout, &stderr);
+    assert!(!server.has_chat_completion_request());
+}
+
+/// A run that fails before its turn never asks the agent for its notices, and still prints what
+/// its credential store did. `--model` names a model the catalog lacks; the catalog fetch the
+/// provider holds keeps the run going until its bounded wait ends, long after the store opened.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_p_run_that_fails_before_its_turn_prints_the_credential_store_notices() {
+    let server = MockInferenceServer::start()
+        .await
+        .expect("start mock server");
+    server.set_hang(true);
+    let run = StoreMovingRun::start(&server, &["-p", "say hello", "--model", "no-such-model"]);
+    let legacy = run.legacy.clone();
+
+    let (code, stdout, stderr) = run.exit().await;
+
+    assert_eq!(Some(1), code, "stderr:\n{stderr}");
+    assert!(
+        !legacy.exists(),
+        "the run never opened its credential store; stderr:\n{stderr}"
+    );
     assert_the_store_notice_once(&stdout, &stderr);
     assert!(!server.has_chat_completion_request());
 }

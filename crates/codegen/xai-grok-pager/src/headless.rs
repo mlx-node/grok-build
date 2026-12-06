@@ -797,7 +797,19 @@ fn headless_materialize_ctx(
     }
 }
 /// Run a headless single-turn prompt: spawn the agent, drive the ACP lifecycle, stream to stdout.
+/// However the run ends, the notices this process's credential store still owes go to stderr: a
+/// run that fails before its turn or loses its agent connection never asks the agent for them.
 pub async fn run_single_turn(
+    prompt: Option<HeadlessPrompt>,
+    verbatim: bool,
+    options: HeadlessOptions,
+) -> Result<()> {
+    let outcome = run_turn(prompt, verbatim, options).await;
+    credential_notices::print_store_notices().await;
+    outcome
+}
+
+async fn run_turn(
     prompt: Option<HeadlessPrompt>,
     verbatim: bool,
     options: HeadlessOptions,
