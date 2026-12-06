@@ -22,5 +22,9 @@ tracing = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 
+[target.'cfg(unix)'.dev-dependencies]
+# Sets a permissive umask in the file-mode test.
+libc = { workspace = true }
+
 [lints]
 workspace = true

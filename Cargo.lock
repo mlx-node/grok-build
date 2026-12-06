@@ -10506,6 +10506,7 @@ name = "xai-grok-session-events"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "libc",
  "serde",
  "serde_json",
  "strum",
