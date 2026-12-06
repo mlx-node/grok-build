@@ -10,6 +10,7 @@ use xai_grok_config::CredentialStoreSetting;
 use xai_grok_secrets::{CredentialStore, LOCK_FILE, PLAINTEXT_FILE, open_at};
 
 use super::*;
+use crate::token_task::tests::{Spent, cancel_once_the_endpoint_has, rotating_identity_provider};
 
 fn file_store(home: &Path) -> CredentialStore {
     open_at(home, CredentialStoreSetting::File).unwrap()
@@ -940,53 +941,10 @@ fn an_entry_in_the_rmcp_0_17_shape_still_decodes() {
     assert!(creds.token_received_at.is_none());
 }
 
-/// A token endpoint that rotates the refresh token on every use and rejects a spent one with
-/// `invalid_grant`, like IdPs with refresh-token rotation. Slow enough that two refreshers overlap.
-/// A request is answered in full even when its client hangs up, as an IdP does.
-async fn rotating_token_endpoint() -> (String, Arc<parking_lot::Mutex<Vec<String>>>) {
-    use axum::response::IntoResponse as _;
-
-    let spent = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
-    let current = Arc::new(tokio::sync::Mutex::new(0u32));
-    let seen = Arc::clone(&spent);
-    let app = axum::Router::new().route(
-        "/token",
-        axum::routing::post(move |body: axum::body::Bytes| {
-            let seen = Arc::clone(&seen);
-            let current = Arc::clone(&current);
-            let answer = async move {
-                let refresh = url::form_urlencoded::parse(&body)
-                    .find(|(k, _)| k == "refresh_token")
-                    .map(|(_, v)| v.into_owned())
-                    .unwrap_or_default();
-                seen.lock().push(refresh.clone());
-                let mut generation = current.lock().await;
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                if refresh != format!("rt-{generation}") {
-                    return (
-                        axum::http::StatusCode::BAD_REQUEST,
-                        axum::Json(serde_json::json!({"error": "invalid_grant"})),
-                    )
-                        .into_response();
-                }
-                *generation += 1;
-                axum::Json(serde_json::json!({
-                    "access_token": format!("at-{generation}"),
-                    "token_type": "Bearer",
-                    "expires_in": 3600,
-                    "refresh_token": format!("rt-{generation}"),
-                }))
-                .into_response()
-            };
-            async move { tokio::spawn(answer).await.unwrap() }
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (format!("http://{addr}/token"), spent)
+/// The token endpoint of [`rotating_identity_provider`].
+async fn rotating_token_endpoint() -> (String, Spent) {
+    let (origin, spent) = rotating_identity_provider().await;
+    (format!("{origin}/token"), spent)
 }
 
 /// One agent process: its own manager and adapter over the shared store.
@@ -1124,27 +1082,6 @@ fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs()
-}
-
-/// Polls `work` until the token endpoint has received `requests` refresh requests, then drops it:
-/// the caller gives up while the identity provider is still answering.
-async fn cancel_once_the_endpoint_has(
-    work: impl std::future::Future,
-    spent: &parking_lot::Mutex<Vec<String>>,
-    requests: usize,
-) {
-    tokio::pin!(work);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while spent.lock().len() < requests {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the token request never arrived"
-        );
-        tokio::select! {
-            _ = &mut work => panic!("finished before the token endpoint answered"),
-            () = tokio::time::sleep(Duration::from_millis(5)) => {}
-        }
-    }
 }
 
 /// The next refresher, in another process, must find the rotated token and spend it, not the

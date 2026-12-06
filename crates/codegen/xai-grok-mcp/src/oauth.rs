@@ -93,13 +93,14 @@ pub(crate) async fn authenticate_mcp_server_dedup(
             loop {
                 let snapshot = rx.borrow_and_update().clone();
                 if let Some(result) = snapshot {
-                    if result.is_ok() {
-                        let mut mgr = auth_manager.lock().await;
-                        if !ensure_oauth_ready(server_name, &mut mgr).await.hydrated {
-                            return Err(format!(
-                                "Auth for '{server_name}' completed elsewhere but this manager failed to hydrate the stored credentials"
-                            ));
-                        }
+                    if result.is_ok()
+                        && !crate::token_task::ready(server_name, auth_manager)
+                            .await
+                            .hydrated
+                    {
+                        return Err(format!(
+                            "Auth for '{server_name}' completed elsewhere but this manager failed to hydrate the stored credentials"
+                        ));
                     }
                     return result;
                 }
@@ -198,23 +199,19 @@ async fn authenticate_with_fs_lock(
     }
     let _lock_guard = lock_file;
 
-    let readiness = {
-        let mut mgr = auth_manager.lock().await;
-        let readiness = ensure_oauth_ready(server_name, &mut mgr).await;
-        if readiness.hydrated {
-            let token_after = stored_access_token(server_name, server_url)
-                .await
-                .map_err(|e| e.to_string())?;
-            if token_after.is_some() && token_after != token_before {
-                tracing::info!(
-                    server = server_name,
-                    "Another process already authenticated; reusing fresh token"
-                );
-                return Ok(());
-            }
+    let readiness = crate::token_task::ready(server_name, auth_manager).await;
+    if readiness.hydrated {
+        let token_after = stored_access_token(server_name, server_url)
+            .await
+            .map_err(|e| e.to_string())?;
+        if token_after.is_some() && token_after != token_before {
+            tracing::info!(
+                server = server_name,
+                "Another process already authenticated; reusing fresh token"
+            );
+            return Ok(());
         }
-        readiness
-    };
+    }
 
     run_browser_auth_flow(
         server_name,
@@ -323,6 +320,7 @@ pub(crate) struct OauthReadiness {
 
 /// The one prelude to `refresh_token`: bounded discovery (degrading to held metadata), then hydrate the oauth client from the store.
 /// The sole caller of `initialize_from_store`; discovery runs at most once per flow.
+/// Runs inside a token task ([`crate::token_task::ready`]): the token requests after it reuse the connections its discovery opened.
 pub(crate) async fn ensure_oauth_ready(
     server_name: &str,
     mgr: &mut AuthorizationManager,
@@ -972,5 +970,66 @@ mod tests {
         };
         assert_eq!(saved["token_response"]["access_token"], "at-signed-in");
         assert_eq!(saved["token_response"]["refresh_token"], "rt-signed-in");
+    }
+
+    /// A sign-in that finds a stored refresh token discovers the authorization server, then
+    /// refreshes instead of opening the browser. The session closes while the identity provider
+    /// answers: the rotated token is still stored, though the refresh runs on a connection
+    /// discovery left in the manager's pool.
+    #[cfg(unix)]
+    #[test]
+    fn a_sign_in_refresh_outlives_the_session_runtime_that_ran_its_discovery() {
+        use crate::token_task::tests::{SignedIn, close_the_session_during_the_token_request};
+
+        crate::isolate_grok_home_for_tests();
+        let server = "sign-in-refresh";
+        let signed_in = SignedIn::new(server);
+        let (manager, _) = signed_in.manager();
+        let manager = Arc::new(Mutex::new(manager));
+        let url = signed_in.url.to_string();
+
+        close_the_session_during_the_token_request(
+            authenticate_mcp_server_dedup(server, &url, &manager, None, false),
+            &signed_in.spent,
+        );
+
+        crate::token_task::wait_for_running(std::time::Duration::from_secs(5));
+        assert_eq!(signed_in.stored_refresh_token().as_deref(), Some("rt-1"));
+    }
+
+    /// A caller that waited for another sign-in of the server loads it into its own manager, and
+    /// the session goes on to refresh with it. It closes while the identity provider answers: the
+    /// rotated token is still stored.
+    #[test]
+    fn a_refresh_after_waiting_for_a_sign_in_outlives_the_session_runtime() {
+        use crate::token_task::tests::{SignedIn, close_the_session_during_the_token_request};
+
+        let server = "waited-for-sign-in";
+        let signed_in = SignedIn::new(server);
+        let (manager, _) = signed_in.manager();
+        let manager = Arc::new(Mutex::new(manager));
+        let url = signed_in.url.to_string();
+        let (signed_in_elsewhere, rx) = watch::channel(Some(Ok(())));
+
+        close_the_session_during_the_token_request(
+            async {
+                IN_FLIGHT_AUTH.lock().await.insert(
+                    server.to_string(),
+                    InFlightEntry {
+                        rx,
+                        generation: u64::MAX,
+                    },
+                );
+                authenticate_mcp_server_dedup(server, &url, &manager, None, false)
+                    .await
+                    .expect("the other sign-in succeeded");
+                crate::token_task::refresh(&manager).await
+            },
+            &signed_in.spent,
+        );
+        drop(signed_in_elsewhere);
+
+        crate::token_task::wait_for_running(std::time::Duration::from_secs(5));
+        assert_eq!(signed_in.stored_refresh_token().as_deref(), Some("rt-1"));
     }
 }

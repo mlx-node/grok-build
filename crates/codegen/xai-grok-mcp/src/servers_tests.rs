@@ -6082,3 +6082,85 @@ fn mcp_target_str_redacts_query_values() {
         mcp_target_str(&server)
     );
 }
+
+/// A reauth discovers the authorization server, then refreshes, and the session closes while the
+/// identity provider answers the refresh: the rotated token is still stored. The refresh runs on a
+/// connection discovery left in the manager's pool, so discovery must not run on the session's
+/// runtime either.
+#[test]
+fn a_reauth_refresh_outlives_the_session_runtime_that_ran_its_discovery() {
+    use crate::token_task::tests::{SignedIn, close_the_session_during_the_token_request};
+
+    for force in [None, Some(false)] {
+        let signed_in = SignedIn::new("gh");
+        let (manager, observed) = signed_in.manager();
+        let client = McpClient::new_http_auth(
+            "gh".to_string(),
+            HttpConfig {
+                url: signed_in.url.to_string(),
+                ..HttpConfig::default()
+            },
+            Arc::new(tokio::sync::Mutex::new(manager)),
+            observed,
+            None,
+            None,
+            None,
+        );
+
+        close_the_session_during_the_token_request(
+            async {
+                match force {
+                    None => client.try_reauth_from_disk().await,
+                    Some(force) => client.force_reauth(force).await,
+                }
+            },
+            &signed_in.spent,
+        );
+
+        crate::token_task::wait_for_running(std::time::Duration::from_secs(5));
+        assert_eq!(
+            signed_in.stored_refresh_token().as_deref(),
+            Some("rt-1"),
+            "force_reauth: {force:?}"
+        );
+    }
+}
+
+/// A headless session finds an expired sign-in, discovers the authorization server and refreshes
+/// before it connects; it closes while the identity provider answers the refresh, and the rotated
+/// token is still stored.
+#[test]
+fn a_headless_probe_refresh_outlives_the_session_runtime_that_ran_its_discovery() {
+    use crate::token_task::tests::{
+        close_the_session_during_the_token_request, rotating_identity_provider, unspent_sign_in,
+    };
+    use rmcp::transport::auth::CredentialStore as _;
+
+    crate::isolate_grok_home_for_tests();
+    let server = "headless-probe-refresh";
+    let idp = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (origin, spent) = idp.block_on(rotating_identity_provider());
+    let url = url::Url::parse(&format!("{origin}/mcp")).unwrap();
+    idp.block_on(
+        crate::credentials::McpCredentialStoreAdapter::new(server.to_string(), url.clone())
+            .save(unspent_sign_in(true)),
+    )
+    .unwrap();
+
+    close_the_session_during_the_token_request(
+        discover_and_prepare_auth(server, url.as_str(), OauthInteractivity::NonInteractive),
+        &spent,
+    );
+
+    crate::token_task::wait_for_running(std::time::Duration::from_secs(5));
+    use oauth2::TokenResponse as _;
+    let stored = crate::credentials::load_sign_in(server, &url)
+        .unwrap()
+        .and_then(|c| c.token_response)
+        .and_then(|t| t.refresh_token().map(|r| r.secret().clone()));
+    assert_eq!(stored.as_deref(), Some("rt-1"));
+}

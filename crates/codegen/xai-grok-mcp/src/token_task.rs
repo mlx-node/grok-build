@@ -11,6 +11,11 @@
 //! The tasks run on a runtime of their own, not the caller's: each session runs on a runtime that
 //! goes with the session, and would take the task with it. An orderly exit waits for them
 //! ([`finish_at_exit`]).
+//!
+//! Discovery and the load from the store before a token request run there too ([`ready`]). The
+//! manager's discovery and token requests share one connection pool, and a pooled connection is
+//! served by the runtime that opened it: a token request on a connection a session opened dies
+//! with the session, after the identity provider has spent what it sent.
 
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -19,6 +24,8 @@ use futures::future::BoxFuture;
 use oauth2::TokenResponse as _;
 use rmcp::transport::auth::{AuthError, AuthorizationManager};
 use tokio::sync::Mutex;
+
+use crate::oauth::OauthReadiness;
 
 pub(crate) type SharedManager = Arc<Mutex<AuthorizationManager>>;
 
@@ -115,6 +122,19 @@ pub(crate) fn wait_for_running(bound: Duration) -> bool {
     left == 0
 }
 
+/// [`ensure_oauth_ready`](crate::oauth::ensure_oauth_ready) in a token task.
+pub(crate) async fn ready(server_name: &str, manager: &SharedManager) -> OauthReadiness {
+    let server_name = server_name.to_owned();
+    run(manager, move |m| {
+        Box::pin(async move { Ok(crate::oauth::ensure_oauth_ready(&server_name, m).await) })
+    })
+    .await
+    .unwrap_or_else(|e| OauthReadiness {
+        discovery: Err(e),
+        hydrated: false,
+    })
+}
+
 /// The stored access token, refreshed first when it has expired or is about to.
 pub(crate) async fn access_token(manager: &SharedManager) -> Result<String, AuthError> {
     run(manager, |m| Box::pin(m.get_access_token())).await
@@ -144,3 +164,7 @@ pub(crate) async fn refreshed_access_token(manager: &SharedManager) -> Result<St
     })
     .await
 }
+
+#[cfg(test)]
+#[path = "token_task_tests.rs"]
+pub(crate) mod tests;

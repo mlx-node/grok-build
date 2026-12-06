@@ -2337,10 +2337,10 @@ async fn discover_and_prepare_auth(
         }
     };
     manager.set_credential_store(adapter);
+    let manager = Arc::new(tokio::sync::Mutex::new(manager));
 
-    let ready = crate::oauth::ensure_oauth_ready(server_name, &mut manager).await;
+    let ready = crate::token_task::ready(server_name, &manager).await;
     if ready.hydrated {
-        let manager = Arc::new(tokio::sync::Mutex::new(manager));
         if mode == OauthInteractivity::NonInteractive
             && let Err(e) = crate::token_task::access_token(&manager).await
         {
@@ -2368,10 +2368,7 @@ async fn discover_and_prepare_auth(
                 server = server_name,
                 "Server supports OAuth but has no stored tokens"
             );
-            OauthProbeOutcome::Resolved(HttpAuthDecision::ManagerReady {
-                manager: Arc::new(tokio::sync::Mutex::new(manager)),
-                observed,
-            })
+            OauthProbeOutcome::Resolved(HttpAuthDecision::ManagerReady { manager, observed })
         }
         Err(rmcp::transport::auth::AuthError::NoAuthorizationSupport) => {
             tracing::debug!(server = server_name, "Server does not support OAuth");
@@ -3448,6 +3445,29 @@ impl McpClient {
         self.auth_manager.is_some()
     }
 
+    /// Discovery and the load from the store in a token task ([`crate::token_task::ready`]).
+    /// `(hydrated, fresh)`: `fresh` when the load found an access token other than the one this
+    /// client was last served.
+    async fn ready_from_store(&self, auth_mgr: &crate::token_task::SharedManager) -> (bool, bool) {
+        let server_name = self.server_name.to_string();
+        let observed = self.observed_token.clone();
+        crate::token_task::run(auth_mgr, move |mgr| {
+            Box::pin(async move {
+                let token_before = observed.as_ref().and_then(|o| o.snapshot());
+                let hydrated = crate::oauth::ensure_oauth_ready(&server_name, mgr)
+                    .await
+                    .hydrated;
+                let token_after = observed.as_ref().and_then(|o| o.snapshot());
+                Ok((
+                    hydrated,
+                    token_after.is_some() && token_after != token_before,
+                ))
+            })
+        })
+        .await
+        .unwrap_or((false, false))
+    }
+
     /// Try to recover tokens from disk or via refresh; no browser flow.
     /// Returns true if valid tokens were found (from another session/process writing to the credential store, or a successful token refresh).
     /// Used by `retry_auth_required_servers` on overlay refresh.
@@ -3456,29 +3476,21 @@ impl McpClient {
             return false;
         };
 
-        {
-            let mut mgr = auth_mgr.lock().await;
-            let token_before = self.observed_token.as_ref().and_then(|o| o.snapshot());
-            let ready = crate::oauth::ensure_oauth_ready(&self.server_name, &mut mgr)
-                .await
-                .hydrated;
-            let token_after = self.observed_token.as_ref().and_then(|o| o.snapshot());
-            if token_after.is_some() && token_after != token_before {
-                tracing::info!(
-                    server = self.server_name.as_str(),
-                    "Loaded fresh tokens from disk"
-                );
-                drop(mgr);
-                self.replace_state(ClientState::Pending(PendingTransport::HttpAuth {
-                    config: config.clone(),
-                    auth_manager: auth_mgr.clone(),
-                }))
-                .await;
-                return true;
-            }
-            if !ready {
-                return false;
-            }
+        let (ready, fresh) = self.ready_from_store(auth_mgr).await;
+        if fresh {
+            tracing::info!(
+                server = self.server_name.as_str(),
+                "Loaded fresh tokens from disk"
+            );
+            self.replace_state(ClientState::Pending(PendingTransport::HttpAuth {
+                config: config.clone(),
+                auth_manager: auth_mgr.clone(),
+            }))
+            .await;
+            return true;
+        }
+        if !ready {
+            return false;
         }
 
         let refresh_ok = crate::token_task::refresh(auth_mgr).await.is_ok();
@@ -3502,28 +3514,19 @@ impl McpClient {
             return false;
         };
 
-        let ready = {
-            let mut mgr = auth_mgr.lock().await;
-            let token_before = self.observed_token.as_ref().and_then(|o| o.snapshot());
-            let ready = crate::oauth::ensure_oauth_ready(&self.server_name, &mut mgr)
-                .await
-                .hydrated;
-            let token_after = self.observed_token.as_ref().and_then(|o| o.snapshot());
-            if token_after.is_some() && token_after != token_before {
-                tracing::info!(
-                    server = self.server_name.as_str(),
-                    "Loaded fresh tokens from disk (background auth or other process)"
-                );
-                drop(mgr);
-                self.replace_state(ClientState::Pending(PendingTransport::HttpAuth {
-                    config: config.clone(),
-                    auth_manager: auth_mgr.clone(),
-                }))
-                .await;
-                return true;
-            }
-            ready
-        };
+        let (ready, fresh) = self.ready_from_store(auth_mgr).await;
+        if fresh {
+            tracing::info!(
+                server = self.server_name.as_str(),
+                "Loaded fresh tokens from disk (background auth or other process)"
+            );
+            self.replace_state(ClientState::Pending(PendingTransport::HttpAuth {
+                config: config.clone(),
+                auth_manager: auth_mgr.clone(),
+            }))
+            .await;
+            return true;
+        }
 
         if ready {
             let refresh_result = crate::token_task::refresh(auth_mgr).await;
