@@ -188,6 +188,20 @@ impl SignedIn {
         (manager, observed)
     }
 
+    /// Another process signs in again: the store holds `at-elsewhere` and `rt-elsewhere`, a refresh
+    /// token the provider never issued.
+    pub(crate) fn sign_in_elsewhere(&self) {
+        let mut sign_in = unspent_sign_in(false);
+        sign_in.token_response = serde_json::from_value(serde_json::json!({
+            "access_token": "at-elsewhere",
+            "token_type": "bearer",
+            "expires_in": 3600,
+            "refresh_token": "rt-elsewhere",
+        }))
+        .unwrap();
+        self.idp.block_on(self.adapter().save(sign_in)).unwrap();
+    }
+
     pub(crate) fn stored_refresh_token(&self) -> Option<String> {
         use oauth2::TokenResponse as _;
         self.idp

@@ -6126,6 +6126,51 @@ fn a_reauth_refresh_outlives_the_session_runtime_that_ran_its_discovery() {
     }
 }
 
+/// A reauth that finds a sign-in another process stored after this client was served takes it as
+/// it is: no refresh spends that sign-in's refresh token.
+#[test]
+fn a_reauth_takes_a_sign_in_stored_elsewhere_without_a_refresh() {
+    use crate::token_task::tests::SignedIn;
+
+    crate::isolate_grok_home_for_tests();
+    for force in [None, Some(false)] {
+        let signed_in = SignedIn::new("gh");
+        let (manager, observed) = signed_in.manager();
+        signed_in.sign_in_elsewhere();
+        let client = McpClient::new_http_auth(
+            "gh".to_string(),
+            HttpConfig {
+                url: signed_in.url.to_string(),
+                ..HttpConfig::default()
+            },
+            Arc::new(tokio::sync::Mutex::new(manager)),
+            observed,
+            None,
+            None,
+            None,
+        );
+
+        let reauthed = signed_in.idp.block_on(async {
+            match force {
+                None => client.try_reauth_from_disk().await,
+                Some(force) => client.force_reauth(force).await,
+            }
+        });
+
+        assert!(reauthed, "force_reauth: {force:?}");
+        assert_eq!(
+            Vec::<String>::new(),
+            *signed_in.spent.lock(),
+            "force_reauth: {force:?}"
+        );
+        assert_eq!(
+            signed_in.stored_refresh_token().as_deref(),
+            Some("rt-elsewhere"),
+            "force_reauth: {force:?}"
+        );
+    }
+}
+
 /// A headless session finds an expired sign-in, discovers the authorization server and refreshes
 /// before it connects; it closes while the identity provider answers the refresh, and the rotated
 /// token is still stored.
