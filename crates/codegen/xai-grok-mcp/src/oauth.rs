@@ -350,7 +350,9 @@ pub(crate) struct OauthReadiness {
 /// The one prelude to `refresh_token`: bounded discovery (degrading to held metadata), then hydrate the oauth client from the store.
 /// The sole caller of `initialize_from_store`; discovery runs at most once per flow.
 /// Runs inside a token task ([`crate::token_task::ready`]): the token requests after it reuse the connections its discovery opened.
-/// A discovery failure is logged through `scrub`: its text holds what the server's metadata says.
+/// Its failures are logged through `scrub`: their text holds what the server's metadata says. So
+/// does a failed load from the store: when discovery failed and no metadata is held, the load runs
+/// discovery a second time.
 pub(crate) async fn ensure_oauth_ready(
     server_name: &str,
     mgr: &mut AuthorizationManager,
@@ -374,7 +376,11 @@ pub(crate) async fn ensure_oauth_ready(
         match tokio::time::timeout(OAUTH_DISCOVERY_TIMEOUT, mgr.initialize_from_store()).await {
             Ok(Ok(hydrated)) => hydrated,
             Ok(Err(e)) => {
-                tracing::warn!(server = server_name, %e, "OAuth client hydration failed");
+                tracing::warn!(
+                    server = server_name,
+                    error = %scrub.text(&e.to_string()),
+                    "OAuth client hydration failed"
+                );
                 false
             }
             Err(_) => {

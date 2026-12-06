@@ -739,13 +739,32 @@ async fn an_error_text_that_repeats_a_stored_value_never_shows_it() {
     }
 }
 
+/// Stores `sign_in` (rmcp's stored credentials as JSON) as the sign-in of `server` at `url`.
+async fn seed_sign_in(server: &str, url: &str, sign_in: Value) {
+    use xai_grok_mcp::rmcp::transport::auth::CredentialStore as _;
+
+    xai_grok_mcp::credentials::McpCredentialStoreAdapter::new(
+        server.to_owned(),
+        url::Url::parse(url).expect("url"),
+    )
+    .save(serde_json::from_value(sign_in).expect("stored credentials"))
+    .await
+    .expect("seed the sign-in");
+}
+
+/// A sign-in whose access token never expires.
+fn lasting_sign_in() -> Value {
+    json!({
+        "client_id": "c",
+        "token_response": {"access_token": "at-echo", "token_type": "bearer"},
+    })
+}
+
 /// A server with a stored OAuth sign-in runs on the OAuth transport; the stored header value it
 /// is sent stays out of the error text it writes there too.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn a_signed_in_server_never_shows_its_stored_header_value_in_error_text() {
-    use xai_grok_mcp::rmcp::transport::auth::CredentialStore as _;
-
     captured_logs();
     let forms = echoed_forms();
     for echo in [Echo::BadRequest, Echo::JsonRpcError] {
@@ -757,19 +776,7 @@ async fn a_signed_in_server_never_shows_its_stored_header_value_in_error_text() 
             "user",
             &http_secret_dest(&url).expect("dest"),
         );
-        let sign_in: xai_grok_mcp::rmcp::transport::auth::StoredCredentials =
-            serde_json::from_value(json!({
-                "client_id": "c",
-                "token_response": {"access_token": "at-echo", "token_type": "bearer"},
-            }))
-            .expect("stored credentials");
-        xai_grok_mcp::credentials::McpCredentialStoreAdapter::new(
-            "linear".to_owned(),
-            url::Url::parse(&url).expect("url"),
-        )
-        .save(sign_in)
-        .await
-        .expect("seed the sign-in");
+        seed_sign_in("linear", &url, lasting_sign_in()).await;
         let server = http(&url, &[("X-Api-Key", KEY_REF)]);
         let bindings =
             SecretBindings::new([agent_loaded(&server, SecretOrigin::UserToml, "X-Api-Key")]);
@@ -1073,6 +1080,51 @@ async fn a_failed_oauth_discovery_never_logs_the_stored_value() {
             "no `{message}` line with the issuer"
         );
     }
+    for form in &forms {
+        assert!(!logs.contains(form.as_str()), "{form} reached the log");
+    }
+}
+
+/// A signed-in server whose OAuth metadata repeats its stored header value: after its handshake
+/// fails, the retry and a later recovery from the store each run discovery and load the sign-in,
+/// which runs discovery once more. None of these failures is logged with the value.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_signed_in_servers_failed_discovery_never_logs_the_stored_value() {
+    captured_logs();
+    let forms = echoed_forms();
+    let url = spawn_issuer_echoing_server().await;
+    store_text(
+        KEY_REF,
+        ECHOED,
+        "linear",
+        "user",
+        &http_secret_dest(&url).expect("dest"),
+    );
+    seed_sign_in("linear", &url, lasting_sign_in()).await;
+    let server = http(&url, &[("X-Api-Key", KEY_REF)]);
+    let bindings =
+        SecretBindings::new([agent_loaded(&server, SecretOrigin::UserToml, "X-Api-Key")]);
+    let client = start(server, &bindings).await.expect("resolves");
+    assert!(client.has_auth(), "not on the OAuth transport");
+
+    client
+        .ensure_initialized()
+        .await
+        .expect_err("the server answers no initialize");
+    assert!(
+        !client.try_reauth_from_disk().await,
+        "the sign-in cannot load without metadata"
+    );
+    drop(client);
+
+    let logs = String::from_utf8_lossy(&captured_logs().lock().expect("log buffer")).into_owned();
+    assert!(
+        logs.lines()
+            .any(|line| line.contains("OAuth client hydration failed")
+                && line.contains("[REDACTED]")),
+        "no `OAuth client hydration failed` line with the issuer"
+    );
     for form in &forms {
         assert!(!logs.contains(form.as_str()), "{form} reached the log");
     }
