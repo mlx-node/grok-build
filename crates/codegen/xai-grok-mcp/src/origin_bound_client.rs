@@ -17,9 +17,9 @@
 //!               │   SameOrigin mode ──► never sent again: the call fails
 //!               ▼
 //!            response, or an error whose URL has its query values, userinfo and fragment
-//!            redacted: the URL may hold a stored secret query value; a response body in an
-//!            error, and a JSON-RPC error answering `initialize`, pass through
-//!            [`ErrorTextScrub`]: a server may repeat the request in them
+//!            redacted: the URL may hold a stored secret query value; a response body or
+//!            `Content-Type` in an error, and a JSON-RPC error answering `initialize`, pass
+//!            through [`ErrorTextScrub`]: a server may repeat the request in them
 //! ```
 
 use std::borrow::Cow;
@@ -272,8 +272,9 @@ impl OriginBoundClient {
     }
 
     /// `error` with the URL a reqwest error names passed through [`redact_url`], or dropped when
-    /// the redacted text is no URL, and a response body passed through [`ErrorTextScrub`]. Runs
-    /// after [`OriginBoundClient::reroute`], which reads the error's source chain.
+    /// the redacted text is no URL, and a response body or `Content-Type` passed through
+    /// [`ErrorTextScrub`]. Runs after [`OriginBoundClient::reroute`], which reads the error's
+    /// source chain.
     fn without_secrets(
         &self,
         error: StreamableHttpError<reqwest::Error>,
@@ -283,6 +284,11 @@ impl OriginBoundClient {
             StreamableHttpError::UnexpectedServerResponse(text) => {
                 return StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
                     self.scrub.text(&text),
+                ));
+            }
+            StreamableHttpError::UnexpectedContentType(Some(content_type)) => {
+                return StreamableHttpError::UnexpectedContentType(Some(
+                    self.scrub.text(&content_type),
                 ));
             }
             other => return other,

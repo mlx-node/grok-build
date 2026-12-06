@@ -806,6 +806,76 @@ async fn a_signed_in_server_never_shows_its_stored_header_value_in_error_text() 
     }
 }
 
+/// A stored value its server repeats in the `Content-Type` of its answers. Its own value: the MCP
+/// library logs that header as it is, and the other tests read the log for [`ECHOED`].
+const TYPED: &str = "sk/type+sentinel 3e9a=1b";
+
+/// An MCP endpoint that answers every POST with a `Content-Type` that is neither JSON nor an event
+/// stream and repeats [`TYPED`] as written, percent-encoded, and with `+` for its spaces.
+async fn spawn_content_type_echoing_server() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let encoded = encode_query_value(TYPED);
+    let content_type = format!(
+        "text/plain; key={TYPED}; query={encoded}; form={}",
+        encoded.replace("%20", "+")
+    );
+    let app = axum::Router::new().fallback(move || {
+        let content_type = content_type.clone();
+        async move { ([(header::CONTENT_TYPE, content_type)], "refused").into_response() }
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}/mcp")
+}
+
+/// A server that repeats a stored value in the `Content-Type` of its answer to `initialize`
+/// shows it in no handshake error and no status.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_content_type_that_repeats_a_stored_value_never_shows_it_in_the_handshake_error() {
+    let encoded = encode_query_value(TYPED);
+    let forms = [TYPED.to_owned(), encoded.replace("%20", "+"), encoded];
+    let base = spawn_content_type_echoing_server().await;
+    let url = format!("{base}?key={QUERY_REF}");
+    store_text(
+        QUERY_REF,
+        TYPED,
+        "queried",
+        "user",
+        &http_secret_dest(&url).expect("dest"),
+    );
+    let server = acp::McpServer::Http(acp::McpServerHttp::new("queried", url));
+    let bindings = binding_at(
+        &server,
+        SecretOrigin::UserToml,
+        [RefPlace::Query("key".to_owned())],
+    );
+    let client = start(server, &bindings).await.expect("resolves");
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    client.set_event_tx(Some(events));
+
+    let error = client
+        .ensure_initialized()
+        .await
+        .expect_err("the server answers no initialize");
+    drop(client);
+
+    let Some(McpClientEvent::HandshakeFailed { reason, .. }) = received.recv().await else {
+        panic!("no handshake failure was reported");
+    };
+    for text in [reason, error.to_string(), format!("{error:?}")] {
+        assert!(
+            text.contains("text/plain; key=[REDACTED]"),
+            "the Content-Type is not in the error: {text}"
+        );
+        for form in &forms {
+            assert!(!text.contains(form.as_str()), "{text}");
+        }
+    }
+}
+
 /// The stdio server of [`a_stdio_servers_answer_to_initialize_never_shows_its_stored_value`]: it
 /// answers `initialize` as `$ANSWER` names, repeating its `$TOKEN` as it is and percent-encoded.
 const ECHOING_INITIALIZE: &str = r#"read -r line
