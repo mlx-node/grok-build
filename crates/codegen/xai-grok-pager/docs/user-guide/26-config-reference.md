@@ -192,9 +192,9 @@ User-level configuration lives in `$GROK_HOME/config.toml` (default `$HOME/.mlx-
 
 | Key | Type / Values | Requirements | Managed | Details |
 | --- | --- | --- | --- | --- |
-| `grok_com_config` | `table` | `yes` | `user` | Legacy websocket settings. Only `grok_ws_url` is still read, and only to name the local leader socket. |
+| `grok_com_config` | `table` | `yes` | `user` | Legacy websocket settings. Only `grok_ws_url` has an effect, and only on the name of the local leader socket. |
 | `grok_com_config.grok_ws_origin` | `string` | `yes` | `user` | Legacy websocket origin setting (ignored in `mlx-agent`). |
-| `grok_com_config.grok_ws_url` | `string` | `yes` | `user` | Names the local leader's socket and lock in the agent home: `leader.sock` and `leader.lock` for the default URL, `leader-<hash>.sock` and `leader-<hash>.lock` for any other value. Nothing connects to the URL. `GROK_WS_URL` sets the default; `--grok-ws-url` overrides it; `--leader-socket` sets the socket path itself. |
+| `grok_com_config.grok_ws_url` | `string` | `yes` | `user` | Names the local leader's socket and lock in the agent home: `leader.sock` and `leader.lock` for the built-in relay URL, `leader-<hash>.sock` and `leader-<hash>.lock` for any other value. Nothing connects to the URL. When the key is not set, `GROK_WS_URL` gives the value (another URL there also picks a `leader-<hash>` name); `--grok-ws-url` overrides it; `--leader-socket` sets the socket path itself. |
 | `grok_com_config.token_header` | `string` | `yes` | `user` | Legacy CLI auth token header name (ignored in `mlx-agent`). |
 
 The `[auth]` table is no longer read, not even as another name for `grok_com_config`: a config that still has it loads, and `mlx-agent inspect` lists `auth` as an unrecognized key.
