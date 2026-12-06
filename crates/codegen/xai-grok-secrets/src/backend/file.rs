@@ -13,6 +13,10 @@ use crate::select::StoreKind;
 use crate::store::Rekeyed;
 use crate::{ENCRYPTED_FILE, PLAINTEXT_FILE};
 
+#[cfg(all(test, unix))]
+#[path = "file_tests.rs"]
+mod tests;
+
 /// `$GROK_HOME/credentials.json`, mode 0600, replaced atomically.
 #[derive(Debug)]
 pub(crate) struct FileBackend {
