@@ -57,7 +57,7 @@ In MLX builds, startup `/v1/models` catalog discovery blocks `api.x.ai` directly
 
 ### Per-Model Credentials in `config.toml`
 
-Configure individual cloud or self-hosted endpoints in `~/.mlx-agent/config.toml` under `[model.<id>]`. Setting a dedicated `env_key` (and `auth_scheme = "x_api_key"` or `env_http_headers`) scopes those credentials to that `[model.<id>]` entry — they are not sent to localhost `/v1/models` discovery or to other models. Point `base_url` at a trusted `https://` endpoint that does not redirect cross-origin, since non-standard headers such as `x-api-key`, `env_http_headers`, and `extra_headers` are not stripped on HTTP redirects:
+Configure individual cloud or self-hosted endpoints in `~/.mlx-agent/config.toml` under `[model.<id>]`. Setting a dedicated `env_key` (and `auth_scheme = "x_api_key"` or `env_http_headers`) scopes those credentials to that `[model.<id>]` entry — they are not sent to localhost `/v1/models` discovery or to other models. Point `base_url` at a trusted `https://` endpoint. Model requests follow a redirect only within the scheme, host, and port of the first request; a redirect to another origin is not followed (the request fails with its 3xx), so no key or header reaches another host. To keep a key out of `config.toml` without an environment variable, store it with `mlx-agent secrets set-api-key --model <id>` (see [Storing an API key](11-custom-models.md#storing-an-api-key)):
 
 ```toml
 [model.claude-sonnet]
@@ -84,7 +84,7 @@ Supported credential and header fields on `[model.<id>]`:
 
 | Field | Description |
 |-------|-------------|
-| `api_key` | Static key literal for this model |
+| `api_key` | Static key for this model: a `secret:` ref written by `mlx-agent secrets set-api-key` (the key stays in the credential store), or the key as text |
 | `env_key` | Environment variable name (string) or ordered fallback list (array); the first set, non-empty variable wins (useful for SSH `LC_*` forwarding) |
 | `auth_scheme` | `"bearer"` (default, sends `Authorization: Bearer <key>`) or `"x_api_key"` (sends `x-api-key: <key>`) |
 | `extra_headers` | Map of static headers sent verbatim with every request |
@@ -115,7 +115,7 @@ A model inherits `base_url`, `api_backend`, `api_key`, `env_key`, `auth_provider
 
 For each model request, `mlx-agent` resolves credentials from highest to lowest priority:
 
-1. **Per-model `api_key`** (or inherited from `[model_providers.<id>]`)
+1. **Per-model `api_key`** (or inherited from `[model_providers.<id>]`). A stored key ref is read from the credential store just before each request; when it cannot be read, the turn stops before anything is sent and does not fall through to the next source
 2. **Per-model `env_key`** (first set, non-empty environment variable)
 3. **Per-model `auth_provider`** (in-memory token minted by `[auth_provider.<name>]`)
 4. **`XAI_API_KEY`** (falling back to legacy `GROK_CODE_XAI_API_KEY`)
@@ -237,11 +237,14 @@ Configuration rules enforced for `mtls_cert_dir`:
 
 ## MCP Server Authentication
 
-Remote HTTP and SSE MCP servers configured under `[mcp_servers.<name>]` support three authentication modes:
+Remote HTTP and SSE MCP servers configured under `[mcp_servers.<name>]` support four authentication modes:
 
+- **Stored header (`mlx-agent mcp add -H Authorization`):** The value goes to the credential store and `config.toml` holds a `secret:` ref that resolves only for that server, config file, and URL scheme, host, and port.
 - **Environment variable token (`bearer_token_env_var` or `${VAR}` in `headers`):** Reads a static token from your environment.
 - **Token file (`bearer_token_file`):** Points to an absolute or `~/` file path that `mlx-agent` re-reads on every request (whitespace trimmed), allowing an external credential helper or sidecar to rotate short-lived tokens atomically without restarting.
-- **MCP OAuth:** For OAuth-enabled remote MCP servers, `mlx-agent` stores tokens in `~/.mlx-agent/mcp_credentials.json` with owner-only permissions (`0600` on Unix). Keep `$HOME` / `$GROK_HOME` private and avoid copying `mcp_credentials.json` into shared directories.
+- **MCP OAuth:** For OAuth-enabled remote MCP servers, `mlx-agent` keeps tokens in the credential store.
+
+The credential store is `credentials.enc` in the agent home, encrypted with a key held in the macOS keychain, Windows Credential Manager, or the Linux Secret Service (GNOME Keyring); `credentials.json` (owner-only, `0600`) is the file store, used when the keychain cannot be. `[credentials] store` and `MLX_AGENT_CREDENTIALS_STORE` choose it. Configured headers are not sent on a redirect to another scheme, host, or port. See [Secrets and the credential store](07-mcp-servers.md#secrets-and-the-credential-store).
 
 See [MCP Servers](07-mcp-servers.md) for full MCP authentication examples.
 

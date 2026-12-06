@@ -32,7 +32,7 @@ pub struct VersionOverrideMeta {
 #[derive(Debug, thiserror::Error)]
 pub enum VersionOverrideError {
     #[error("version_overrides: failed to deserialize: {0}")]
-    Deserialize(#[from] toml::de::Error),
+    Deserialize(#[from] crate::toml_de::Error),
     #[error("version_overrides[{index}].minimum_version = {value:?} is not valid semver: {source}")]
     InvalidMinimumVersion {
         index: usize,

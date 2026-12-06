@@ -3,7 +3,7 @@
 //! Parsing never fails here.
 //! A parse error anywhere in `[ui]` discards the whole table, so a value this module cannot read is recorded as a problem rather than rejected.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -98,25 +98,28 @@ impl<'de> Deserialize<'de> for StatusLineConfig {
             });
         };
 
-        // Field order below is the order problems are reported in.
+        // Field order below is the order problems are reported in. A problem names the key (an
+        // `items` entry by its index), never the value: it reaches the log, `inspect` and the row,
+        // and a value pasted into the wrong key can be a credential.
         let mut ignored: Vec<String> = Vec::new();
         let mut config = Self {
             kind: lenient("type", fields.kind, &mut ignored).and_then(|text| {
                 StatusLineType::parse(&text).or_else(|| {
-                    ignored.push(format!("type = \"{text}\""));
+                    ignored.push("type".to_string());
                     None
                 })
             }),
             command: lenient("command", fields.command, &mut ignored),
             items: lenient("items", fields.items, &mut ignored).map(|entries| {
                 let mut parsed = Vec::with_capacity(entries.len());
-                for entry in entries {
-                    let Some(entry) = lenient_element("items", entry, &mut ignored) else {
+                for (index, entry) in entries.into_iter().enumerate() {
+                    let field = format!("items[{index}]");
+                    let Some(entry) = lenient_element(&field, entry, &mut ignored) else {
                         continue;
                     };
                     match StatusLineItem::parse(&entry) {
                         Some(item) => parsed.push(item),
-                        None => ignored.push(format!("items = \"{entry}\"")),
+                        None => ignored.push(field),
                     }
                 }
                 parsed
@@ -127,8 +130,6 @@ impl<'de> Deserialize<'de> for StatusLineConfig {
             parse_problem: None,
         };
 
-        let mut seen = BTreeSet::new();
-        ignored.retain(|entry| seen.insert(entry.clone()));
         config.parse_problem = if !ignored.is_empty() {
             Some(format!("[ui.status_line] ignored {}", ignored.join(", ")))
         } else if config.kind.is_none() && config.has_payload() {

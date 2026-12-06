@@ -1,7 +1,6 @@
-//! The bearer fragment every 401-attribution site compares.
-//! One definition, because the comparison only works if both sides reduce the token alike.
+//! The bearer fragment that logs and 401 classification read instead of the whole token.
 
-/// Trailing characters of a bearer that may cross an attribution boundary.
+/// Trailing characters of a bearer that may be logged.
 /// The tail, not the head: JWTs share a base64 header and xAI keys a prefix.
 pub const BEARER_SUFFIX_LEN: usize = 12;
 

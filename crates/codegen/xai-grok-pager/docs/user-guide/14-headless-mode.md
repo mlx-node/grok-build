@@ -382,6 +382,8 @@ mlx-agent -p "Generate a README" > README.md
 mlx-agent -p "List files" --output-format json | jq -r '.text'
 ```
 
+Credential store notices go to stderr, never stdout, as the run ends, each once: MCP sign-ins reset, a plaintext copy of sign-ins left behind, MCP servers the credential store kept from starting, and secret values still written as text (the same notices the terminal UI shows; see [MCP Servers](07-mcp-servers.md#secrets-and-the-credential-store)). A run that a signal ends prints fewer of them; see [Interrupted Headless Runs](#interrupted-headless-runs). So does a run that fails before its turn (an unknown `--model`, a session it cannot open) or whose connection to its agent closes: it prints what the credential store did in this run (MCP sign-ins reset, a plaintext copy of secrets left behind), waiting at most 1 second for the store, since the next run could not report it again; MCP servers the store kept from starting and values written as text show on the next run.
+
 ### Standard Input
 
 Headless mode does not read piped stdin into the prompt. Pass external content through command substitution or `--prompt-file`:
@@ -538,7 +540,7 @@ Key environment variables that affect headless mode:
 | `XAI_API_KEY`          | Shared Bearer API key for `/v1/models` discovery and fallback inference; always pair with explicit trusted `https://` values for both `GROK_XAI_API_BASE_URL` and `GROK_MODELS_BASE_URL` (and unset or set `GROK_MODELS_LIST_URL` to a trusted `https://` URL) |
 | `GROK_HOME`            | Override config directory (default: `$HOME/.mlx-agent`)                            |
 | `GROK_LOG_FILE`        | Path to a log file (used verbatim as the path; works in headless and TUI, honors `RUST_LOG`) |
-| `RUST_LOG`             | Log level filter (e.g. `debug`). Headless logs to stderr.                          |
+| `RUST_LOG`             | Log level filter (e.g. `debug`). Headless logs to stderr. TRACE output of the ACP SDK (`agent_client_protocol`) is never logged. |
 
 Example targeting a remote gateway in CI (check/remove any stale local `[endpoints]` keys in `config.toml` first — TOML `[endpoints]` overrides `GROK_*` env defaults — and verify effective discovery and inference URLs before exporting a shared `XAI_API_KEY`):
 
@@ -569,7 +571,7 @@ Choose the credential path that matches your inference backend:
 
 - **Local `mlx serve` (default)**: no API key required. Running `mlx agent -p "..."` spawns `mlx serve` automatically, or run `mlx-agent -p "..."` against an already-running local server at `http://127.0.0.1:8080/v1` (or `GROK_MODELS_BASE_URL`).
 - **`XAI_API_KEY`**: shared Bearer API key for `/v1/models` discovery and fallback inference in CI. Before exporting `XAI_API_KEY`, set trusted `https://` values for **both** `GROK_XAI_API_BASE_URL` / `[endpoints].xai_api_base_url` and `GROK_MODELS_BASE_URL` / `[endpoints].models_base_url`, and leave `GROK_MODELS_LIST_URL` / `[endpoints].models_list_url` unset or set it to a trusted `https://` URL. Setting `GROK_XAI_API_BASE_URL` alone is not safe if `[endpoints].models_base_url` or `models_list_url` is configured, and never export a cloud token in `XAI_API_KEY` while either discovery or inference still defaults to `http://127.0.0.1:8080/v1` (including setting `GROK_MODELS_LIST_URL` alone, which leaves inference falling back to `http://127.0.0.1:8080/v1`). Note that in MLX builds, startup `/v1/models` catalog discovery blocks `api.x.ai` directly — use per-model BYOK or a supported non-xAI gateway (`https://gateway.example.com/v1`). For mixed local + cloud setups, use dedicated per-model `env_key` credentials instead.
-- **Per-model `[model.<id>] env_key`**: bind each custom model in `~/.mlx-agent/config.toml` to its own environment variable (e.g. `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or an array of fallback variable names). For header-based auth such as Anthropic's `x-api-key`, use `env_http_headers` with a trusted non-redirecting `https://` `base_url` (see [Environment-Variable Headers](11-custom-models.md#environment-variable-headers)).
+- **Per-model `[model.<id>] env_key`**: bind each custom model in `~/.mlx-agent/config.toml` to its own environment variable (e.g. `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or an array of fallback variable names). For header-based auth such as Anthropic's `x-api-key`, use `env_http_headers` with a trusted `https://` `base_url` (see [Environment-Variable Headers](11-custom-models.md#environment-variable-headers)).
 - **Named `[auth_provider.<name>]`**: mint short-lived tokens on demand via an external command (for example AWS Bedrock or corporate gateways) referenced by `auth_provider` on a model or `[model_providers.<id>]`.
 
 See [Custom Models](11-custom-models.md#credential-resolution) for the full resolution order and provider examples.
@@ -658,6 +660,7 @@ On SIGINT/SIGTERM:
 - Session state saved up to the last completed tool call
 - File modifications by tools are **not rolled back**
 - Exit code is **130** for SIGINT (`128 + 2`) and **143** for SIGTERM (`128 + 15`); CI pipelines can distinguish these from a normal error (exit code `1`)
+- What the credential store did in this run is still printed on stderr before the exit (MCP sign-ins reset, a plaintext copy of secrets left behind), waiting at most 1 second for the store; the next run could not report it again. MCP servers the credential store kept from starting and secret values written as text are not printed; the next run shows them. A second signal exits at once, without these notices
 - Resume: `mlx-agent -p "continue" --resume "<id>"` or `mlx-agent -p "continue" --continue`
 
 See [Session Management in Headless Mode](#session-management-in-headless-mode) for details on named sessions and the `-s`/`-r`/`-c` flags.

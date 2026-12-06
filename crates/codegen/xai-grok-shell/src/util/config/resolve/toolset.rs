@@ -36,8 +36,10 @@ pub(crate) fn resolve_search_tools_enabled(
 pub(crate) fn resolve_shell_env_policy(
     effective_cfg: Option<&TomlValue>,
 ) -> Option<xai_grok_tools::util::ShellEnvironmentPolicy> {
-    let value = effective_cfg?.get("shell_environment_policy")?.clone();
-    match value.try_into::<xai_grok_tools::util::ShellEnvironmentPolicy>() {
+    let value = effective_cfg?.get("shell_environment_policy")?;
+    match xai_grok_config::toml_de::from_value::<xai_grok_tools::util::ShellEnvironmentPolicy>(
+        value,
+    ) {
         Ok(policy) => Some(policy),
         Err(error) => {
             tracing::warn!(
@@ -849,5 +851,23 @@ mod shell_env_policy_tests {
         let bad: TomlValue =
             toml::from_str("[shell_environment_policy]\nexclude = \"not-an-array\"\n").unwrap();
         assert!(resolve_shell_env_policy(Some(&bad)).is_none());
+    }
+
+    #[test]
+    fn an_unparseable_policy_is_logged_without_its_values() {
+        const SENTINEL: &str = "sk-policy-sentinel-b2e6";
+        let local: TomlValue = toml::from_str(&format!(
+            "[shell_environment_policy]\nignore_default_excludes = \"{SENTINEL}\""
+        ))
+        .unwrap();
+        let (parsed, logs) =
+            crate::test_support::logs_of(|| resolve_shell_env_policy(Some(&local)));
+        assert!(parsed.is_none());
+        assert!(
+            logs.contains("failed to parse [shell_environment_policy]"),
+            "{logs}"
+        );
+        assert!(logs.contains("`ignore_default_excludes`"), "{logs}");
+        assert!(!logs.contains(SENTINEL), "{logs}");
     }
 }

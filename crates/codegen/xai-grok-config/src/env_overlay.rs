@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::loader::{
-    apply_version_overrides_with_registered, expand_env_vars_in_toml, normalize_config_layer,
+    apply_version_overrides_with_registered, expand_env_vars_in_config, normalize_config_layer,
 };
 
 /// Inline config overlay: a JSON object.
@@ -174,7 +174,7 @@ fn finalize_overlay(
     source_label: &str,
     source: OverlaySource,
 ) -> Option<(toml::Value, OverlaySource, Vec<String>)> {
-    expand_env_vars_in_toml(&mut overlay);
+    expand_env_vars_in_config(&mut overlay);
     if let Err(e) = apply_version_overrides_with_registered(&mut overlay) {
         tracing::warn!(source = source_label, error = %e, "config overlay `version_overrides` failed to apply; ignoring this overlay candidate");
         return None;

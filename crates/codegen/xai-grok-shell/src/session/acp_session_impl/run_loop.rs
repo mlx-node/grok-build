@@ -1634,7 +1634,7 @@ pub(super) async fn run_session(
                                 let result = crate::extensions::mcp::call_mcp_tool(
                                     &mcp_state,
                                     &server_name,
-                                    server_url.as_deref(),
+                                    server_url.as_ref(),
                                     &tool_name,
                                     arguments,
                                 ).await;
@@ -1656,12 +1656,7 @@ pub(super) async fn run_session(
                             let mcp_state = session.mcp_state.clone();
                             tokio::task::spawn_local(async move {
                                 let state = mcp_state.lock().await;
-                                let entries: Vec<_> = state.auth_required.iter().map(|name| {
-                                    crate::extensions::mcp::McpAuthStatusEntry {
-                                        server_name: name.clone(),
-                                        status: "needs_auth",
-                                    }
-                                }).collect();
+                                let entries = crate::extensions::mcp::auth_status_entries(&state);
                                 let _ = respond_to.send(entries);
                             });
                         }
@@ -1974,11 +1969,6 @@ pub(super) async fn run_session(
                                 (!cap.is_empty()).then_some(cap)
                             });
                             let _ = respond_to.send(result);
-                        }
-                        SessionCommand::PersistGitHead { commit, branch } => {
-                            let _ = session.notifications.persistence_tx.send(
-                                PersistenceMsg::GitHead { commit, branch },
-                            );
                         }
                         SessionCommand::PersistResumeStatus { respond_to } => {
                             session.persist_resume_status().await;

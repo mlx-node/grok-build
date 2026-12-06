@@ -5,8 +5,9 @@
 //! Stale connections are bounded by h2 keepalive (15s ping, 5s timeout), 90s idle-pool eviction, and the pool-less HTTP/1.1 first-retry rebuild.
 //! Connections whose per-session runtime died are discarded by hyper's checkout ready-check, with the retry loop covering the rest.
 //!
-//! Wire behavior is pinned by the `shared_http_wire` and `shared_http_kill_switch` binaries.
+//! Wire behavior is pinned by the `shared_http_wire`, `shared_http_kill_switch` and `shared_http_redirect` binaries.
 //! `GROK_EXTRA_CA_BUNDLE` adds extra CA roots to these clients and the mTLS clients.
+//! Redirects are followed only within the origin of the first request (see [`same_origin_redirects`]).
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -109,6 +110,7 @@ fn configure_http2(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         .unwrap_or(10);
 
     builder
+        .redirect(same_origin_redirects())
         .pool_max_idle_per_host(pool_max_idle)
         .pool_idle_timeout(pool_idle_timeout())
         .connect_timeout(Duration::from_secs(connect_timeout_secs))
@@ -131,10 +133,36 @@ fn configure_http1(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         .unwrap_or(10);
 
     builder
+        .redirect(same_origin_redirects())
         .pool_max_idle_per_host(0)
         .pool_idle_timeout(Duration::from_secs(0))
         .connect_timeout(Duration::from_secs(connect_timeout_secs))
         .tcp_nodelay(true)
+}
+
+/// Redirects past this many hops fail the request, as reqwest's default policy does.
+const MAX_REDIRECTS: usize = 10;
+
+/// Follow a redirect only while it stays on the scheme, host and port of the first request; a hop to
+/// another origin is not followed and its 3xx is the response. reqwest drops only `Authorization` and
+/// cookies on such a hop: `x-api-key` and the configured extra headers would go along.
+fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        // `previous()` starts with the first request's URL, which is not a redirect.
+        if attempt.previous().len() > MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        let same_origin = attempt.previous().first().is_some_and(|first| {
+            first.scheme() == attempt.url().scheme()
+                && first.host_str() == attempt.url().host_str()
+                && first.port_or_known_default() == attempt.url().port_or_known_default()
+        });
+        if same_origin {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
 }
 
 #[allow(clippy::disallowed_methods)] // test clients hit localhost mocks

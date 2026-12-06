@@ -45,6 +45,7 @@ members = [
     "crates/codegen/xai-grok-plugin-marketplace",
     "crates/codegen/xai-grok-sampler",
     "crates/codegen/xai-grok-sampling-types",
+    "crates/codegen/xai-grok-secrets",
     "crates/codegen/xai-grok-session-events",
     "crates/codegen/xai-grok-session-search",
     "crates/codegen/xai-grok-shared",
@@ -96,6 +97,7 @@ anyhow = { version = "1", features = ["backtrace"] }
 arboard = "3.6"
 arc-swap = "1.7"
 assert_matches = "1.5.0"
+async-io = "2.6"
 async-openai = { version = "0.43.0", default-features = false, features = ["response-types"] }
 async-stream = "0.3"
 async-trait = "0.1"
@@ -187,8 +189,11 @@ rustc-hash = "2"
 rustls = { version = "0.23", features = ["aws-lc-rs"] }
 rustls-native-certs = "0.8"
 schemars = "1"
+security-framework = "3.7"
+security-framework-sys = "2.17"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
+serde_ignored = "0.1"
 serde_json = "1"
 serde_path_to_error = "0.1"
 serde_yaml = "0.9"
@@ -269,6 +274,7 @@ xai-grok-mcp = { path = "crates/codegen/xai-grok-mcp" }
 xai-grok-models = { path = "crates/codegen/xai-grok-models" }
 xai-grok-permission-rules = { path = "crates/codegen/xai-grok-permission-rules" }
 xai-grok-sampler = { path = "crates/codegen/xai-grok-sampler" }
+xai-grok-secrets = { path = "crates/codegen/xai-grok-secrets" }
 xai-grok-session-events = { path = "crates/codegen/xai-grok-session-events" }
 xai-grok-session-search = { path = "crates/codegen/xai-grok-session-search" }
 xai-grok-shared = { path = "crates/codegen/xai-grok-shared" }
@@ -295,6 +301,8 @@ xai-tool-protocol = { path = "crates/common/xai-tool-protocol" }
 xai-tool-runtime = { path = "crates/common/xai-tool-runtime" }
 xai-tool-types = { path = "crates/common/xai-tool-types" }
 xai-tty-utils = { path = "crates/codegen/xai-tty-utils" }
+zbus = { version = "5.19", default-features = false, features = ["async-io"] }
+zeroize = "1"
 zstd = "0.14"
 
 [profile.release]

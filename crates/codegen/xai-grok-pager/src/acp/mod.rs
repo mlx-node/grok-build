@@ -116,8 +116,7 @@ pub struct AcpConnection {
     /// poll and the manual `/recap` on this so a disabled feature produces zero `x.ai/recap` traffic.
     pub session_recap_available: bool,
     /// `AuthManager` for pager-side authenticated channels (voice STT and TTS).
-    /// In-process mode shares the agent's instance (single token cache); leader mode builds a dedicated one off the same local `auth.json`.
-    /// Either way it resolves a fresh bearer per request via the refresh chain.
+    /// In-process mode shares the agent's instance; leader mode builds a dedicated one from the same config.
     pub auth_manager: std::sync::Arc<xai_grok_login::AuthManager>,
 }
 /// CLI flags that affect agent configuration, threaded from PagerArgs.
@@ -319,10 +318,8 @@ pub async fn connect_via_leader(
         Some(reconnector),
         ReconnectPolicy::unbounded(),
     )?;
-    let auth_manager = std::sync::Arc::new(xai_grok_login::AuthManager::new_with_proxy_base_url(
-        &xai_grok_shell::util::grok_home::grok_home(),
+    let auth_manager = std::sync::Arc::new(xai_grok_login::AuthManager::new(
         agent_config.grok_com_config.clone(),
-        agent_config.endpoints.proxy_url(),
     ));
     let endpoint = AgentEndpoint {
         tx: bridge.channel.tx,
@@ -359,29 +356,24 @@ fn unsupported_leader_flags(flags: &ConnectFlags) -> Vec<&'static str> {
 }
 /// Write config.toml fields based on CLI flags.
 pub(super) fn apply_config_writes(flags: &ConnectFlags) {
+    let Some(installer) = flags.installer.as_deref() else {
+        return;
+    };
     let config_path =
         xai_grok_shell::util::grok_home::grok_home().join(xai_grok_config::USER_CONFIG_FILENAME);
-    let content = std::fs::read_to_string(&config_path).unwrap_or_default();
-    let mut doc = content
-        .parse::<toml_edit::DocumentMut>()
-        .unwrap_or_default();
-    let mut changed = false;
-    if let Some(ref installer) = flags.installer {
+    let written = crate::config_toml_edit::edit_user_config_document(&config_path, |doc| {
         let cli = doc
             .entry("cli")
             .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
         if let Some(tbl) = cli.as_table_mut() {
-            tbl.insert("installer", toml_edit::value(installer.as_str()));
-            changed = true;
+            tbl.insert("installer", toml_edit::value(installer));
         }
-    }
-    if changed {
-        if let Some(parent) = config_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Err(e) = std::fs::write(&config_path, doc.to_string()) {
-            tracing::warn!(error = %e, "failed to write config.toml");
-        }
+        Ok(())
+    });
+    match written {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!("config.toml is not valid TOML; installer not recorded"),
+        Err(e) => tracing::warn!(error = %e, "failed to write config.toml"),
     }
 }
 /// Build the per-session `_meta` for `InitializeRequest` (TUI and leader).
@@ -431,7 +423,7 @@ fn client_capabilities_meta(flags: &ConnectFlags) -> serde_json::Value {
     meta
 }
 /// Parse `defaultAuthMethodId` from `InitializeResponse.meta`.
-/// The agent is the source of truth for preferred-method selection (including `[auth] preferred_method`).
+/// The agent is the source of truth for preferred-method selection.
 /// Clients must not re-derive api_key vs session.
 pub fn parse_default_auth_method_id(meta: Option<&acp::Meta>) -> Option<acp::AuthMethodId> {
     meta.and_then(|m| m.get("defaultAuthMethodId"))
@@ -829,21 +821,13 @@ mod tests {
         assert!(method_id.is_none());
         assert_eq!(mode, AuthStartMode::Pending);
     }
-    /// Enterprise/BYOK configs MUST. It calls the shell-side `build_auth_methods()` with the exact inputs
-    /// `MvpAgent::initialize()` would compute for an enterprise user. It fails because `startup_auth_metadata()`
+    /// Enterprise/BYOK configs MUST skip the login screen. It calls the shell-side `api_key_auth_methods()` with the input
+    /// `MvpAgent::initialize()` would compute for an enterprise user. It fails if `startup_auth_metadata()`
     /// returns `needs_login = true`.
     #[test]
     fn shell_built_auth_methods_for_byok_user_skip_login_screen() {
-        use xai_grok_shell::agent::auth_method::{AuthMethodsBuildInputs, build_auth_methods};
-        let built = build_auth_methods(AuthMethodsBuildInputs {
-            has_external_api_key: true,
-            has_cached_token: false,
-            has_enterprise_oidc: false,
-            enterprise_oidc_issuer: None,
-            login_label: None,
-            has_auth_provider_command: false,
-            preferred_method: None,
-        });
+        use xai_grok_shell::agent::auth_method::api_key_auth_methods;
+        let built = api_key_auth_methods(true);
         let (needs, label, method_id, mode) = startup_auth_metadata(&built.methods);
         assert!(
             !needs,

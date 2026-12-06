@@ -455,7 +455,6 @@ impl FsWatchPlan {
         });
 
         // The restore-code consumer (the pager) advertises the capability, so it persists HEAD here on every refresh
-        // The end-of-turn `PersistGitHead` is only a best-effort, trace-gated fallback
         let git_head = caps.git_head.then(|| GitHead {
             gateway: deps.gateway,
             session_id: deps.session_id,

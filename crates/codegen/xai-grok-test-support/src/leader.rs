@@ -171,7 +171,7 @@ impl LeaderFixture {
     ) -> io::Result<Self> {
         let socket = sandbox.grok_home().join("leader.sock");
         let lock = sandbox.grok_home().join("leader.lock");
-        let mut cmd = std::process::Command::new(binary);
+        let mut cmd = crate::agent_command_at(binary);
         cmd.args([
             "agent",
             "leader",
@@ -558,7 +558,7 @@ impl LeaderStdioClient {
         leader_socket: PathBuf,
         registration: FixtureClientRegistration,
     ) -> io::Result<Self> {
-        let mut cmd = tokio::process::Command::new(binary);
+        let mut cmd = crate::agent_tokio_command_at(binary);
         cmd.args(["agent", "--leader", "stdio"]).current_dir(cwd);
         let mut process = TestProcess::spawn(
             cmd,
@@ -737,36 +737,10 @@ impl LeaderStdioClient {
     }
 }
 
-pub fn leader_lock_path(home: &Path) -> PathBuf {
-    home.join(".grok").join("leader.lock")
-}
-
-pub fn read_leader_pid(home: &Path) -> Option<u32> {
-    std::fs::read_to_string(leader_lock_path(home))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
-}
-
 pub fn pid_alive(pid: u32) -> bool {
     // SAFETY: signal 0 performs an existence/permission check only.
     let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
     result == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-/// Wait until the leader lock file contains a live PID.
-pub async fn wait_for_live_leader(home: &Path, timeout: Duration) -> Option<u32> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    while tokio::time::Instant::now() < deadline {
-        if let Some(pid) = read_leader_pid(home)
-            && pid_alive(pid)
-        {
-            return Some(pid);
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    None
 }
 
 /// Wait for evidence that the bridge finished its reconnect replay: a `x.ai/leader_reconnected` notification
@@ -789,10 +763,6 @@ pub async fn wait_for_replay_notifications(
     tokio::time::timeout(scaled(timeout), replayed)
         .await
         .is_ok()
-}
-
-pub fn leader_log(home: &Path) -> String {
-    std::fs::read_to_string(home.join(".grok").join("leader.log")).unwrap_or_default()
 }
 
 #[cfg(test)]

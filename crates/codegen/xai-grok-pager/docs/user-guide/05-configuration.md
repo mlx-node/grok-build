@@ -56,6 +56,8 @@ GROK_CONFIG='{"models": {"default_reasoning_effort": "high"}}' mlx-agent agent s
 
 Location: `~/.mlx-agent/config.toml` (or `$GROK_HOME/config.toml`). If the file is missing, `mlx-agent` uses its built-in defaults, so you only need to set the values you want to override.
 
+An error or warning about a config file names the key and what was expected, or the line and column of a syntax error. It never prints the line itself or a string value of eight characters or more, so a secret in the file does not reach the screen or a log: `` `ui.yolo`: invalid type: a string, expected a boolean ``, or ``TOML parse error at line 2, column 36: invalid basic string, expected `"` ``.
+
 ### General settings
 
 ```toml
@@ -277,7 +279,7 @@ description = "Model description"      # optional
 # model_provider = "corp-gateway"      # optional template reference
 api_backend = "chat_completions"       # "chat_completions" | "responses" | "messages"
 auth_scheme = "bearer"                 # "bearer" (default) | "x_api_key"
-api_key = "sk-..."                     # static API key for this model
+api_key = "secret:model.my-model.api_key.3f9a1c07" # stored key, written by `mlx-agent secrets set-api-key --model my-model`
 env_key = "OPENAI_API_KEY"             # env var(s) holding the API key; string or array (first set, non-empty wins)
 # auth_provider = "corp-sso"           # named [auth_provider.<name>] helper
 # mtls_cert_dir = "/etc/certs/client"  # directory with client.crt+client.key or tls.crt+tls.key (HTTPS base_url only)
@@ -289,7 +291,7 @@ query_params = { api-version = "2026-07-22" } # query params appended to every r
 env_http_headers = { "X-Tenant" = "TENANT_TOKEN" } # request headers from env vars, resolved at client build
 ```
 
-Credential resolution: `api_key` > `env_key` > `auth_provider` > `XAI_API_KEY` > placeholder bearer (`mlx-local`) on non-xAI endpoints. See [Authentication](02-authentication.md) for `[auth_provider.<name>]` and `mtls_cert_dir` details, [Custom Models](11-custom-models.md) for provider templates and `query_params`/`env_http_headers`, and [Configuration Reference](26-config-reference.md) for `[shell_environment_policy]`, which restricts the environment variables tool subprocesses inherit.
+Credential resolution: `api_key` > `env_key` > `auth_provider` > `XAI_API_KEY` > placeholder bearer (`mlx-local`) on non-xAI endpoints. `mlx-agent secrets set-api-key --provider <id>` / `--model <key>` keeps the key in the credential store and writes a ref as `api_key` (see [Storing an API key](11-custom-models.md#storing-an-api-key)). See [Authentication](02-authentication.md) for `[auth_provider.<name>]` and `mtls_cert_dir` details, [Custom Models](11-custom-models.md) for provider templates and `query_params`/`env_http_headers`, and [Configuration Reference](26-config-reference.md) for `[shell_environment_policy]`, which restricts the environment variables tool subprocesses inherit.
 
 ### MCP servers
 
@@ -299,7 +301,7 @@ Configure external tool integrations over the Model Context Protocol.
 [mcp_servers.github]
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-github"]
-env = { GITHUB_PERSONAL_ACCESS_TOKEN = "ghp_xxx" }
+env = { GITHUB_PERSONAL_ACCESS_TOKEN = "secret:mcp.github.env.GITHUB_PERSONAL_ACCESS_TOKEN.3f9a1c07" } # written by `mlx-agent mcp add -e`
 enabled = true                        # enable/disable (default: true)
 startup_timeout_sec = 30              # init timeout in seconds (default: 30)
 tool_timeout_sec = 6000               # tool call timeout in seconds (default: 6000)
@@ -307,18 +309,29 @@ tool_timeouts = { create_issue = 120 } # per-tool timeout overrides
 
 [mcp_servers.postgres]
 command = "npx"
-args = ["-y", "@modelcontextprotocol/server-postgres", "postgresql://user:pass@localhost/db"]
+args = ["-y", "@modelcontextprotocol/server-postgres", "secret:mcp.postgres.arg.3.5c2e91ab"] # written by `mlx-agent mcp add --secret-arg 3`
 
 [mcp_servers.my-streamable-server]
 url = "https://mcp.example.com/api/mcp" # HTTP/SSE transport
 headers = { "x-mcp-session-id" = "{{session_id}}" }
 ```
 
+`mlx-agent mcp add -e KEY` / `-H NAME` / `--secret-arg N` / `--secret-query PARAM` put the value in the credential store and write a `secret:` ref like the ones above; `mlx-agent secrets migrate` moves values already written as text (arguments and query values only when named with `--arg` / `--query`), and the model `api_key` values written as text in the user `config.toml`. See [Secrets and the credential store](07-mcp-servers.md#secrets-and-the-credential-store).
+
 Remote (HTTP/SSE) servers receive a default `User-Agent: grok-cli/<version>` header; a valid `User-Agent` entry in `headers` overrides it (Figma servers receive bare `grok-cli`). See [MCP servers](07-mcp-servers.md) for details.
 
 MCP servers can also be set per-project in `.mlx-agent/config.toml`. Project-scoped config contributes `[mcp_servers]`, `[plugins]`, `[permission]` rules, and `[mcp] max_output_bytes`; every other section loads only from `~/.mlx-agent/config.toml`.
 
 Priority for `[mcp_servers]` and `[plugins]`: `.mlx-agent/config.toml` (current dir) > `<repo-root>/.mlx-agent/config.toml` > `~/.mlx-agent/config.toml`. `[permission]` rules aren't overridden by priority — they merge across all files with `deny` > `ask` > `allow` (see [22-permissions-and-safety.md](22-permissions-and-safety.md)).
+
+### Credential store
+
+```toml
+[credentials]
+store = "auto"   # "auto" (default), "keychain", or "file"
+```
+
+Where MCP OAuth tokens and stored env/header values live. `auto` uses `credentials.enc` with its key in the macOS keychain, Windows Credential Manager, or the Linux Secret Service (GNOME Keyring), and `credentials.json` (`0600`) when the keychain does not answer on a first run. `keychain` fails instead of falling back to a file; `file` always uses `credentials.json`. Read from the user `config.toml`, `managed_config.toml`, and `requirements.toml`, never from project files or `GROK_CONFIG`. `MLX_AGENT_CREDENTIALS_STORE` overrides it. Details: [Secrets and the credential store](07-mcp-servers.md#secrets-and-the-credential-store).
 
 ### Subagents
 
@@ -679,6 +692,7 @@ The runtime binary preserves `GROK_*` and `XAI_API_KEY` environment variable nam
 | `GROK_MODELS_LIST_URL` | Full URL overriding `{base}/models` for catalog discovery only (does not change the inference base URL) |
 | `GROK_CLI_CHAT_PROXY_BASE_URL` | Override default proxy base URL (default: `http://127.0.0.1:8080/v1`) |
 | `GROK_DEFAULT_MODEL` | Override default model for new sessions |
+| `MLX_AGENT_CREDENTIALS_STORE` | `keychain` or `file`: where MCP OAuth tokens and secret values are kept; overrides `[credentials] store` |
 
 ### `mlx agent` launcher (`@mlx-node/cli`)
 
@@ -708,7 +722,7 @@ The runtime binary preserves `GROK_*` and `XAI_API_KEY` environment variable nam
 | `GROK_WORKFLOWS` | Enable (`1`) or disable (`0`) background workflows and select the `/goal` driver (default on: host-owned workflow driver; off: legacy `update_goal`) |
 | `GROK_AGENT` | Custom agent definition path or name |
 | `GROK_DEFAULT_SELECTED_PERMISSION` | Override `[ui] default_selected_permission` |
-| `GROK_EXIT_TIMEOUT_SECS` | Seconds after a quit is requested before the process is force-exited if teardown hangs (default: 20, `0` disables; a hard exit follows 5s later) |
+| `GROK_EXIT_TIMEOUT_SECS` | Seconds after a quit is requested before the process is force-exited if teardown hangs (default: 25, `0` disables; a hard exit follows 5s later) |
 
 ### Local debug & performance logging
 
@@ -716,7 +730,7 @@ The runtime binary preserves `GROK_*` and `XAI_API_KEY` environment variable nam
 |----------|-------------|
 | `GROK_DEBUG_LOG` | Set to `1` for per-session debug logs in `~/.mlx-agent/debug/`, or to a file path for a single flat file |
 | `GROK_LOG_FILE` | Write logs to this file path (used verbatim; respects `RUST_LOG` and overrides `GROK_DEBUG_LOG`) |
-| `RUST_LOG` | Log level filter (e.g. `debug`); controls `GROK_LOG_FILE` and headless stderr output |
+| `RUST_LOG` | Log level filter (e.g. `debug`); controls `GROK_LOG_FILE` and headless stderr output. TRACE output of the ACP SDK (`agent_client_protocol`) is never logged: it holds the messages a client sends, MCP env and header values included |
 | `GROK_HOOKS_LOG` | Set to `1` (`~/.mlx-agent/logs/hooks.log`) or a custom file path to log hooks and plugins |
 | `GROK_LOG_SAMPLING` | Set to `1` (or pass `--log-sampling`) to write JSONL sampling events to `~/.mlx-agent/logs/sampling.jsonl` |
 | `GROK_INSTRUMENTATION` | `log` (`~/.mlx-agent/logs/instrumentation.log`) or `chrome` (`~/.mlx-agent/logs/instrumentation.trace.json`) |
@@ -735,7 +749,9 @@ The runtime binary preserves `GROK_*` and `XAI_API_KEY` environment variable nam
 | `~/.mlx-agent/requirements.toml` | Optional local policy constraints (user home) |
 | `/etc/grok/managed_config.toml` | Optional system-wide local defaults (Unix) |
 | `/etc/grok/requirements.toml` | Optional system-wide local policy constraints (Unix) |
-| `~/.mlx-agent/mcp_credentials.json` | MCP OAuth tokens (`0600` on Unix) |
+| `~/.mlx-agent/credentials.enc` | MCP OAuth tokens and secret env/header values, encrypted with a key in the macOS keychain, Windows Credential Manager, or the Linux Secret Service |
+| `~/.mlx-agent/credentials.json` | The same, as plaintext (`0600`), with `[credentials] store = "file"`, in a build without `os-keychain`, or when the keychain did not answer on the first run |
+| `~/.mlx-agent/credentials.lock` | Lock that serializes credential store writes across processes |
 | `~/.mlx-agent/sessions/` | Persisted sessions (organized by working directory) |
 | `~/.mlx-agent/skills/` | User-scoped skill definitions |
 | `~/.mlx-agent/plugins/` | User-scoped plugins |
@@ -755,6 +771,8 @@ The runtime binary preserves `GROK_*` and `XAI_API_KEY` environment variable nam
 Writes to **`~/.mlx-agent/config.toml`** (`/settings`, `/vim-mode`, and other user-config saves) follow a leaf symlink. The atomic rename writes the referent (a file in your dotfiles repo). The link stays a link. If the link is dangling, the write creates the referent as a regular file.
 
 Writes to a **project** `.mlx-agent/config.toml` (MCP / plugin / permission edits) **replace** a leaf symlink with a regular file. That keeps a later save from following the link out of the repository.
+
+Every save writes `config.toml` with owner-only permissions (`0600` on Unix) while holding the config write lock, since the file may still hold MCP values as text.
 
 A user `config.toml` that cannot be parsed is not overwritten. Fix the syntax (or restore a backup) and save again.
 

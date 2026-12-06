@@ -4,9 +4,9 @@
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use xai_acp_lib::acp::{self as acp, Agent as _};
 use serde_json::json;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+use xai_acp_lib::acp::{self as acp, Agent as _};
 use xai_acp_lib::{
     AcpAgentGatewayReceiver as GatewayReceiver, AcpAgentGatewaySender as GatewaySender,
     LineBufferedRead,
@@ -140,10 +140,7 @@ fn spawn_agent_local(agent_config: AgentConfig) -> AgentPipes {
         acp::AgentSideConnection::new(agent, a2c_a.compat_write(), agent_incoming, |fut| {
             tokio::task::spawn_local(fut);
         });
-    tokio::task::spawn_local(
-        GatewayReceiver::new(gw_rx, agent_conn)
-            .run(),
-    );
+    tokio::task::spawn_local(GatewayReceiver::new(gw_rx, agent_conn).run());
     tokio::task::spawn_local(agent_io);
 
     AgentPipes {
@@ -428,7 +425,7 @@ fn run_agent_test_on_servers<const N: usize, F, Fut>(
     let grok_home = tempfile::TempDir::new().expect("grok home");
     let workdir = tempfile::TempDir::new().expect("workdir");
     set_test_env(grok_home.path(), &servers[0].url());
-    // After GROK_HOME is the temp dir, so teardown cannot OnceLock ~/.grok.
+    // After GROK_HOME is the temp dir, so teardown cannot OnceLock ~/.mlx-agent.
     let _globals = RestoreProcessGlobals::enter();
 
     let agent_rt = tokio::runtime::Builder::new_current_thread()

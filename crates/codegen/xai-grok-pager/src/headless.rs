@@ -36,6 +36,7 @@ use xai_grok_shell::sampling::types::{
 };
 use xai_grok_shell::util::config as cli_config;
 use xai_grok_telemetry::startup::PendingStartup;
+mod credential_notices;
 mod ext_protocol;
 mod mcp_init;
 mod prompt_ack;
@@ -796,7 +797,19 @@ fn headless_materialize_ctx(
     }
 }
 /// Run a headless single-turn prompt: spawn the agent, drive the ACP lifecycle, stream to stdout.
+/// However the run ends, the notices this process's credential store still owes go to stderr: a
+/// run that fails before its turn or loses its agent connection never asks the agent for them.
 pub async fn run_single_turn(
+    prompt: Option<HeadlessPrompt>,
+    verbatim: bool,
+    options: HeadlessOptions,
+) -> Result<()> {
+    let outcome = run_turn(prompt, verbatim, options).await;
+    credential_notices::print_store_notices().await;
+    outcome
+}
+
+async fn run_turn(
     prompt: Option<HeadlessPrompt>,
     verbatim: bool,
     options: HeadlessOptions,
@@ -1334,6 +1347,11 @@ pub async fn run_single_turn(
             reap_pending_background_tasks(&pending_bg, &session_id, &acp_tx).await;
         }
     }
+    if terminated_by_signal.is_some() {
+        credential_notices::print_store_notices().await;
+    } else if !connection_closed {
+        credential_notices::print_credential_notices(&acp_tx, &session_id).await;
+    }
     flush_unified_log_at_exit(
         crate::unified_log::flush_blocking(),
         prompt_unacknowledged,
@@ -1346,6 +1364,7 @@ pub async fn run_single_turn(
             "headless: a signal during the turn ends the run"
         );
         drop(agent_guard);
+        let _ = tokio::task::spawn_blocking(xai_grok_mcp::token_task::finish_at_exit).await;
         crate::app::signal_handler::force_exit(code);
     }
     let outcome: Result<()> = match prompt_result {

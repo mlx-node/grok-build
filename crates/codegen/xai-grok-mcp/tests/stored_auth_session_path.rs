@@ -1,14 +1,15 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use xai_acp_lib::acp;
 use axum::body::Body;
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use serde_json::{Value, json};
 use serial_test::serial;
-use xai_grok_mcp::credentials::McpCredentialStore;
+use xai_acp_lib::acp;
+use xai_grok_mcp::credentials::McpCredentialStoreAdapter;
 use xai_grok_mcp::rmcp;
+use xai_grok_mcp::rmcp::transport::auth::CredentialStore as _;
 use xai_grok_mcp::servers::{McpOauthDiscovery, McpSpawnCtx, OauthInteractivity, start_mcp_server};
 
 const TOKEN: &str = "at-123";
@@ -125,31 +126,33 @@ fn session_ctx(event_writer: &xai_grok_session_events::EventWriter) -> McpSpawnC
     )
 }
 
-fn seed_login_without_token(server_name: &str, url: &url::Url) {
+async fn seed(server_name: &str, url: &url::Url, creds: rmcp::transport::auth::StoredCredentials) {
     xai_grok_mcp::isolate_grok_home_for_tests();
-    McpCredentialStore::load_default()
-        .unwrap_or_default()
-        .insert_and_save(
-            server_name,
-            url,
-            rmcp::transport::auth::StoredCredentials::new("c".to_string(), None, Vec::new(), None),
-        )
+    McpCredentialStoreAdapter::new(server_name.to_string(), url.clone())
+        .save(creds)
+        .await
         .expect("seed credential store");
 }
 
-fn seed_stored_token(server_name: &str, url: &url::Url) {
+async fn seed_login_without_token(server_name: &str, url: &url::Url) {
+    seed(
+        server_name,
+        url,
+        rmcp::transport::auth::StoredCredentials::new("c".to_string(), None, Vec::new(), None),
+    )
+    .await;
+}
+
+async fn seed_stored_token(server_name: &str, url: &url::Url) {
     xai_grok_mcp::isolate_grok_home_for_tests();
     let creds: rmcp::transport::auth::StoredCredentials = serde_json::from_str(&format!(
         r#"{{"client_id":"c","token_response":{{"access_token":"{TOKEN}","token_type":"bearer","refresh_token":"rt-1"}}}}"#
     ))
     .expect("stored credentials literal");
-    McpCredentialStore::load_default()
-        .unwrap_or_default()
-        .insert_and_save(server_name, url, creds)
-        .expect("seed credential store");
+    seed(server_name, url, creds).await;
 }
 
-fn seed_expired_token(server_name: &str, url: &url::Url, refresh_token: Option<&str>) {
+async fn seed_expired_token(server_name: &str, url: &url::Url, refresh_token: Option<&str>) {
     xai_grok_mcp::isolate_grok_home_for_tests();
     let received_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -163,17 +166,14 @@ fn seed_expired_token(server_name: &str, url: &url::Url, refresh_token: Option<&
         r#"{{"client_id":"c","token_response":{{"access_token":"stale","token_type":"bearer","expires_in":60{refresh}}},"token_received_at":{received_at}}}"#
     ))
     .expect("stored credentials literal");
-    McpCredentialStore::load_default()
-        .unwrap_or_default()
-        .insert_and_save(server_name, url, creds)
-        .expect("seed credential store");
+    seed(server_name, url, creds).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn stored_token_lifecycle_across_spawns() {
     let (url, requests, token_grants) = spawn_counting_gated_server().await;
-    seed_stored_token("seeded", &url::Url::parse(&url).unwrap());
+    seed_stored_token("seeded", &url::Url::parse(&url).unwrap()).await;
 
     let event_writer = xai_grok_session_events::EventWriter::noop();
 
@@ -217,7 +217,7 @@ async fn stored_token_lifecycle_across_spawns() {
         "disk-first: the network path spends zero requests on discovery"
     );
 
-    seed_expired_token("expired", &url::Url::parse(&url).unwrap(), Some("rt-2"));
+    seed_expired_token("expired", &url::Url::parse(&url).unwrap(), Some("rt-2")).await;
     let grants_before = token_grants.load(Ordering::SeqCst);
     let refreshed_client = start_mcp_server(
         make_http_server("expired", &url),
@@ -238,7 +238,7 @@ async fn stored_token_lifecycle_across_spawns() {
         "recovery went through exactly one refresh grant"
     );
 
-    seed_expired_token("expired-norefresh", &url::Url::parse(&url).unwrap(), None);
+    seed_expired_token("expired-norefresh", &url::Url::parse(&url).unwrap(), None).await;
     let grants_before = token_grants.load(Ordering::SeqCst);
     let Err(err) = start_mcp_server(
         make_http_server("expired-norefresh", &url),
@@ -269,7 +269,7 @@ async fn entry_without_token_fail_fasts_until_out_of_band_login() {
     let parsed_url = url::Url::parse(&url).unwrap();
     let event_writer = xai_grok_session_events::EventWriter::noop();
 
-    seed_login_without_token("gated", &parsed_url);
+    seed_login_without_token("gated", &parsed_url).await;
 
     let Err(err) = start_mcp_server(
         make_http_server("gated", &url),
@@ -289,7 +289,7 @@ async fn entry_without_token_fail_fasts_until_out_of_band_login() {
         "the fail-fast is decided from disk, zero requests"
     );
 
-    seed_stored_token("gated", &parsed_url);
+    seed_stored_token("gated", &parsed_url).await;
 
     let client = start_mcp_server(
         make_http_server("gated", &url),

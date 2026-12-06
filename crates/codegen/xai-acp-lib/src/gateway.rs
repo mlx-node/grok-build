@@ -1,9 +1,9 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::acp;
-use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 use tracing::Instrument;
 
@@ -106,34 +106,62 @@ pub type AcpAgentGatewaySender = AcpGatewaySender<acp::AgentSide>;
 pub type AcpClientGatewayReceiver = AcpGatewayReceiver<acp::ClientSide, acp::ClientSideConnection>;
 pub type AcpClientGatewaySender = AcpGatewaySender<acp::ClientSide>;
 
-fn before_request<T: AcpRequest>(args: &AcpArgs<T>, tracing: bool) -> Option<String> {
+/// Numbers the gateway's debug lines so a request's line pairs with its response's.
+static NEXT_TRACE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// What a gateway debug line says about a request: its method and a number. Never a body: params
+/// and results carry secrets (MCP env and header values, sign-in tokens, prompts and files).
+struct RequestTrace {
+    id: u64,
+    method: &'static str,
+    ext: Option<String>,
+}
+
+impl RequestTrace {
+    fn new(request: &impl AcpMethod) -> RequestTrace {
+        RequestTrace {
+            id: NEXT_TRACE_ID.fetch_add(1, Ordering::Relaxed),
+            method: request.method_name(),
+            ext: request.ext_method().map(str::to_owned),
+        }
+    }
+}
+
+fn before_request<T: AcpRequest>(args: &AcpArgs<T>, tracing: bool) -> Option<RequestTrace> {
     tracing.then(|| {
-        let method = crate::common::compact_json(&args.method_name());
+        let trace = RequestTrace::new(args);
         tracing::debug!(
-            "sending {method} request: {}",
-            crate::common::compact_json(&args.request)
+            id = trace.id,
+            method = trace.method,
+            ext = trace.ext.as_deref(),
+            "sending request"
         );
-        method
+        trace
     })
 }
 
-fn after_request<T: Serialize>(
+fn after_request<T>(
     response_tx: oneshot::Sender<AcpResult<T>>,
     response: AcpResult<T>,
-    method: Option<String>,
+    trace: Option<RequestTrace>,
 ) -> bool {
-    if let Some(method) = method {
-        match response {
-            Ok(ref response) => {
-                tracing::debug!(
-                    "received {method} response: {}",
-                    crate::common::compact_json(&response)
-                );
-            }
-            Err(ref err) => {
-                // Log at debug level - errors are handled visually in the TUI status bar
-                tracing::debug!("received {method} error: {err}");
-            }
+    if let Some(trace) = trace {
+        match &response {
+            Ok(_) => tracing::debug!(
+                id = trace.id,
+                method = trace.method,
+                ext = trace.ext.as_deref(),
+                "received response"
+            ),
+            // Debug level: errors are shown in the TUI status bar. Only the code: the message and
+            // data can quote the request.
+            Err(err) => tracing::debug!(
+                id = trace.id,
+                method = trace.method,
+                ext = trace.ext.as_deref(),
+                code = i32::from(err.code),
+                "received error"
+            ),
         }
     }
     response_tx.send(response).is_ok()
@@ -148,9 +176,9 @@ macro_rules! handle {
             .unwrap_or_else(tracing::Span::none);
         ($spawn)(Box::pin(
             async move {
-                let method = before_request(&($args), $tracing);
+                let trace = before_request(&($args), $tracing);
                 let response = ($conn).$name(($args).request).await;
-                let _ = after_request(($args).response_tx, response, method);
+                let _ = after_request(($args).response_tx, response, trace);
             }
             .instrument(span),
         ));
@@ -159,9 +187,9 @@ macro_rules! handle {
     // $on_meta is accepted (but unused) to disambiguate from the primary pattern.
     (no_meta, $args:expr, $tracing:expr, $conn:expr, $name:ident, $spawn:expr, $on_meta:expr $(,)?) => {
         ($spawn)(Box::pin(async move {
-            let method = before_request(&($args), $tracing);
+            let trace = before_request(&($args), $tracing);
             let response = ($conn).$name(($args).request).await;
-            let _ = after_request(($args).response_tx, response, method);
+            let _ = after_request(($args).response_tx, response, trace);
         }));
     };
 }
@@ -372,10 +400,12 @@ impl<S: AcpSide> AcpGatewaySender<S> {
         S::OutMessage: From<AcpArgs<T>>,
     {
         if self.tracing {
-            let method = crate::common::compact_json(&request.method_name());
+            let trace = RequestTrace::new(&request);
             tracing::debug!(
-                "received {method} request: {}",
-                crate::common::compact_json(&request)
+                id = trace.id,
+                method = trace.method,
+                ext = trace.ext.as_deref(),
+                "received request"
             );
         }
         acp_send(request, &self.tx).await
@@ -555,6 +585,117 @@ mod tests {
                 acp::TextContent::new(marker),
             ))),
         )
+    }
+
+    const SENTINEL: &str = "sk-gateway-sentinel-4e0c7a";
+
+    /// Answers every ext method with the request's own params, and `x.ai/fail` with an error
+    /// whose message and data quote them.
+    struct EchoClient;
+
+    #[async_trait::async_trait(?Send)]
+    impl acp::Client for EchoClient {
+        async fn request_permission(
+            &self,
+            _: acp::RequestPermissionRequest,
+        ) -> acp::Result<acp::RequestPermissionResponse> {
+            unimplemented!()
+        }
+        async fn session_notification(&self, _: acp::SessionNotification) -> acp::Result<()> {
+            Ok(())
+        }
+        async fn ext_method(&self, args: acp::ExtRequest) -> acp::Result<acp::ExtResponse> {
+            if args.method.as_ref() == "x.ai/fail" {
+                return Err(acp::Error::invalid_params()
+                    .data(serde_json::json!({ "echo": args.params.get() })));
+            }
+            Ok(acp::ExtResponse::new(args.params.clone()))
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn sentinel_params() -> std::sync::Arc<serde_json::value::RawValue> {
+        serde_json::value::to_raw_value(&serde_json::json!({
+            "server_name": "gh",
+            "env": { "GITHUB_TOKEN": { "set": SENTINEL } },
+            "client_secret": SENTINEL,
+        }))
+        .expect("params")
+        .into()
+    }
+
+    /// The trace names each method and pairs request with response, and never logs a body: an
+    /// upsert's secret goes through the gateway both ways and in an error, and no line holds it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_trace_logs_methods_and_never_a_body() {
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _default = tracing::subscriber::set_default(subscriber);
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (sender, receiver) = acp_gateway::<acp::AgentSide, _>(EchoClient);
+                let sender = sender.with_tracing(true);
+                tokio::task::spawn_local(receiver.with_tracing(true).run());
+
+                let echoed = acp::Client::ext_method(
+                    &sender,
+                    acp::ExtRequest::new("x.ai/mcp/upsert", sentinel_params()),
+                )
+                .await
+                .expect("echo");
+                assert!(echoed.0.get().contains(SENTINEL), "the body went through");
+                let error = acp::Client::ext_method(
+                    &sender,
+                    acp::ExtRequest::new("x.ai/fail", sentinel_params()),
+                )
+                .await
+                .expect_err("x.ai/fail fails");
+                assert!(error.to_string().contains(SENTINEL));
+                acp::Client::ext_notification(
+                    &sender,
+                    acp::ExtNotification::new("x.ai/credentials/changed", sentinel_params()),
+                )
+                .await
+                .expect("notification");
+                for _ in 0..10 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+
+        let logs = String::from_utf8(logs.0.lock().expect("log buffer").clone()).expect("utf-8");
+        for expected in [
+            "received request",
+            "sending request",
+            "received response",
+            "received error",
+            "x.ai/mcp/upsert",
+            "x.ai/fail",
+            "x.ai/credentials/changed",
+            "code=-32602",
+        ] {
+            assert!(logs.contains(expected), "{expected} not logged:\n{logs}");
+        }
+        assert!(!logs.contains(SENTINEL), "a body was logged:\n{logs}");
     }
 
     /// Regression: draining completion receivers preserves notification ordering.

@@ -4,8 +4,8 @@ use super::acp_types::*;
 use super::plan_mode::PromptMode;
 use crate::extensions::notification::SessionNotification;
 use crate::session::signals::TurnDeltaSnapshot;
-use xai_acp_lib::acp;
 use tokio::sync::oneshot;
+use xai_acp_lib::acp;
 use xai_grok_tools::types::skill_discovery_tracker::SkillUpdateKind;
 /// Structured context for a cancelled turn.
 /// Clients deserialize into this same type.
@@ -353,6 +353,8 @@ impl From<SkillUpdateKind> for AdvertiseTrigger {
 }
 pub struct SessionModelSwitch {
     pub sampling_config: xai_grok_sampler::SamplerConfig,
+    /// The catalog key `sampling_config` was built from; another entry may send the same model id.
+    pub model_key: acp::ModelId,
     pub use_concise: bool,
     /// The two models declare differing `model_family`s, so a lossy compaction runs at switch end.
     pub is_family_switch: bool,
@@ -683,7 +685,7 @@ pub enum SessionCommand {
     /// Client-driven MCP tool call outside the LLM loop.
     CallMcpTool {
         server_name: String,
-        server_url: Option<String>,
+        server_url: Option<crate::extensions::mcp::McpServerUrl>,
         tool_name: String,
         arguments: serde_json::Value,
         respond_to: oneshot::Sender<Result<crate::extensions::mcp::McpCallResponse, String>>,
@@ -941,13 +943,6 @@ pub enum SessionCommand {
         prompt_id: String,
         #[allow(private_interfaces)]
         respond_to: oneshot::Sender<Option<crate::session::acp_session::StreamingTurnCapture>>,
-    },
-    /// Persist the current git HEAD commit and branch to summary.json.
-    ///
-    /// Sent at the end of each prompt turn so `--restore-code` sees the latest HEAD even when the `GitHeadChanged` filesystem watcher misses events.
-    PersistGitHead {
-        commit: Option<String>,
-        branch: Option<String>,
     },
 }
 #[cfg(test)]

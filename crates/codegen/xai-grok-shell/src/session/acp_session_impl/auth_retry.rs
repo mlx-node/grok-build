@@ -1,56 +1,10 @@
-//! Per-turn retry policy for 401s after an auth recovery attempt: recovery succeeded (resubmit), or
-//! failed transiently on a credential-less request — parked on the uncharged path to wait for a token.
+//! Per-turn retry policy for 401s after a provider re-mint: charged backoff for a request that
+//! carried a key, the uncharged park for one that went out with none.
 
 use tokio_retry::strategy::ExponentialBackoff;
 use xai_grok_sampling_types::SentCredential;
 
-use super::RecoveredStore;
 use crate::util::dual_clock::DualClock;
-use xai_grok_login::AuthManager;
-
-/// One blind wait inside [`pace_uncharged_resubmit`]: `notify_waiters` stores no permit and the
-/// adoption paths never notify, so re-check wire-validity and poll auth.json every slice.
-const PACE_WAIT_SLICE: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// Pace an uncharged resubmit: hold the escalating `delay`, releasing early only once a wire-valid
-/// session token exists (the send is no longer doomed). Wakes without a token change re-arm.
-pub(crate) async fn pace_uncharged_resubmit(
-    store: RecoveredStore,
-    auth_manager: Option<&AuthManager>,
-    delay: std::time::Duration,
-) {
-    use xai_grok_login::backend::{ActiveAuthBackend, AuthBackend};
-    match (store, auth_manager) {
-        // Only an xAI authority stamps the token on the wire: elsewhere an early
-        // release would fire unpaced doomed sends straight into the runaway guard.
-        (RecoveredStore::SessionToken, Some(am))
-            if ActiveAuthBackend::default().is_xai_authority() =>
-        {
-            let started = tokio::time::Instant::now();
-            loop {
-                if am.current_wire_valid().is_some() {
-                    break;
-                }
-                // Parked turns suppress the refresh dispatches that adopt disk, so
-                // poll for a token another process wrote (`grok login` elsewhere).
-                if am.pick_up_sibling_token() {
-                    continue;
-                }
-                let remaining = delay.saturating_sub(started.elapsed());
-                if remaining.is_zero() {
-                    break;
-                }
-                if am
-                    .wait_for_token_refresh(remaining.min(PACE_WAIT_SLICE))
-                    .await
-                {
-                    break;
-                }
-            }
-        }
-        _ => tokio::time::sleep(delay).await,
-    }
-}
 
 /// Compact `2h3m` / `4m7s` / `12s` rendering for turn-failure messages.
 pub(crate) fn human_duration(d: std::time::Duration) -> String {
@@ -115,7 +69,7 @@ impl AuthRetrySchedule {
     /// Suspend resets tolerated without an intervening successful response (about 8 sleep cycles of a continuously failing incident).
     /// Beyond this the budget stops resetting and is allowed to exhaust.
     pub(crate) const MAX_SUSPEND_RESETS: u32 = 8;
-    /// Cap on the escalating uncharged pace; a landing token wakes the wait early, so it costs no recovery latency.
+    /// Cap on the escalating uncharged pace.
     pub(crate) const UNCHARGED_PACE_CAP: std::time::Duration = std::time::Duration::from_secs(60);
     /// Wall-vs-monotonic drift beyond which the machine must have slept:
     /// well below a real sleep cycle (minutes), well above NTP step jitter.
@@ -139,8 +93,8 @@ impl AuthRetrySchedule {
         }
     }
 
-    /// Parked on the uncharged path. Parked turns must not drive refreshes — see the
-    /// re-park arm in `handle_sampling_failure`.
+    /// Parked on the uncharged path; parked iterations skip the per-turn prepare (see
+    /// `run_turn_via_sampler`).
     pub(crate) fn is_parked(&self) -> bool {
         self.uncharged_resubmits > 0
     }
@@ -216,7 +170,7 @@ impl AuthRetrySchedule {
     }
 
     /// Close the charged incident but keep the park: the evidence proves nothing about the missing
-    /// credential, and un-parking would re-dispatch recovery (see the re-park arm).
+    /// credential.
     pub(crate) fn reset_incident_keeping_park(&mut self) {
         let (uncharged, resets) = (self.uncharged_resubmits, self.suspend_resets);
         let delays = self.uncharged_delays.clone();

@@ -87,7 +87,7 @@ async fn create_test_actor(
         },
         auth_method_id: test_auth_method_id("test-auth"),
         model_auth_memo: std::cell::RefCell::new(None),
-        attribution_callback: None,
+        selected_model_key: std::cell::RefCell::new(None),
         auth_manager: None,
         is_chat_kind: false,
         state,
@@ -505,9 +505,8 @@ async fn model_switch_keeps_account_state_suppression() {
         })
         .await;
 }
-/// Auth suppress clears on credential recovery, not on a model 200.
 #[tokio::test(flavor = "current_thread")]
-async fn auth_suppress_clears_on_credential_recovery() {
+async fn clear_auth_suppress_resets_to_none() {
     use crate::session::compaction_config::{SUPPRESS_AUTH, SUPPRESS_NONE};
     let local = tokio::task::LocalSet::new();
     local
@@ -532,7 +531,6 @@ async fn auth_suppress_clears_on_credential_recovery() {
         })
         .await;
 }
-/// Auth recovery must not clear credit suppress.
 #[tokio::test(flavor = "current_thread")]
 async fn clear_auth_suppress_leaves_credit_suppress() {
     use crate::session::compaction_config::SUPPRESS_UNTIL_SUCCESS;
@@ -549,13 +547,11 @@ async fn clear_auth_suppress_leaves_credit_suppress() {
             assert_eq!(
                 actor.compaction.auto_compact_suppressed.load(Relaxed),
                 SUPPRESS_UNTIL_SUCCESS,
-                "credential recovery must not clear a credit-block suppress"
+                "clearing auth suppress must not clear a credit-block suppress"
             );
         })
         .await;
 }
-/// After /login, clearing auth suppress must re-enable pre-sampling compact before the next sample.
-/// This ordering broke when prepare_sampler ran after the gate.
 #[tokio::test(flavor = "current_thread")]
 async fn clear_auth_suppress_rearms_pre_sampling_compact_gate() {
     use crate::session::compaction_config::SUPPRESS_AUTH;
@@ -579,7 +575,7 @@ async fn clear_auth_suppress_rearms_pre_sampling_compact_gate() {
             actor.clear_auth_compact_suppression();
             assert!(
                 actor.check_auto_compact_needed().await.is_some(),
-                "after credential recovery, pre-sampling compact must re-arm"
+                "after the clear, pre-sampling compact must re-arm"
             );
         })
         .await;
@@ -634,6 +630,49 @@ async fn surface_compact_auth_failure_emits_reauthable_retry_state() {
         })
         .await;
 }
+/// The agent has no `/login`, so the auth suppression notice points at the model's key.
+#[test]
+fn auth_suppress_notice_does_not_name_login() {
+    assert_eq!(
+        SessionActor::suppress_notification_message(SuppressReason::Auth, ""),
+        "authentication problem — check the model's API key and retry."
+    );
+}
+/// A compaction auth failure whose error does not say "unauthorized" gets the key hint, not `/login`.
+#[tokio::test(flavor = "current_thread")]
+async fn compact_auth_failure_does_not_name_login() {
+    use crate::extensions::notification::SessionUpdate as XaiSessionUpdate;
+    use crate::extensions::notification::UNAUTHORIZED_NEEDLE;
+    use crate::session::storage::SessionUpdate;
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+            let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel();
+            let actor = create_test_actor(10_000, 200_000, 85, gateway_tx, persistence_tx).await;
+            let err = acp::Error::auth_required().data("compact failed: token rejected");
+            actor.surface_compact_auth_failure(err).await;
+            let mut message = None;
+            while let Ok(msg) = persistence_rx.try_recv() {
+                if let PersistenceMsg::Update(SessionUpdate::Xai(notif)) = msg
+                    && let XaiSessionUpdate::RetryState(
+                        crate::extensions::notification::RetryState::Failed { message: m, .. },
+                    ) = &notif.update
+                {
+                    message = Some(m.clone());
+                }
+            }
+            let message = message.expect("expected a RetryState::Failed notification");
+            assert!(
+                message.starts_with(&format!(
+                    "{UNAUTHORIZED_NEEDLE}: compaction failed — check the model's API key and retry. ("
+                )),
+                "message={message}"
+            );
+            assert!(!message.contains("/login"), "message={message}");
+        })
+        .await;
+}
 /// The suppression notification text is tailored to the failure reason; the unclassified `Other` bucket carries the normalized real error.
 #[test]
 fn suppression_notification_message_is_reason_specific() {
@@ -645,7 +684,7 @@ fn suppression_notification_message_is_reason_specific() {
     );
     assert_eq!(
         msg(SuppressReason::Auth, detail),
-        "authentication problem — re-authenticate using /login and retry."
+        "authentication problem — check the model's API key and retry."
     );
     assert_eq!(
         msg(SuppressReason::Size, detail),
@@ -871,6 +910,7 @@ async fn family_switch_compacts_lossy_with_new_model() {
             actor
                 .handle_set_session_model(crate::session::SessionModelSwitch {
                     sampling_config: switch_target_config("new-model", server.url()),
+                    model_key: acp::ModelId::new("new-model"),
                     use_concise: false,
                     is_family_switch: true,
                     apply_prompt_override: false,
@@ -909,7 +949,7 @@ async fn family_switch_compacts_lossy_with_new_model() {
         })
         .await;
 }
-/// 401 auto-compact: SUPPRESS_AUTH and a reauthable RetryState (abort for /login).
+/// 401 auto-compact: SUPPRESS_AUTH and a reauthable RetryState.
 #[tokio::test(flavor = "current_thread")]
 async fn e2e_auto_compact_401_suppresses_auth_and_surfaces_reauth() {
     use crate::extensions::notification::SessionUpdate as XaiSessionUpdate;
@@ -951,7 +991,7 @@ async fn e2e_auto_compact_401_suppresses_auth_and_surfaces_reauth() {
             assert_eq!(
                 actor.compaction.auto_compact_suppressed.load(Relaxed),
                 SUPPRESS_AUTH,
-                "auth compact failure must use SUPPRESS_AUTH (cleared on re-login)"
+                "auth compact failure must use SUPPRESS_AUTH"
             );
             let surfaced = actor.surface_compact_auth_failure(err).await;
             assert_eq!(surfaced.code, acp::Error::auth_required().code);
@@ -974,10 +1014,7 @@ async fn e2e_auto_compact_401_suppresses_auth_and_surfaces_reauth() {
                             saw_retry_auth = true;
                         }
                         XaiSessionUpdate::AutoCompactFailed { error } => {
-                            assert!(
-                                error.contains("/login") || error.contains("authentication"),
-                                "auto-failed={error}"
-                            );
+                            assert!(error.contains("authentication"), "auto-failed={error}");
                             saw_auto_failed = true;
                         }
                         _ => {}

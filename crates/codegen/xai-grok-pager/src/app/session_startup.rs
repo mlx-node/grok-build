@@ -801,21 +801,12 @@ async fn most_recent_session_id(
     Ok((first.info.id.to_string(), first.display_title_opt()))
 }
 /// `AuthManager` for direct grok.com calls made outside the agent (pre-ACP `--continue` conversation listing, the GCS restore effect).
-/// Wires the auth-provider refresher before the first `auth()`.
-/// Without it, environments that mint credentials via `auth_provider_command` report `NoOauth`.
 pub(crate) fn pre_acp_auth_manager(
     agent_config: &xai_grok_shell::agent::config::Config,
 ) -> std::sync::Arc<xai_grok_login::AuthManager> {
-    let auth = std::sync::Arc::new(xai_grok_login::AuthManager::new_with_proxy_base_url(
-        &xai_grok_shell::util::grok_home::grok_home(),
+    std::sync::Arc::new(xai_grok_login::AuthManager::new(
         agent_config.grok_com_config.clone(),
-        agent_config.endpoints.proxy_url(),
-    ));
-    auth.configure_refresher(
-        agent_config.grok_com_config.auth_provider_command.clone(),
-        None,
-    );
-    auth
+    ))
 }
 /// Pre-TUI remote restore (session state and memory only).
 /// Codebase checkout is never applied on this path; `--restore-code` requires `--worktree`.
@@ -1147,25 +1138,11 @@ async fn restore_session_from_remote(
     );
     let agent_config = xai_grok_shell::agent::config::Config::new_from_toml_cfg(&raw_config)
         .map_err(|e| anyhow::anyhow!("Failed to create agent config: {}", e))?;
-    use xai_grok_login::{AuthManager, ensure_authenticated_or_noninteractive};
+    use xai_grok_login::AuthManager;
     use xai_grok_shell::agent::session_registry_client::SessionRegistryClient;
     use xai_grok_shell::session::restore::{RestoreSessionOpts, restore_session_with_storage};
-    use xai_grok_shell::util::grok_home::grok_home;
     let deployment_key = agent_config.endpoints.deployment_key.clone();
-    ensure_authenticated_or_noninteractive(
-        &agent_config.grok_com_config,
-        agent_config.login_device_flow,
-        agent_config.endpoints.proxy_url(),
-        deployment_key.is_some(),
-        None,
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("Failed to authenticate for session restore: {}", e))?;
-    let auth_manager = std::sync::Arc::new(AuthManager::new_with_proxy_base_url(
-        &grok_home(),
-        agent_config.grok_com_config.clone(),
-        agent_config.endpoints.proxy_url(),
-    ));
+    let auth_manager = std::sync::Arc::new(AuthManager::new(agent_config.grok_com_config.clone()));
     let registry_client =
         SessionRegistryClient::new(agent_config.endpoints.proxy_url(), String::new())
             .with_deployment_key(deployment_key)

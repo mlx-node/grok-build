@@ -4,7 +4,27 @@ use super::super::settings_writes::{write_dashboard_preview, write_feature_overr
 use super::*;
 use toml::Value as TomlValue;
 use toml::map::Map as TomlMap;
+use xai_grok_config::config_write::ConfigWriteLock;
 use xai_grok_config::mcp_servers::parse_mcp_config_with_oauth;
+/// The config lock of the agent home `dir`, for tests that call a publish directly.
+fn test_lock(dir: &std::path::Path) -> ConfigWriteLock {
+    ConfigWriteLock::acquire(dir).expect("config lock")
+}
+/// Locked follow-bound publish, for tests that drive a writer seam directly.
+fn locked_write(slot: &std::path::Path, bound: &BoundDest, content: &str) -> std::io::Result<()> {
+    let lock = ConfigWriteLock::acquire(slot.parent().expect("config parent"))?;
+    atomic_write_follow_bound(&lock, slot, bound, content)
+}
+/// toml's own message prints the line the error is on, which may hold a secret.
+#[test]
+fn an_unparseable_config_is_reported_by_line_and_column_only() {
+    const SENTINEL: &str = "sk-persist-sentinel-91be";
+    let message = parse_existing_config_toml(&format!("[ui]\napi_key = \"{SENTINEL}\n"))
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("line 2, column"), "{message}");
+    assert!(!message.contains(SENTINEL), "{message}");
+}
 /// First-run `ensure` creates a 0-byte `$GROK_HOME/config.toml`.
 /// Empty and whitespace-only files must parse as an empty table so the first settings write is not "refusing to overwrite unparseable".
 /// Non-empty garbage still refuses.
@@ -436,7 +456,7 @@ ui = {
         let path = directory.path().join("config.toml");
         std::fs::write(&path, input).unwrap();
         for value in [false, true] {
-            write_dashboard_preview(&path, value, atomic_write_follow_bound).unwrap();
+            write_dashboard_preview(&path, value, locked_write).unwrap();
             let saved: toml::Value =
                 toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             assert_eq!(
@@ -464,7 +484,7 @@ fn dashboard_preview_writer_preserves_invalid_files_and_identifies_the_error() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.toml");
         std::fs::write(&path, input).unwrap();
-        let error = write_dashboard_preview(&path, false, atomic_write_follow_bound)
+        let error = write_dashboard_preview(&path, false, locked_write)
             .unwrap_err()
             .to_string();
         assert!(error.contains(operation), "{error}");
@@ -481,7 +501,7 @@ fn dashboard_preview_writer_read_error_names_the_path() {
     let path = directory.path().join("config.toml");
     std::fs::create_dir(&path).unwrap();
     let cause = read_follow_bound(&path).unwrap_err().to_string();
-    let error = write_dashboard_preview(&path, false, atomic_write_follow_bound)
+    let error = write_dashboard_preview(&path, false, locked_write)
         .unwrap_err()
         .to_string();
     assert!(error.contains("read"), "{error}");
@@ -530,7 +550,7 @@ fn dashboard_preview_writer_refuses_a_retargeted_symlink() {
     let error = write_dashboard_preview(&slot, false, |slot, bound, content| {
         std::fs::remove_file(slot).unwrap();
         symlink(&second, slot).unwrap();
-        atomic_write_follow_bound(slot, bound, content)
+        locked_write(slot, bound, content)
     })
     .unwrap_err()
     .to_string();
@@ -554,7 +574,7 @@ fn feature_override_writer_inserts_replaces_and_removes_the_key() {
             .cloned()
     };
     for value in [Some(true), Some(false), None] {
-        write_feature_override(&path, feature, value, atomic_write_follow_bound).unwrap();
+        write_feature_override(&path, feature, value, locked_write).unwrap();
         let features = read_features(&path).expect("sibling key keeps the table");
         assert_eq!(
             value,
@@ -566,12 +586,12 @@ fn feature_override_writer_inserts_replaces_and_removes_the_key() {
         );
     }
     std::fs::write(&path, "").unwrap();
-    write_feature_override(&path, feature, Some(true), atomic_write_follow_bound).unwrap();
+    write_feature_override(&path, feature, Some(true), locked_write).unwrap();
     assert_eq!(
         Some(true),
         read_features(&path).and_then(|f| f.get(feature.key()).and_then(TomlValue::as_bool))
     );
-    write_feature_override(&path, feature, None, atomic_write_follow_bound).unwrap();
+    write_feature_override(&path, feature, None, locked_write).unwrap();
     assert_eq!(
         None,
         read_features(&path),
@@ -1490,7 +1510,7 @@ fn assert_still_symlink(path: &std::path::Path) {
 fn atomic_replace_string_replaces_project_config_symlink() {
     let dir = tempfile::tempdir().unwrap();
     let (link, outside) = project_slot_symlink(dir.path());
-    atomic_replace_string(&link, "[mcp_servers]\n").unwrap();
+    atomic_replace_string(&test_lock(dir.path()), &link, "[mcp_servers]\n").unwrap();
     let meta = std::fs::symlink_metadata(&link).unwrap();
     assert!(
         !meta.file_type().is_symlink(),
@@ -1524,22 +1544,22 @@ fn no_home_cwd_config_resolves_slot_not_follow() {
     xai_grok_config::fs_atomic::require_same_follow_destination(&link, slot.as_path())
         .expect_err("follow check rejects a slot bind");
     let dest = require_same_user_config_dest_with(&link, &slot, false).unwrap();
-    atomic_write_resolved_string(&dest, "new\n").unwrap();
+    atomic_write_resolved_string(&test_lock(&root), &dest, "new\n").unwrap();
     assert_eq!("new\n", std::fs::read_to_string(&link).unwrap());
     assert_eq!("keep\n", std::fs::read_to_string(&outside).unwrap());
 }
-/// A 0600 referent must not be published via a 0644 temp (chmod-ignored).
+/// Every config write lands owner-only, whatever mode the file had: it can hold literal secrets.
 #[cfg(unix)]
 #[test]
-fn atomic_write_string_preserves_0600_referent_mode() {
+fn atomic_write_string_publishes_owner_only_over_a_world_readable_referent() {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("config.toml");
     std::fs::write(&path, "old\n").unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    atomic_write_string(&path, "new\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    atomic_write_string(&test_lock(dir.path()), &path, "new\n").unwrap();
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(0o600, mode, "must not publish 0644 over a 0600 referent");
+    assert_eq!(0o600, mode, "a config write must publish 0600");
     assert_eq!("new\n", std::fs::read_to_string(&path).unwrap());
 }
 /// A retarget after bind refuses the write.
@@ -1557,8 +1577,13 @@ fn follow_bound_rmw_refuses_retarget_between_read_and_write() {
     assert_eq!("from_a = true\n", content);
     std::fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink(&b, &link).unwrap();
-    let err = atomic_write_follow_bound(&link, &dest, "from_a = true\nmerged = true\n")
-        .expect_err("retarget");
+    let err = atomic_write_follow_bound(
+        &test_lock(dir.path()),
+        &link,
+        &dest,
+        "from_a = true\nmerged = true\n",
+    )
+    .expect_err("retarget");
     assert_eq!(std::io::ErrorKind::InvalidInput, err.kind());
     assert_eq!("from_a = true\n", std::fs::read_to_string(&a).unwrap());
     assert_eq!("from_b = true\n", std::fs::read_to_string(&b).unwrap());
@@ -1576,8 +1601,13 @@ fn follow_bound_rmw_refuses_same_path_inode_replace() {
     assert_eq!("from_a = true\n", content);
     std::fs::remove_file(&dest_file).unwrap();
     std::fs::write(&dest_file, "from_b = true\n").unwrap();
-    let err = atomic_write_follow_bound(&link, &dest, "from_a = true\nmerged = true\n")
-        .expect_err("inode replace");
+    let err = atomic_write_follow_bound(
+        &test_lock(dir.path()),
+        &link,
+        &dest,
+        "from_a = true\nmerged = true\n",
+    )
+    .expect_err("inode replace");
     assert_eq!(std::io::ErrorKind::InvalidInput, err.kind());
     assert_eq!(
         "from_b = true\n",
@@ -1597,7 +1627,8 @@ fn follow_bound_rmw_refuses_absent_dest_ancestor_retarget() {
     let bound = bind_user_config_dest_with(&dest_path, true, true).unwrap();
     std::fs::remove_dir(&a).unwrap();
     std::os::unix::fs::symlink(&b, &a).unwrap();
-    let err = atomic_write_resolved_string(&bound, "from_a\n").expect_err("ancestor");
+    let err = atomic_write_resolved_string(&test_lock(dir.path()), &bound, "from_a\n")
+        .expect_err("ancestor");
     assert_eq!(std::io::ErrorKind::InvalidInput, err.kind());
     assert!(!b.join("config.toml").exists(), "must not write B");
 }
@@ -1607,7 +1638,7 @@ fn follow_bound_rmw_refuses_absent_dest_ancestor_retarget() {
 fn atomic_write_string_preserves_config_toml_symlink() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (link, target) = dotfiles_config_symlink(dir.path(), Some("[ui]\nsimple_mode = false\n"));
-    atomic_write_string(&link, "[ui]\nsimple_mode = true\n").unwrap();
+    atomic_write_string(&test_lock(dir.path()), &link, "[ui]\nsimple_mode = true\n").unwrap();
     assert_still_symlink(&link);
     assert_eq!(target, std::fs::read_link(&link).unwrap());
     assert_eq!(
@@ -1620,7 +1651,7 @@ fn atomic_write_string_preserves_config_toml_symlink() {
 fn atomic_write_string_creates_dangling_symlink_target() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (link, target) = dotfiles_config_symlink(dir.path(), None);
-    atomic_write_string(&link, "created\n").unwrap();
+    atomic_write_string(&test_lock(dir.path()), &link, "created\n").unwrap();
     assert_still_symlink(&link);
     assert_eq!("created\n", std::fs::read_to_string(&target).unwrap());
 }
@@ -1633,7 +1664,7 @@ fn atomic_write_string_refuses_trailing_slash_dangling_target() {
     let missing = dir.path().join("missing-target");
     let link = dir.path().join("config.toml");
     std::os::unix::fs::symlink("missing-target/", &link).unwrap();
-    let err = atomic_write_string(&link, "created\n").expect_err("ENOTDIR");
+    let err = atomic_write_string(&test_lock(dir.path()), &link, "created\n").expect_err("ENOTDIR");
     assert_eq!(std::io::ErrorKind::NotADirectory, err.kind());
     assert!(!missing.exists(), "must not create a regular sibling");
     assert_still_symlink(&link);
@@ -1645,7 +1676,7 @@ fn atomic_write_string_refuses_trailing_dot_dangling_target() {
     let missing = dir.path().join("missing-target");
     let link = dir.path().join("config.toml");
     std::os::unix::fs::symlink("missing-target/.", &link).unwrap();
-    let err = atomic_write_string(&link, "created\n").expect_err("ENOTDIR");
+    let err = atomic_write_string(&test_lock(dir.path()), &link, "created\n").expect_err("ENOTDIR");
     assert_eq!(std::io::ErrorKind::NotADirectory, err.kind());
     assert!(!missing.exists(), "must not create a regular sibling");
 }
@@ -1659,7 +1690,7 @@ fn atomic_write_string_follows_relative_symlink() {
     std::fs::write(&target, "before\n").unwrap();
     let link = dir.path().join("config.toml");
     std::os::unix::fs::symlink("dotfiles/config.toml", &link).unwrap();
-    atomic_write_string(&link, "after\n").unwrap();
+    atomic_write_string(&test_lock(dir.path()), &link, "after\n").unwrap();
     assert_still_symlink(&link);
     assert_eq!("after\n", std::fs::read_to_string(&target).unwrap());
 }
@@ -1672,8 +1703,12 @@ fn atomic_write_string_refuses_parent_through_regular_file() {
     let victim = dir.path().join("config.toml");
     std::fs::write(&file, "file").unwrap();
     std::fs::write(&victim, "keep\n").unwrap();
-    let err = atomic_write_string(&file.join("..").join("config.toml"), "clobber\n")
-        .expect_err("ENOTDIR");
+    let err = atomic_write_string(
+        &test_lock(dir.path()),
+        &file.join("..").join("config.toml"),
+        "clobber\n",
+    )
+    .expect_err("ENOTDIR");
     assert_eq!(std::io::ErrorKind::NotADirectory, err.kind());
     assert_eq!("keep\n", std::fs::read_to_string(&victim).unwrap());
 }
@@ -1687,8 +1722,12 @@ fn atomic_write_string_refuses_parent_through_missing_then_symlink() {
     let link = dir.path().join("config.toml");
     std::fs::write(&target, "keep\n").unwrap();
     std::os::unix::fs::symlink(&target, &link).unwrap();
-    let err = atomic_write_string(&missing.join("..").join("config.toml"), "clobber\n")
-        .expect_err("ENOENT");
+    let err = atomic_write_string(
+        &test_lock(dir.path()),
+        &missing.join("..").join("config.toml"),
+        "clobber\n",
+    )
+    .expect_err("ENOENT");
     assert_eq!(std::io::ErrorKind::NotFound, err.kind());
     assert!(!missing.exists(), "must not create_dir_all the missing hop");
     assert_still_symlink(&link);
@@ -1701,7 +1740,7 @@ fn atomic_write_string_refuses_existing_directory_destination() {
     let dir = tempfile::tempdir().expect("tempdir");
     let squat = dir.path().join("config.toml");
     std::fs::create_dir(&squat).unwrap();
-    let err = atomic_write_string(&squat, "clobber\n").expect_err("EISDIR");
+    let err = atomic_write_string(&test_lock(dir.path()), &squat, "clobber\n").expect_err("EISDIR");
     assert_eq!(std::io::ErrorKind::IsADirectory, err.kind());
     assert!(squat.is_dir(), "directory squat must remain a directory");
 }
@@ -1717,7 +1756,8 @@ fn atomic_write_string_refuses_trailing_slash_on_destination() {
         p.push("/");
         std::path::PathBuf::from(p)
     };
-    let err = atomic_write_string(&slash, "clobber\n").expect_err("ENOTDIR");
+    let err =
+        atomic_write_string(&test_lock(dir.path()), &slash, "clobber\n").expect_err("ENOTDIR");
     assert_eq!(std::io::ErrorKind::NotADirectory, err.kind());
     assert_eq!("keep\n", std::fs::read_to_string(&victim).unwrap());
     let dot = {
@@ -1725,7 +1765,7 @@ fn atomic_write_string_refuses_trailing_slash_on_destination() {
         p.push("/.");
         std::path::PathBuf::from(p)
     };
-    let err = atomic_write_string(&dot, "clobber\n").expect_err("ENOTDIR");
+    let err = atomic_write_string(&test_lock(dir.path()), &dot, "clobber\n").expect_err("ENOTDIR");
     assert_eq!(std::io::ErrorKind::NotADirectory, err.kind());
 }
 /// On Unix `\` is a valid filename character; save through `target\` must work.
@@ -1737,7 +1777,7 @@ fn atomic_write_string_follows_unix_backslash_filename_symlink() {
     std::fs::write(&target, "before\n").unwrap();
     let link = dir.path().join("config.toml");
     std::os::unix::fs::symlink(&target, &link).unwrap();
-    atomic_write_string(&link, "after\n").unwrap();
+    atomic_write_string(&test_lock(dir.path()), &link, "after\n").unwrap();
     assert_still_symlink(&link);
     assert_eq!("after\n", std::fs::read_to_string(&target).unwrap());
 }
@@ -1757,7 +1797,7 @@ async fn cancelled_blocking_save_holds_write_guard_until_worker_finishes() {
     let finished_w = finished.clone();
     let task = tokio::spawn(async move {
         guard
-            .run_blocking(move || {
+            .run_blocking(move |_| {
                 started_w.store(true, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(250));
                 finished_w.store(true, Ordering::SeqCst);

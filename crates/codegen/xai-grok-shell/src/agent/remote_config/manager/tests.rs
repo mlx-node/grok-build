@@ -1,4 +1,3 @@
-use super::super::resolution::CatalogSource;
 use super::super::{
     CACHE_TTL, CacheAuthMethod, Commit, MODELS_CACHE_FILE, ModelsCache, ModelsCacheManager,
     ModelsCacheScope, ModelsFetchFuture, allowlist_denied_message, build_prefetched_map,
@@ -15,7 +14,7 @@ fn test_manager() -> ModelsManager {
         .with_test_writer()
         .try_init();
     let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
+    let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
     ModelsManagerBuilder::new(
         None,
         IndexMap::new(),
@@ -29,7 +28,7 @@ fn test_manager() -> ModelsManager {
 /// Cold manager (no prefetch, isolated cache and auth) over `endpoint`.
 fn cold_manager(cfg: config::Config, endpoint: Arc<dyn ModelsEndpoint>) -> ModelsManager {
     let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
+    let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
     ModelsManagerBuilder::new(
         None,
         IndexMap::new(),
@@ -120,8 +119,7 @@ async fn catalog_retry_recovers_after_endpoint_returns() {
         }
     }
     let calls = Arc::new(AtomicUsize::new(0));
-    let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
+    let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
     let mgr = ModelsManagerBuilder::new(
         None,
         IndexMap::new(),
@@ -160,7 +158,7 @@ async fn disk_cache_reload_applies_without_fetching() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let calls = Arc::new(AtomicUsize::new(0));
     let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
+    let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
     let mgr = ModelsManagerBuilder::new(
         None,
         IndexMap::new(),
@@ -193,56 +191,6 @@ async fn disk_cache_reload_applies_without_fetching() {
         "grok-4.5",
         "first real catalog from the disk cache must resolve the configured default",
     );
-}
-#[tokio::test]
-async fn auth_refresh_watcher_refetches_on_notify() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    struct NotifyEndpoint {
-        calls: Arc<AtomicUsize>,
-        catalog: IndexMap<String, ModelEntry>,
-    }
-    impl ModelsEndpoint for NotifyEndpoint {
-        fn fetch_models(
-            &self,
-            _endpoints: config::EndpointsConfig,
-            _auth: Option<GrokAuth>,
-            _fetch_auth: ModelFetchAuth,
-        ) -> ModelsFetchFuture {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            let catalog = self.catalog.clone();
-            Box::pin(async move { Some(catalog) })
-        }
-    }
-    let calls = Arc::new(AtomicUsize::new(0));
-    let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
-    let mgr = ModelsManagerBuilder::new(
-        None,
-        IndexMap::new(),
-        acp::ModelId::new("default"),
-        auth_manager,
-        config::Config::default(),
-    )
-    .endpoint(Arc::new(NotifyEndpoint {
-        calls: calls.clone(),
-        catalog: make_prefetched(&["grok-4"]),
-    }))
-    .build();
-    assert!(!mgr.has_fetched_real_catalog());
-    let notify = Arc::new(tokio::sync::Notify::new());
-    mgr.start_auth_refresh_watcher(notify.clone());
-    notify.notify_one();
-    let mut updated = false;
-    for _ in 0..200 {
-        if mgr.has_fetched_real_catalog() {
-            updated = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(updated, "watcher did not re-fetch the catalog on notify");
-    assert!(mgr.models().contains_key("grok-4"));
-    assert!(calls.load(Ordering::SeqCst) >= 1);
 }
 #[tokio::test(start_paused = true)]
 async fn hanging_fetch_does_not_block_refresh() {
@@ -292,8 +240,7 @@ async fn etag_refresh_is_bounded_and_single_flighted() {
         }
     }
     let calls = Arc::new(AtomicUsize::new(0));
-    let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
+    let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
     let mgr = ModelsManagerBuilder::new(
         None,
         IndexMap::new(),
@@ -454,29 +401,6 @@ async fn new_fetch_attempt_supersedes_failed_latch() {
     );
     assert_eq!(start.elapsed(), std::time::Duration::ZERO);
 }
-#[test]
-fn stale_fetch_result_is_discarded_after_identity_change() {
-    let mgr = test_manager();
-    let cfg = config::Config::default();
-    let stale_generation = mgr.inner.catalog.read().generation;
-    mgr.clear();
-    assert!(!mgr.apply_refresh_result_fenced(
-        &cfg,
-        Some(make_prefetched(&["stale-model"])),
-        None,
-        stale_generation,
-    ));
-    assert!(!mgr.models().contains_key("stale-model"));
-    assert!(!mgr.has_fetched_real_catalog());
-    assert!(!mgr.apply_refresh_result_fenced(&cfg, None, None, stale_generation));
-    assert_eq!(
-        *mgr.inner.catalog_progress.borrow(),
-        CatalogProgress::Pending,
-        "a stale failure must not latch",
-    );
-    assert!(mgr.apply_refresh_result(&cfg, Some(make_prefetched(&["new-model"])), None));
-    assert!(mgr.models().contains_key("new-model"));
-}
 fn config_from_toml(toml: &str) -> config::Config {
     config::Config::new_from_toml_cfg(&toml::from_str(toml).unwrap()).unwrap()
 }
@@ -587,8 +511,7 @@ fn validate_selectable_rejects_bad_allowlists() {
 }
 #[test]
 fn from_config_defers_validate_without_prefetch() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
+    let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
     let mut cfg = config::Config::default();
     cfg.requirements.allowed_models.pin(
         crate::agent::config::AllowlistPin::List(vec!["nomatch-*".into()]),
@@ -716,18 +639,6 @@ fn reselect_missing_current_model_bumps_watch() {
     );
 }
 #[test]
-fn rebuild_updates_models_and_available() {
-    let mgr = test_manager();
-    assert!(mgr.models().is_empty());
-    assert!(mgr.available().is_empty());
-    let cfg = config::Config::default();
-    mgr.rebuild(&cfg, Some(make_prefetched(&["test-model"])));
-    assert!(
-        !mgr.models().is_empty(),
-        "models should be populated after rebuild"
-    );
-}
-#[test]
 fn current_reasoning_effort_round_trip() {
     let mgr = test_manager();
     assert_eq!(mgr.current_reasoning_effort(), None);
@@ -738,8 +649,7 @@ fn current_reasoning_effort_round_trip() {
 }
 #[test]
 fn current_reasoning_effort_seeded_from_config() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
+    let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
     let mut cfg = config::Config::default();
     cfg.models.default_reasoning_effort = Some(ReasoningEffort::Xhigh);
     let mgr = ModelsManager::new(
@@ -878,8 +788,7 @@ fn config_menu_only_model_derives_support_and_default() {
     };
     assert!(!plain.info.supports_reasoning_effort);
     assert_eq!(plain.info.reasoning_effort, None);
-    let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
+    let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
     let mgr = ModelsManager::new(
         None,
         catalog,
@@ -960,6 +869,7 @@ fn make_model_entry(model_id: &str) -> ModelEntry {
         env_key: None,
         auth_provider: None,
         api_base_url: None,
+        api_key_slot: None,
     }
 }
 fn make_prefetched(ids: &[&str]) -> IndexMap<String, ModelEntry> {
@@ -1001,7 +911,7 @@ async fn spawn_background_refresh_never_blocks_on_a_hanging_endpoint() {
     let polled = Arc::new(AtomicBool::new(false));
     let dispatched = Arc::new(Notify::new());
     let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
+    let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
     let mgr = ModelsManagerBuilder::new(
         None,
         make_prefetched(&["grok-4", "grok-4.5"]),
@@ -1024,59 +934,9 @@ async fn spawn_background_refresh_never_blocks_on_a_hanging_endpoint() {
         .await
         .expect("background refresh was never dispatched");
 }
-#[tokio::test]
-#[serial]
-async fn sign_out_clears_catalog_rebuilds_bundled_without_fetching() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let _no_key = EnvGuard::unset("XAI_API_KEY");
-    let _no_legacy_key = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
-    let calls = Arc::new(AtomicUsize::new(0));
-    let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
-    let mgr = ModelsManagerBuilder::new(
-        None,
-        make_prefetched(&["grok-4", "grok-4.5"]),
-        acp::ModelId::new("grok-4.5"),
-        auth_manager,
-        config_from_toml(
-            "[models]\ndefault = \"grok-4.5\"\n[endpoints]\ncli_chat_proxy_base_url = \"https://cli-chat-proxy.grok.com/v1\"\nxai_api_base_url = \"https://api.x.ai/v1\"\n",
-        ),
-    )
-    .endpoint(Arc::new(CountingEndpoint {
-        calls: calls.clone(),
-    }))
-    .cache(test_cache_manager(tmp.path()))
-    .build();
-    mgr.inner.catalog.write().has_fetched_real_catalog = true;
-    mgr.inner.user_selected_model.store(true, Ordering::Relaxed);
-    mgr.on_auth_changed().await;
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        0,
-        "sign-out must skip the doomed Session-auth fetch",
-    );
-    assert!(
-        !mgr.has_fetched_real_catalog(),
-        "sign-out must drop the prior identity's real catalog",
-    );
-    assert!(
-        !mgr.inner.user_selected_model.load(Ordering::Relaxed),
-        "sign-out must reset the user-pick latch",
-    );
-    assert!(
-        !mgr.models().is_empty(),
-        "sign-out must rebuild the bundled default catalog",
-    );
-    assert_eq!(
-        *mgr.inner.catalog_progress.borrow(),
-        CatalogProgress::Failed,
-        "sign-out publishes an outcome so parked waiters wake",
-    );
-}
 #[test]
 fn from_config_without_prefetch_produces_usable_catalog() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
+    let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
     let cfg = config::Config::default();
     let mgr = ModelsManager::from_config(&cfg, None, auth_manager).unwrap();
     let cat = mgr.inner.catalog.read();
@@ -1689,24 +1549,6 @@ fn reload_from_disk_cache_ignores_legacy_cache_without_origin() {
     assert!(!mgr.models().contains_key("grok-legacy"));
 }
 #[test]
-fn clear_resets_has_fetched_real_catalog() {
-    let mgr = test_manager();
-    let mut cfg = config::Config::default();
-    cfg.models.default = Some("grok-3".to_string());
-    let prefetched = make_prefetched(&["grok-3", "grok-4"]);
-    mgr.apply_refresh_result(&cfg, Some(prefetched), None);
-    assert!(mgr.has_fetched_real_catalog());
-    mgr.clear();
-    assert!(!mgr.has_fetched_real_catalog());
-    let prefetched = make_prefetched(&["grok-4.5", "grok-4.3"]);
-    mgr.apply_refresh_result(&cfg, Some(prefetched), None);
-    let first_available = mgr.available().keys().next().unwrap().clone();
-    assert_eq!(
-        mgr.current_model_id().0.as_ref(),
-        first_available.0.as_ref()
-    );
-}
-#[test]
 fn campaign_only_flip_does_not_reselect_live_session() {
     let mgr = test_manager();
     let mut cfg = config::Config::default();
@@ -2196,159 +2038,8 @@ async fn explicit_model_pick_survives_first_real_catalog() {
         "an explicit /model pick must survive the first real catalog",
     );
 }
-#[tokio::test]
-async fn identity_switch_clears_user_pick_latch() {
-    let mgr = test_manager();
-    let cfg = config_from_toml("[models]\ndefault = \"grok-4.5\"");
-    mgr.set_current_model_id(acp::ModelId::new("grok-4"));
-    mgr.clear();
-    mgr.apply_refresh_result(&cfg, Some(make_prefetched(&["grok-4.5", "grok-4"])), None);
-    assert_eq!(
-        mgr.current_model_id().0.as_ref(),
-        "grok-4.5",
-        "a new identity's first catalog must reselect the default after clear()",
-    );
-}
-const EXTERNAL_AUTH: &str = "[auth]\nauth_provider_command = \"/usr/local/bin/my-auth-provider\"\n";
-const PROXY_MODELS_BASE_URL: &str =
-    "[endpoints]\nmodels_base_url = \"https://proxy.example.com/v1\"\n";
-/// External auth plus a models endpoint, with `extra` appended.
-/// Explicitly installs `auth_provider_command` in-memory to exercise the
-/// `CatalogSource::ModelsEndpoint` logic independently of `Distribution::MLX`
-/// withholding `Capability::AccountLogin` at TOML parse time.
-fn external_auth_config(extra: &str) -> config::Config {
-    let mut cfg = config_from_toml(&format!("{EXTERNAL_AUTH}{PROXY_MODELS_BASE_URL}{extra}"));
-    cfg.grok_com_config.auth_provider_command = Some("/usr/local/bin/my-auth-provider".to_owned());
-    cfg
-}
 fn catalog_ids(catalog: &IndexMap<String, ModelEntry>) -> BTreeSet<&str> {
     catalog.keys().map(String::as_str).collect()
-}
-#[test]
-fn catalog_source_needs_external_auth_and_a_models_endpoint() {
-    let list_url = "[endpoints]\nmodels_list_url = \"https://proxy.example.com/v1/models\"\n";
-    let with_cmd = |toml: &str, set_cmd: bool| {
-        let mut cfg = config_from_toml(toml);
-        if set_cmd {
-            cfg.grok_com_config.auth_provider_command =
-                Some("/usr/local/bin/my-auth-provider".to_owned());
-        }
-        CatalogSource::for_config(&cfg)
-    };
-    // Under Distribution::MLX, TOML auth_provider_command is withheld at parse time.
-    assert_eq!(
-        CatalogSource::Standard,
-        CatalogSource::for_config(&config_from_toml(&format!(
-            "{EXTERNAL_AUTH}{PROXY_MODELS_BASE_URL}"
-        )))
-    );
-    let sources = [
-        with_cmd(PROXY_MODELS_BASE_URL, true),
-        with_cmd(list_url, true),
-        with_cmd("", true),
-        with_cmd(PROXY_MODELS_BASE_URL, false),
-        with_cmd("", false),
-    ];
-    assert_eq!(
-        [
-            CatalogSource::ModelsEndpoint,
-            CatalogSource::ModelsEndpoint,
-            CatalogSource::Standard,
-            CatalogSource::Standard,
-            CatalogSource::Standard,
-        ],
-        sources
-    );
-}
-#[test]
-fn models_endpoint_catalog_is_exactly_the_listed_rows() {
-    let tables = r#"
-        [model.proxy-a]
-        name = "Proxy A from config"
-        [model.config-only]
-        model = "config-only"
-        base_url = "https://elsewhere.example.com/v1"
-    "#;
-    let listed = make_prefetched(&["proxy-a", "proxy-b"]);
-    let external = resolve_model_catalog(&external_auth_config(tables), Some(listed.clone()));
-    let standard = resolve_model_catalog(
-        &config_from_toml(&format!("{PROXY_MODELS_BASE_URL}{tables}")),
-        Some(listed.clone()),
-    );
-    assert_eq!(
-        BTreeSet::from(["proxy-a", "proxy-b"]),
-        catalog_ids(&external)
-    );
-    assert_eq!(
-        listed.get("proxy-a").and_then(|e| e.info.name.as_deref()),
-        external.get("proxy-a").and_then(|e| e.info.name.as_deref())
-    );
-    assert_eq!(
-        Some("Proxy A from config"),
-        standard.get("proxy-a").and_then(|e| e.info.name.as_deref())
-    );
-    assert_eq!(
-        BTreeSet::from(["config-only", "proxy-a", "proxy-b"]),
-        catalog_ids(&standard)
-    );
-}
-#[test]
-fn models_endpoint_catalog_without_a_list_is_empty() {
-    let tables = "[model.config-only]\nmodel = \"config-only\"\n";
-    let external = resolve_model_catalog(&external_auth_config(tables), None);
-    let standard = resolve_model_catalog(
-        &config_from_toml(&format!("{PROXY_MODELS_BASE_URL}{tables}")),
-        None,
-    );
-    assert!(external.is_empty());
-    assert!(standard.contains_key("config-only"));
-}
-#[test]
-fn empty_list_after_a_real_list_does_not_bring_dropped_tables_back() {
-    let cfg = external_auth_config("[model.config-only]\nmodel = \"config-only\"\n");
-    let mgr = cold_manager(cfg.clone(), Arc::new(FailingEndpoint));
-    assert!(mgr.apply_refresh_result(&cfg, Some(make_prefetched(&["proxy-a"])), None));
-    assert_eq!(BTreeSet::from(["proxy-a"]), catalog_ids(&mgr.models()));
-    assert!(mgr.apply_refresh_result(&cfg, Some(IndexMap::new()), None));
-    assert!(mgr.models().is_empty());
-}
-#[test]
-fn table_keyed_by_a_listed_id_does_not_change_the_listed_model() {
-    let cfg = external_auth_config("[model.proxy-a]\nmodel = \"unlisted-model\"\n");
-    let catalog = resolve_model_catalog(&cfg, Some(make_prefetched(&["proxy-a", "proxy-b"])));
-    assert_eq!(
-        BTreeSet::from(["proxy-a", "proxy-b"]),
-        catalog_ids(&catalog)
-    );
-    assert_eq!(
-        Some("proxy-a"),
-        catalog.get("proxy-a").map(|e| e.info.model.as_str())
-    );
-}
-#[test]
-fn tables_add_no_models_on_any_host() {
-    let tables = |host: &str| {
-        external_auth_config(&format!(
-            "[model.corp-a]\nmodel = \"proxy-a\"\nbase_url = \"https://{host}/v1\"\n"
-        ))
-    };
-    let rows = make_prefetched(&["proxy-a"]);
-    let same_host = resolve_model_catalog(&tables("proxy.example.com"), Some(rows.clone()));
-    let other_host = resolve_model_catalog(&tables("elsewhere.example.com"), Some(rows.clone()));
-    let before_a_list = resolve_model_catalog(&tables("elsewhere.example.com"), None);
-    assert_eq!(BTreeSet::from(["proxy-a"]), catalog_ids(&same_host));
-    assert_eq!(BTreeSet::from(["proxy-a"]), catalog_ids(&other_host));
-    assert!(before_a_list.is_empty());
-}
-#[test]
-fn fallback_model_id_ignores_a_remote_settings_default_under_external_auth() {
-    let mut cfg = external_auth_config("");
-    cfg.remote_settings = Some(crate::util::config::RemoteSettings {
-        default_model: Some("remote-pick".to_owned()),
-        ..Default::default()
-    });
-    let (key, _, _) = resolve_default_model(&cfg, &IndexMap::new(), true);
-    assert_eq!("", key);
 }
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
@@ -2360,7 +2051,7 @@ async fn empty_models_reply_is_a_failed_refresh_that_keeps_the_last_list() {
         .await
         .expect("mock models endpoint starts");
     let cfg = config_from_toml(&format!(
-        "{EXTERNAL_AUTH}[endpoints]\nmodels_base_url = \"{}\"\n",
+        "[endpoints]\nmodels_base_url = \"{}\"\n",
         server.url()
     ));
     let mgr = cold_manager(cfg.clone(), Arc::new(FailingEndpoint));
@@ -2389,294 +2080,4 @@ async fn empty_models_reply_is_a_failed_refresh_that_keeps_the_last_list() {
     assert_eq!(1, server.request_count_for("/v1/models"));
     assert!(!applied);
     assert_eq!(BTreeSet::from(["proxy-a"]), catalog_ids(&mgr.models()));
-}
-#[test]
-fn sampling_config_never_falls_back_to_a_bundled_model_under_external_auth() {
-    let manager = |cfg: config::Config, current: &str| {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
-        let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
-        ModelsManagerBuilder::new(
-            None,
-            IndexMap::new(),
-            acp::ModelId::new(current),
-            auth_manager,
-            cfg,
-        )
-        .cache(test_cache_manager(tmp.path()))
-        .build()
-    };
-    let external = manager(external_auth_config(""), "corp-build-model");
-    let standard = manager(config::Config::default(), "");
-    assert_eq!("corp-build-model", external.sampling_config().model);
-    assert_eq!(
-        crate::models::default_model(),
-        standard.sampling_config().model
-    );
-}
-#[tokio::test]
-async fn prompt_gate_waits_for_the_first_fetch_under_external_auth() {
-    let cfg = external_auth_config(
-        "[models]\nallowed_models = [\"config-only\"]\n[model.config-only]\nmodel = \"config-only\"\n",
-    );
-    let tmp = tempfile::TempDir::new().expect("tempdir");
-    let auth_manager = Arc::new(AuthManager::new(tmp.path(), GrokComConfig::default()));
-    let mgr = ModelsManagerBuilder::new(
-        None,
-        resolve_model_catalog(&cfg, None),
-        acp::ModelId::new("config-only"),
-        auth_manager,
-        cfg.clone(),
-    )
-    .endpoint(Arc::new(SlowEndpoint {
-        catalog: make_prefetched(&["proxy-a"]),
-        delay: std::time::Duration::from_millis(50),
-    }))
-    .cache(test_cache_manager(tmp.path()))
-    .build();
-    mgr.spawn_background_refresh_inner(true);
-    let blocked = mgr.models_endpoint_block_message(|| true).await;
-    assert_eq!(None, blocked);
-    assert_eq!(BTreeSet::from(["proxy-a"]), catalog_ids(&mgr.models()));
-}
-const MANAGED_PROXY: &str = "https://proxy.example.com/v1";
-/// An external-auth managed config shaped like a real customer's, trimmed to the model and auth keys.
-/// Its one table sends `model` to the proxy.
-fn managed_proxy_config(model: &str) -> config::Config {
-    config_from_toml(&format!(
-        r#"
-        [auth]
-        auth_provider_command = "/usr/local/bin/my-auth-provider"
-        auth_provider_label = "Corp"
-
-        [models]
-        default = "corp-build-model"
-        allowed_models = ["corp-build-model"]
-        default_reasoning_effort = "medium"
-
-        [endpoints]
-        models_base_url = "{MANAGED_PROXY}"
-
-        [model.corp-build-model]
-        model = "{model}"
-        base_url = "{MANAGED_PROXY}/"
-        name = "Corp Build Model"
-        context_window = 500000
-        supports_reasoning_effort = true
-
-        [features]
-        remote_fetch = false
-        "#
-    ))
-}
-/// `/models` rows shaped like that customer's. The shared parser ignores their `aliases` and `context_length`.
-fn managed_proxy_rows() -> IndexMap<String, ModelEntry> {
-    let row = |id: &str, aliases: &[&str]| {
-        serde_json::json!({
-            "id": id,
-            "aliases": aliases,
-            "context_length": 512_000,
-            "object": "model",
-            "owned_by": "xai",
-            "created": 1_758_000_000,
-            "prompt_text_token_price": 20_000,
-            "completion_text_token_price": 150_000,
-        })
-    };
-    let rows = [
-        row("model-large", &["model-latest", "build-alias"]),
-        row("model-large-alt", &["model-previous-alt"]),
-        row("model-small", &[]),
-    ];
-    build_prefetched_map(
-        rows.iter()
-            .filter_map(|row| crate::remote::client::parse_remote_model_value(row, MANAGED_PROXY))
-            .collect(),
-        None,
-    )
-}
-#[test]
-fn managed_tables_are_ignored_without_a_fetched_list() {
-    let cfg = managed_proxy_config("build-alias");
-    let catalog = resolve_model_catalog(&cfg, None);
-    assert!(cfg.config_models.is_empty());
-    assert!(catalog.is_empty());
-}
-#[test]
-fn managed_table_allowlist_and_default_yield_to_the_endpoint_list() {
-    let by_id = managed_proxy_config("model-large");
-    let by_alias = managed_proxy_config("build-alias");
-    let by_id_catalog = resolve_model_catalog(&by_id, Some(managed_proxy_rows()));
-    let by_alias_catalog = resolve_model_catalog(&by_alias, Some(managed_proxy_rows()));
-    assert_eq!(
-        BTreeSet::from(["model-large", "model-large-alt", "model-small"]),
-        catalog_ids(&by_id_catalog)
-    );
-    assert_eq!(catalog_ids(&by_id_catalog), catalog_ids(&by_alias_catalog));
-    for (cfg, catalog) in [(&by_id, &by_id_catalog), (&by_alias, &by_alias_catalog)] {
-        assert!(!allowlist_matches_nothing(cfg, catalog));
-        assert_eq!(Ok(()), validate_selectable(cfg, catalog));
-        assert_eq!("model-large", resolve_default_model(cfg, catalog, false).0);
-    }
-}
-#[test]
-fn external_auth_without_models_base_url_keeps_the_standard_catalog() {
-    let cfg = config_from_toml(EXTERNAL_AUTH);
-    let catalog = resolve_model_catalog(&cfg, None);
-    assert!(catalog.contains_key(crate::models::default_model()));
-}
-#[test]
-fn models_endpoint_default_never_names_a_bundled_model() {
-    let empty = IndexMap::new();
-    let (configured, _, source) = resolve_default_model(
-        &external_auth_config("[models]\ndefault = \"proxy-default\"\n"),
-        &empty,
-        true,
-    );
-    let (unconfigured, _, _) = resolve_default_model(&external_auth_config(""), &empty, true);
-    let (standard, _, _) = resolve_default_model(&config::Config::default(), &empty, true);
-    assert_eq!(
-        ("proxy-default", config::ConfigSource::Default),
-        (configured.as_str(), source)
-    );
-    assert_eq!("", unconfigured);
-    assert_eq!(crate::models::default_model(), standard);
-}
-#[test]
-fn models_endpoint_default_missing_from_the_list_picks_the_first_listed_model() {
-    let cfg = external_auth_config(
-        "[models]\ndefault = \"not-listed\"\n[model.not-listed]\nmodel = \"not-listed\"\n",
-    );
-    let catalog = resolve_model_catalog(&cfg, Some(make_prefetched(&["proxy-a", "proxy-b"])));
-    let (key, _, source) = resolve_default_model(&cfg, &catalog, true);
-    assert_eq!(
-        ("proxy-a", config::ConfigSource::Default),
-        (key.as_str(), source)
-    );
-}
-#[test]
-fn allowed_models_is_ignored_under_external_auth() {
-    let tables = "[models]\nallowed_models = [\"config-only\"]\n[model.config-only]\nmodel = \"config-only\"\n";
-    let listed = make_prefetched(&["proxy-a"]);
-    let external = external_auth_config(tables);
-    let standard = config_from_toml(&format!("{PROXY_MODELS_BASE_URL}{tables}"));
-    let external_catalog = resolve_model_catalog(&external, Some(listed.clone()));
-    let standard_catalog = resolve_model_catalog(&standard, Some(listed));
-    assert_eq!(None, external.models.allowed_models);
-    assert!(!allowlist_matches_nothing(&external, &external_catalog));
-    assert_eq!(Ok(()), validate_selectable(&external, &external_catalog));
-    assert_eq!(
-        Some(vec!["config-only".to_owned()]),
-        standard.models.allowed_models
-    );
-    assert!(!allowlist_matches_nothing(&standard, &standard_catalog));
-}
-#[tokio::test]
-async fn failed_models_endpoint_fetch_blocks_prompts_with_the_endpoint_url() {
-    let external = cold_manager(external_auth_config(""), Arc::new(FailingEndpoint));
-    let standard = cold_manager(
-        config_from_toml(PROXY_MODELS_BASE_URL),
-        Arc::new(FailingEndpoint),
-    );
-    external.fetch_and_apply_inner(true).await;
-    standard.fetch_and_apply_inner(true).await;
-    assert_eq!(
-        Some(
-            "No models are available: https://proxy.example.com/v1/models returned none or could not be reached. \
-             Check the endpoint and your login, then try again."
-        ),
-        external
-            .models_endpoint_block_message(|| true)
-            .await
-            .as_deref()
-    );
-    assert_eq!(
-        Some(
-            "No models are available: `[features] remote_fetch = false` stops Grok from reading \
-             https://proxy.example.com/v1/models. Add a `[model.<id>]` table that names an endpoint id, \
-             or turn remote_fetch on."
-        ),
-        external
-            .models_endpoint_block_message(|| false)
-            .await
-            .as_deref()
-    );
-    assert_eq!(None, standard.prompt_block_message().await);
-}
-#[tokio::test]
-async fn failed_models_endpoint_refresh_keeps_the_listed_models_and_prompts_unblocked() {
-    let cfg = external_auth_config("");
-    let mgr = cold_manager(cfg.clone(), Arc::new(FailingEndpoint));
-    assert!(mgr.apply_refresh_result(&cfg, Some(make_prefetched(&["proxy-a"])), None));
-    mgr.fetch_and_apply_inner(true).await;
-    assert_eq!(
-        vec![acp::ModelId::new("proxy-a")],
-        mgr.available().into_keys().collect::<Vec<_>>()
-    );
-    assert_eq!(None, mgr.models_endpoint_block_message(|| true).await);
-}
-#[tokio::test(flavor = "multi_thread")]
-#[serial]
-async fn picker_lists_exactly_the_mocked_models_endpoint_under_external_auth() {
-    use crate::remote::ModelSource;
-    use xai_grok_test_support::{MockInferenceServer, MockModelEntry};
-    let _no_key = EnvGuard::unset("XAI_API_KEY");
-    let _no_legacy_key = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
-    let server = MockInferenceServer::start_with_models(vec![
-        MockModelEntry::new("proxy-a"),
-        MockModelEntry::new("proxy-b"),
-    ])
-    .await
-    .expect("mock models endpoint starts");
-    let endpoint_and_table = format!(
-        "[endpoints]\nmodels_base_url = \"{}\"\n[model.config-only]\nmodel = \"config-only\"\n",
-        server.url()
-    );
-    let external = config_from_toml(&format!("{EXTERNAL_AUTH}{endpoint_and_table}"));
-    let standard = config_from_toml(&endpoint_and_table);
-    let endpoints = external.endpoints.clone();
-    let auth = GrokAuth {
-        key: "external-provider-token".to_owned(),
-        auth_mode: xai_grok_login::AuthMode::External,
-        ..GrokAuth::default()
-    };
-    let fetched = tokio::task::spawn_blocking(move || {
-        crate::remote::active_model_source(&endpoints, ModelFetchAuth::CustomEndpoint)
-            .fetch(Some(&auth))
-    })
-    .await
-    .expect("fetch task joins")
-    .expect("mocked models endpoint answers");
-    let listed = build_prefetched_map(fetched.models, None);
-    let picker = |cfg: &config::Config| {
-        let home = tempfile::TempDir::new().expect("tempdir");
-        let auth_manager = Arc::new(AuthManager::new(home.path(), GrokComConfig::default()));
-        ModelsManager::from_config(cfg, Some(listed.clone()), auth_manager)
-            .expect("catalog resolves")
-            .available()
-            .into_keys()
-            .map(|id| id.0.to_string())
-            .collect::<BTreeSet<_>>()
-    };
-    assert_eq!(1, server.request_count_for("/v1/models"));
-    assert_eq!(
-        vec![Some("Bearer external-provider-token".to_owned())],
-        server
-            .requests()
-            .into_iter()
-            .filter(|entry| entry.path == "/v1/models")
-            .map(|entry| entry.authorization)
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(
-        BTreeSet::from(["proxy-a".to_owned(), "proxy-b".to_owned()]),
-        picker(&external)
-    );
-    assert_eq!(
-        BTreeSet::from([
-            "config-only".to_owned(),
-            "proxy-a".to_owned(),
-            "proxy-b".to_owned()
-        ]),
-        picker(&standard)
-    );
 }

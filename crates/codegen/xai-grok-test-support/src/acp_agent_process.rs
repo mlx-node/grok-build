@@ -58,7 +58,7 @@ impl AgentProcessOptions {
         }
 
         let binary = binary.unwrap_or_else(grok_binary);
-        let mut cmd = tokio::process::Command::new(&binary);
+        let mut cmd = crate::agent_tokio_command_at(&binary);
         cmd.args(&leading_args)
             .arg("agent")
             .args(&agent_args)

@@ -211,7 +211,7 @@ pub(crate) struct ParsedMcpServers {
     pub(crate) problems: Vec<McpServerConfigProblem>,
 }
 
-fn parse_mcp_servers_with_problems(root: &toml::Value) -> ParsedMcpServers {
+pub(crate) fn parse_mcp_servers_with_problems(root: &toml::Value) -> ParsedMcpServers {
     let mut servers = IndexMap::new();
     let mut problems = Vec::new();
 
@@ -257,8 +257,8 @@ fn deserialize_mcp_server_config(
             .cloned()
             .collect()
     });
-    let config = toml::Value::try_into::<McpServerConfig>(value.clone())
-        .map_err(|error| error.to_string())?;
+    let config =
+        crate::toml_de::from_value::<McpServerConfig>(value).map_err(|error| error.to_string())?;
     Ok((config, unknown_fields))
 }
 

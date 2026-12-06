@@ -51,10 +51,6 @@ impl GrokAuthCredentials {
         self
     }
 
-    pub fn auth_manager(&self) -> Option<&Arc<crate::AuthManager>> {
-        self.auth_manager.as_ref()
-    }
-
     /// Error hint for 401 responses.
     pub fn auth_error_hint(&self) -> &'static str {
         if self.deployment_key.is_some() {
@@ -118,8 +114,7 @@ mod tests {
 
     #[test]
     fn resolve_returns_none_when_no_token_at_all() {
-        let dir = tempfile::tempdir().unwrap();
-        let mgr = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
+        let mgr = Arc::new(AuthManager::new(GrokComConfig::default()));
         let creds = GrokAuthCredentials::new(None).with_auth_manager(mgr);
         assert!(creds.resolve().user_token.is_none());
     }

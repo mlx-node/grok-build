@@ -1004,7 +1004,6 @@ pub(crate) fn execute(
                     let registry = SessionRegistryClient::new(&proxy_base, String::new())
                         .with_deployment_key(deployment_key)
                         .with_alpha_test_key(alpha_test_key)
-                        .with_session_id(session_id.clone())
                         .with_auth(auth_manager.clone());
                     Some((auth_manager, registry))
                 });
@@ -1957,6 +1956,25 @@ pub(crate) fn execute(
                     }
                 });
         }
+        Effect::ApplyClaudeImport { plan, cwd, summary, total_in_modal } => {
+            tasks
+                .spawn(async move {
+                    let import_cwd = cwd.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                            xai_grok_external_agent_migration::apply_import(&plan, &import_cwd)
+                                .map_err(|error| error.to_string())
+                        })
+                        .await
+                        .map_err(|error| format!("the import task failed: {error}"))
+                        .and_then(|result| result);
+                    TaskResult::ClaudeImportApplied {
+                        cwd,
+                        summary,
+                        total_in_modal,
+                        result,
+                    }
+                });
+        }
         Effect::PersistPluginCtaDismissed { plugin_id } => {
             tasks
                 .spawn(async move {
@@ -2101,6 +2119,18 @@ pub(crate) fn execute(
                         agent_id,
                         result,
                     }
+                });
+        }
+        Effect::FetchCredentialNotices { agent_id, session_id } => {
+            let tx = acp_tx.clone();
+            tasks
+                .spawn(async move {
+                    let notices = crate::app::credential_notices::fetch_credential_notices(
+                        &tx,
+                        &session_id,
+                    )
+                    .await;
+                    TaskResult::CredentialNoticesLoaded { agent_id, notices }
                 });
         }
         Effect::McpAuthTrigger { agent_id, session_id, server_name } => {
@@ -4012,9 +4042,7 @@ fn format_auth_lines(is_api_key_auth: bool, api_key_env_set: bool) -> String {
         } else {
             "  Auth method: API key\n"
         };
-        return format!(
-            "{method}  Run `grok login` to use your SuperGrok subscription instead.\n"
-        );
+        return method.to_string();
     }
     String::from("  Auth method: OAuth\n")
 }

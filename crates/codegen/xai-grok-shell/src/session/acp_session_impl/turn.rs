@@ -2160,7 +2160,6 @@ impl SessionActor {
         let conv_turn_clock = DualClock::now();
         let turn_phases = self.turn_phases.clone();
         turn_phases.start();
-        self.maybe_refresh_model_metadata_on_resume().await;
         self.maybe_compact_on_model_switch().await?;
         self.chat_state_handle
             .record_turn_start(chrono::Utc::now().timestamp_millis());
@@ -2649,7 +2648,7 @@ impl SessionActor {
                     turn_phases.record_sampling_retries(1);
                     continue;
                 }
-                Ok(SamplerTurnOutcome::RefreshAuthAndResubmit { credential, store }) => {
+                Ok(SamplerTurnOutcome::RefreshAuthAndResubmit { credential }) => {
                     if auth_retry_schedule.reset_if_incident_spans_suspend() {
                         tracing::info!("auth 401 retry: incident spanned a suspend; budget reset");
                         xai_grok_telemetry::unified_log::info(
@@ -2686,8 +2685,7 @@ impl SessionActor {
                                 },
                             ))
                             .await;
-                            pace_uncharged_resubmit(store, self.auth_manager.as_deref(), delay)
-                                .await;
+                            sleep(delay).await;
                             turn_phases.record_sampling_retries(1);
                             continue;
                         }

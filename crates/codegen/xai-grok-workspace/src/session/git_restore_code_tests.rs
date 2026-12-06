@@ -714,22 +714,6 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturingWriter {
     }
 }
 #[test]
-fn should_warn_registry_disabled_truth_table() {
-    let cases: [(bool, bool, bool); 4] = [
-        (false, false, true),
-        (false, true, false),
-        (true, false, false),
-        (true, true, false),
-    ];
-    for (is_jj, reg, expected) in cases {
-        assert_eq!(
-            should_warn_registry_disabled(is_jj, reg),
-            expected,
-            "(is_jj={is_jj}, registry_present={reg})"
-        );
-    }
-}
-#[test]
 fn warn_registry_disabled_restore_emits_warn_with_target_and_session_id() {
     use tracing::subscriber::with_default;
     use tracing_subscriber::fmt;

@@ -1,8 +1,8 @@
 //! First-party API-key environment primitives.
 //!
 //! Only the env-key checks the auth subsystem itself needs live here. The ACP
-//! `auth_methods` list-building surface (`build_auth_methods`,
-//! `AuthMethodsBuildInputs`, `should_advertise_xai_api_key`, ...) stays in
+//! `auth_methods` list-building surface (`api_key_auth_methods`,
+//! `should_advertise_xai_api_key`, ...) stays in
 //! `xai_grok_shell::agent::auth_method`, which depends on shell's `ModelEntry`.
 
 use std::sync::RwLock;

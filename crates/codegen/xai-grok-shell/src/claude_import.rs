@@ -15,8 +15,18 @@ use xai_grok_workspace::permission::types::{PatternMode, RuleAction, ToolFilter}
 
 static MARKER_CACHE: std::sync::RwLock<Option<bool>> = std::sync::RwLock::new(None);
 
+#[cfg(test)]
+thread_local! {
+    /// Seen only by the thread that set it: tests running beside it share [`MARKER_CACHE`].
+    static TEST_MARKER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 // A manual edit of the marker is read on the next start.
 pub(crate) fn is_claude_import_marked() -> bool {
+    #[cfg(test)]
+    if let Some(value) = TEST_MARKER.get() {
+        return value;
+    }
     if let Some(value) = *MARKER_CACHE.read().expect("MARKER_CACHE poisoned") {
         return value;
     }
@@ -30,7 +40,13 @@ pub(crate) fn refresh_marker_cache(value: bool) {
 }
 
 #[cfg(test)]
+pub(crate) fn set_marker_for_test(value: bool) {
+    TEST_MARKER.set(Some(value));
+}
+
+#[cfg(test)]
 pub(crate) fn reset_marker_cache_for_test() {
+    TEST_MARKER.set(None);
     *MARKER_CACHE.write().expect("MARKER_CACHE poisoned") = None;
 }
 

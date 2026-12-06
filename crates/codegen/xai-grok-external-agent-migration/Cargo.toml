@@ -14,6 +14,7 @@ toml = { workspace = true }
 tracing = { workspace = true }
 xai-dirs = { workspace = true }
 xai-grok-config = { workspace = true }
+xai-grok-secrets = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

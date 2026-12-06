@@ -5,7 +5,6 @@
 use super::*;
 use crate::agent::config::TraceUploadEndpoints;
 use crate::sampling::EffortTarget;
-use xai_grok_login::PreferredAuthMethod;
 use xai_grok_tools::implementations::grok_build::task::backend::SubagentBackend;
 use xai_tty_utils::ProcessScope;
 struct SessionConfigInputs {
@@ -13,7 +12,7 @@ struct SessionConfigInputs {
     effort_options: Vec<ReasoningEffortOption>,
     current_effort: Option<xai_grok_sampling_types::ReasoningEffort>,
 }
-/// `preferred` model, else catalog `current`, else first with own credentials.
+/// `preferred` model, else catalog `current`, else first with an own key sent as written. A stored key never becomes the process key.
 fn byok_from_models(
     models: &indexmap::IndexMap<String, ModelEntry>,
     preferred: Option<&str>,
@@ -21,27 +20,13 @@ fn byok_from_models(
 ) -> Option<String> {
     preferred
         .and_then(|id| models.get(id))
-        .and_then(|m| m.own_credential())
-        .or_else(|| models.get(current).and_then(|m| m.own_credential()))
-        .or_else(|| models.values().find_map(|m| m.own_credential()))
+        .and_then(ModelEntry::own_key)
+        .or_else(|| models.get(current).and_then(ModelEntry::own_key))
+        .or_else(|| models.values().find_map(ModelEntry::own_key))
 }
-struct MissingSessionCtx {
-    has_session_key: bool,
-    has_own_credentials: bool,
-    is_session_based_auth: bool,
-    preferred: Option<PreferredAuthMethod>,
-}
-/// Warn only when a missing session is a real failure, not on API-key hosts.
-fn should_warn_missing_session(ctx: MissingSessionCtx) -> bool {
-    if ctx.has_session_key || ctx.has_own_credentials {
-        return false;
-    }
-    match ctx.preferred {
-        Some(PreferredAuthMethod::Oidc) => true,
-        Some(PreferredAuthMethod::ApiKey) => false,
-        None => ctx.is_session_based_auth,
-    }
-}
+#[cfg(test)]
+#[path = "agent_ops_tests.rs"]
+mod tests;
 /// The stored fields a settings poll may replace. Snapshotted before the fetch so a full reapply landing mid-fetch makes the poll skip.
 type PolledFields = Vec<xai_grok_config_types::RemoteRequestEncoding>;
 fn polled_fields(settings: &crate::util::config::RemoteSettings) -> PolledFields {
@@ -94,10 +79,9 @@ impl MvpAgent {
         let session_key = self.auth_manager.current_or_expired().map(|a| a.key.clone());
         let models = self.models_manager.models();
         let endpoints = self.models_manager.endpoints();
-        let (disable_api_key_auth, alpha_test_key, client_version) = {
+        let (alpha_test_key, client_version) = {
             let cfg = self.cfg.borrow();
             (
-                cfg.grok_com_config.api_key_auth_disabled(),
                 cfg.endpoints.alpha_test_key.clone(),
                 cfg.client_version.clone(),
             )
@@ -107,7 +91,6 @@ impl MvpAgent {
             &models,
             &endpoints,
             session_key.as_deref(),
-            disable_api_key_auth,
             alpha_test_key,
             client_version,
         ) {
@@ -135,50 +118,19 @@ impl MvpAgent {
         self.cfg.borrow().endpoints.deployment_key.is_some()
             || self.auth_manager.current_or_expired().is_some_and(|a| a.is_xai_auth())
     }
-    /// `true` for session-based ACP auth methods.
-    fn is_session_based_auth(&self) -> bool {
-        self.auth_method_id
-            .load()
-            .as_deref()
-            .is_some_and(crate::agent::auth_method::is_session_based_method)
-    }
     /// Publish the current ACP auth method into the shared live handle so every running session's per-turn auth gate observes it on its next turn.
     pub(super) fn set_auth_method(&self, id: acp::AuthMethodId) {
         self.auth_method_id.store(Some(std::sync::Arc::new(id)));
     }
     /// Publish model-owned credentials for voice/tools static fallthrough.
-    /// Only [`ModelEntry::own_credential`], not `sampling_config.api_key` (which may be a session JWT).
+    /// Only [`ModelEntry::own_key`], not `sampling_config.api_key` (which may be a session JWT).
     pub(crate) fn sync_process_static_api_key(&self, preferred_model_id: Option<&str>) {
-        if self.cfg.borrow().grok_com_config.api_key_auth_disabled() {
-            self.auth_manager.set_process_static_api_key(None);
-            return;
-        }
         let models = self.models_manager.models();
         let current = self.models_manager.current_model_id();
         self.auth_manager
             .set_process_static_api_key(
                 byok_from_models(&models, preferred_model_id, current.0.as_ref()),
             );
-    }
-    /// Return auth for sync config construction.
-    pub(super) fn current_or_buffered_auth(&self) -> Option<xai_grok_login::GrokAuth> {
-        self.auth_manager
-            .current()
-            .or_else(|| {
-                if self.is_session_based_auth() {
-                    let auth = self.auth_manager.expired_auth();
-                    if auth.is_some() {
-                        xai_grok_telemetry::unified_log::info(
-                            "auth buffered token fallback",
-                            None,
-                            None,
-                        );
-                    }
-                    auth
-                } else {
-                    None
-                }
-            })
     }
     fn has_managed_mcp_auth(&self) -> bool {
         self.auth_manager
@@ -215,16 +167,6 @@ impl MvpAgent {
         &self,
     ) -> &crate::session::managed_mcp::ManagedMcpStateHandle {
         &self.managed_mcp_cache
-    }
-    pub(crate) fn disable_managed_gateway_tools_and_refresh_sessions(&self) {
-        self.disable_managed_gateway_tools_and_refresh_sessions_with_txs({
-            let mut txs = Vec::new();
-            self.session_registry
-                .for_each_resident(|_, handle| {
-                    txs.push(handle.cmd_tx.clone());
-                });
-            txs
-        });
     }
     fn disable_managed_gateway_tools_and_refresh_sessions_with_txs(
         &self,
@@ -328,6 +270,7 @@ impl MvpAgent {
         let remote_settings = self.cfg.borrow().remote_settings.clone();
         let gateway = self.gateway.clone();
         let agent_mcp_state = self.agent_mcp_state.clone();
+        let rows_cwd = cwd.clone();
         tokio::task::spawn_local(async move {
             let local_mcp_servers = match tokio::task::spawn_blocking(move || {
                     let local = crate::util::config::load_mcp_servers(&cwd, &compat);
@@ -353,7 +296,12 @@ impl MvpAgent {
             if !local_mcp_servers.is_empty() {
                 agent_mcp_state.lock().await.update_configs(local_mcp_servers.clone());
             }
-            crate::extensions::mcp::notify_servers_updated(&gateway, &local_mcp_servers)
+            let written = crate::extensions::mcp::mcp_written_servers(rows_cwd, compat).await;
+            crate::extensions::mcp::notify_servers_updated(
+                    &gateway,
+                    &local_mcp_servers,
+                    &written,
+                )
                 .await;
         });
     }
@@ -544,47 +492,6 @@ impl MvpAgent {
                 "config watcher path channel closed; session cwd not registered"
             );
         }
-    }
-    /// Build a `RegistryConfig` if the feature is enabled (for passing to persistence actor).
-    pub(super) fn build_registry_config(
-        &self,
-    ) -> Option<crate::session::RegistryConfig> {
-        let remote = self
-            .cfg
-            .borrow()
-            .remote_settings
-            .as_ref()
-            .and_then(|s| s.session_registry_enabled);
-        if !self.session_registry_local.or(remote).unwrap_or(false) {
-            return None;
-        }
-        let auth = self.auth_manager.current_or_expired()?;
-        if !auth.is_xai_auth() {
-            return None;
-        }
-        let key = auth.key.clone();
-        let cfg = self.cfg.borrow();
-        Some(crate::session::RegistryConfig {
-            base_url: cfg.endpoints.proxy_url(),
-            user_token: key,
-            deployment_key: cfg.endpoints.deployment_key.clone(),
-            alpha_test_key: cfg.endpoints.alpha_test_key.clone(),
-        })
-    }
-    /// Delegates to `build_registry_config()` for the enabled check and config.
-    pub(crate) fn session_registry_client(
-        &self,
-    ) -> Option<crate::agent::session_registry_client::SessionRegistryClient> {
-        let cfg = self.build_registry_config()?;
-        Some(
-            crate::agent::session_registry_client::SessionRegistryClient::new(
-                    cfg.base_url,
-                    cfg.user_token,
-                )
-                .with_deployment_key(cfg.deployment_key)
-                .with_alpha_test_key(cfg.alpha_test_key)
-                .with_auth(self.auth_manager.clone()),
-        )
     }
     /// Pre-session command availability snapshot. Used by the `x.ai/commands/list` ext method and the `InitializeResponse._meta` path (`builtin_commands()`). Both fire before any session exists.
     /// The eventual agent's toolset is unknown (it depends on the model the user picks). So runtime/tool-dependent gates (`/flush`, `/loop`, `/memory`, …) fail closed.
@@ -1317,82 +1224,13 @@ impl MvpAgent {
         }
         Ok(ops)
     }
-    /// Derive the current `AuthType` from auth method and auth manager state. Conceptually, `AuthType` describes *which authentication mechanism this session uses*, not *whether we currently have a live bearer*.
-    /// Bearer liveness is tracked by the auth manager; the mechanism is fixed by `auth_method_id`.
-    /// Returns `ApiKey` only when the auth method is BYOK (`xai.api_key`) or no auth method has been selected yet AND no live credential exists. The session-based clause is load-bearing. Without it, chat_state can get locked into `auth_type = ApiKey` and skip token refresh on later prompts.
+    /// Derive the current `AuthType` from the auth manager: `SessionToken` only while it holds a live login.
     pub(crate) fn auth_type(&self) -> xai_chat_state::AuthType {
-        if self.auth_manager.current().is_some() || self.is_session_based_auth() {
+        if self.auth_manager.current().is_some() {
             xai_chat_state::AuthType::SessionToken
         } else {
             xai_chat_state::AuthType::ApiKey
         }
-    }
-    /// Fall through to `xai.api_key` if the startup probe still allows it, else `grok.com`.
-    /// `None` when `preferred_method` is pinned.
-    pub(super) fn cached_token_fallthrough_method_id(
-        &self,
-    ) -> Option<acp::AuthMethodId> {
-        let preferred = self
-            .cfg
-            .borrow()
-            .grok_com_config
-            .effective_preferred_method();
-        let id = auth_method::method_id_after_cached_token_unavailable(
-            auth_method::should_advertise_xai_api_key_with_env_ok(
-                self.cfg.borrow().grok_com_config.api_key_auth_disabled(),
-                self.models_manager.models().values(),
-                self.auth_manager.first_party_env_api_key_ok(),
-            ),
-            preferred,
-        )?;
-        Some(acp::AuthMethodId::new(id))
-    }
-    /// Shared exit for missing/expired/legacy `cached_token`: fall through with `use_oauth` only when the target is interactive `grok.com`.
-    /// When `preferred_method` is pinned, fail instead of falling through.
-    pub(super) async fn authenticate_after_cached_token_unavailable(
-        &self,
-        arguments: acp::AuthenticateRequest,
-    ) -> Result<AuthenticateResponse, acp::Error> {
-        let Some(method_id) = self.cached_token_fallthrough_method_id() else {
-            let preferred = self
-            .cfg
-            .borrow()
-            .grok_com_config
-            .effective_preferred_method();
-            let msg = match preferred {
-                Some(xai_grok_login::PreferredAuthMethod::ApiKey) => {
-                    auth_method::PREFERRED_API_KEY_UNAVAILABLE
-                }
-                _ => auth_method::PREFERRED_OIDC_UNAVAILABLE,
-            };
-            tracing::info!(%msg, "cached_token unavailable; preferred_method forbids fallthrough");
-            xai_grok_telemetry::unified_log::warn(
-                "auth cached_token fallthrough blocked by preferred_method",
-                None,
-                Some(
-                    serde_json::json!({
-                    "preferred_method": preferred.map(|p| format!("{p:?}")),
-                }),
-                ),
-            );
-            return Err(acp::Error::auth_required().data(msg));
-        };
-        let meta = if method_id.0.as_ref() == auth_method::GROK_COM_METHOD_ID {
-            serde_json::json!({ "use_oauth": true }).as_object().cloned()
-        } else {
-            arguments.meta
-        };
-        tracing::info!(fallback = %method_id.0, "cached_token fallthrough");
-        xai_grok_telemetry::unified_log::warn(
-            "auth cached_token fallthrough",
-            None,
-            Some(serde_json::json!({ "fallback": method_id.0.as_ref() })),
-        );
-        acp::Agent::authenticate(
-                self,
-                acp::AuthenticateRequest::new(method_id).meta(meta),
-            )
-            .await
     }
     pub(crate) fn deployment_key(&self) -> Option<String> {
         self.cfg.borrow().endpoints.deployment_key.clone()
@@ -1492,6 +1330,13 @@ impl MvpAgent {
         &self,
         requested: &acp::ModelId,
     ) -> Result<ModelEntry, acp::Error> {
+        self.resolve_catalog_entry(requested).map(|(_, entry)| entry)
+    }
+    /// [`Self::resolve_model_id`] with the catalog key of the entry.
+    pub(crate) fn resolve_catalog_entry(
+        &self,
+        requested: &acp::ModelId,
+    ) -> Result<(acp::ModelId, ModelEntry), acp::Error> {
         let requested_str = requested.0.as_ref();
         let models = self.models_manager.models();
         let Some(catalog_key) = resolve_catalog_key(&models, requested) else {
@@ -1516,79 +1361,14 @@ impl MvpAgent {
             requested_str,
             entry.info.model
         );
-        Ok(entry.clone())
+        Ok((catalog_key, entry.clone()))
     }
     pub(crate) fn prepare_sampling_config_for_model(
         &self,
         model: &ModelEntry,
         origin_client: Option<crate::http::OriginClientInfo>,
     ) -> SamplingConfig {
-        let preferred = self
-            .cfg
-            .borrow()
-            .grok_com_config
-            .effective_preferred_method();
-        let prefers_oidc = preferred == Some(PreferredAuthMethod::Oidc);
-        let is_session_based_auth = self.is_session_based_auth();
-        let session = match preferred {
-            Some(PreferredAuthMethod::ApiKey) => None,
-            _ if is_session_based_auth => self.auth_manager.current_or_expired(),
-            _ => None,
-        };
-        let has_session_key = session.is_some();
-        let mut credentials = resolve_credentials(
-            model,
-            session.as_ref().map(|a| a.key.as_str()),
-        );
-        if prefers_oidc && !model.has_own_credentials()
-            && credentials.auth_type == xai_chat_state::AuthType::ApiKey
-        {
-            credentials.api_key = None;
-            credentials.auth_type = xai_chat_state::AuthType::SessionToken;
-        }
-        crate::agent::config::enforce_disable_api_key_auth(
-            &mut credentials,
-            self.cfg.borrow().grok_com_config.api_key_auth_disabled(),
-            session.as_ref().map(|a| a.key.as_str()),
-        );
-        if !has_session_key && credentials.auth_type == xai_chat_state::AuthType::ApiKey
-            && !model.has_own_credentials() && is_session_based_auth
-        {
-            tracing::info!(
-                model = model.info().model.as_str(),
-                "auth: overriding auth_type to SessionToken (session-based auth method)",
-            );
-            xai_grok_telemetry::unified_log::info(
-                "auth auth_type override to SessionToken",
-                None,
-                Some(serde_json::json!({ "model": model.info().model.as_str() })),
-            );
-            credentials.auth_type = xai_chat_state::AuthType::SessionToken;
-        }
-        if should_warn_missing_session(MissingSessionCtx {
-            has_session_key,
-            has_own_credentials: model.has_own_credentials(),
-            is_session_based_auth,
-            preferred,
-        }) {
-            tracing::warn!(
-                model = model.info().model.as_str(),
-                is_expired = self.auth_manager.is_expired(),
-                auth_type = ?credentials.auth_type,
-                "auth: prepare_sampling_config has no session key",
-            );
-            xai_grok_telemetry::unified_log::warn(
-                "auth: prepare_sampling_config has no session key",
-                None,
-                Some(
-                    serde_json::json!({
-                    "model": model.info().model.as_str(),
-                    "is_expired": self.auth_manager.is_expired(),
-                    "auth_type": format!("{:?}", credentials.auth_type),
-                }),
-                ),
-            );
-        }
+        let credentials = resolve_credentials(model, None);
         let cfg = self.cfg.borrow();
         let alpha_test_key = cfg.endpoints.alpha_test_key.clone();
         let client_version = cfg.client_version.clone();
@@ -1683,14 +1463,10 @@ impl MvpAgent {
     ) -> Self {
         models_manager.set_gateway(gateway.clone());
         let sampling_config = models_manager.sampling_config();
-        if !cfg.grok_com_config.api_key_auth_disabled() {
-            let models = models_manager.models();
-            let current = models_manager.current_model_id();
-            auth_manager
-                .set_process_static_api_key(
-                    byok_from_models(&models, None, current.0.as_ref()),
-                );
-        }
+        let models = models_manager.models();
+        let current = models_manager.current_model_id();
+        auth_manager
+            .set_process_static_api_key(byok_from_models(&models, None, current.0.as_ref()));
         let storage_mode = cfg.storage_mode;
         let default_yolo_mode = cfg.default_yolo_mode;
         let default_auto_mode = cfg.default_auto_mode;
@@ -1704,9 +1480,6 @@ impl MvpAgent {
         let restore_code = crate::util::config::resolve_restore_code(
             raw,
             cfg.remote_settings.as_ref(),
-        );
-        let session_registry_local = crate::util::config::session_registry_local_override(
-            config_root.as_ref(),
         );
         tracing::info!(
             worktree_type = ?worktree_type,
@@ -1722,7 +1495,7 @@ impl MvpAgent {
         }
         let (subagent_event_tx, subagent_event_rx) = crate::agent::subagent::subagent_coordinator_channel();
         let activity = crate::agent::activity::AgentActivity::default();
-        let instance = Self {
+        Self {
             activity,
             session_registry: SessionRegistry::default(),
             resident_roster_titles: RefCell::new(HashMap::new()),
@@ -1758,7 +1531,6 @@ impl MvpAgent {
             search_index: crate::session::storage::search::SharedSearchIndex::default(),
             worktree_type,
             restore_code,
-            session_registry_local,
             managed_mcp_cache: Default::default(),
             agent_mcp_state: std::sync::Arc::new(
                 tokio::sync::Mutex::new(
@@ -1789,21 +1561,13 @@ impl MvpAgent {
             ),
             supervisor_started: std::cell::Cell::new(false),
             #[cfg(test)]
-            finalize_spy: RefCell::new(Vec::new()),
             #[cfg(test)]
             roster_delta_spy: RefCell::new(Vec::new()),
             #[cfg(test)]
             supervisor_spawn_count: std::cell::Cell::new(0),
             #[cfg(test)]
             auto_gc_spawn_count: std::cell::Cell::new(0),
-        };
-        instance
-            .auth_manager
-            .configure_refresher(
-                instance.cfg.borrow().grok_com_config.auth_provider_command.clone(),
-                None,
-            );
-        instance
+        }
     }
     /// Client disconnect: keep working sessions resident, idle-unload the rest (never destroy).
     pub(super) async fn handle_evict_sessions(
@@ -3543,14 +3307,6 @@ impl MvpAgent {
                 alpha_test_key: self.alpha_test_key(),
                 client_version: sampling_config.client_version.clone(),
             };
-            let attribution_callback: Option<
-                xai_grok_sampler::SharedAttributionCallback,
-            > = Some(
-                xai_grok_login::attribution::ShellAttribution::new(
-                    self.auth_manager.clone(),
-                    Some(session_info.id.0.to_string()),
-                ),
-            );
             let agent_hook_registry_override = agent_definition
                 .hooks
                 .as_ref()
@@ -3642,7 +3398,6 @@ impl MvpAgent {
                     credentials,
                     auth_method_id,
                     auth_manager,
-                    attribution_callback,
                     tool_ctx,
                     mcp_servers,
                     initial_client_mcp_servers,

@@ -158,7 +158,6 @@ fn wedged_child_handle() -> (
         context_window_selection: Default::default(),
         cmd_tx,
         persistence_tx,
-        registry_write_order: Default::default(),
         current_prompt_id: std::sync::Arc::new(std::sync::Mutex::new(None)),
         active_work: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         pending_interactions: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -202,7 +201,6 @@ fn wedged_child_handle() -> (
         ),
         force_compact: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         permission_handle: xai_grok_workspace::permission::PermissionHandle::allow_all(),
-        attribution_callback: None,
         agent_name: "grok-build".to_string(),
         managed_mcp_proxy_base_url: String::new(),
         session_default_agent_profile: None,
@@ -2423,43 +2421,8 @@ fn test_model_entry(model_id: &str) -> crate::agent::config::ModelEntry {
         env_key: None,
         auth_provider: None,
         api_base_url: None,
+        api_key_slot: None,
     }
-}
-fn byok_model_entry(model_id: &str) -> crate::agent::config::ModelEntry {
-    crate::agent::config::ModelEntry {
-        api_key: Some("byok-key".to_string()),
-        ..test_model_entry(model_id)
-    }
-}
-#[test]
-fn subagent_auth_type_rule() {
-    use crate::agent::auth_method::{CACHED_TOKEN_AUTH_METHOD_ID, XAI_API_KEY_METHOD_ID};
-    use xai_chat_state::AuthType;
-    let session = acp::AuthMethodId::new(CACHED_TOKEN_AUTH_METHOD_ID);
-    let api_key = acp::AuthMethodId::new(XAI_API_KEY_METHOD_ID);
-    let byok = byok_model_entry("grok-byok");
-    let plain = test_model_entry("grok-plain");
-    assert_eq!(
-            super::subagent_auth_type(Some(&byok), &session),
-            AuthType::ApiKey
-        );
-    assert_eq!(
-            super::subagent_auth_type(Some(&byok), &api_key),
-            AuthType::ApiKey
-        );
-    assert_eq!(
-            super::subagent_auth_type(Some(&plain), &session),
-            AuthType::SessionToken,
-        );
-    assert_eq!(
-            super::subagent_auth_type(Some(&plain), &api_key),
-            AuthType::ApiKey
-        );
-    assert_eq!(
-            super::subagent_auth_type(None, &session),
-            AuthType::SessionToken
-        );
-    assert_eq!(super::subagent_auth_type(None, &api_key), AuthType::ApiKey);
 }
 const SELECTABLE_TOOL: ModelOverrideProvenance = ModelOverrideProvenance::Tool {
     selection: TaskModelSelection::Selectable,

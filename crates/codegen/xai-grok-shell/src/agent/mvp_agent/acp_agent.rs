@@ -6,7 +6,6 @@ use xai_grok_telemetry::region;
 use xai_grok_telemetry::region::Parent;
 use xai_grok_telemetry::startup;
 use tracing::Instrument;
-use xai_grok_login::{CachedTokenState, SilentRefresh};
 use crate::leader::protocol::InternalMethod;
 use crate::agent::config::ModelInfo;
 use crate::agent::handlers::model_switch::SwitchContextWindow;
@@ -119,7 +118,7 @@ fn resolve_switch_window(
 impl acp::Agent for MvpAgent {
     /// The response meta carries `model_state` so the client can display the available models and the default model. SINGLE-CALL INVARIANT: this method is the sole writer of `self.auth_method_id` during initialization.
     /// It is called exactly once per agent process by the ACP server before any session-creating requests. At that point `auth_method_id` is still `None` (initialized at `MvpAgent::new`).
-    /// The auth-method block below relies on that invariant when it unconditionally writes the default id from `auth_method::build_auth_methods`.
+    /// The auth-method block below relies on that invariant when it unconditionally writes the default id from `auth_method::api_key_auth_methods`.
     #[tracing::instrument(name = "agent.acp_initialize", skip_all)]
     async fn initialize(
         &self,
@@ -219,38 +218,19 @@ impl acp::Agent for MvpAgent {
         if self.initialize_request.set(arguments).is_err() {
             tracing::info!("Initialize called on reconnect (already initialized)");
         }
-        let disable_api_key_auth = self
-            .cfg
-            .borrow()
-            .grok_com_config
-            .api_key_auth_disabled();
         let xai_api_base_url = self.cfg.borrow().endpoints.xai_api_base_url.clone();
-        let first_party_env_ok = true;
-        self.auth_manager.set_first_party_env_api_key_ok(first_party_env_ok);
         // mlx-node fork: any non-xAI endpoint (local loopback, LAN MLX host,
         // Tailscale, etc.) ignores xAI OAuth, so advertise xai.api_key even
         // without XAI_API_KEY or BYOK; authenticate() stamps a placeholder bearer.
         let non_xai_endpoint = !xai_grok_shell_base::util::is_xai_api_url(&xai_api_base_url);
         let has_external_api_key = non_xai_endpoint
-            || auth_method::should_advertise_xai_api_key_with_env_ok(
-                disable_api_key_auth,
-                self.models_manager.models().values(),
-                first_party_env_ok,
-            );
+            || auth_method::should_advertise_xai_api_key(self.models_manager.models().values());
         let built = {
             let _t = xai_grok_telemetry::instrumentation::timer(
                 "startup.acp_initialize.auth_methods",
             );
             let _s = region!("startup.acp_initialize.auth_methods", Parent::Inherit);
-            auth_method::build_auth_methods(auth_method::AuthMethodsBuildInputs {
-                has_external_api_key,
-                has_cached_token: false,
-                has_enterprise_oidc: false,
-                enterprise_oidc_issuer: None,
-                login_label: None,
-                has_auth_provider_command: false,
-                preferred_method: Some(xai_grok_login::PreferredAuthMethod::ApiKey),
-            })
+            auth_method::api_key_auth_methods(has_external_api_key)
         };
         let auth_methods = built.methods;
         xai_grok_telemetry::unified_log::info(
@@ -261,8 +241,6 @@ impl acp::Agent for MvpAgent {
                 "grok_home": crate::util::grok_home::grok_home().display().to_string(),
                 "HOME": std::env::var("HOME").unwrap_or_else(|_| "(unset)".into()),
                 "has_external_api_key": has_external_api_key,
-                "first_party_env_api_key_ok": first_party_env_ok,
-                "disable_api_key_auth": disable_api_key_auth,
                 "methods": auth_methods.iter().map(|m| m.id().0.as_ref()).collect::<Vec<_>>(),
                 "default_auth_method_id": built.default_auth_method_id.as_ref().map(|id| id.0.as_ref()),
             }),
@@ -395,39 +373,8 @@ impl acp::Agent for MvpAgent {
             None,
             Some(serde_json::json!({"method": arguments.method_id.0.as_ref()})),
         );
-        if let Some(preferred) = self.cfg.borrow().grok_com_config.effective_preferred_method() {
-            let kind = auth_method::AuthMethodKind::from_id(&arguments.method_id);
-            let allowed = match preferred {
-                xai_grok_login::PreferredAuthMethod::ApiKey => kind.is_api_key(),
-                xai_grok_login::PreferredAuthMethod::Oidc => kind.is_session_based(),
-            };
-            if !allowed {
-                let msg = match preferred {
-                    xai_grok_login::PreferredAuthMethod::ApiKey => {
-                        auth_method::PREFERRED_API_KEY_UNAVAILABLE
-                    }
-                    xai_grok_login::PreferredAuthMethod::Oidc => {
-                        "preferred_method=oidc; API-key auth is not allowed."
-                    }
-                };
-                emit_login_span(
-                    false,
-                    arguments.method_id.0.as_ref(),
-                    None,
-                    Some("preferred_method_mismatch"),
-                );
-                return Err(acp::Error::auth_required().data(msg));
-            }
-        }
         match arguments.method_id.0.as_ref() {
             auth_method::XAI_API_KEY_METHOD_ID => {
-                if self.cfg.borrow().grok_com_config.api_key_auth_disabled() {
-                    emit_login_span(false, "api_key", None, Some("disabled_by_admin"));
-                    return Err(
-                        acp::Error::auth_required()
-                            .data("API-key auth is disabled by your administrator."),
-                    );
-                }
                 let mut sampling_config = self.sampling_config.borrow_mut();
                 if sampling_config.api_key.is_none() {
                     if let Ok(api_key) = auth_method::read_xai_api_key_env() {
@@ -490,7 +437,7 @@ impl acp::Agent for MvpAgent {
         &self,
         args: acp::ListSessionsRequest,
     ) -> Result<acp::ListSessionsResponse, acp::Error> {
-        crate::agent::handlers::session::handle_list_sessions(self, args).await
+        crate::agent::handlers::session::handle_list_sessions(args).await
     }
     async fn resume_session(
         &self,
@@ -530,7 +477,7 @@ impl acp::Agent for MvpAgent {
             .session_handle_waiting_for_load(&arguments.session_id)
             .await
             .ok_or_else(|| acp::Error::invalid_params().data("unknown session id"))?;
-        if let Some(deny) = self.models_manager.prompt_block_message().await {
+        if let Some(deny) = self.models_manager.prompt_block_message() {
             self.send_model_auto_switched(
                     &arguments.session_id,
                     &acp::ModelId::new(String::new()),
@@ -1168,8 +1115,7 @@ impl acp::Agent for MvpAgent {
             "x.ai/session/search" => {
                 crate::extensions::session_search::handle(self, &args).await
             }
-            "x.ai/session/resolve_local_for_worktree_resume"
-            | "x.ai/session/rehydrate" => {
+            "x.ai/session/resolve_local_for_worktree_resume" => {
                 let ops = self.resolve_workspace_ops()?;
                 crate::extensions::worktree::handle(self, &ops, &args).await
             }
@@ -1233,6 +1179,9 @@ impl acp::Agent for MvpAgent {
             }
             s if s.starts_with(crate::extensions::mcp::mcp_methods::PREFIX) => {
                 crate::extensions::mcp::handle(self, &args).await
+            }
+            s if s.starts_with(crate::extensions::credentials::PREFIX) => {
+                crate::extensions::credentials::handle(self, &args).await
             }
             s if s.starts_with("x.ai/task/") => {
                 crate::extensions::task::handle(self, &args).await

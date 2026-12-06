@@ -41,9 +41,12 @@ pub(super) struct HeadlessSignals {
 impl HeadlessSignals {
     pub(super) async fn install() -> Result<HeadlessSignals, SignalSetupError> {
         let handoff = Arc::new(SignalHandoff::default());
-        spawn_watcher(SignalStreams::install, Arc::clone(&handoff), |code| {
-            signal_handler::force_exit(code)
-        })
+        spawn_watcher(
+            SignalStreams::install,
+            Arc::clone(&handoff),
+            super::credential_notices::print_store_notices(),
+            |code| signal_handler::force_exit(code),
+        )
         .await
         .map_err(SignalSetupError)?;
         Ok(HeadlessSignals { handoff })
@@ -114,6 +117,7 @@ impl SignalSource for SignalStreams {
 async fn spawn_watcher<S: SignalSource + 'static>(
     install_source: impl FnOnce() -> S + Send + 'static,
     handoff: Arc<SignalHandoff>,
+    before_exit: impl Future<Output = ()> + Send + 'static,
     exit: impl FnOnce(i32) + Send + 'static,
 ) -> io::Result<()> {
     let (claimed_tx, claimed) = oneshot::channel();
@@ -122,6 +126,7 @@ async fn spawn_watcher<S: SignalSource + 'static>(
         .spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_io()
+                .enable_time()
                 .build()
             {
                 Ok(runtime) => runtime,
@@ -135,19 +140,46 @@ async fn spawn_watcher<S: SignalSource + 'static>(
                 install_source()
             };
             let _ = claimed_tx.send(Ok(()));
-            exit(runtime.block_on(forced_exit_code(&mut signals, &handoff)));
+            exit(runtime.block_on(exit_code(&mut signals, &handoff, before_exit)));
         })?;
     claimed.await.map_err(io::Error::other)?
 }
 
+/// The code of a signal that is not parked. The first signal runs `before_exit` before it exits,
+/// and a further signal cuts that short. A signal after a parked one exits at once: the run is
+/// already ending the turn that parked it, and does the work of `before_exit` itself.
+async fn exit_code(
+    signals: &mut impl SignalSource,
+    handoff: &SignalHandoff,
+    before_exit: impl Future<Output = ()>,
+) -> i32 {
+    let forced = forced_exit(signals, handoff).await;
+    if forced.after_parked {
+        return forced.code;
+    }
+    tokio::select! {
+        biased;
+        code = signals.next_code() => code,
+        () = before_exit => forced.code,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ForcedExit {
+    code: i32,
+    /// A signal parked for the turn came before it.
+    after_parked: bool,
+}
+
 /// A parked signal leaves the turn to finish its cleanup however long it takes, since a second
 /// signal or the sender's SIGKILL is the hard stop; only a signal that is not parked exits at once.
-async fn forced_exit_code(signals: &mut impl SignalSource, handoff: &SignalHandoff) -> i32 {
+async fn forced_exit(signals: &mut impl SignalSource, handoff: &SignalHandoff) -> ForcedExit {
+    let mut after_parked = false;
     loop {
         let code = signals.next_code().await;
         match route_signal(handoff, code) {
-            SignalRoute::Exit => return code,
-            SignalRoute::Pending => {}
+            SignalRoute::Exit => return ForcedExit { code, after_parked },
+            SignalRoute::Pending => after_parked = true,
         }
     }
 }

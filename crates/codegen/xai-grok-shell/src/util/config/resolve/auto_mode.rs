@@ -104,9 +104,8 @@ fn cached_remote_auto_permission_mode_enabled() -> Option<bool> {
 fn auto_mode_config_from_toml(
     v: Option<&TomlValue>,
 ) -> Option<crate::agent::config::AutoModeConfig> {
-    let table = v?.get("auto_mode")?.clone();
-    table
-        .try_into()
+    let table = v?.get("auto_mode")?;
+    xai_grok_config::toml_de::from_value(table)
         .map_err(|e| tracing::warn!(error = %e, "[auto_mode]: dropped malformed local table"))
         .ok()
 }
@@ -592,5 +591,23 @@ mod auto_permission_mode_gate_tests {
         assert_eq!(stored.classifier_model.as_deref(), Some("remote-model"));
         assert_eq!(stored.classify_timeout_ms, Some(45_000));
         cache_remote_auto_mode(None);
+    }
+
+    #[test]
+    fn a_dropped_local_table_is_logged_without_its_values() {
+        const SENTINEL: &str = "sk-auto-sentinel-47a8";
+        let local: TomlValue = toml::from_str(&format!(
+            "[auto_mode]\nclassify_timeout_ms = \"{SENTINEL}\""
+        ))
+        .unwrap();
+        let (parsed, logs) =
+            crate::test_support::logs_of(|| auto_mode_config_from_toml(Some(&local)));
+        assert!(parsed.is_none());
+        assert!(
+            logs.contains("[auto_mode]: dropped malformed local table"),
+            "{logs}"
+        );
+        assert!(logs.contains("`classify_timeout_ms`"), "{logs}");
+        assert!(!logs.contains(SENTINEL), "{logs}");
     }
 }

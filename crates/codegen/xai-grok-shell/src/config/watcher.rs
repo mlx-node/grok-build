@@ -58,13 +58,20 @@ fn new_filtered_debouncer<F: notify_debouncer_mini::DebounceEventHandler>(
     timeout: Duration,
     event_handler: F,
 ) -> Result<Debouncer<AccessFilteredWatcher>, notify::Error> {
+    new_debouncer_on::<AccessFilteredWatcher, F>(timeout, event_handler)
+}
+
+/// The debouncer of every watcher here, over any `notify` watcher.
+fn new_debouncer_on<W: Watcher, F: notify_debouncer_mini::DebounceEventHandler>(
+    timeout: Duration,
+    event_handler: F,
+) -> Result<Debouncer<W>, notify::Error> {
     let config = notify_debouncer_mini::Config::default().with_timeout(timeout);
-    new_debouncer_opt::<F, AccessFilteredWatcher>(config, event_handler)
+    new_debouncer_opt::<F, W>(config, event_handler)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigChangeEvent {
-    AuthChanged,
     GlobalConfigChanged,
     /// `~/.grok/models_cache.json` changed — the on-disk `/v1/models` catalog cache was rewritten, possibly by **another** grok process sharing the same `~/.grok` (the writer may also be this process; the [`ModelsManager`](crate::agent::remote_config::ModelsManager) dedupes by content before applying).
     ModelsCacheChanged,
@@ -82,9 +89,9 @@ pub enum ConfigChangeEvent {
     HomeClaudeJsonChanged,
 }
 
-/// Watches `~/.grok/` for `auth.json`, `config.toml`, and `models_cache.json` changes, plus any extra paths (project `.mlx-agent/config.toml`, `.mcp.json`, etc.) provided at startup.
+/// Watches `~/.grok/` for `config.toml` and `models_cache.json` changes, plus any extra paths (project `.mlx-agent/config.toml`, `.mcp.json`, etc.) provided at startup.
 /// Uses `notify-debouncer-mini` for built-in debounce that coalesces rapid editor writes (including write-then-rename patterns). Self-write suppression is intentionally omitted.
-/// When the agent writes `auth.json` or `config.toml`, the watcher fires and the [`ConfigReloader`](super::reloader::ConfigReloader) re-reads it. The reloader's own content-based deduplication (auth key hash, toml value comparison) skips the update when nothing actually changed.
+/// When the agent writes `config.toml`, the watcher fires and the [`ConfigReloader`](super::reloader::ConfigReloader) re-reads it. The reloader's own content-based deduplication (toml value comparison) skips the update when nothing actually changed.
 pub struct ConfigFileWatcher {
     debouncer: Debouncer<AccessFilteredWatcher>,
     /// Project cwds currently registered (via [`Self::start`]'s `cwd` argument or [`Self::watch_path`]). Tracked so that [`Self::watch_path`] is idempotent at our layer instead of relying on `notify`'s internal de-dup.
@@ -115,45 +122,10 @@ impl ConfigFileWatcher {
         // dest (not a startup snapshot) so A→B retargets still match B writes.
         let dest_watch = FollowDestWatch::start(&grok_home_buf, tx.clone());
 
-        let dest_watch_for_events = dest_watch.clone();
-        let mut debouncer = new_filtered_debouncer(debounce, move |res: DebounceEventResult| {
-            let Ok(batch) = res else { return };
-
-            let mut saw_slot = false;
-            let mut batch_events: Vec<ConfigChangeEvent> = Vec::new();
-            let live_dest = resolve_global_config_dest(&grok_home_buf);
-            match batch {
-                DebouncedEventBatch::Events(events) => {
-                    for event in events {
-                        if event.path.file_name().and_then(|n| n.to_str()) == Some("config.toml")
-                            && event.path.parent() == Some(grok_home_buf.as_path())
-                        {
-                            saw_slot = true;
-                        }
-                        if let Some(evt) = classify_watched_path(
-                            &event.path,
-                            &grok_home_buf,
-                            live_dest.as_deref(),
-                            user_home_buf.as_deref(),
-                        ) && !batch_events.contains(&evt)
-                        {
-                            batch_events.push(evt);
-                        }
-                    }
-                }
-                DebouncedEventBatch::Rescan => {
-                    saw_slot = true;
-                    batch_events.push(ConfigChangeEvent::GlobalConfigChanged);
-                }
-                _ => {}
-            }
-            if saw_slot && let Some(dest_watch) = &dest_watch_for_events {
-                dest_watch.refresh();
-            }
-            for evt in batch_events {
-                let _ = tx.send(evt);
-            }
-        })
+        let mut debouncer = new_filtered_debouncer(
+            debounce,
+            config_change_handler(grok_home_buf, user_home_buf, dest_watch.clone(), tx),
+        )
         .map_err(|e| tracing::warn!(error = %e, "failed to create config file watcher"))
         .ok()?;
 
@@ -230,6 +202,53 @@ impl ConfigFileWatcher {
             return;
         }
         unwatch_cwd_dirs(&mut self.debouncer, cwd);
+    }
+}
+
+/// Turns a debounced batch into the [`ConfigChangeEvent`]s it carries, each once per batch.
+fn config_change_handler(
+    grok_home_buf: PathBuf,
+    user_home_buf: Option<PathBuf>,
+    dest_watch: Option<FollowDestWatch>,
+    tx: mpsc::UnboundedSender<ConfigChangeEvent>,
+) -> impl FnMut(DebounceEventResult) + Send + 'static {
+    move |res: DebounceEventResult| {
+        let Ok(batch) = res else { return };
+
+        let mut saw_slot = false;
+        let mut batch_events: Vec<ConfigChangeEvent> = Vec::new();
+        let live_dest = resolve_global_config_dest(&grok_home_buf);
+        match batch {
+            DebouncedEventBatch::Events(events) => {
+                for event in events {
+                    if event.path.file_name().and_then(|n| n.to_str()) == Some("config.toml")
+                        && event.path.parent() == Some(grok_home_buf.as_path())
+                    {
+                        saw_slot = true;
+                    }
+                    if let Some(evt) = classify_watched_path(
+                        &event.path,
+                        &grok_home_buf,
+                        live_dest.as_deref(),
+                        user_home_buf.as_deref(),
+                    ) && !batch_events.contains(&evt)
+                    {
+                        batch_events.push(evt);
+                    }
+                }
+            }
+            DebouncedEventBatch::Rescan => {
+                saw_slot = true;
+                batch_events.push(ConfigChangeEvent::GlobalConfigChanged);
+            }
+            _ => {}
+        }
+        if saw_slot && let Some(dest_watch) = &dest_watch {
+            dest_watch.refresh();
+        }
+        for evt in batch_events {
+            let _ = tx.send(evt);
+        }
     }
 }
 
@@ -327,7 +346,6 @@ fn classify_watched_path(
     let name = path.file_name().and_then(|n| n.to_str());
     let parent = path.parent();
     match name {
-        Some("auth.json") if parent == Some(grok_home) => Some(ConfigChangeEvent::AuthChanged),
         Some("config.toml") if parent == Some(grok_home) => {
             Some(ConfigChangeEvent::GlobalConfigChanged)
         }
@@ -1857,33 +1875,118 @@ mod tests {
         assert!(found, "a write must still be detected after read filtering");
     }
 
+    /// Linux only, like the other OS-delivery tests here: while the rest of the suite churns temp files, fseventsd delivers a watched write to every FSEvents client (notify 8 and 9 alike) seconds to over a minute late, or not at all; ~15 ms when the machine is idle. [`config_writes_in_one_debounce_window_coalesce`] covers the coalescing on every OS, and `tests/config_watcher_os_delivery.rs` the OS delivery, in a binary of its own.
     #[test]
+    #[cfg(target_os = "linux")]
     fn watcher_debounces_rapid_writes() {
         let tmp = TempDir::new().unwrap();
 
-        // Use a long debounce (500ms) so all rapid writes (50ms total) land in a single debounce window regardless of platform
-        let (_w, mut rx) =
-            ConfigFileWatcher::start(tmp.path(), &[], None, Some(Duration::from_millis(500)))
-                .expect("watcher should start");
+        // Five writes 50ms apart (200ms total) land in one 500ms debounce window; 50ms is far enough apart that FSEvents on an idle machine reports each write separately, so only the debouncer can coalesce them
+        let debounce = Duration::from_millis(500);
+        let (_w, mut rx) = ConfigFileWatcher::start(tmp.path(), &[], None, Some(debounce))
+            .expect("watcher should start");
 
         wait_ms(200);
 
-        // 5 rapid writes, ~50ms total, well within the 500ms debounce window
         for i in 0..5 {
             fs::write(tmp.path().join("config.toml"), format!("version = {i}")).unwrap();
+            wait_ms(50);
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut count = 0;
+        while count == 0 && std::time::Instant::now() < deadline {
+            while rx.try_recv().is_ok() {
+                count += 1;
+            }
             wait_ms(10);
         }
-        // Wait for the single debounce tick to fire
-        wait_ms(800);
-
-        let mut count = 0;
+        assert!(count >= 1, "expected at least 1 event, got {count}");
+        // Late batches of the same writes land within two debounce windows of the first
+        std::thread::sleep(2 * debounce);
         while rx.try_recv().is_ok() {
             count += 1;
         }
         // All writes should coalesce into a small number of events
         // That is 1 per debounce tick, or a few if the OS delivers events in separate batches within the window
-        assert!(count >= 1, "expected at least 1 event, got {count}");
         assert!(count <= 3, "expected coalesced events (<=3), got {count}");
+    }
+
+    static INJECTED: std::sync::Mutex<Option<Box<dyn notify::EventHandler>>> =
+        std::sync::Mutex::new(None);
+
+    /// Hands [`INJECTED`] the event handler a debouncer gives its watcher, so a test feeds the
+    /// debouncer events without the OS.
+    struct InjectingWatcher;
+
+    impl Watcher for InjectingWatcher {
+        fn new<F: notify::EventHandler>(handler: F, _: notify::Config) -> notify::Result<Self> {
+            *INJECTED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(handler));
+            Ok(Self)
+        }
+
+        fn watch(&mut self, _: &Path, _: RecursiveMode) -> notify::Result<()> {
+            Ok(())
+        }
+
+        fn unwatch(&mut self, _: &Path) -> notify::Result<()> {
+            Ok(())
+        }
+
+        fn kind() -> notify::WatcherKind {
+            notify::WatcherKind::NullWatcher
+        }
+    }
+
+    /// Five writes 50 ms apart land in one 500 ms window and reach the session as at most a
+    /// window's worth of [`ConfigChangeEvent::GlobalConfigChanged`], not one per write.
+    #[test]
+    fn config_writes_in_one_debounce_window_coalesce() {
+        use notify::event::{DataChange, EventKind, ModifyKind};
+
+        let home = TempDir::new().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let debounce = Duration::from_millis(500);
+        let _debouncer = new_debouncer_on::<InjectingWatcher, _>(
+            debounce,
+            config_change_handler(home.path().to_path_buf(), None, None, tx),
+        )
+        .unwrap();
+        let mut inject = INJECTED
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the debouncer built its watcher");
+
+        for _ in 0..5 {
+            inject.handle_event(Ok(notify::Event::new(EventKind::Modify(ModifyKind::Data(
+                DataChange::Content,
+            )))
+            .add_path(home.path().join("config.toml"))));
+            wait_ms(50);
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut events = Vec::new();
+        while events.is_empty() && std::time::Instant::now() < deadline {
+            while let Ok(event) = rx.try_recv() {
+                events.push(event);
+            }
+            wait_ms(10);
+        }
+        std::thread::sleep(2 * debounce);
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert!(
+            (1..=3).contains(&events.len())
+                && events
+                    .iter()
+                    .all(|e| *e == ConfigChangeEvent::GlobalConfigChanged),
+            "expected 1-3 coalesced GlobalConfigChanged, got {events:?}"
+        );
     }
 
     /// Bookkeeping-only (no OS event delivery, so deterministic on every platform): `watch_path` records the cwd in `watched_cwds` and is idempotent; `unwatch_path` removes it and is a no-op for an unknown cwd. Guards the set that backs `unwatch_path` and the `watch_path` de-dup.
@@ -1943,6 +2046,16 @@ mod tests {
         assert_eq!(
             classify_watched_path(&slot, grok_home, Some(dest), None),
             Some(ConfigChangeEvent::GlobalConfigChanged)
+        );
+    }
+
+    /// The agent never reads `auth.json`, so a write to it is not a config event.
+    #[test]
+    fn auth_json_change_is_not_a_config_event() {
+        let grok_home = Path::new("/home/u/.mlx-agent");
+        assert_eq!(
+            classify_watched_path(&grok_home.join("auth.json"), grok_home, None, None),
+            None
         );
     }
 

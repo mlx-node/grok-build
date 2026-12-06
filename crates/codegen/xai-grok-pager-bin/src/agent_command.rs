@@ -40,6 +40,7 @@ pub(crate) fn spawn_signal_flush() -> AgentSignals {
             code = streams.next_code() => code,
         };
         if !defer_exit_for_listener.load(Ordering::Acquire) || sender.send(code).is_err() {
+            finish_token_tasks().await;
             shutdown_and_flush_telemetry(code);
         }
         // A graceful teardown gets one timer; a second signal ends it now
@@ -71,7 +72,14 @@ pub(crate) async fn run_stdio(
         result = runtime.run_stdio(agent_config) => result.map(|()| None),
     };
     if let Some(exit_code) = outcome? {
+        finish_token_tasks().await;
         shutdown_and_flush_telemetry(exit_code);
     }
     Ok(())
+}
+
+/// A signal ends the agent in order: MCP token refreshes still running save first, within their
+/// bound. A second signal still ends it at once.
+async fn finish_token_tasks() {
+    let _ = tokio::task::spawn_blocking(xai_grok_mcp::token_task::finish_at_exit).await;
 }

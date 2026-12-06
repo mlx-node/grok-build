@@ -44,7 +44,7 @@ impl TestSandbox {
         &self.home
     }
 
-    /// Explicit grok state root.
+    /// The agent home, set as `GROK_HOME`: `<home>/.mlx-agent`, where a default install keeps it.
     pub fn grok_home(&self) -> &Path {
         &self.grok_home
     }
@@ -209,7 +209,7 @@ impl TestSandboxBuilder {
     pub fn build(self) -> TestSandbox {
         let root = TempDir::new().expect("create test sandbox root");
         let home = root.path().join("home");
-        let grok_home = home.join(".grok");
+        let grok_home = home.join(xai_dirs::AGENT_DIR_NAME);
         let workspace = root.path().join("workspace");
         let temp = root.path().join("tmp");
         for path in [&home, &grok_home, &workspace, &temp] {
@@ -365,6 +365,11 @@ fn baseline_env_from_parent(
     ] {
         env.insert(key.into(), value.into());
     }
+    env.extend(
+        crate::AGENT_TEST_ENV
+            .iter()
+            .map(|(key, value)| ((*key).into(), (*value).into())),
+    );
     env.insert(
         "GIT_CONFIG_GLOBAL".into(),
         grok_home.join("gitconfig").into_os_string(),
@@ -582,7 +587,10 @@ mod tests {
         }
         assert_ne!(sandbox.home(), sandbox.workspace());
         assert_ne!(sandbox.home(), sandbox.temp_dir());
-        assert_eq!(sandbox.grok_home(), sandbox.home().join(".grok"));
+        assert_eq!(
+            sandbox.grok_home(),
+            sandbox.home().join(xai_dirs::AGENT_DIR_NAME)
+        );
     }
 
     #[test]
@@ -622,7 +630,7 @@ mod tests {
         let root = tempfile::tempdir().expect("create baseline fixture");
         baseline_env_from_parent(
             &root.path().join("home"),
-            &root.path().join("home/.grok"),
+            &root.path().join("home").join(xai_dirs::AGENT_DIR_NAME),
             &root.path().join("tmp"),
             parent_cwd,
             &parent_env,
@@ -711,7 +719,7 @@ mod tests {
         );
         let sandbox = TestSandbox {
             home: root.path().join("home"),
-            grok_home: root.path().join("home/.grok"),
+            grok_home: root.path().join("home").join(xai_dirs::AGENT_DIR_NAME),
             workspace: root.path().join("workspace"),
             temp: root.path().join("tmp"),
             root,
@@ -878,6 +886,28 @@ mod tests {
                 .map(OsString::as_os_str),
             Some(OsStr::new("command"))
         );
+    }
+
+    #[test]
+    fn cleared_commands_keep_the_file_credential_store() {
+        let sandbox = TestSandbox::new();
+        assert_eq!(
+            env_value(&sandbox, crate::CREDENTIALS_STORE_ENV).as_deref(),
+            Some(OsStr::new("file"))
+        );
+        let mut std_cmd = Command::new("unused");
+        std_cmd.env(crate::CREDENTIALS_STORE_ENV, "keychain");
+        sandbox.apply_to_std_command(&mut std_cmd);
+        let mut tokio_cmd = tokio::process::Command::new("unused");
+        sandbox.apply_to_tokio_command(&mut tokio_cmd);
+        for cmd in [&std_cmd, tokio_cmd.as_std()] {
+            assert_eq!(
+                cmd.get_envs()
+                    .find(|(key, _)| *key == OsStr::new(crate::CREDENTIALS_STORE_ENV))
+                    .and_then(|(_, value)| value),
+                Some(OsStr::new("file"))
+            );
+        }
     }
 
     #[test]

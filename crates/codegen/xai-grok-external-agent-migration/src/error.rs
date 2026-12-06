@@ -17,7 +17,7 @@ pub enum MigrationError {
         action: &'static str,
         path: PathBuf,
         #[source]
-        source: toml::de::Error,
+        source: xai_grok_config::toml_de::ParseError,
     },
 
     #[error("{section} is not a table")]
@@ -48,6 +48,12 @@ pub enum MigrationError {
         #[source]
         source: toml::ser::Error,
     },
+
+    #[error("could not store the secret values of the imported MCP servers: {0}")]
+    Secrets(#[from] xai_grok_secrets::SecretsError),
+
+    #[error("a new secret id for an imported MCP server is already taken; import again")]
+    SecretIdTaken,
 
     #[error("failed to serialize {path}: {source}")]
     JsonSerialize {

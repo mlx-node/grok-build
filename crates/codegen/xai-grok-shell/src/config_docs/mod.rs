@@ -49,30 +49,6 @@ pub const TELEMETRY_OTEL_KEYS: &[&str] = &[
 /// Keys that the pager and `load_from_disk()` read from the user `config.toml` only.
 const USER_ONLY_KEYS: &[&str] = &["privacy.privacy_banner_acked"];
 
-/// The nested GrokComConfig, OAuth2, and OIDC leaf keys that enterprise deployments write today.
-/// Keep in sync with `src/auth/config.rs`.
-const GROK_COM_CONFIG_LEAVES: &[&str] = &[
-    "grok_com_config.grok_ws_origin",
-    "grok_com_config.grok_ws_url",
-    "grok_com_config.token_header",
-    "grok_com_config.auth_provider_label",
-    "grok_com_config.auth_token_ttl",
-    "grok_com_config.auth_provider_command",
-    "grok_com_config.preferred_method",
-    "grok_com_config.disable_api_key_auth",
-    "grok_com_config.force_login_team_uuid",
-    "grok_com_config.oauth2.issuer",
-    "grok_com_config.oauth2.client_id",
-    "grok_com_config.oauth2.scopes",
-    "grok_com_config.oauth2.principal_type",
-    "grok_com_config.oauth2.principal_id",
-    "grok_com_config.oauth2.referrer",
-    "grok_com_config.oidc.issuer",
-    "grok_com_config.oidc.client_id",
-    "grok_com_config.oidc.scopes",
-    "grok_com_config.oidc.audience",
-];
-
 #[derive(Clone, Debug)]
 struct Row {
     key: String,
@@ -126,28 +102,6 @@ fn find_monorepo_root() -> Option<PathBuf> {
 
 fn load_markdown() -> String {
     let path = committed_markdown_path();
-    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
-}
-
-fn agents_md_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("GROK_CONFIG_DOCS_AGENTS_MD") {
-        return PathBuf::from(path);
-    }
-    let crate_agents = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("AGENTS.md");
-    if crate_agents.exists() {
-        return crate_agents;
-    }
-    let root = find_monorepo_root().unwrap_or_else(|| {
-        panic!(
-            "xai-grok-shell AGENTS.md not found; set GROK_CONFIG_DOCS_AGENTS_MD or run from the monorepo (CARGO_MANIFEST_DIR={})",
-            env!("CARGO_MANIFEST_DIR")
-        )
-    });
-    root.join("crates/codegen/xai-grok-shell/AGENTS.md")
-}
-
-fn load_agents_markdown() -> String {
-    let path = agents_md_path();
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
@@ -375,33 +329,26 @@ mod tests {
     }
 
     #[test]
-    fn grok_com_config_nested_fields_and_auth_aliases() {
+    fn grok_com_config_rows_are_exactly_its_fields() {
         let (config, _, _) = page();
-        let map = by_key(&config);
-        for leaf in GROK_COM_CONFIG_LEAVES {
-            let row = map.get(*leaf).unwrap_or_else(|| panic!("missing {leaf}"));
-            let alias = leaf.replacen("grok_com_config.", "auth.", 1);
-            let alias_row = map
-                .get(alias.as_str())
-                .unwrap_or_else(|| panic!("missing alias {alias}"));
-            assert_eq!(row.requirements, alias_row.requirements);
-            assert!(
-                !alias_row.details.starts_with("Same as"),
-                "{alias} must state what the key does, then note the alias"
-            );
-            assert!(
-                alias_row.details.contains(leaf),
-                "{alias} should name `{leaf}`"
-            );
-        }
-        let Some(disable_auth) = map.get("grok_com_config.disable_api_key_auth") else {
-            panic!("missing grok_com_config.disable_api_key_auth: {map:?}");
+        let rows: BTreeSet<String> = config
+            .iter()
+            .map(|row| row.key.clone())
+            .filter(|key| {
+                key.starts_with("grok_com_config.") || key == "auth" || key.starts_with("auth.")
+            })
+            .collect();
+        let serde_json::Value::Object(fields) =
+            serde_json::to_value(xai_grok_login::GrokComConfig::default())
+                .expect("GrokComConfig serializes")
+        else {
+            panic!("GrokComConfig serializes as a table");
         };
-        assert_eq!(disable_auth.requirements, "pin");
-        let Some(force_team) = map.get("grok_com_config.force_login_team_uuid") else {
-            panic!("missing grok_com_config.force_login_team_uuid: {map:?}");
-        };
-        assert_eq!(force_team.requirements, "pin");
+        let fields: BTreeSet<String> = fields
+            .keys()
+            .map(|field| format!("grok_com_config.{field}"))
+            .collect();
+        assert_eq!(fields, rows);
     }
 
     #[test]
@@ -536,10 +483,5 @@ mod tests {
                 "user-guide must not name contributor registry {leak}"
             );
         }
-        let agents = load_agents_markdown();
-        assert!(agents.contains("Edit it; do not regenerate it."));
-        assert!(agents.contains("FEATURES"));
-        assert!(agents.contains("UNMIRRORED_BOOLEAN_FEATURES"));
-        assert!(agents.contains("KNOWN_MCP_SERVER_FIELDS"));
     }
 }

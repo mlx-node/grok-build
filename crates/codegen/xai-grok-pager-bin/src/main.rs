@@ -86,7 +86,7 @@ const HEADLESS_ENTRYPOINT: &str = "headless";
 /// Initialize simple tracing for non-TUI agent modes.
 fn init_tracing_simple(app_entrypoint: &'static str) {
     use tracing_subscriber::{EnvFilter, Layer as _, fmt, layer::SubscriberExt as _};
-    use xai_grok_telemetry::debug_log::RMCP_SSE_NOISE_TARGET;
+    use xai_grok_telemetry::debug_log::{RMCP_SSE_NOISE_TARGET, without_sdk_message_bodies};
     let default_filter = if app_entrypoint == HEADLESS_ENTRYPOINT {
         "off"
     } else {
@@ -105,7 +105,7 @@ fn init_tracing_simple(app_entrypoint: &'static str) {
         .with_ansi(true)
         .with_writer(std::io::stderr);
     let registry = tracing_subscriber::registry()
-        .with(fmt_layer.with_filter(env_filter))
+        .with(fmt_layer.with_filter(without_sdk_message_bodies(env_filter)))
         .with(xai_grok_telemetry::sampling_log::layer())
         .with(xai_grok_telemetry::span_profile::layer(app_entrypoint))
         .with(xai_grok_telemetry::instrumentation::layer())
@@ -1243,7 +1243,30 @@ fn dispatch_doctor_if_requested(args: &PagerArgs) -> bool {
     }
     true
 }
+fn dispatch_credentials_store_if_requested(args: &PagerArgs) -> bool {
+    if !matches!(args.command, Some(Command::CredentialsStore)) {
+        return false;
+    }
+    match xai_grok_secrets::open_default() {
+        Ok(store) => {
+            let selection = store.selection();
+            println!(
+                "storage={} reason={}",
+                selection.kind.as_str(),
+                selection.reason.as_str()
+            );
+            xai_grok_pager::mcp_cmd::print_store_notices();
+        }
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::exit(1);
+        }
+    }
+    true
+}
 fn main() {
+    // Before anything can open the credential store; tests and library users never make this call.
+    xai_grok_secrets::allow_os_store();
     xai_grok_version::set_full_version(env!("VERSION_WITH_COMMIT"));
     xai_grok_telemetry::startup::mark_process_start();
     let args = PagerArgs::parse_cli();
@@ -1251,7 +1274,10 @@ fn main() {
         eprintln!("mlx-agent: {err:#}");
         std::process::exit(1);
     }
-    if dispatch_version_if_requested(&args) || dispatch_doctor_if_requested(&args) {
+    if dispatch_version_if_requested(&args)
+        || dispatch_doctor_if_requested(&args)
+        || dispatch_credentials_store_if_requested(&args)
+    {
         return;
     }
     xai_grok_pager_minimal::install();
@@ -1319,6 +1345,7 @@ fn main() {
             shutdown_and_flush_telemetry(1);
         });
     let result = run_and_shutdown(runtime, async_main(args), RUNTIME_SHUTDOWN_GRACE);
+    xai_grok_mcp::token_task::finish_at_exit();
     xai_grok_telemetry::debug_log::flush();
     if let Err(e) = result {
         xai_tty_utils::restore_native_stderr();
@@ -1403,6 +1430,9 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
             Command::Doctor(_) => {
                 unreachable!("doctor was consumed before runtime startup")
             }
+            Command::CredentialsStore => {
+                unreachable!("credentials-store was consumed before runtime startup")
+            }
             Command::Inspect { json } => {
                 let cwd = std::env::current_dir().unwrap_or_default();
                 xai_grok_shell::inspect::inspect(&cwd, json).await?;
@@ -1411,6 +1441,10 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
             Command::Mcp(mcp_args) => {
                 init_tracing_simple("cli");
                 return xai_grok_pager::mcp_cmd::run(mcp_args).await;
+            }
+            Command::Secrets(secrets_args) => {
+                init_tracing_simple("cli");
+                return xai_grok_pager::secrets_cmd::run(secrets_args).await;
             }
             Command::Plugin(plugin_args) => {
                 init_tracing_simple("cli");

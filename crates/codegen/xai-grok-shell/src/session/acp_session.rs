@@ -101,9 +101,7 @@ mod tool_layer_images;
 use tool_layer_images::*;
 #[path = "acp_session_impl/auth_retry.rs"]
 mod auth_retry;
-pub(crate) use auth_retry::{
-    AuthRetryDecision, AuthRetrySchedule, human_duration, pace_uncharged_resubmit,
-};
+pub(crate) use auth_retry::{AuthRetryDecision, AuthRetrySchedule, human_duration};
 #[path = "acp_session_impl/rate_limit_waits.rs"]
 mod rate_limit_waits;
 pub(crate) use rate_limit_waits::{
@@ -649,12 +647,14 @@ impl PreparedToolCall {
 #[cfg(test)]
 pub(crate) use crate::session::streaming_capture::STREAMING_CAPTURE_MAX_BYTES;
 pub(crate) use crate::session::streaming_capture::StreamingTurnCapture;
-/// One memoized model's auth state, keyed by model id; see [`SessionActor::model_auth_memo`] for the invalidation contract.
+/// One memoized model's auth state, keyed by model id and the selected catalog key; see [`SessionActor::model_auth_memo`] for the invalidation contract.
 #[derive(Clone)]
 pub(crate) struct ModelAuthMemo {
     pub(crate) model_id: String,
+    pub(crate) model_key: Option<acp::ModelId>,
     pub(crate) facts: crate::agent::config::ModelAuthFacts,
     pub(crate) provider: Option<xai_grok_login::AuthProviderRef>,
+    pub(crate) stored_key: Option<crate::agent::model_keys::StoredApiKey>,
 }
 pub(crate) struct PendingImageStrip {
     pub(crate) urls: Vec<std::sync::Arc<str>>,
@@ -754,13 +754,11 @@ pub(crate) struct SessionActor {
     /// Because a config edit can turn the selected model into a per-model BYOK model without changing its id, keying on the id alone is insufficient.
     /// Each model/credential chokepoint must clear this memo (`replace(None)`).
     pub(crate) model_auth_memo: std::cell::RefCell<Option<ModelAuthMemo>>,
-    /// The event fires at each of the six `OaiCompatClient` 401 arms in `xai-grok-sampler`.
-    /// Threaded into every `SamplerConfig` reconstructed by `reconstruct_full_config`.
-    /// `None` when the session was spawned without an `AuthManager` (BYOK direct mode, test fixtures).
-    pub(crate) attribution_callback: Option<xai_grok_sampler::SharedAttributionCallback>,
-    /// Owns the token refresher (`configure_refresher()`) and non-sampler 401 attribution. Sampler path uses `attribution_callback`.
-    /// Idle-resume refresh calls `record_auth_401` directly with this handle.
-    /// `None` for tests / BYOK that don't need refresh or the attribution emit.
+    /// The catalog key of the model the session runs: set at spawn and by each model switch.
+    /// Two catalog entries may send the same model id; the stored api_key sent is this entry's.
+    /// `None` when the session's model id matched no catalog entry.
+    pub(crate) selected_model_key: std::cell::RefCell<Option<acp::ModelId>>,
+    /// `None` for tests and BYOK sessions.
     pub(crate) auth_manager: Option<Arc<AuthManager>>,
     /// Set from the `session/new` / `session/load` `_meta` chat kind and sticky for the session.
     /// Chat-kind ACU/list sources product REST skills, never Build disk skills.
@@ -1914,8 +1912,6 @@ impl Drop for TurnMetrics {
         self.span.record("turn_model_calls", self.turn_model_calls);
     }
 }
-/// Token rotation on the sampler/inference path is owned by the proactive refresh loop and the per-turn `refresh_token_if_expired`.
-/// `handle_sampling_failure` passes auth errors to the caller and never invokes the refresher itself.
 #[cfg(test)]
 #[path = "acp_session_tests/auth_error_no_retry_tests.rs"]
 mod auth_error_no_retry_tests;
@@ -1976,8 +1972,8 @@ mod mcp_connecting_reminder_tests;
 #[path = "acp_session_tests/mcp_failed_reminder_tests.rs"]
 mod mcp_failed_reminder_tests;
 #[cfg(test)]
-#[path = "acp_session_tests/media_gen_auth_retry_tests.rs"]
-mod media_gen_auth_retry_tests;
+#[path = "acp_session_tests/mcp_secret_refs_tests.rs"]
+mod mcp_secret_refs_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/parallel_dispatch_tests.rs"]
 mod parallel_dispatch_tests;

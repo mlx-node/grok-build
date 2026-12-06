@@ -223,7 +223,7 @@
             chip_elements: Vec::new(),
         });
         for error in [
-            "authentication problem — re-authenticate using /login and retry.",
+            "authentication problem — check the model's API key and retry.",
             "this conversation is too large to compact.",
         ] {
             let update = XaiSessionUpdate::AutoCompactFailed {
@@ -554,17 +554,6 @@
             "Unauthorized (401) from https://proxy/v1/responses"
         ));
         assert!(is_reauthable_failure(None, "Unauthorized (401)"));
-        // legacy_auth carries its own migration guidance, so it is excluded
-        assert!(!is_reauthable_failure(
-            Some("legacy_auth"),
-            "Unauthorized (401) ... deprecated authentication method"
-        ));
-        // auth_transient means the shell says the failure self-heals (refreshable credential, no sticky verdict, e.g. a post-wake network gap).
-        // Even with a 401 in the message, the `/login` banner must not fire
-        assert!(!is_reauthable_failure(
-            Some("auth_transient"),
-            "Unauthorized (401)\n\nAuthentication is temporarily unavailable"
-        ));
         // Unrelated failures must not be treated as re-authable.
         assert!(!is_reauthable_failure(
             Some("api"),
@@ -638,26 +627,6 @@
         assert!(matches!(
             last_session_event(&scrollback),
             Some(SessionEvent::ReAuthRequired)
-        ));
-    }
-
-    /// Legacy WebLogin auth keeps its verbose message (with `grok logout` / `grok login` guidance), not the generic re-auth prompt.
-    #[test]
-    fn apply_retry_state_legacy_auth_keeps_detailed_message() {
-        let mut session = make_session(Some("s1"));
-        let mut scrollback = ScrollbackState::new();
-        apply_retry_state(
-            &RetryState::Failed {
-                error_type: "legacy_auth".into(),
-                message: "Unauthorized (401) ... deprecated authentication method (WebLogin) ... \
-                          run `grok logout` then `grok login`"
-                    .into(),
-            },
-            &mut session,
-            &mut scrollback, false);
-        assert!(matches!(
-            last_session_event(&scrollback),
-            Some(SessionEvent::RetryFailed { .. })
         ));
     }
 

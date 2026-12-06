@@ -437,7 +437,6 @@ fn hidden_default_web_search_resolution_is_explicit_and_messages_only() {
         crate::models::default_web_search_model(),
         &IndexMap::new(),
         Some("session-token"),
-        false,
         None,
         None,
         &endpoints,
@@ -494,16 +493,9 @@ fn resolve_aux_model_honors_grok_build_override() {
             None,
         ),
     );
-    let resolved = resolve_aux_model_sampling_config(
-        "grok-build",
-        &catalog,
-        &endpoints,
-        None,
-        false,
-        None,
-        None,
-    )
-    .expect("override entry has an API key, so resolution succeeds");
+    let resolved =
+        resolve_aux_model_sampling_config("grok-build", &catalog, &endpoints, None, None, None)
+            .expect("override entry has an API key, so resolution succeeds");
     assert_eq!(resolved.model, "v9m-rl-learnability-tp8");
     assert_eq!(resolved.base_url, "https://vendor.example/v1");
     assert_eq!(resolved.api_key.as_deref(), Some("vendor-key"));
@@ -532,7 +524,6 @@ async fn aux_model_with_auth_provider_never_reroutes() {
             &catalog,
             &endpoints,
             Some("session-jwt"),
-            false,
             None,
             None,
         )
@@ -545,7 +536,6 @@ async fn aux_model_with_auth_provider_never_reroutes() {
         &catalog,
         &endpoints,
         Some("session-jwt"),
-        false,
         None,
         None,
     )
@@ -553,52 +543,257 @@ async fn aux_model_with_auth_provider_never_reroutes() {
     assert_eq!(resolved.base_url, "https://litellm.example/v1");
     assert_eq!(resolved.api_key.as_deref(), Some("aux-token"));
 }
-/// The session bearer resolver must never be stamped onto a third-party sampler: the sampler substitutes the resolver's bearer at request time.
+/// The active session's resolver reads the active model's stored key for the active model's endpoint, so it is never copied onto an aux sampler: the aux sampler keeps its own resolver, or none.
 #[test]
-fn session_resolver_is_not_stamped_onto_third_party_samplers() {
-    #[derive(Debug)]
-    struct SessionResolver;
-    impl xai_grok_sampler::BearerResolver for SessionResolver {
-        fn current_bearer(&self) -> Option<String> {
-            Some("session-jwt".into())
-        }
-    }
+fn stamp_session_local_sampler_fields_keeps_an_aux_models_stored_resolver() {
+    let stored = |base_url: &str| {
+        crate::agent::model_keys::shared(
+            crate::agent::model_keys::StoredApiKey {
+                text: STORED_REF.to_owned(),
+                slot: Some(xai_grok_config::model_keys::ModelKeySlot::provider("gw")),
+            },
+            base_url,
+        )
+    };
     let session_cfg = SamplerConfig {
-        bearer_resolver: Some(std::sync::Arc::new(SessionResolver)),
+        base_url: "https://gw.example/v1".into(),
+        bearer_resolver: Some(stored("https://gw.example/v1")),
         conversation_group_id: Some("root-group".into()),
         ..SamplerConfig::default()
     };
-    let mut third_party = SamplerConfig {
-        base_url: "https://litellm.corp.example/v1".into(),
+    for base_url in ["https://api.x.ai/v1", "https://litellm.corp.example/v1"] {
+        let mut aux = SamplerConfig {
+            base_url: base_url.into(),
+            ..SamplerConfig::default()
+        };
+        stamp_session_local_sampler_fields(&mut aux, &session_cfg, None, None);
+        assert!(
+            aux.bearer_resolver.is_none(),
+            "{base_url}: the session's resolver is not copied"
+        );
+        assert_eq!(
+            aux.conversation_group_id.as_ref().map(|id| id.as_ref()),
+            Some("root-group")
+        );
+    }
+    let own = stored("https://aux.example/v1");
+    let mut aux = SamplerConfig {
+        base_url: "https://aux.example/v1".into(),
+        bearer_resolver: Some(own.clone()),
         ..SamplerConfig::default()
     };
-    stamp_session_local_sampler_fields(&mut third_party, &session_cfg, None, None);
+    stamp_session_local_sampler_fields(&mut aux, &session_cfg, None, None);
     assert!(
-        third_party.bearer_resolver.is_none(),
-        "a third-party endpoint must keep its resolved credential"
+        aux.bearer_resolver
+            .as_ref()
+            .is_some_and(|kept| std::sync::Arc::ptr_eq(kept, &own)),
+        "the aux sampler keeps its own resolver"
+    );
+}
+const STORED_REF: &str = "secret:model_providers.gw.api_key.1a2b3c4d";
+/// A `secret:` api_key is the model's own credential (no session token or `XAI_API_KEY` is ever sent in its place), but it is never a bearer itself.
+#[test]
+#[serial]
+fn a_stored_ref_is_an_own_credential_but_never_a_bearer() {
+    let _xai = EnvGuard::set("XAI_API_KEY", "xai-env-key");
+    let model = test_model_entry("m", "https://gw.example/v1", Some(STORED_REF), None, None);
+    assert_eq!(Some(OwnCredential::Stored), model.own_credential());
+    assert!(model.has_own_credentials());
+    assert_eq!(None, model.own_key());
+    assert_eq!(
+        Some(crate::agent::model_keys::StoredApiKey {
+            text: STORED_REF.to_owned(),
+            slot: None,
+        }),
+        model.stored_api_key(),
+        "an entry not read from a config table has no slot, so its resolver refuses the ref"
+    );
+    for session_key in [Some("session-jwt"), None] {
+        let creds = resolve_credentials(&model, session_key);
+        assert_eq!(
+            (
+                None,
+                "https://gw.example/v1",
+                xai_chat_state::AuthType::ApiKey
+            ),
+            (
+                creds.api_key.as_deref(),
+                creds.base_url.as_str(),
+                creds.auth_type
+            ),
+            "{session_key:?}"
+        );
+    }
+    assert_eq!(
+        Some(OwnCredential::Stored),
+        first_own_credential(Some("secret:not-a-ref"), None),
+        "anything starting with `secret:` is stored, never text"
     );
     assert_eq!(
-        third_party
-            .conversation_group_id
-            .as_ref()
-            .map(|id| id.as_ref()),
-        Some("root-group")
+        Some(OwnCredential::Key(" secret:x".to_owned())),
+        first_own_credential(Some(" secret:x"), None)
     );
-    let mut first_party = SamplerConfig {
-        base_url: "https://api.x.ai/v1".into(),
-        ..SamplerConfig::default()
-    };
-    stamp_session_local_sampler_fields(&mut first_party, &session_cfg, None, None);
+}
+/// The api_key slot names the table the effective `api_key` was written in: a model's own `api_key`, else the provider's when the model inherits it.
+#[test]
+#[serial]
+fn the_api_key_slot_records_the_table_the_key_was_written_in() {
+    use xai_grok_config::model_keys::ModelKeySlot;
+    let _env = EnvGuard::set("GW_MODEL_ENV_KEY", "env-token");
+    let raw: toml::Value = toml::from_str(
+        r#"
+            [model_providers.gw]
+            base_url = "https://gw.example/v1"
+            api_key = "secret:model_providers.gw.api_key.1a2b3c4d"
+
+            [model_providers.envonly]
+            base_url = "https://envonly.example/v1"
+            env_key = "GW_MODEL_ENV_KEY"
+
+            [model.inherits]
+            model = "m1"
+            model_provider = "gw"
+
+            [model."own.key"]
+            model = "m2"
+            model_provider = "gw"
+            api_key = "secret:model.own_key.api_key.0f9e8d7c"
+
+            [model.own-env]
+            model = "m3"
+            model_provider = "gw"
+            env_key = "GW_MODEL_ENV_KEY"
+
+            [model.provider-without-api-key]
+            model = "m4"
+            model_provider = "envonly"
+
+            [model.plain]
+            model = "m5"
+            base_url = "https://plain.example/v1"
+            "#,
+    )
+    .unwrap();
+    let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
+    let models = resolve_model_list(&cfg, None);
+    let slot = |key: &str| models.get(key).expect(key).api_key_slot.clone();
+    assert_eq!(Some(ModelKeySlot::provider("gw")), slot("inherits"));
+    assert_eq!(Some(ModelKeySlot::model("own.key")), slot("own.key"));
+    assert_eq!(None, slot("own-env"));
+    assert_eq!(None, slot("provider-without-api-key"));
+    assert_eq!(None, slot("plain"));
     assert!(
-        first_party.bearer_resolver.is_some(),
-        "first-party aux samplers keep the session refresh behavior"
+        models
+            .iter()
+            .filter(|(key, _)| !cfg.config_models.contains_key(*key))
+            .all(|(_, entry)| entry.api_key_slot.is_none()),
+        "catalog rows never get a slot"
     );
     assert_eq!(
-        first_party
-            .conversation_group_id
-            .as_ref()
-            .map(|id| id.as_ref()),
-        Some("root-group")
+        Some(crate::agent::model_keys::StoredApiKey {
+            text: STORED_REF.to_owned(),
+            slot: Some(ModelKeySlot::provider("gw")),
+        }),
+        models["inherits"].stored_api_key()
+    );
+}
+/// The sampler config of a stored-key model carries no key: its resolver, bound to the model's base URL, reads the value right before each request.
+#[test]
+fn sampling_config_for_a_stored_ref_carries_a_resolver_and_no_key() {
+    let mut model = test_model_entry("m", "https://gw.example/v1", Some(STORED_REF), None, None);
+    model.api_key_slot = Some(xai_grok_config::model_keys::ModelKeySlot::provider("gw"));
+    let config = sampling_config_for_model(
+        &model,
+        resolve_credentials(&model, Some("session-jwt")),
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(None, config.api_key);
+    let resolver = config.bearer_resolver.expect("a stored-key resolver");
+    let debug = format!("{resolver:?}");
+    assert!(
+        debug.starts_with("StoredApiKeyResolver")
+            && debug.contains("base_url: \"https://gw.example/v1\""),
+        "{debug}"
+    );
+
+    let mut catalog = IndexMap::new();
+    catalog.insert("aux".to_owned(), model);
+    let aux = resolve_aux_model_sampling_config(
+        "aux",
+        &catalog,
+        &EndpointsConfig::default(),
+        Some("session-jwt"),
+        None,
+        None,
+    )
+    .expect("a stored-key aux model resolves to its own endpoint");
+    assert_eq!(
+        (None, "https://gw.example/v1", true),
+        (
+            aux.api_key.as_deref(),
+            aux.base_url.as_str(),
+            aux.bearer_resolver.is_some()
+        )
+    );
+
+    let literal = test_model_entry("m", "https://gw.example/v1", Some("sk-literal"), None, None);
+    let config = sampling_config_for_model(
+        &literal,
+        resolve_credentials(&literal, None),
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(
+        (Some("sk-literal"), false),
+        (config.api_key.as_deref(), config.bearer_resolver.is_some())
+    );
+}
+/// A local mlx-node model (loopback base URL, no api_key) resolves as before: no own credential, no slot, no resolver, and the process key when there is one.
+#[test]
+#[serial]
+fn a_local_model_without_an_api_key_resolves_as_before() {
+    let _xai = EnvGuard::set("XAI_API_KEY", "loopback-sidecar-token");
+    let raw: toml::Value = toml::from_str(
+        r#"
+            [model.local]
+            model = "mlx-community/Qwen3-4B"
+            base_url = "http://127.0.0.1:8080/v1"
+            "#,
+    )
+    .unwrap();
+    let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
+    let models = resolve_model_list(&cfg, None);
+    let local = &models["local"];
+    assert_eq!(
+        (None, None, false),
+        (
+            local.own_credential(),
+            local.api_key_slot.clone(),
+            local.has_own_credentials()
+        )
+    );
+    let creds = resolve_credentials(local, None);
+    assert_eq!(
+        (
+            Some("loopback-sidecar-token"),
+            "http://127.0.0.1:8080/v1",
+            xai_chat_state::AuthType::ApiKey
+        ),
+        (
+            creds.api_key.as_deref(),
+            creds.base_url.as_str(),
+            creds.auth_type
+        )
+    );
+    let config = sampling_config_for_model(local, creds, None, None, None, None);
+    assert_eq!(
+        (Some("loopback-sidecar-token"), false),
+        (config.api_key.as_deref(), config.bearer_resolver.is_some())
     );
 }
 /// A cold cache disables web search rather than sending an unauthenticated request.
@@ -624,7 +819,6 @@ async fn web_search_with_auth_provider_requires_warm_cache() {
             "proxied-search",
             &catalog,
             Some("session-jwt"),
-            false,
             None,
             None,
             &endpoints,
@@ -637,7 +831,6 @@ async fn web_search_with_auth_provider_requires_warm_cache() {
         "proxied-search",
         &catalog,
         Some("session-jwt"),
-        false,
         None,
         None,
         &endpoints,
@@ -836,36 +1029,6 @@ fn shell_environment_policy_known_keys_track_the_policy_struct() {
         set: _,
         include_only: _,
     } = ShellEnvironmentPolicyKnownKeys::default();
-}
-#[test]
-fn web_search_disable_api_key_auth_swaps_first_party_key_for_session() {
-    let endpoints = EndpointsConfig::default();
-    let mut models = IndexMap::new();
-    models.insert(
-        "ws-model".to_string(),
-        test_model_entry(
-            "ws-model",
-            "https://api.x.ai/v1",
-            Some("first-party-key"),
-            None,
-            None,
-        ),
-    );
-    let resolved = resolve_web_search_sampling_config(
-        "ws-model",
-        &models,
-        Some("session-token"),
-        true,
-        None,
-        None,
-        &endpoints,
-    )
-    .expect("web search model should resolve");
-    assert_eq!(
-        resolved.api_key.as_deref(),
-        Some("session-token"),
-        "first-party API key must be swapped for the session token when disabled"
-    );
 }
 #[test]
 fn parses_model_api_key() {
@@ -1344,12 +1507,12 @@ fn first_own_credential_empty_api_key_falls_through_to_env_key() {
     let _guard = EnvGuard::set(var, "env-token");
     let env_key = EnvKeys::single(var);
     assert_eq!(
-        first_own_credential(Some("   "), Some(&env_key)).as_deref(),
-        Some("env-token")
+        first_own_credential(Some("   "), Some(&env_key)),
+        Some(OwnCredential::Key("env-token".to_owned()))
     );
     assert_eq!(
-        first_own_credential(Some("real-key"), Some(&env_key)).as_deref(),
-        Some("real-key")
+        first_own_credential(Some("real-key"), Some(&env_key)),
+        Some(OwnCredential::Key("real-key".to_owned()))
     );
 }
 #[test]
@@ -1540,80 +1703,6 @@ fn resolve_credentials_no_session_key_returns_api_key() {
     let creds = resolve_credentials(&model, None);
     assert_eq!(creds.auth_type, xai_chat_state::AuthType::ApiKey);
 }
-fn api_key_creds(base_url: &str) -> ResolvedCredentials {
-    ResolvedCredentials {
-        api_key: Some("xai-secret".to_string()),
-        base_url: base_url.to_string(),
-        auth_type: xai_chat_state::AuthType::ApiKey,
-        auth_scheme: Default::default(),
-    }
-}
-/// `disable_api_key_auth` kill switch (Claude `forceLoginMethod` parity).
-#[test]
-fn enforce_disable_api_key_auth_blocks_first_party_only() {
-    use xai_chat_state::AuthType;
-    let mut creds = api_key_creds("https://api.x.ai/v1");
-    enforce_disable_api_key_auth(&mut creds, false, Some("session-jwt"));
-    assert_eq!(creds.auth_type, AuthType::ApiKey);
-    assert_eq!(creds.api_key.as_deref(), Some("xai-secret"));
-    let mut creds = api_key_creds("https://api.x.ai/v1");
-    enforce_disable_api_key_auth(&mut creds, true, Some("session-jwt"));
-    assert_eq!(creds.auth_type, AuthType::SessionToken);
-    assert_eq!(creds.api_key.as_deref(), Some("session-jwt"));
-    let mut creds = api_key_creds("https://api.x.ai/v1");
-    enforce_disable_api_key_auth(&mut creds, true, None);
-    assert_eq!(creds.auth_type, AuthType::SessionToken);
-    assert_eq!(creds.api_key, None);
-    let mut creds = api_key_creds("https://api.example.com/v1");
-    enforce_disable_api_key_auth(&mut creds, true, Some("session-jwt"));
-    assert_eq!(creds.auth_type, AuthType::ApiKey);
-    assert_eq!(creds.api_key.as_deref(), Some("xai-secret"));
-    let mut creds = ResolvedCredentials {
-        auth_type: AuthType::SessionToken,
-        ..api_key_creds("https://api.x.ai/v1")
-    };
-    enforce_disable_api_key_auth(&mut creds, true, Some("session-jwt"));
-    assert_eq!(creds.auth_type, AuthType::SessionToken);
-}
-/// Regression for the OVERRIDE_MODEL kill-switch bypass. A first-party model with its own api_key resolves to `ApiKey` (priority 1, beating the session).
-/// The kill switch, now applied inside `try_resolve_model_credentials`, swaps it for the session token. BYOK (non-x.ai) own keys are preserved.
-/// (`try_resolve_model_credentials` loads global config, so this exercises its resolve and enforce core.)
-#[test]
-fn try_resolve_model_credentials_swaps_first_party_own_key_under_kill_switch() {
-    use xai_chat_state::AuthType;
-    let entry = test_model_entry(
-        "m",
-        "https://api.x.ai/v1",
-        Some("xai-model-key"),
-        None,
-        None,
-    );
-    let mut creds = resolve_credentials(&entry, Some("session-jwt"));
-    assert_eq!(
-        creds.auth_type,
-        AuthType::ApiKey,
-        "own key wins over session"
-    );
-    assert_eq!(creds.api_key.as_deref(), Some("xai-model-key"));
-    enforce_disable_api_key_auth(&mut creds, true, Some("session-jwt"));
-    assert_eq!(
-        creds.auth_type,
-        AuthType::SessionToken,
-        "swapped under switch"
-    );
-    assert_eq!(creds.api_key.as_deref(), Some("session-jwt"));
-    let byok = test_model_entry(
-        "b",
-        "https://api.example.com/v1",
-        Some("sk-byok"),
-        None,
-        None,
-    );
-    let mut byok_creds = resolve_credentials(&byok, Some("session-jwt"));
-    enforce_disable_api_key_auth(&mut byok_creds, true, Some("session-jwt"));
-    assert_eq!(byok_creds.auth_type, AuthType::ApiKey);
-    assert_eq!(byok_creds.api_key.as_deref(), Some("sk-byok"));
-}
 #[test]
 fn x_api_key_auth_scheme_flows_from_config_to_sampler() {
     let mut model = test_model_entry(
@@ -1704,8 +1793,73 @@ fn byok_from_lookup_classifies_all_states() {
 #[test]
 fn resolve_model_auth_facts_empty_model_id_is_unknown() {
     assert_eq!(
-        resolve_model_auth_facts_and_provider("").0.byok,
+        resolve_model_auth_state("", None).facts.byok,
         ModelByok::Unknown
+    );
+}
+/// Two tables send one model id, each with its own stored key. The stored api_key is the selected
+/// table's while that table sends the id; with no such table, the first that sends the id gives it.
+#[test]
+#[serial]
+fn the_stored_api_key_comes_from_the_selected_table_while_it_sends_the_model_id() {
+    use xai_grok_config::model_keys::{ModelKeyRef, ModelKeySlot};
+    let home = tempfile::tempdir().unwrap();
+    let _home = EnvGuard::set("GROK_HOME", home.path());
+    let key_ref = |table: &str| ModelKeyRef::new(&ModelKeySlot::provider(table), 7).to_string();
+    let table_pair = |table: &str, model_id: &str| {
+        format!(
+            "[model_providers.{table}]\nbase_url = \"https://gw.example/v1\"\napi_key = \"{}\"\n\n\
+             [model.m-{table}]\nmodel = \"{model_id}\"\nmodel_provider = \"{table}\"\n\n",
+            key_ref(table)
+        )
+    };
+    let stored_text = |model_id: &str, model_key: Option<&str>| {
+        resolve_model_auth_state(model_id, model_key)
+            .stored_key
+            .map(|stored| stored.text)
+    };
+    for order in [["work", "home"], ["home", "work"]] {
+        let config: String = order
+            .iter()
+            .map(|table| table_pair(table, "shared"))
+            .collect();
+        std::fs::write(home.path().join("config.toml"), config).unwrap();
+        for table in order {
+            let selected = format!("m-{table}");
+            assert_eq!(
+                Some(key_ref(table)),
+                stored_text("shared", Some(&selected)),
+                "{order:?}: {selected}"
+            );
+        }
+        for model_key in [None, Some("m-gone")] {
+            assert_eq!(
+                Some(key_ref(order[0])),
+                stored_text("shared", model_key),
+                "{order:?}: {model_key:?}"
+            );
+        }
+    }
+
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            "{}{}[model.m-literal]\nmodel = \"shared\"\nbase_url = \"https://gw.example/v1\"\n\
+             api_key = \"sk-literal\"\n",
+            table_pair("work", "shared"),
+            table_pair("home", "renamed")
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        None,
+        stored_text("shared", Some("m-literal")),
+        "the selected table writes its key as text: no other table's stored key"
+    );
+    assert_eq!(
+        Some(key_ref("work")),
+        stored_text("shared", Some("m-home")),
+        "the selected table no longer sends the id: the first table that does"
     );
 }
 const LISTING_BASE_URL: &str = "http://127.0.0.1:1/v1";
@@ -3167,199 +3321,6 @@ fn telemetry_partial_override_retains_defaults() {
     assert_eq!(cfg.telemetry.mixpanel_token, defaults.mixpanel_token);
     assert_eq!(cfg.telemetry.mixpanel_enabled, defaults.mixpanel_enabled);
 }
-#[test]
-fn auth_alias_maps_to_grok_com_config() {
-    let raw: toml::Value = toml::from_str(
-        r#"
-            [auth.oidc]
-            issuer = "https://example.okta.com"
-            client_id = "test-id"
-            "#,
-    )
-    .unwrap();
-    let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
-    let oidc = cfg.grok_com_config.oidc.expect("oidc should be set");
-    assert_eq!(oidc.issuer, "https://example.okta.com");
-    assert_eq!(oidc.client_id, "test-id");
-}
-#[test]
-fn grok_com_config_still_works() {
-    let raw: toml::Value = toml::from_str(
-        r#"
-            [grok_com_config.oidc]
-            issuer = "https://example.okta.com"
-            client_id = "test-id"
-            "#,
-    )
-    .unwrap();
-    let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
-    let oidc = cfg.grok_com_config.oidc.expect("oidc should be set");
-    assert_eq!(oidc.issuer, "https://example.okta.com");
-}
-/// `disable_api_key_auth` parses through the `[auth]` alias, and absent means None (opt-in knob, zero impact by default).
-#[test]
-fn disable_api_key_auth_parses_from_auth_alias() {
-    let absent = Config::new_from_toml_cfg(&toml::from_str("").unwrap()).unwrap();
-    assert_eq!(absent.grok_com_config.disable_api_key_auth, None);
-    let raw: toml::Value = toml::from_str(
-        r#"
-            [auth]
-            disable_api_key_auth = true
-            "#,
-    )
-    .unwrap();
-    let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
-    assert_eq!(cfg.grok_com_config.disable_api_key_auth, Some(true));
-}
-/// `login_device_flow` reaches `Config::login_device_flow` via both `[grok_com_config]` and the `[auth]` alias, without warning as unrecognized.
-#[test]
-fn login_device_flow_reads_from_config() {
-    let absent = Config::new_from_toml_cfg(&toml::from_str("").unwrap()).unwrap();
-    assert_eq!(absent.login_device_flow, None);
-    for section in ["grok_com_config", "auth"] {
-        let raw: toml::Value =
-            toml::from_str(&format!("[{section}]\nlogin_device_flow = true\n")).unwrap();
-        let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
-        assert_eq!(
-            cfg.login_device_flow,
-            Some(true),
-            "`[{section}] login_device_flow` must reach Config::login_device_flow"
-        );
-        assert!(
-            !cfg.config_warnings
-                .iter()
-                .any(|w| w.target.label().contains("login_device_flow")),
-            "`[{section}] login_device_flow` must not warn as unrecognized: {:?}",
-            cfg.config_warnings
-        );
-    }
-}
-/// `force_login_team_uuid` parses a string (pin), array (any-of), or `[]` (fail closed); absent means None.
-#[test]
-fn force_login_team_uuid_parses_string_and_array() {
-    use xai_grok_login::ForceLoginTeam;
-    let _g = crate::env::EnvVarGuard::remove("GROK_FORCE_LOGIN_TEAM_ID");
-    assert!(
-        xai_grok_login::force_login_team_from_requirements().is_none(),
-        "clear the force_login_team_uuid pin in requirements.toml to run this test",
-    );
-    let absent = Config::new_from_toml_cfg(&toml::from_str("").unwrap()).unwrap();
-    assert_eq!(absent.grok_com_config.force_login_team_uuid, None);
-    let raw: toml::Value = toml::from_str(
-        r#"
-            [auth]
-            force_login_team_uuid = "team-abc"
-            "#,
-    )
-    .unwrap();
-    let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
-    assert_eq!(
-        cfg.grok_com_config.force_login_team_uuid,
-        Some(ForceLoginTeam::Single("team-abc".into())),
-    );
-    let raw: toml::Value = toml::from_str(
-        r#"
-            [grok_com_config]
-            force_login_team_uuid = ["team-a", "team-b"]
-            "#,
-    )
-    .unwrap();
-    let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
-    assert_eq!(
-        cfg.grok_com_config.force_login_team_uuid,
-        Some(ForceLoginTeam::AnyOf(vec![
-            "team-a".into(),
-            "team-b".into()
-        ])),
-    );
-    let raw: toml::Value = toml::from_str(
-        r#"
-            [auth]
-            force_login_team_uuid = []
-            "#,
-    )
-    .unwrap();
-    let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
-    assert_eq!(
-        cfg.grok_com_config.force_login_team_uuid,
-        Some(ForceLoginTeam::AnyOf(vec![])),
-    );
-}
-/// The env override applies when config is empty and wins over a user/managed `config.toml` value.
-/// Requirements clamping is covered in `auth::config`.
-#[test]
-fn force_login_team_id_env_overrides_user_config() {
-    use xai_grok_login::ForceLoginTeam;
-    let _guard = crate::env::EnvVarGuard::set("GROK_FORCE_LOGIN_TEAM_ID", "env-team");
-    assert!(
-        xai_grok_login::force_login_team_from_requirements().is_none(),
-        "clear the force_login_team_uuid pin in requirements.toml to run this test",
-    );
-    let from_env = Config::new_from_toml_cfg(&toml::from_str("").unwrap()).unwrap();
-    assert_eq!(
-        from_env.grok_com_config.force_login_team_uuid,
-        Some(ForceLoginTeam::Single("env-team".into())),
-    );
-    let raw: toml::Value = toml::from_str(
-        r#"
-            [grok_com_config]
-            force_login_team_uuid = "admin-team"
-            "#,
-    )
-    .unwrap();
-    let overridden = Config::new_from_toml_cfg(&raw).expect("config should parse");
-    assert_eq!(
-        overridden.grok_com_config.force_login_team_uuid,
-        Some(ForceLoginTeam::Single("env-team".into())),
-    );
-}
-/// Env unset: `force_login_team_uuid` is taken from `config.toml` unchanged (the env override tier never clobbers the merged config value).
-#[test]
-fn force_login_team_id_env_unset_keeps_config_value() {
-    use xai_grok_login::ForceLoginTeam;
-    let _guard = crate::env::EnvVarGuard::remove("GROK_FORCE_LOGIN_TEAM_ID");
-    assert!(
-        xai_grok_login::force_login_team_from_requirements().is_none(),
-        "clear the force_login_team_uuid pin in requirements.toml to run this test",
-    );
-    let raw: toml::Value = toml::from_str(
-        r#"
-            [grok_com_config]
-            force_login_team_uuid = "admin-team"
-            "#,
-    )
-    .unwrap();
-    let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
-    assert_eq!(
-        cfg.grok_com_config.force_login_team_uuid,
-        Some(ForceLoginTeam::Single("admin-team".into())),
-    );
-}
-/// In the local MLX build, API-key auth is never disabled (there is no xAI IdP login).
-#[test]
-fn api_key_auth_is_never_disabled_in_mlx_build() {
-    use xai_grok_login::{ForceLoginTeam, GrokComConfig};
-    let base = GrokComConfig {
-        disable_api_key_auth: None,
-        force_login_team_uuid: None,
-        ..GrokComConfig::default()
-    };
-    assert!(!base.api_key_auth_disabled());
-    assert!(
-        !GrokComConfig {
-            disable_api_key_auth: Some(true),
-            ..base.clone()
-        }
-        .api_key_auth_disabled()
-    );
-    assert!(
-        !GrokComConfig {
-            force_login_team_uuid: Some(ForceLoginTeam::Single("team-x".into())),
-            ..base
-        }
-        .api_key_auth_disabled()
-    );
-}
 fn resolve_models_from_toml(
     toml_str: &str,
     prefetched: Option<IndexMap<String, ModelEntry>>,
@@ -3633,7 +3594,10 @@ fn e2e_credential_priority_model_key_beats_session_beats_env() {
         "no credentials available → api_key should be None"
     );
 }
+/// Serial: the default entry has no key of its own, so its sampling key comes from `XAI_API_KEY`,
+/// which other serial tests set.
 #[test]
+#[serial]
 fn e2e_duplicate_model_field_both_entries_survive() {
     let dm = crate::models::default_model();
     let (_, models) = resolve_models_from_toml(
@@ -5750,6 +5714,27 @@ agent_type = "cursor"
         Some("test-model-fast")
     );
 }
+/// A dropped role model is logged by its type only.
+#[test]
+fn a_dropped_goal_role_model_is_logged_without_its_value() {
+    const SENTINEL: &str = "sk-goal-sentinel-6a0d";
+    let raw: toml::Value = toml::from_str(&format!(
+        "[goal]\nplanner_model = \"{SENTINEL}\"\nskeptic_models = [\"{SENTINEL}\"]\n"
+    ))
+    .unwrap();
+    let (cfg, logs) = crate::test_support::logs_of(|| Config::new_from_toml_cfg(&raw).unwrap());
+    assert!(cfg.goal.planner_model.is_none());
+    assert!(cfg.goal.skeptic_models.is_empty());
+    assert!(
+        logs.contains("role model: dropped malformed value"),
+        "{logs}"
+    );
+    assert!(
+        logs.contains("skeptic model: dropped malformed entry"),
+        "{logs}"
+    );
+    assert!(!logs.contains(SENTINEL), "{logs}");
+}
 /// Acceptance test: a full managed-config `[goal]` block resolves end-to-end, every value sourced from config (not remote/default).
 #[test]
 #[serial]
@@ -5864,7 +5849,10 @@ fn legacy_sandbox_table_deserializes_without_unrecognized_warnings() {
     let config = Config::new_from_toml_cfg(&raw).expect("legacy [sandbox] must parse");
     assert!(config.sandbox.is_some());
     let unused = unused_keys_from_toml(toml_str);
-    assert!(unused.is_empty(), "expected no unused keys, got: {unused:?}");
+    assert!(
+        unused.is_empty(),
+        "expected no unused keys, got: {unused:?}"
+    );
 }
 #[test]
 fn known_non_serde_config_paths_are_not_reported_unused() {
@@ -5954,6 +5942,8 @@ fn config_warns_on_field_typos() {
             yoloo = true
             [features]
             telmetry = true
+            [credentials]
+            stroe = "file"
         "#,
     );
     assert!(
@@ -5965,6 +5955,23 @@ fn config_warns_on_field_typos() {
         unused.iter().any(|k| k == "features.telmetry"),
         "got: {unused:?}"
     );
+    assert!(
+        unused.iter().any(|k| k == "credentials.stroe"),
+        "got: {unused:?}"
+    );
+}
+/// The config loader expands `${VAR}`, so `[credentials] store` may hold a secret; `Debug` of the
+/// parsed config must not print it.
+#[test]
+fn credentials_store_value_is_not_in_config_debug() {
+    let sentinel = "ghp_SENTINEL_0123456789";
+    let raw: toml::Value =
+        toml::from_str(&format!("[credentials]\nstore = \"{sentinel}\"\n")).unwrap();
+    let config = Config::new_from_toml_cfg(&raw).expect("should parse");
+    assert!(config.credentials.store.is_some());
+    let text = format!("{config:?}");
+    assert!(text.contains("credentials"), "{text}");
+    assert!(!text.contains(sentinel), "{text}");
 }
 #[test]
 fn config_accepts_all_known_sections() {
@@ -6025,9 +6032,6 @@ fn config_accepts_all_known_sections() {
             login_shell_capture = true
             [grok_com_config]
             token_header = "test"
-            [auth.oidc]
-            issuer = "https://sso.corp.com"
-            client_id = "abc123"
             [storage]
             cleanup_ttl_days = 7
             [[marketplace.sources]]
@@ -6043,6 +6047,8 @@ fn config_accepts_all_known_sections() {
             some_key = "value"
             [file_acceleration]
             routes = "fuse=on"
+            [credentials]
+            store = "file"
         "#,
     );
     assert!(
@@ -6804,6 +6810,7 @@ fn prefetch_model_entry(slug: &str, context_window: u64, api_backend: ApiBackend
         env_key: None,
         auth_provider: None,
         api_base_url: None,
+        api_key_slot: None,
     }
 }
 #[test]
@@ -7925,10 +7932,9 @@ async fn process_key_from_model_env_key() {
     .unwrap();
     let key = resolve_model_list(&cfg, None)
         .get(dm)
-        .and_then(|m| m.own_credential())
+        .and_then(ModelEntry::own_key)
         .unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let mgr = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
+    let mgr = Arc::new(AuthManager::new(GrokComConfig::default()));
     assert!(mgr.current().is_none());
     mgr.set_process_static_api_key(Some(key));
     assert_eq!(
@@ -7937,39 +7943,6 @@ async fn process_key_from_model_env_key() {
             .await
             .as_deref(),
         Some(TOKEN)
-    );
-}
-#[test]
-fn external_auth_with_a_models_endpoint_ignores_model_tables_and_allowed_models() {
-    let parse = |auth: &str| {
-        let raw: toml::Value = toml::from_str(&format!(
-            r#"
-            {auth}
-            [models]
-            default = "corp-build"
-            allowed_models = ["corp-build"]
-
-            [endpoints]
-            models_base_url = "https://proxy.example.com/v1"
-
-            [model.corp-build]
-            model = "corp-build"
-            base_url = "https://proxy.example.com/v1/"
-            context_window = 500000
-            "#
-        ))
-        .expect("parse test toml");
-        Config::new_from_toml_cfg(&raw).expect("config should parse")
-    };
-    let external = parse("[auth]\nauth_provider_command = \"/usr/local/bin/provider\"");
-    let standard = parse("");
-    assert!(external.config_models.is_empty());
-    assert_eq!(None, external.models.allowed_models);
-    assert!(!resolve_model_list(&external, None).contains_key("corp-build"));
-    assert!(standard.config_models.contains_key("corp-build"));
-    assert_eq!(
-        Some(vec!["corp-build".to_owned()]),
-        standard.models.allowed_models
     );
 }
 fn test_model_entry(
@@ -7991,5 +7964,97 @@ fn test_model_entry(
         env_key: env_key.map(EnvKeys::single),
         auth_provider: None,
         api_base_url: api_base_url.map(|s| s.to_string()),
+        api_key_slot: None,
     }
+}
+
+/// Config load errors and warnings are shown at startup, by `inspect` and in the log: they name the
+/// key and the expected type, never a value from the file. Every node of a full config is set to
+/// a sentinel string in turn.
+#[test]
+fn no_config_load_error_or_warning_holds_a_configured_value() {
+    const SENTINEL: &str = "SENTINEL-sk-config-value-93be";
+    fn node_paths(value: &toml::Value, path: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+        let children: Vec<(String, &toml::Value)> = match value {
+            toml::Value::Table(table) => table.iter().map(|(k, v)| (k.clone(), v)).collect(),
+            toml::Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (i.to_string(), v))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for (key, child) in children {
+            path.push(key);
+            out.push(path.clone());
+            node_paths(child, path, out);
+            path.pop();
+        }
+    }
+    fn set(value: &mut toml::Value, path: &[String]) {
+        let Some((last, parents)) = path.split_last() else {
+            return;
+        };
+        let mut node = value;
+        for key in parents {
+            node = match node {
+                toml::Value::Table(table) => table.get_mut(key).expect("path exists"),
+                toml::Value::Array(items) => &mut items[key.parse::<usize>().expect("index")],
+                _ => unreachable!("a path only goes through tables and arrays"),
+            };
+        }
+        let slot = match node {
+            toml::Value::Table(table) => table.get_mut(last).expect("path exists"),
+            toml::Value::Array(items) => &mut items[last.parse::<usize>().expect("index")],
+            _ => unreachable!("a path only goes through tables and arrays"),
+        };
+        *slot = toml::Value::String(SENTINEL.to_owned());
+    }
+
+    let mut full = toml::Value::try_from(Config::default()).expect("defaults serialize");
+    let samples: toml::Value = toml::from_str(
+        r#"
+        [model.m]
+        model = "m"
+        base_url = "https://x.example/v1"
+        context_window = 200000
+        reasoning_effort = "high"
+        supports_reasoning_effort = true
+
+        [auth_provider.a]
+        command = "printf x"
+        token_ttl_secs = 3600
+        timeout_secs = 5
+
+        [model_providers.p]
+        base_url = "https://x.example/v1"
+        context_window = 1000
+
+        [ui.status_line]
+        type = "builtin"
+        items = ["cwd"]
+        command = "x"
+        "#,
+    )
+    .expect("samples parse");
+    xai_grok_config::deep_merge_toml(&mut full, &samples);
+    Config::new_from_toml_cfg(&full).expect("the full config loads");
+
+    let mut paths = Vec::new();
+    node_paths(&full, &mut Vec::new(), &mut paths);
+    let leaks: Vec<String> = paths
+        .iter()
+        .filter_map(|path| {
+            let mut raw = full.clone();
+            set(&mut raw, path);
+            let shown = match Config::new_from_toml_cfg(&raw) {
+                Ok(config) => format!("{:?}", config.config_warnings),
+                Err(error) => error,
+            };
+            shown
+                .contains(SENTINEL)
+                .then(|| format!("{}: {shown}", path.join(".")))
+        })
+        .collect();
+    assert!(leaks.is_empty(), "{leaks:#?}");
 }

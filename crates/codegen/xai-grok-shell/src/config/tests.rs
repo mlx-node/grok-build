@@ -2888,6 +2888,7 @@ fn validate_hooks_path_rejects_relative_path() {
         );
 }
 #[test]
+#[serial_test::parallel]
 fn validate_hooks_path_rejects_outside_grok_home() {
     let result = validate_hooks_path("/tmp/evil-hooks");
     assert!(result.is_err());
@@ -2896,6 +2897,7 @@ fn validate_hooks_path_rejects_outside_grok_home() {
     assert!(msg.contains(&rule), "should mention {rule}, got: {msg}");
 }
 #[test]
+#[serial_test::parallel]
 fn validate_hooks_path_rejects_traversal_attack() {
     let grok_home = crate::util::grok_home::grok_home();
     let traversal = format!("{}/../evil", grok_home.display());
@@ -3277,6 +3279,23 @@ fn update_config_toml_locked_refuses_retarget_between_read_and_write() {
     );
     assert_eq!(b, std::fs::read_link(&link).unwrap());
 }
+/// toml's own message prints the line the error is on, which may hold a secret.
+#[test]
+fn update_config_toml_locked_reports_a_syntax_error_by_place_only() {
+    const SENTINEL: &str = "sk-plugins-sentinel-0d9e";
+    let home = tempfile::tempdir().unwrap();
+    let broken = format!("[ui]\napi_key = \"{SENTINEL}\n");
+    std::fs::write(home.path().join("config.toml"), &broken).unwrap();
+    let message = update_config_toml_locked(home.path(), |_| Ok(true))
+        .expect_err("a file that does not parse is not rewritten")
+        .to_string();
+    assert!(message.contains("line 2, column"), "{message}");
+    assert!(!message.contains(SENTINEL), "{message}");
+    assert_eq!(
+        broken,
+        std::fs::read_to_string(home.path().join("config.toml")).unwrap()
+    );
+}
 /// Pins the blocking-pool hop behind the session `[plugins]` writers: LocalSet tasks keep running during a flock poll.
 #[test]
 fn plugin_config_writes_keep_the_caller_local_set_live() {
@@ -3284,7 +3303,7 @@ fn plugin_config_writes_keep_the_caller_local_set_live() {
     use std::rc::Rc;
     use std::time::Duration;
     let home = tempfile::tempdir().unwrap();
-    let held = crate::util::config::acquire_init_lock(home.path()).unwrap();
+    let held = xai_grok_config::config_write::ConfigWriteLock::acquire(home.path()).unwrap();
     let holder = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(300));
         drop(held);
@@ -3320,4 +3339,24 @@ fn plugin_config_writes_keep_the_caller_local_set_live() {
             }),
     );
     holder.join().unwrap();
+}
+/// `${VAR}` expands before the typed parse, so `credentials = "${VAR}"` reaches serde as the secret
+/// itself; the load error must name the expected table, never the value.
+#[test]
+#[serial_test::serial]
+fn a_credentials_string_fails_the_load_without_its_expanded_value() {
+    use xai_grok_test_support::EnvGuard;
+    let sentinel = "c6-sentinel-secret-9f3a";
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+            home.path().join("config.toml"),
+            "credentials = \"${GROK_TEST_CREDENTIALS_SECRET}\"\n",
+        )
+        .unwrap();
+    let _home = EnvGuard::set("GROK_HOME", home.path());
+    let _secret = EnvGuard::set("GROK_TEST_CREDENTIALS_SECRET", sentinel);
+    let err = load_agent_config_disk_only()
+        .expect_err("a string is not a [credentials] table");
+    assert!(!err.contains(sentinel), "the load error echoed the value: {err}");
+    assert!(err.contains("a [credentials] table"), "{err}");
 }

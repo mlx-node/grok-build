@@ -745,45 +745,42 @@ fn refresh_default_agent(state: &mut AgentsModalState) {
 ///
 /// Pass `Some(name)` to set, `None` to clear (remove the key).
 pub fn set_default_agent(name: Option<&str>) -> Result<(), String> {
-    let config_path = xai_grok_config::grok_home().join(xai_grok_config::USER_CONFIG_FILENAME);
-    if let Some(parent) = config_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let Some(mut doc) = crate::config_toml_edit::read_config_document_for_edit(&config_path) else {
-        return Err("Could not read or parse config.toml".to_string());
-    };
-    if let Some(agent_name) = name {
-        let agent_item = doc.entry("agent").or_insert(toml_edit::table());
-        let agent_table = agent_item.as_table_mut().ok_or("[agent] is not a table")?;
-        agent_table.insert("name", toml_edit::value(agent_name));
-    } else if let Some(agent_table) = doc.get_mut("agent").and_then(|v| v.as_table_mut()) {
-        agent_table.remove("name");
-    }
-    std::fs::write(&config_path, doc.to_string())
-        .map_err(|e| format!("Failed to write config.toml: {e}"))?;
-    Ok(())
+    edit_agents_config(|doc| {
+        if let Some(agent_name) = name {
+            let agent_item = doc.entry("agent").or_insert(toml_edit::table());
+            let agent_table = agent_item.as_table_mut().ok_or("[agent] is not a table")?;
+            agent_table.insert("name", toml_edit::value(agent_name));
+        } else if let Some(agent_table) = doc.get_mut("agent").and_then(|v| v.as_table_mut()) {
+            agent_table.remove("name");
+        }
+        Ok(())
+    })
 }
 /// Toggle an agent's enabled state via `[subagents.toggle]` in config.toml.
 pub fn toggle_agent(name: &str, enabled: bool) -> Result<(), String> {
+    edit_agents_config(|doc| {
+        let subagents_item = doc.entry("subagents").or_insert(toml_edit::table());
+        let subagents = subagents_item
+            .as_table_mut()
+            .ok_or("subagents is not a table")?;
+        let toggle_item = subagents.entry("toggle").or_insert(toml_edit::table());
+        let toggle_table = toggle_item
+            .as_table_mut()
+            .ok_or("subagents.toggle is not a table")?;
+        toggle_table.insert(name, toml_edit::value(enabled));
+        Ok(())
+    })
+}
+/// Locked edit of the user config.toml; an unparseable file is an error and stays as it is.
+fn edit_agents_config(
+    edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<(), String>,
+) -> Result<(), String> {
     let config_path = xai_grok_config::grok_home().join(xai_grok_config::USER_CONFIG_FILENAME);
-    if let Some(parent) = config_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if crate::config_toml_edit::edit_user_config_document(&config_path, edit)? {
+        Ok(())
+    } else {
+        Err("Could not read or parse config.toml".to_string())
     }
-    let Some(mut doc) = crate::config_toml_edit::read_config_document_for_edit(&config_path) else {
-        return Err("Could not read or parse config.toml".to_string());
-    };
-    let subagents_item = doc.entry("subagents").or_insert(toml_edit::table());
-    let subagents = subagents_item
-        .as_table_mut()
-        .ok_or("subagents is not a table")?;
-    let toggle_item = subagents.entry("toggle").or_insert(toml_edit::table());
-    let toggle_table = toggle_item
-        .as_table_mut()
-        .ok_or("subagents.toggle is not a table")?;
-    toggle_table.insert(name, toml_edit::value(enabled));
-    std::fs::write(&config_path, doc.to_string())
-        .map_err(|e| format!("Failed to write config.toml: {e}"))?;
-    Ok(())
 }
 /// Format detail lines for an expanded agent entry.
 pub fn format_agent_detail(entry: &AgentListEntry) -> Vec<String> {

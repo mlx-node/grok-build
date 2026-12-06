@@ -19,7 +19,7 @@ fn invalid_model_filter_stops_bootstrap_before_init() {
         ..AgentConfig::default()
     };
     cfg.models.allowed_models = Some(vec!["[".to_string()]);
-    let auth = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
+    let auth = Arc::new(AuthManager::new(GrokComConfig::default()));
 
     let err = match bootstrap_with_cancel(&cfg, &auth, None, &CancellationToken::new(), None) {
         Err(err) => err,
@@ -34,8 +34,7 @@ fn invalid_model_filter_stops_bootstrap_before_init() {
 
 #[test]
 fn cancelled_bootstrap_returns_before_side_effects() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let auth = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
+    let auth = Arc::new(AuthManager::new(GrokComConfig::default()));
     let cancel = CancellationToken::new();
     cancel.cancel();
     let err = match bootstrap_with_cancel(&AgentConfig::default(), &auth, None, &cancel, None) {
@@ -53,8 +52,7 @@ fn second_bootstrap_bails_when_cancelled_while_the_gate_is_held() {
     let cancel = CancellationToken::new();
     let worker_cancel = cancel.clone();
     let handle = std::thread::spawn(move || {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let auth = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
+        let auth = Arc::new(AuthManager::new(GrokComConfig::default()));
         entered_worker.store(true, Ordering::SeqCst);
         bootstrap_with_cancel(&AgentConfig::default(), &auth, None, &worker_cancel, None)
     });

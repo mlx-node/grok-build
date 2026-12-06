@@ -662,6 +662,7 @@ mod tests {
 
     #[test]
     fn thinking_quote_line_selection_excludes_bar_prefix() {
+        let _theme = crate::theme::cache::pin_theme();
         use crate::scrollback::types::{derive_selection_text, line_plain_text};
 
         let mut appearance = AppearanceConfig::default();

@@ -66,6 +66,7 @@ git2 = { workspace = true }
 serial_test = { workspace = true }
 toml = { workspace = true }
 unicode-width = { workspace = true }
+xai-dirs = { workspace = true }
 
 [[test]]
 name = "env_op_compile"

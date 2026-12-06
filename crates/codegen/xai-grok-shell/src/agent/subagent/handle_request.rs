@@ -1313,10 +1313,10 @@ pub(crate) async fn run_shell_child(
         effective_model_id.0.as_ref(),
     );
     let model_has_own_creds = model_entry.is_some_and(|entry| entry.has_own_credentials());
-    let inherited_auth_type = subagent_auth_type(model_entry, &ctx.auth_method_id);
+    let auth_type = xai_chat_state::AuthType::ApiKey;
     let credentials = xai_chat_state::Credentials {
         api_key: effective_sampling_config.api_key.clone(),
-        auth_type: inherited_auth_type,
+        auth_type,
         alpha_test_key: ctx.alpha_test_key.clone(),
         client_version: effective_sampling_config.client_version.clone(),
     };
@@ -1330,7 +1330,7 @@ pub(crate) async fn run_shell_child(
             "effective_model_raw": &effective_sampling_config.model,
             "base_url": &effective_sampling_config.base_url,
             "key_prefix": key_prefix(&effective_sampling_config.api_key),
-            "auth_type": format!("{:?}", inherited_auth_type),
+            "auth_type": format!("{:?}", auth_type),
             "model_has_own_creds": model_has_own_creds,
             "auth_method_id": ctx.auth_method_id.0.as_ref(),
             "parent_model": ctx.model_id.0.as_ref(),
@@ -1338,8 +1338,6 @@ pub(crate) async fn run_shell_child(
             "context_window": effective_sampling_config.context_window,
         })),
     );
-    let attribution_callback: Option<xai_grok_sampler::SharedAttributionCallback> =
-        effective_sampling_config.attribution_callback.clone();
     let agent_memory_scope = definition.memory;
     let is_plugin_agent = definition.plugin_name.is_some();
     let yolo_policy_block = xai_grok_workspace::permission::resolution::yolo_disabled_by_policy();
@@ -1479,7 +1477,6 @@ pub(crate) async fn run_shell_child(
         credentials,
         crate::agent::auth_method::new_shared_auth_method_id(Some(ctx.auth_method_id.clone())),
         Some(ctx.auth_manager.clone()),
-        attribution_callback,
         tool_ctx,
         agent_mcp_servers,
         vec![],

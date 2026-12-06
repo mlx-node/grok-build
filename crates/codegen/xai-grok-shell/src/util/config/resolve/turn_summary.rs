@@ -95,9 +95,8 @@ pub fn cache_remote_turn_summary_config(value: Option<serde_json::Value>) {
 }
 
 fn turn_summary_config_from_toml(v: Option<&TomlValue>) -> Option<TurnSummaryConfig> {
-    let table = v?.get("turn_summary")?.clone();
-    table
-        .try_into()
+    let table = v?.get("turn_summary")?;
+    xai_grok_config::toml_de::from_value(table)
         .map_err(|e| tracing::warn!(error = %e, "[turn_summary]: dropped malformed local table"))
         .ok()
 }
@@ -168,5 +167,21 @@ mod tests {
             coerce_turn_summary_json(serde_json::json!({"timeout_ms": "x"})),
             None
         );
+    }
+
+    #[test]
+    fn a_dropped_local_table_is_logged_without_its_values() {
+        const SENTINEL: &str = "sk-summary-sentinel-5d21";
+        let local: TomlValue =
+            toml::from_str(&format!("[turn_summary]\ntimeout_ms = \"{SENTINEL}\"")).unwrap();
+        let (parsed, logs) =
+            crate::test_support::logs_of(|| turn_summary_config_from_toml(Some(&local)));
+        assert!(parsed.is_none());
+        assert!(
+            logs.contains("[turn_summary]: dropped malformed local table"),
+            "{logs}"
+        );
+        assert!(logs.contains("`timeout_ms`"), "{logs}");
+        assert!(!logs.contains(SENTINEL), "{logs}");
     }
 }

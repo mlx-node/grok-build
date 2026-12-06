@@ -2626,25 +2626,19 @@ fn format_session_info_api_key_without_env() {
     assert!(text.contains("Auth method: API key\n"), "{text}");
     assert!(!text.contains("XAI_API_KEY"), "{text}");
     assert!(!text.contains("Manage account and credits"), "{text}");
-    assert!(
-            text.contains("Run `grok login` to use your SuperGrok subscription instead."),
-            "{text}"
-        );
     assert!(!text.contains("grok.com"), "{text}");
 }
+/// API-key auth names the key and nothing else: there is no `grok login` to suggest.
 #[test]
-fn format_session_info_api_key_auth_suggests_grok_login() {
+fn session_info_api_key_auth_has_no_login_suggestion() {
     let info = make_session_info("auto", None, 1000, 10000);
-    let text = format_session_info(&info, None, false, true, true);
-    assert!(text.contains("Auth method: API key (XAI_API_KEY)"), "{text}");
-    assert!(!text.contains("Manage account and credits"), "{text}");
-    assert!(
-            text.contains("Run `grok login` to use your SuperGrok subscription instead."),
-            "{text}"
-        );
-    assert!(!text.contains("Also present: XAI_API_KEY"), "{text}");
-    assert!(!text.contains("console.x.ai"), "{text}");
-    assert!(!text.contains("grok.com"), "{text}");
+    let with_env = format_session_info(&info, None, false, true, true);
+    assert!(with_env.contains("  Auth method: API key (XAI_API_KEY)\n"), "{with_env}");
+    assert!(!with_env.contains("grok login"), "{with_env}");
+    assert!(!with_env.contains("SuperGrok"), "{with_env}");
+    let without_env = format_session_info(&info, None, false, true, false);
+    assert!(without_env.contains("  Auth method: API key\n"), "{without_env}");
+    assert!(!without_env.contains("grok login"), "{without_env}");
 }
 #[test]
 fn format_session_info_session_only_shows_oauth() {
@@ -2898,4 +2892,41 @@ fn a_failed_rewind_points_reply_names_the_failure(
         TaskResult::RewindPointsFailed { error, .. } => assert_eq!(expected, error),
         other => panic!("{other:?}"),
     }
+}
+/// The Claude import runs on the blocking pool and comes back as one task result. An empty
+/// selection writes nothing.
+#[tokio::test]
+#[serial_test::serial(GROK_HOME)]
+async fn a_claude_import_runs_as_a_task_and_reports_its_result() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut tasks = JoinSet::new();
+    let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
+    execute(
+        Effect::ApplyClaudeImport {
+            plan: Box::default(),
+            cwd: cwd.path().to_path_buf(),
+            summary: "Found Claude settings to import:".into(),
+            total_in_modal: 3,
+        },
+        &mut tasks,
+        &tx,
+        Path::new("."),
+        &SessionFlags::default(),
+        &progress_tx,
+    );
+    let result = tasks
+        .join_next()
+        .await
+        .expect("task should complete")
+        .expect("task should not panic");
+    let TaskResult::ClaudeImportApplied { cwd: reported_cwd, summary, total_in_modal, result } = result else {
+        panic!("expected ClaudeImportApplied, got {result:?}");
+    };
+    assert_eq!(reported_cwd, cwd.path());
+    assert_eq!(summary, "Found Claude settings to import:");
+    assert_eq!(total_in_modal, 3);
+    let imported = result.expect("the import succeeds");
+    assert_eq!(imported.total(), 0);
+    assert!(imported.modified_files.is_empty());
 }

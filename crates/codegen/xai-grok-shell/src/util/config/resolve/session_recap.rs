@@ -108,9 +108,8 @@ pub fn cache_remote_session_recap_config(value: Option<serde_json::Value>) {
 }
 
 fn session_recap_config_from_toml(v: Option<&TomlValue>) -> Option<SessionRecapConfig> {
-    let table = v?.get("session_recap")?.clone();
-    table
-        .try_into()
+    let table = v?.get("session_recap")?;
+    xai_grok_config::toml_de::from_value(table)
         .map_err(|e| tracing::warn!(error = %e, "[session_recap]: dropped malformed local table"))
         .ok()
 }
@@ -188,5 +187,21 @@ mod tests {
             coerce_session_recap_json(serde_json::json!({"timeout_ms": "x"})),
             None
         );
+    }
+
+    #[test]
+    fn a_dropped_local_table_is_logged_without_its_values() {
+        const SENTINEL: &str = "sk-recap-sentinel-0e4b";
+        let local: TomlValue =
+            toml::from_str(&format!("[session_recap]\ntimeout_ms = \"{SENTINEL}\"")).unwrap();
+        let (parsed, logs) =
+            crate::test_support::logs_of(|| session_recap_config_from_toml(Some(&local)));
+        assert!(parsed.is_none());
+        assert!(
+            logs.contains("[session_recap]: dropped malformed local table"),
+            "{logs}"
+        );
+        assert!(logs.contains("`timeout_ms`"), "{logs}");
+        assert!(!logs.contains(SENTINEL), "{logs}");
     }
 }

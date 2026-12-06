@@ -1,7 +1,7 @@
 //! Handler for x.ai/git/worktree/* extension methods.
 
-use xai_acp_lib::acp;
 use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
+use xai_acp_lib::acp;
 
 use crate::extensions::agent_runtime::AgentRuntime;
 use crate::extensions::worktree_seed;
@@ -9,10 +9,10 @@ use crate::session::ExtMethodResult;
 use crate::session::persistence::LocalSessionResolutionKind;
 use crate::session::worktree::{
     ApplyWorktreeRequest, CreateWorktreeFromWorktreeRequest, CreateWorktreeRequest,
-    CreateWorktreeResponse, RehydrateSessionRequest, RemoveWorktreeRequest,
-    ResumeSessionInWorktreeRequest, WorktreeNotificationSender, WorktreeStatus, WorktreeType,
-    create_jj_workspace, create_worktree_async, create_worktree_from_worktree_async,
-    rehydrate_session_in_worktree, resolve_session_repo_wide, resume_session_in_worktree,
+    CreateWorktreeResponse, RemoveWorktreeRequest, ResumeSessionInWorktreeRequest,
+    WorktreeNotificationSender, WorktreeStatus, WorktreeType, create_jj_workspace,
+    create_worktree_async, create_worktree_from_worktree_async, resolve_session_repo_wide,
+    resume_session_in_worktree,
 };
 use xai_grok_telemetry::instrument_task;
 use xai_grok_telemetry::region::Parent;
@@ -176,7 +176,7 @@ pub async fn handle(
 
     match args.method.as_ref() {
         "x.ai/git/worktree/create" => {
-            let mut req = serde_json::from_str::<CreateWorktreeRequest>(args.params.get())?;
+            let mut req = super::parse_params::<CreateWorktreeRequest>(args)?;
             // Pre-dispatch: apply worktree_type default
             let request_worktree_type = req.worktree_type;
             if req.worktree_type.is_none() {
@@ -215,7 +215,7 @@ pub async fn handle(
             to_response(Ok(result))
         }
         "x.ai/git/worktree/remove" => {
-            let req = serde_json::from_str::<RemoveWorktreeRequest>(args.params.get())?;
+            let req = super::parse_params::<RemoveWorktreeRequest>(args)?;
             let result = ops
                 .dispatch(&req, None)
                 .await
@@ -223,7 +223,7 @@ pub async fn handle(
             to_response(Ok(result))
         }
         "x.ai/git/worktree/apply" => {
-            let req = serde_json::from_str::<ApplyWorktreeRequest>(args.params.get())?;
+            let req = super::parse_params::<ApplyWorktreeRequest>(args)?;
             let result = ops
                 .dispatch(&req, None)
                 .await
@@ -232,8 +232,7 @@ pub async fn handle(
         }
         // Create a worktree from an existing worktree (used during session fork)
         "x.ai/git/worktree/create_from_worktree" => {
-            let mut req =
-                serde_json::from_str::<CreateWorktreeFromWorktreeRequest>(args.params.get())?;
+            let mut req = super::parse_params::<CreateWorktreeFromWorktreeRequest>(args)?;
             let request_worktree_type = req.worktree_type;
             if req.worktree_type.is_none() {
                 req.worktree_type = Some(worktree_type_default.into());
@@ -288,9 +287,8 @@ pub async fn handle(
         }
         // Synchronous variant: waits for worktree creation to complete
         "x.ai/git/worktree/create_from_worktree_sync" => {
-            let mut req =
-                serde_json::from_str::<CreateWorktreeFromWorktreeRequest>(args.params.get())?;
-            let seed = serde_json::from_str::<worktree_seed::SeedOptions>(args.params.get())?;
+            let mut req = super::parse_params::<CreateWorktreeFromWorktreeRequest>(args)?;
+            let seed = super::parse_params::<worktree_seed::SeedOptions>(args)?;
             seed.validate()
                 .map_err(|e| acp::Error::invalid_params().data(e))?;
 
@@ -364,7 +362,7 @@ pub async fn handle(
         }
         // Resume a session in a fresh worktree.
         "x.ai/git/worktree/resume_session" => {
-            let req = serde_json::from_str::<ResumeSessionInWorktreeRequest>(args.params.get())?;
+            let req = super::parse_params::<ResumeSessionInWorktreeRequest>(args)?;
             log_effective_worktree_type(
                 "x.ai/git/worktree/resume_session",
                 req.worktree_type,
@@ -374,7 +372,6 @@ pub async fn handle(
             let mut grove_worktree = None;
             let grove_gate_source = apply_grove_worktree_flag(agent, &mut grove_worktree);
             let grove_worktree = grove_worktree.unwrap_or(false);
-            let registry_client = agent.session_registry_client();
             let agent_id = xai_grok_telemetry::id::agent_id();
 
             to_response(
@@ -383,7 +380,6 @@ pub async fn handle(
                     ops,
                     worktree_type_default,
                     restore_code_default,
-                    registry_client.as_ref(),
                     Some(agent.auth_manager().clone()),
                     &agent_id,
                     grove_worktree,
@@ -394,8 +390,7 @@ pub async fn handle(
         }
         // ── Repo-wide session resolution ─────────────────────────────────
         "x.ai/session/resolve_local_for_worktree_resume" => {
-            let req =
-                serde_json::from_str::<ResolveLocalForWorktreeResumeRequest>(args.params.get())?;
+            let req = super::parse_params::<ResolveLocalForWorktreeResumeRequest>(args)?;
             let result = resolve_session_repo_wide(&req.session_id, std::path::Path::new(&req.cwd));
             match result {
                 Ok(Some(resolved)) => to_response(Ok(ResolveLocalForWorktreeResumeResponse {
@@ -416,24 +411,6 @@ pub async fn handle(
                 }
             }
         }
-        // ── Session rehydration (devbox recovery) ─────────────────────────
-        "x.ai/session/rehydrate" => {
-            let req = serde_json::from_str::<RehydrateSessionRequest>(args.params.get())?;
-            let registry_client = agent.session_registry_client();
-            let (grove_worktree, grove_gate_source) =
-                crate::util::config::grove_worktree_gate(agent.remote_settings().as_ref());
-
-            to_response(
-                rehydrate_session_in_worktree(
-                    &req,
-                    ops,
-                    registry_client.as_ref(),
-                    grove_worktree,
-                    grove_gate_source,
-                )
-                .await,
-            )
-        }
         // ── Worktree management methods ──────────────────────────────────
         "x.ai/git/worktree/list" => {
             let req: xai_grok_workspace::workspace_ops::WorktreeListReq =
@@ -446,7 +423,7 @@ pub async fn handle(
             to_response(Ok(result))
         }
         "x.ai/git/worktree/show" => {
-            let req = serde_json::from_str::<ShowWorktreeRequest>(args.params.get())?;
+            let req = super::parse_params::<ShowWorktreeRequest>(args)?;
             let op = xai_grok_workspace::workspace_ops::WorktreeShowReq {
                 id_or_path: req.id_or_path,
             };
@@ -457,7 +434,7 @@ pub async fn handle(
             to_response(Ok(result))
         }
         "x.ai/git/worktree/gc" => {
-            let req = serde_json::from_str::<GcWorktreeRequest>(args.params.get())?;
+            let req = super::parse_params::<GcWorktreeRequest>(args)?;
             let max_age_secs = req.max_age.as_deref().map(parse_duration).transpose()?;
             let op = xai_grok_workspace::workspace_ops::WorktreeGcReq {
                 dry_run: req.dry_run,

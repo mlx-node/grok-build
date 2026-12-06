@@ -119,21 +119,8 @@ pub(crate) fn map_sampling_err_to_acp(err: SamplingError) -> acp::Error {
             // 403 Forbidden is not an auth error: the request was authenticated, but the action is not permitted
             // Examples: content-safety blocks, ZDR-gated operations, remote-settings-blocked users
             // Passing the proxy's message via internal_error keeps the explanation visible without triggering the client's re-auth flow on -32000
-            StatusCode::FORBIDDEN => {
-                let message = if message.contains("requires a Grok subscription")
-                    && crate::agent::auth_method::has_xai_api_key_env()
-                {
-                    format!(
-                        "{message}\n\nYou have an API key set (XAI_API_KEY). \
-                         Your cached OAuth session is being used instead. \
-                         To use your API key, run `grok logout` or type /logout in the TUI."
-                    )
-                } else {
-                    message
-                };
-                // 403 is content-safety, never auth: on this setup path it stays `internal_error`, which maps to `server_error`
-                acp::Error::internal_error().data(message)
-            }
+            // 403 is content-safety, never auth: on this setup path it stays `internal_error`, which maps to `server_error`
+            StatusCode::FORBIDDEN => acp::Error::internal_error().data(message),
             StatusCode::BAD_REQUEST => acp::Error::invalid_params().data(message),
             StatusCode::NOT_FOUND => acp::Error::resource_not_found(None).data(message),
             StatusCode::PAYLOAD_TOO_LARGE => acp::Error::invalid_params().data(message),
@@ -777,6 +764,28 @@ mod tests {
         );
     }
 
+    /// A subscription 403 passes through unchanged even with an API key set: there is no session to log out of.
+    #[test]
+    #[serial_test::serial]
+    fn forbidden_subscription_message_passes_through() {
+        with_api_key_env(Some("xai-test"), || {
+            let message = "The model 'grok-build' requires a Grok subscription.";
+            let err = SamplingError::Api {
+                status: StatusCode::FORBIDDEN,
+                message: message.into(),
+                model_metadata: None,
+                retry_after_secs: None,
+                should_retry: None,
+                error_code: None,
+            };
+            let acp_err = map_sampling_err_to_acp(err);
+            assert_eq!(
+                acp_err.data,
+                Some(serde_json::Value::String(message.into()))
+            );
+        });
+    }
+
     /// Helper: run a closure with XAI_API_KEY temporarily set (or cleared).
     /// Cleans up even if the closure panics.
     fn with_api_key_env<F: FnOnce()>(key: Option<&str>, f: F) {
@@ -805,76 +814,6 @@ mod tests {
         if let Err(e) = result {
             std::panic::resume_unwind(e);
         }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn forbidden_subscription_error_includes_api_key_hint_when_env_set() {
-        with_api_key_env(Some("xai-test"), || {
-            let err = SamplingError::Api {
-                status: StatusCode::FORBIDDEN,
-                message: "The model 'grok-build' requires a Grok subscription.".into(),
-                model_metadata: None,
-                retry_after_secs: None,
-                should_retry: None,
-                error_code: None,
-            };
-            let acp_err = map_sampling_err_to_acp(err);
-            let data = acp_err.data.unwrap();
-            let msg = data.as_str().unwrap();
-            assert!(
-                msg.contains("grok logout"),
-                "should suggest grok logout when API key is available: {msg}"
-            );
-            assert!(
-                msg.contains("/logout"),
-                "should mention /logout TUI command: {msg}"
-            );
-        });
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn forbidden_subscription_error_no_hint_without_api_key() {
-        with_api_key_env(None, || {
-            let err = SamplingError::Api {
-                status: StatusCode::FORBIDDEN,
-                message: "The model 'grok-build' requires a Grok subscription.".into(),
-                model_metadata: None,
-                retry_after_secs: None,
-                should_retry: None,
-                error_code: None,
-            };
-            let acp_err = map_sampling_err_to_acp(err);
-            let data = acp_err.data.unwrap();
-            let msg = data.as_str().unwrap();
-            assert!(
-                !msg.contains("grok logout"),
-                "should NOT suggest logout when no API key is available: {msg}"
-            );
-        });
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn forbidden_non_subscription_error_no_hint() {
-        with_api_key_env(Some("xai-test"), || {
-            let err = SamplingError::Api {
-                status: StatusCode::FORBIDDEN,
-                message: "Content violates usage guidelines.".into(),
-                model_metadata: None,
-                retry_after_secs: None,
-                should_retry: None,
-                error_code: None,
-            };
-            let acp_err = map_sampling_err_to_acp(err);
-            let data = acp_err.data.unwrap();
-            let msg = data.as_str().unwrap();
-            assert!(
-                !msg.contains("grok logout"),
-                "should NOT suggest logout for non-subscription 403: {msg}"
-            );
-        });
     }
 
     #[test]

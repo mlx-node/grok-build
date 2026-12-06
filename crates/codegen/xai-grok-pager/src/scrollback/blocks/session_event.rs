@@ -106,7 +106,7 @@ pub enum SessionEvent {
         detail: String,
     },
     /// The server rejected the credentials (401 / auth error) and automatic recovery was exhausted.
-    /// Rendered as a prominent call-to-action that points the user at `/login` to re-authenticate.
+    /// Rendered as a prominent call-to-action that points the user at the model's key.
     /// It replaces the raw "Retry failed: Unauthorized (401) …" dump.
     ReAuthRequired,
     /// Terminal context overflow, ideally unreachable since auto-compaction should shrink the conversation first.
@@ -289,18 +289,9 @@ impl SessionEvent {
             SessionEvent::RequestFailed {
                 headline, detail, ..
             } => crate::app::error_display::banner_message(headline, detail),
-            SessionEvent::ReAuthRequired
-                if !xai_grok_config::Distribution::current()
-                    .allows(xai_grok_config::Capability::AccountLogin) =>
-            {
+            SessionEvent::ReAuthRequired => {
                 "Authentication failed: the model endpoint rejected this build's credential. \
                  Check its key, then resend your message."
-                    .to_string()
-            }
-            SessionEvent::ReAuthRequired => {
-                "Authentication required: your session has expired or your \
-                 credentials were rejected. Run /login to re-authenticate, then resend \
-                 your message."
                     .to_string()
             }
             SessionEvent::ContextTooLarge => {

@@ -268,9 +268,7 @@ fn build_agent_with_gateway() -> (
     use crate::agent::config::Config as AgentConfig;
     use xai_grok_login::{AuthManager, GrokComConfig};
 
-    let temp_dir = tempfile::tempdir().unwrap();
-    let auth_manager =
-        std::sync::Arc::new(AuthManager::new(temp_dir.path(), GrokComConfig::default()));
+    let auth_manager = std::sync::Arc::new(AuthManager::new(GrokComConfig::default()));
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let agent = MvpAgent::new(
         GatewaySender::new(tx),

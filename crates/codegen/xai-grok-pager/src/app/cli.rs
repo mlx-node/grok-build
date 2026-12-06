@@ -20,6 +20,8 @@ pub enum Command {
     Leader(LeaderMgmtArgs),
     /// Manage MCP server configurations
     Mcp(crate::mcp_cmd::McpArgs),
+    /// Manage the credential store and the secret values in it
+    Secrets(crate::secrets_cmd::SecretsArgs),
     /// Manage plugins and marketplace sources
     Plugin(crate::plugin_cmd::PluginArgs),
     /// Reserved compatibility subcommand; cross-session memory is not supported
@@ -94,6 +96,9 @@ See README.md in the agent home for more information.
     /// Show what the agent home (~/.mlx-agent) uses on disk
     #[command(name = "du", visible_alias = "disk-usage")]
     DiskUsage(crate::disk_usage_cmd::DiskUsageArgs),
+    /// Print the credential store this process uses as `storage=<kind> reason=<why>`
+    #[command(name = "credentials-store", hide = true)]
+    CredentialsStore,
     /// Open the Agent Dashboard view at startup.
     /// The dashboard shows every session, top-level and subagents.
     /// Disabled when `[dashboard].enabled = false` in `~/.mlx-agent/config.toml` or when the `GROK_AGENT_DASHBOARD=0` env var is set.

@@ -14,7 +14,6 @@
 //! - `x.ai/internal/reload_skills`          skills file watcher fan-out
 //! - `x.ai/internal/reload_models`          model list hot-reload from config.toml
 //! - `x.ai/internal/reload_models_cache`    model catalog hot-reload from disk cache
-//! - `x.ai/internal/auth_cleared`           auth hot-clear cleanup
 //! - `x.ai/plugins/reload`                  rebuild shared plugin registry
 //! - `x.ai/commands/list`                   list slash commands
 
@@ -70,7 +69,6 @@ async fn handle_internal(
         InternalMethod::ReloadWorkflows => handle_reload_workflows(agent),
         InternalMethod::ReloadModels => handle_reload_models(agent),
         InternalMethod::ReloadModelsCache => handle_reload_models_cache(agent),
-        InternalMethod::AuthCleared => handle_auth_cleared(agent),
         // Arrives as a notification, so it never reaches this request path.
         InternalMethod::EvictSessions => Err(acp::Error::method_not_found()),
     }
@@ -167,13 +165,6 @@ async fn handle_session_rename(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtR
     // Send a SessionSummaryGenerated notification so the TUI updates its title
     notify_session_title(agent, session_id, &title).await;
 
-    // Hook 2: update session replica with summary (fire-and-forget)
-    spawn_registry_title_update(
-        agent,
-        &req.session_id,
-        registry_title_for_agent(agent, Some(title.clone())),
-    );
-
     tracing::info!(session_id = %req.session_id, %title, "Session renamed");
 
     to_raw_response(&serde_json::json!({ "success": true }))
@@ -224,12 +215,6 @@ async fn reset_session_title_to_auto(
         }
         // `titleIsManual: false` is distinct from absent meta (absent means a racing auto title)
         notify_session_title_unpinned(agent, session_id_acp).await;
-        // Empty string, not None: `UpdateRequest.summary` omits `None` and the replica would keep advertising the old manual title
-        spawn_registry_title_update(
-            agent,
-            session_id,
-            registry_title_for_agent(agent, Some(String::new())),
-        );
     }
 
     crate::session::storage::search::notify_session_updated(
@@ -241,40 +226,6 @@ async fn reset_session_title_to_auto(
     tracing::info!(session_id = %session_id, cleared, "Session title reset to auto");
 
     to_raw_response(&serde_json::json!({ "success": true }))
-}
-
-/// ZDR teams omit the title on the wire (`None`); everyone else sends `title`.
-fn registry_title_for_agent(agent: &MvpAgent, title: Option<String>) -> Option<String> {
-    if agent
-        .auth_manager
-        .current_or_expired()
-        .is_some_and(|a| a.is_zdr_team())
-    {
-        None
-    } else {
-        title
-    }
-}
-
-/// Fire-and-forget session-registry summary update.
-/// `title = None` omits the field (no-op on a merge replica); `Some("")` clears a prior pin.
-fn spawn_registry_title_update(agent: &MvpAgent, session_id: &str, title: Option<String>) {
-    let Some(client) = agent.session_registry_client() else {
-        return;
-    };
-    let sid = session_id.to_string();
-    tokio::spawn(async move {
-        let update = crate::agent::session_registry_client::UpdateRequest {
-            summary: title,
-            first_prompt: None,
-            last_turn_number: None,
-            repo_head_at_end: None,
-            restorable_turn_number: None,
-        };
-        if let Err(e) = client.update(&sid, &update).await {
-            tracing::warn!(error = %e, "session registry summary update failed (non-fatal)");
-        }
-    });
 }
 
 /// Unpin fan-out: `SessionSummaryGenerated` with empty text and `_meta.x.ai/titleIsManual: false`.
@@ -353,8 +304,6 @@ async fn handle_session_delete(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtR
     crate::session::persistence::delete_session_history(
         &req.session_id,
         req.cwd.as_deref(),
-        false,
-        agent.auth_manager.clone(),
         agent.search_index().writer(),
     )
     .await
@@ -650,13 +599,6 @@ fn handle_reload_models_cache(agent: &MvpAgent) -> ExtResult {
     agent.models_manager.reload_from_disk_cache();
     agent.sync_process_static_api_key(None);
     ExtMethodResult::success(serde_json::json!({ "reloaded": true }))
-        .to_ext_response()
-        .map_err(|e| acp::Error::internal_error().data(e.to_string()))
-}
-
-fn handle_auth_cleared(agent: &MvpAgent) -> ExtResult {
-    agent.disable_managed_gateway_tools_and_refresh_sessions();
-    ExtMethodResult::success(serde_json::json!({ "ok": true }))
         .to_ext_response()
         .map_err(|e| acp::Error::internal_error().data(e.to_string()))
 }

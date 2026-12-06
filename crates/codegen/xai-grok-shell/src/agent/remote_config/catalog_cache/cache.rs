@@ -190,19 +190,6 @@ where
         .await;
     }
 
-    pub(crate) fn invalidate(&self) {
-        let _guard = WRITE_LOCK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        match std::fs::remove_file(&self.path) {
-            Ok(()) => tracing::info!("models disk cache invalidated"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                tracing::warn!(error = %error, "failed to invalidate models disk cache")
-            }
-        }
-    }
-
     fn atomic_write(&self, cache: &ModelsCache<E>) {
         let Ok(json) = serde_json::to_vec_pretty(cache) else {
             return;

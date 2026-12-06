@@ -53,10 +53,10 @@ regex = { workspace = true }
 # (extensions/mcp.rs, mcp_doctor.rs) reaches rmcp model types via
 # `xai_grok_mcp::rmcp::model::*`.
 xai-grok-mcp = { workspace = true }
+xai-grok-secrets = { workspace = true }
 reqwest = { workspace = true, features = ["stream", "blocking"] }
 reqwest-middleware = { workspace = true }
 serde = { workspace = true }
-serde_ignored = "0.1"
 serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror = { workspace = true }
 clap = { workspace = true }
@@ -279,6 +279,10 @@ required-features = ["test-support"]
 
 [[test]]
 name = "test_startup_boot_current_thread"
+required-features = ["test-support"]
+
+[[test]]
+name = "stored_api_key"
 required-features = ["test-support"]
 
 [lints]

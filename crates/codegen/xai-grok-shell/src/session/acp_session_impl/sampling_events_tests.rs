@@ -1429,7 +1429,6 @@ async fn reasoning_only_doomloop_turn_captures_every_generation_as_segments() {
                         enabled: true,
                     },
                     false,
-                    TurnParkState::Fresh,
                 )
                 .await
             else {

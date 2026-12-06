@@ -7,17 +7,11 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
 
-use xai_grok_login::{GrokAuth, read_auth_json};
-
 use super::watcher::ConfigChangeEvent;
 
 /// Typed, `Send`-safe messages for the agent to apply inside its `LocalSet`.
 #[derive(Debug)]
 pub enum ConfigUpdate {
-    /// New auth credentials from disk.
-    Auth(Box<GrokAuth>),
-    /// Auth scope was removed (user logged out).
-    AuthCleared,
     /// A **broadcast** MCP reload; it applies to every active session regardless of cwd. Fires for two cases: The global `[mcp_servers]` table in `~/.grok/config.toml` changed. The user's home-level `~/.claude.json` changed.
     /// `load_claude_json_mcp_servers_as_configs` reads this file for every session, so the reload cannot be narrowed by cwd.
     /// Project-scoped changes emit [`Self::ProjectMcpServersChanged`] instead so the reload can be narrowed to matching cwds. Those are `<cwd>/.mlx-agent/config.toml`, `<cwd>/.mcp.json`, and the project-level `<cwd>/.claude.json`.
@@ -53,30 +47,21 @@ pub enum ConfigUpdate {
 /// Receives raw [`ConfigChangeEvent`]s from the file watcher and diffs them against last-known state.
 /// It then sends [`ConfigUpdate`] messages to the agent via an `mpsc` channel.
 pub(crate) struct ConfigReloader {
-    last_auth_key_hash: u64,
     last_global_config: toml::Value,
     /// Per-cwd content hash of the project MCP config files.
     /// It drops redundant `ProjectMcpServersChanged` dispatches on mtime-only touches (see `hash_project_mcp_config`).
     last_project_mcp_hashes: HashMap<PathBuf, u64>,
-    grok_home: PathBuf,
-    auth_scope: String,
     config_update_tx: mpsc::UnboundedSender<ConfigUpdate>,
 }
 
 impl ConfigReloader {
     pub(crate) fn new(
-        grok_home: PathBuf,
-        initial_auth_key_hash: u64,
         initial_config: toml::Value,
-        auth_scope: String,
         config_update_tx: mpsc::UnboundedSender<ConfigUpdate>,
     ) -> Self {
         Self {
-            last_auth_key_hash: initial_auth_key_hash,
             last_global_config: initial_config,
             last_project_mcp_hashes: HashMap::new(),
-            grok_home,
-            auth_scope,
             config_update_tx,
         }
     }
@@ -103,9 +88,6 @@ impl ConfigReloader {
                 batch.push(evt);
             }
 
-            let has_auth = batch
-                .iter()
-                .any(|e| matches!(e, ConfigChangeEvent::AuthChanged));
             let has_global_config = batch
                 .iter()
                 .any(|e| matches!(e, ConfigChangeEvent::GlobalConfigChanged));
@@ -126,32 +108,6 @@ impl ConfigReloader {
             // Collect the unique cwds whose project files changed to emit one `ConfigUpdate::ProjectMcpServersChanged { cwd }` per project root
             // The legacy unit `McpServersChanged` swept every session instead
             let project_cwds = collect_project_cwds(&batch);
-
-            if has_auth {
-                let result =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.reload_auth()));
-                match result {
-                    Ok(Err(e)) => {
-                        error!(error = %e, "auth hot-reload failed, keeping previous credentials");
-                        // Whole-file deletion (NotFound) and corrupt JSON land here
-                        // The resulting memory/disk divergence must be visible in unified.jsonl
-                        let path = self.grok_home.join("auth.json");
-                        xai_grok_telemetry::unified_log::error(
-                            "auth reload: auth.json unreadable, keeping previous credentials",
-                            None,
-                            Some(serde_json::json!({
-                                "error": e.to_string(),
-                                "path": path.display().to_string(),
-                                "path_exists": path.exists(),
-                            })),
-                        );
-                    }
-                    Err(_) => {
-                        error!("panic in auth reload handler, keeping previous credentials");
-                    }
-                    Ok(Ok(())) => {}
-                }
-            }
 
             if has_config {
                 let result =
@@ -210,46 +166,6 @@ impl ConfigReloader {
                     .send(ConfigUpdate::ProjectMcpServersChanged { cwd });
             }
         }
-    }
-
-    pub(crate) fn reload_auth(&mut self) -> anyhow::Result<()> {
-        let auth_path = self.grok_home.join("auth.json");
-        let store = read_auth_json(&auth_path)?;
-
-        match xai_grok_login::lookup_auth(&store, &self.auth_scope) {
-            Some(auth) => {
-                let new_hash = hash_auth_key(&auth.key);
-
-                if new_hash == self.last_auth_key_hash {
-                    debug!("auth.json changed but token key is identical, skipping");
-                    return Ok(());
-                }
-
-                self.last_auth_key_hash = new_hash;
-                let _ = self
-                    .config_update_tx
-                    .send(ConfigUpdate::Auth(Box::new(auth.clone())));
-                info!("auth token change detected, sent update to agent");
-            }
-            None => {
-                if self.last_auth_key_hash != 0 {
-                    self.last_auth_key_hash = 0;
-                    let _ = self.config_update_tx.send(ConfigUpdate::AuthCleared);
-                    info!("auth scope removed from auth.json, sent clear to agent");
-                    // AuthCleared makes the agent drop in-memory credentials
-                    // Record what the reloader saw so "entry removed" is distinguishable from "file deleted" (the Err path)
-                    xai_grok_telemetry::unified_log::warn(
-                        "auth reload: scope entry gone, sending AuthCleared",
-                        None,
-                        Some(serde_json::json!({
-                            "scope": &self.auth_scope,
-                            "scopes_on_disk": store.keys().collect::<Vec<_>>(),
-                        })),
-                    );
-                }
-            }
-        }
-        Ok(())
     }
 
     fn reload_config(&mut self) -> anyhow::Result<()> {
@@ -372,12 +288,6 @@ fn hash_project_mcp_config(cwd: &Path) -> Option<u64> {
     Some(hasher.finish())
 }
 
-pub(crate) fn hash_auth_key(key: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    key.hash(&mut hasher);
-    hasher.finish()
-}
-
 /// Extract the `[skills]` table from an effective config. Consumers: the reload dispatch above (change detection into `ConfigUpdate::Skills`) and `grok inspect` (via the `crate::config` re-export).
 /// Both therefore honor the same paths/ignore/disabled as a live session. Session spawn parses the same table separately through the typed `Config.skills` (agent/config.rs).
 /// Keep these in sync rather than adding a fourth parse path.
@@ -417,160 +327,14 @@ fn extract_ui_fields(config: &toml::Value) -> (Option<String>, bool, Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
-    use xai_grok_login::GrokAuth;
-
-    fn make_auth(key: &str) -> GrokAuth {
-        GrokAuth {
-            key: key.to_string(),
-            email: Some("test@test.com".to_string()),
-            ..GrokAuth::test_default()
-        }
-    }
-
-    #[tokio::test]
-    async fn reloader_skips_unchanged_auth() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let auth = make_auth("same-key");
-        let mut store = BTreeMap::new();
-        let scope = "https://test.example.com".to_string();
-        store.insert(scope.clone(), auth);
-        let json = serde_json::to_string_pretty(&store).unwrap();
-        std::fs::write(tmp.path().join("auth.json"), &json).unwrap();
-
-        let initial_hash = hash_auth_key("same-key");
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let empty_config = toml::Value::Table(toml::map::Map::new());
-        let mut reloader = ConfigReloader::new(
-            tmp.path().to_path_buf(),
-            initial_hash,
-            empty_config,
-            scope,
-            tx,
-        );
-
-        reloader.reload_auth().unwrap();
-        assert!(
-            rx.try_recv().is_err(),
-            "should not send update when key is unchanged"
-        );
-    }
-
-    #[tokio::test]
-    async fn reloader_detects_new_auth_key() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let auth = make_auth("new-key");
-        let mut store = BTreeMap::new();
-        let scope = "https://test.example.com".to_string();
-        store.insert(scope.clone(), auth);
-        let json = serde_json::to_string_pretty(&store).unwrap();
-        std::fs::write(tmp.path().join("auth.json"), &json).unwrap();
-
-        let old_hash = hash_auth_key("old-key");
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let empty_config = toml::Value::Table(toml::map::Map::new());
-        let mut reloader = ConfigReloader::new(
-            tmp.path().to_path_buf(),
-            old_hash,
-            empty_config,
-            scope,
-            tx,
-        );
-
-        reloader.reload_auth().unwrap();
-        let update = rx.try_recv().expect("should send Auth update");
-        assert!(
-            matches!(update, ConfigUpdate::Auth(a) if a.key == "new-key"), // a is Box<GrokAuth>, Deref coercion
-            "should contain new key"
-        );
-    }
-
-    #[tokio::test]
-    async fn reloader_detects_auth_cleared() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        // Write auth.json with a DIFFERENT scope; our scope is missing
-        let auth = make_auth("other-key");
-        let mut store = BTreeMap::new();
-        store.insert("https://other.example.com".to_string(), auth);
-        let json = serde_json::to_string_pretty(&store).unwrap();
-        std::fs::write(tmp.path().join("auth.json"), &json).unwrap();
-
-        let old_hash = hash_auth_key("had-a-key");
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let empty_config = toml::Value::Table(toml::map::Map::new());
-        let mut reloader = ConfigReloader::new(
-            tmp.path().to_path_buf(),
-            old_hash,
-            empty_config,
-            "https://test.example.com".to_string(),
-            tx,
-        );
-
-        reloader.reload_auth().unwrap();
-        let update = rx.try_recv().expect("should send AuthCleared");
-        assert!(matches!(update, ConfigUpdate::AuthCleared));
-    }
-
-    #[tokio::test]
-    async fn reloader_handles_malformed_auth_json() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        std::fs::write(tmp.path().join("auth.json"), "not valid json{{{").unwrap();
-
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let empty_config = toml::Value::Table(toml::map::Map::new());
-        let mut reloader = ConfigReloader::new(
-            tmp.path().to_path_buf(),
-            0,
-            empty_config,
-            "https://test.example.com".to_string(),
-            tx,
-        );
-
-        let result = reloader.reload_auth();
-        assert!(result.is_err(), "malformed JSON should return error");
-        assert!(
-            rx.try_recv().is_err(),
-            "should not send update on parse failure"
-        );
-    }
-
-    #[tokio::test]
-    async fn reloader_handles_missing_auth_json() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        // No auth.json written
-
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let empty_config = toml::Value::Table(toml::map::Map::new());
-        let mut reloader = ConfigReloader::new(
-            tmp.path().to_path_buf(),
-            0,
-            empty_config,
-            "https://test.example.com".to_string(),
-            tx,
-        );
-
-        let result = reloader.reload_auth();
-        assert!(result.is_err(), "missing file should return error");
-        assert!(
-            rx.try_recv().is_err(),
-            "should not send update on missing file"
-        );
-    }
 
     /// `ModelsCacheChanged` is a pure pass-through: the reloader has no toml diff for it.
-    /// The event must come through as `ConfigUpdate::ModelsCacheChanged` without touching auth or config state.
+    /// The event must come through as `ConfigUpdate::ModelsCacheChanged` without touching config state.
     #[tokio::test]
     async fn reloader_forwards_models_cache_changed() {
-        let tmp = tempfile::TempDir::new().unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let empty_config = toml::Value::Table(toml::map::Map::new());
-        let reloader = ConfigReloader::new(
-            tmp.path().to_path_buf(),
-            0,
-            empty_config,
-            "https://test.example.com".to_string(),
-            tx,
-        );
+        let reloader = ConfigReloader::new(empty_config, tx);
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
@@ -601,13 +365,7 @@ mod tests {
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let empty_config = toml::Value::Table(toml::map::Map::new());
-        let reloader = ConfigReloader::new(
-            tmp.path().to_path_buf(),
-            0,
-            empty_config,
-            "https://test.example.com".to_string(),
-            tx,
-        );
+        let reloader = ConfigReloader::new(empty_config, tx);
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();

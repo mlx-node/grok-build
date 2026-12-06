@@ -20,8 +20,7 @@ pub(crate) const SUPPRESS_STICKY: u8 = 2;
 /// Survives turns; context changes can't fix it.
 /// Token refresh must not clear this.
 pub(crate) const SUPPRESS_UNTIL_SUCCESS: u8 = 3;
-/// Auth-expired auto-compact: suppress until login/token refresh, not until 200.
-/// Waiting for a sample deadlocks when context is already over the window.
+/// Auth-failed auto-compact: cleared by a model `200`, a successful compaction or a rewind.
 pub(crate) const SUPPRESS_AUTH: u8 = 4;
 
 #[derive(Clone, Debug)]

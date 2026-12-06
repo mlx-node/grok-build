@@ -96,8 +96,7 @@ fn only_a_foreign_credential_is_refused() {
 #[serial_test::serial]
 fn no_credential_is_missing_not_a_fallback() {
     let _guards = static_key_guards();
-    let dir = tempfile::tempdir().unwrap();
-    let mgr = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
+    let mgr = Arc::new(AuthManager::new(GrokComConfig::default()));
 
     assert_eq!(Err(SideCallBearerError::Missing), mgr.side_call_bearer());
 }
@@ -106,8 +105,7 @@ fn no_credential_is_missing_not_a_fallback() {
 #[serial_test::serial]
 fn static_key_is_returned_for_side_calls() {
     let _guards = static_key_guards();
-    let dir = tempfile::tempdir().unwrap();
-    let mgr = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
+    let mgr = Arc::new(AuthManager::new(GrokComConfig::default()));
     mgr.set_process_static_api_key(Some("xai-static-key".to_owned()));
 
     assert_eq!(Ok("xai-static-key".to_owned()), mgr.side_call_bearer());
@@ -117,8 +115,7 @@ fn static_key_is_returned_for_side_calls() {
 #[serial_test::serial]
 fn env_api_key_outranks_process_static_key() {
     let _guards = static_key_guards().and_set("XAI_API_KEY", "xai-env-key");
-    let dir = tempfile::tempdir().unwrap();
-    let mgr = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
+    let mgr = Arc::new(AuthManager::new(GrokComConfig::default()));
     mgr.set_process_static_api_key(Some("xai-static-key".to_owned()));
 
     assert_eq!(Ok("xai-env-key".to_owned()), mgr.side_call_bearer());

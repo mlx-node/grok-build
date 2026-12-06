@@ -182,7 +182,8 @@ Beyond the base ACP protocol, `mlx-agent` exposes extension methods and notifica
 | **Session Management**     | `_x.ai/session/*`                              | `x.ai/session/*`                               | `info`, `list`, `search`, `rename`, `delete`, `fork`, `usage`, `resolve_local_for_worktree_resume` |
 | **Models & Commands**      | `_x.ai/models/*`, `_x.ai/commands/*`           | `x.ai/models/*`, `x.ai/commands/*`             | `models/list`, `commands/list`                                            |
 | **Conversation & History** | `_x.ai/*`                                      | `x.ai/*`                                       | `prompt_history`, `rewind/points`, `rewind/execute`, `compact_conversation`, `interject`, `btw`, `recap` |
-| **MCP, Plugins & Hooks**   | `_x.ai/mcp/*`, `_x.ai/plugins/*`, `_x.ai/hooks/*` | `x.ai/mcp/*`, `x.ai/plugins/*`, `x.ai/hooks/*` | `mcp/list`, `mcp/toggle`, `mcp/call`, `mcp/sdk_call` (reverse, agent→client), `plugins/list`, `hooks/list` |
+| **MCP, Plugins & Hooks**   | `_x.ai/mcp/*`, `_x.ai/plugins/*`, `_x.ai/hooks/*` | `x.ai/mcp/*`, `x.ai/plugins/*`, `x.ai/hooks/*` | `mcp/list`, `mcp/toggle`, `mcp/call`, `mcp/upsert`, `mcp/delete`, `mcp/sdk_call` (reverse, agent→client), `plugins/list`, `hooks/list` |
+| **Credentials**            | `_x.ai/credentials/*`                          | `x.ai/credentials/*`                           | `status` (store, protection, locked, plaintext value count; see [MCP secrets](07-mcp-servers.md#secrets-and-the-credential-store)) |
 | **Tasks & Subagents**      | `_x.ai/task/*`, `_x.ai/subagent/*`             | `x.ai/task/*`, `x.ai/subagent/*`               | `task/list`, `task/kill`, `subagent/list_running`, `subagent/cancel`, `subagent/message` |
 
 This table lists representative methods in each category. Treat the `x.ai/*` extension set as non-exhaustive and discover capabilities from the agent's `initialize` response.

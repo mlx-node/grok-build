@@ -227,7 +227,6 @@ async fn main_session_title_still_comes_from_one_model_call() {
             auth_manager: None,
             gateway: None,
             session_summary_model: "title-model".to_owned(),
-            registry_title_sync: None,
             search_index: crate::session::storage::search::SharedSearchIndex::never_indexed(),
             session_kind: None,
         },

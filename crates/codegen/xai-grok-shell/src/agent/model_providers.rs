@@ -89,11 +89,9 @@ pub(crate) fn parse_model_providers(
         return (providers, warnings);
     };
     for (id, value) in table {
-        let mut unknown = Vec::new();
-        match serde_ignored::deserialize::<_, _, ModelProviderConfig>(value.clone(), |path| {
-            unknown.push(path.to_string());
-        }) {
-            Ok(provider) => {
+        match xai_grok_config::toml_de::from_value_collecting_unknown::<ModelProviderConfig>(value)
+        {
+            Ok((provider, unknown)) => {
                 for key in unknown {
                     warnings.push(ConfigWarning::model_provider(
                         id,
@@ -213,14 +211,7 @@ impl ConfigModelOverride {
         if merged.env_http_headers.is_empty() {
             merged.env_http_headers = env_http_headers.clone();
         }
-        let model_sets_own_api_key = self
-            .api_key
-            .as_deref()
-            .is_some_and(|k| !k.trim().is_empty());
-        let model_sets_own_env_key = self.env_key.as_ref().and_then(EnvKeys::primary).is_some();
-        let model_has_own_auth =
-            model_sets_own_api_key || model_sets_own_env_key || self.auth_provider.is_some();
-        if !model_has_own_auth {
+        if !self.has_own_auth() {
             merged.api_key = api_key.clone();
             merged.env_key = env_key.clone();
             merged.auth_provider = auth_provider

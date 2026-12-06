@@ -3,8 +3,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use tokio::sync::{Mutex, oneshot, watch};
+use xai_grok_config::mcp_servers::redact_url;
 
+use crate::credentials::stored_access_token;
 use crate::oauth_config::McpOAuthConfig;
+use crate::origin_bound_client::ErrorTextScrub;
 use crate::rmcp::transport::auth::{
     AuthError, AuthorizationManager, AuthorizationMetadata, AuthorizationMetadataSource,
     OAuthClientConfig,
@@ -64,6 +67,7 @@ pub(crate) async fn authenticate_mcp_server_dedup(
     auth_manager: &Arc<Mutex<AuthorizationManager>>,
     byo_config: Option<&McpOAuthConfig>,
     force: bool,
+    scrub: &ErrorTextScrub,
 ) -> Result<(), String> {
     let mut in_flight = IN_FLIGHT_AUTH.lock().await;
 
@@ -91,13 +95,14 @@ pub(crate) async fn authenticate_mcp_server_dedup(
             loop {
                 let snapshot = rx.borrow_and_update().clone();
                 if let Some(result) = snapshot {
-                    if result.is_ok() {
-                        let mut mgr = auth_manager.lock().await;
-                        if !ensure_oauth_ready(server_name, &mut mgr).await.hydrated {
-                            return Err(format!(
-                                "Auth for '{server_name}' completed elsewhere but this manager failed to hydrate the stored credentials"
-                            ));
-                        }
+                    if result.is_ok()
+                        && !crate::token_task::ready(server_name, auth_manager, scrub)
+                            .await
+                            .hydrated
+                    {
+                        return Err(format!(
+                            "Auth for '{server_name}' completed elsewhere but this manager failed to hydrate the stored credentials"
+                        ));
                     }
                     return result;
                 }
@@ -115,13 +120,28 @@ pub(crate) async fn authenticate_mcp_server_dedup(
 
     #[cfg(unix)]
     let result = if force {
-        run_browser_auth_flow(server_name, server_url, auth_manager, byo_config, None).await
+        run_browser_auth_flow(
+            server_name,
+            server_url,
+            auth_manager,
+            byo_config,
+            None,
+            scrub,
+        )
+        .await
     } else {
-        authenticate_with_fs_lock(server_name, server_url, auth_manager, byo_config).await
+        authenticate_with_fs_lock(server_name, server_url, auth_manager, byo_config, scrub).await
     };
     #[cfg(not(unix))]
-    let result =
-        run_browser_auth_flow(server_name, server_url, auth_manager, byo_config, None).await;
+    let result = run_browser_auth_flow(
+        server_name,
+        server_url,
+        auth_manager,
+        byo_config,
+        None,
+        scrub,
+    )
+    .await;
 
     let _ = tx.send(Some(result.clone()));
     let mut in_flight = IN_FLIGHT_AUTH.lock().await;
@@ -141,6 +161,7 @@ async fn authenticate_with_fs_lock(
     server_url: &str,
     auth_manager: &Arc<Mutex<AuthorizationManager>>,
     byo_config: Option<&McpOAuthConfig>,
+    scrub: &ErrorTextScrub,
 ) -> Result<(), String> {
     let lock_path = auth_lock_path(server_name);
 
@@ -148,7 +169,9 @@ async fn authenticate_with_fs_lock(
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let token_before = stored_access_token(server_name, server_url).await;
+    let token_before = stored_access_token(server_name, server_url)
+        .await
+        .map_err(|e| e.to_string())?;
 
     let lock_file = match std::fs::OpenOptions::new()
         .create(true)
@@ -159,8 +182,15 @@ async fn authenticate_with_fs_lock(
         Ok(f) => f,
         Err(e) => {
             tracing::warn!(%e, "Failed to create auth lock file; proceeding without cross-process dedup");
-            return run_browser_auth_flow(server_name, server_url, auth_manager, byo_config, None)
-                .await;
+            return run_browser_auth_flow(
+                server_name,
+                server_url,
+                auth_manager,
+                byo_config,
+                None,
+                scrub,
+            )
+            .await;
         }
     };
 
@@ -194,21 +224,19 @@ async fn authenticate_with_fs_lock(
     }
     let _lock_guard = lock_file;
 
-    let readiness = {
-        let mut mgr = auth_manager.lock().await;
-        let readiness = ensure_oauth_ready(server_name, &mut mgr).await;
-        if readiness.hydrated {
-            let token_after = stored_access_token(server_name, server_url).await;
-            if token_after.is_some() && token_after != token_before {
-                tracing::info!(
-                    server = server_name,
-                    "Another process already authenticated; reusing fresh token"
-                );
-                return Ok(());
-            }
+    let readiness = crate::token_task::ready(server_name, auth_manager, scrub).await;
+    if readiness.hydrated {
+        let token_after = stored_access_token(server_name, server_url)
+            .await
+            .map_err(|e| e.to_string())?;
+        if token_after.is_some() && token_after != token_before {
+            tracing::info!(
+                server = server_name,
+                "Another process already authenticated; reusing fresh token"
+            );
+            return Ok(());
         }
-        readiness
-    };
+    }
 
     run_browser_auth_flow(
         server_name,
@@ -216,6 +244,7 @@ async fn authenticate_with_fs_lock(
         auth_manager,
         byo_config,
         Some(readiness),
+        scrub,
     )
     .await
 }
@@ -242,15 +271,20 @@ async fn run_browser_auth_flow(
     auth_manager: &Arc<Mutex<AuthorizationManager>>,
     byo_config: Option<&McpOAuthConfig>,
     readiness: Option<OauthReadiness>,
+    scrub: &ErrorTextScrub,
 ) -> Result<(), String> {
-    if try_token_refresh(server_name, auth_manager, readiness).await {
+    if try_token_refresh(server_name, auth_manager, readiness, scrub).await {
         return Ok(());
     }
 
     let (listener, redirect_uri) = bind_loopback_callback(byo_config).await?;
     let auth_url =
         build_authorization_url(server_name, auth_manager, byo_config, &redirect_uri).await?;
-    let token_before_browser = stored_access_token(server_name, server_url).await;
+    // Also the last check before the browser opens: a store that cannot be read could not keep
+    // the new sign-in either.
+    let token_before_browser = stored_access_token(server_name, server_url)
+        .await
+        .map_err(|e| e.to_string())?;
 
     open_consent_browser(server_name, &auth_url);
     await_callback_or_disk_token(
@@ -263,37 +297,31 @@ async fn run_browser_auth_flow(
     .await
 }
 
-async fn stored_access_token(server_name: &str, server_url: &str) -> Option<String> {
-    let url = url::Url::parse(server_url).ok()?;
-    let name = server_name.to_string();
-    tokio::task::spawn_blocking(move || {
-        use oauth2::TokenResponse as _;
-        let store = crate::credentials::McpCredentialStore::load_default().ok()?;
-        store
-            .get(&name, &url)
-            .and_then(|entry| entry.token_response.as_ref())
-            .map(|t| t.access_token().secret().to_string())
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
 async fn try_token_refresh(
     server_name: &str,
     auth_manager: &Arc<Mutex<AuthorizationManager>>,
     readiness: Option<OauthReadiness>,
+    scrub: &ErrorTextScrub,
 ) -> bool {
-    let mut mgr = auth_manager.lock().await;
-    let hydrated = match readiness {
-        Some(r) => r.hydrated,
-        None => ensure_oauth_ready(server_name, &mut mgr).await.hydrated,
-    };
-    if !hydrated {
-        return false;
-    }
-    match mgr.refresh_token().await {
-        Ok(_) => {
+    let name = server_name.to_string();
+    let scrub = scrub.clone();
+    let hydrated_before = readiness.map(|r| r.hydrated);
+    let refreshed = crate::token_task::run(auth_manager, move |mgr| {
+        Box::pin(async move {
+            let hydrated = match hydrated_before {
+                Some(hydrated) => hydrated,
+                None => ensure_oauth_ready(&name, mgr, &scrub).await.hydrated,
+            };
+            if !hydrated {
+                return Ok(false);
+            }
+            mgr.refresh_token().await.map(|_| true)
+        })
+    })
+    .await;
+    match refreshed {
+        Ok(false) => false,
+        Ok(true) => {
             tracing::info!(
                 server = server_name,
                 "Token refreshed successfully (no browser)"
@@ -321,9 +349,14 @@ pub(crate) struct OauthReadiness {
 
 /// The one prelude to `refresh_token`: bounded discovery (degrading to held metadata), then hydrate the oauth client from the store.
 /// The sole caller of `initialize_from_store`; discovery runs at most once per flow.
+/// Runs inside a token task ([`crate::token_task::ready`]): the token requests after it reuse the connections its discovery opened.
+/// Its failures are logged through `scrub`: their text holds what the server's metadata says. So
+/// does a failed load from the store: when discovery failed and no metadata is held, the load runs
+/// discovery a second time.
 pub(crate) async fn ensure_oauth_ready(
     server_name: &str,
     mgr: &mut AuthorizationManager,
+    scrub: &ErrorTextScrub,
 ) -> OauthReadiness {
     let discovery = match discover_metadata_bounded(mgr).await {
         Ok(metadata) => {
@@ -333,7 +366,7 @@ pub(crate) async fn ensure_oauth_ready(
         Err(e) => {
             tracing::warn!(
                 server = server_name,
-                %e,
+                error = %scrub.text(&e.to_string()),
                 "OAuth metadata discovery failed; continuing with existing metadata"
             );
             Err(e)
@@ -343,7 +376,11 @@ pub(crate) async fn ensure_oauth_ready(
         match tokio::time::timeout(OAUTH_DISCOVERY_TIMEOUT, mgr.initialize_from_store()).await {
             Ok(Ok(hydrated)) => hydrated,
             Ok(Err(e)) => {
-                tracing::warn!(server = server_name, %e, "OAuth client hydration failed");
+                tracing::warn!(
+                    server = server_name,
+                    error = %scrub.text(&e.to_string()),
+                    "OAuth client hydration failed"
+                );
                 false
             }
             Err(_) => {
@@ -450,7 +487,7 @@ fn record_consent_url_for_test(_auth_url: &str) -> bool {
     false
 }
 
-/// Peeks the file directly: `initialize_from_store` would clobber the freshly registered client with stored values and break the pending exchange.
+/// Peeks the store directly: `initialize_from_store` would clobber the freshly registered client with stored values and break the pending exchange.
 async fn wait_for_disk_token(
     server_name: String,
     server_url: String,
@@ -459,17 +496,24 @@ async fn wait_for_disk_token(
     if url::Url::parse(&server_url).is_err() {
         tracing::warn!(
             server = server_name,
-            url = server_url,
+            url = %redact_url(&server_url),
             "could not parse server URL for credential-store poll; falling back to callback-only auth-completion detection"
         );
         std::future::pending::<()>().await;
         return;
     }
+    let mut warned = false;
     loop {
         tokio::time::sleep(CREDENTIAL_POLL_INTERVAL).await;
-        let token_now = stored_access_token(&server_name, &server_url).await;
-        if token_now.is_some() && token_now != token_snapshot {
-            return;
+        match stored_access_token(&server_name, &server_url).await {
+            Ok(token_now) if token_now.is_some() && token_now != token_snapshot => return,
+            Ok(_) => {}
+            // The callback can still finish the flow; its save reports the store error.
+            Err(e) if !warned => {
+                warned = true;
+                tracing::warn!(server = server_name, error = %e, "credential-store poll failed");
+            }
+            Err(_) => {}
         }
     }
 }
@@ -491,17 +535,20 @@ async fn await_callback_or_disk_token(
     tokio::select! {
         result = callback_rx => {
             callback_server.abort();
-            let callback = result
+            let OAuthCallbackPayload { code, state, issuer } = result
                 .map_err(|_| "Callback channel dropped".to_string())?
                 .map_err(|e| format!("OAuth callback failed: {e}"))?;
 
-            // Pass RFC 9207 `iss` when present (required if the AS advertises it).
-            let mgr = auth_manager.lock().await;
-            mgr.exchange_code_for_token_with_issuer(
-                &callback.code,
-                &callback.state,
-                callback.issuer.as_deref(),
-            )
+            // The code is spent once sent: the exchange and its save run to the end in a task of
+            // their own even if this caller stops waiting. Pass RFC 9207 `iss` when present
+            // (required if the AS advertises it).
+            crate::token_task::run(auth_manager, move |mgr| {
+                Box::pin(async move {
+                    mgr.exchange_code_for_token_with_issuer(&code, &state, issuer.as_deref())
+                        .await
+                        .map(drop)
+                })
+            })
             .await
             .map_err(|e| format!("Token exchange failed: {e}"))?;
 
@@ -818,9 +865,16 @@ mod tests {
                 .unwrap(),
         ));
 
-        let err = run_browser_auth_flow("fake", &server_url, &mgr, None, None)
-            .await
-            .expect_err("no registration endpoint: flow must fail before the browser");
+        let err = run_browser_auth_flow(
+            "fake",
+            &server_url,
+            &mgr,
+            None,
+            None,
+            &ErrorTextScrub::default(),
+        )
+        .await
+        .expect_err("no registration endpoint: flow must fail before the browser");
         assert_eq!(
             discovery_hits.load(Ordering::SeqCst),
             1,
@@ -832,9 +886,16 @@ mod tests {
         );
 
         poison_prm.store(true, Ordering::SeqCst);
-        let err = run_browser_auth_flow("fake", &server_url, &mgr, None, None)
-            .await
-            .expect_err("registration still fails");
+        let err = run_browser_auth_flow(
+            "fake",
+            &server_url,
+            &mgr,
+            None,
+            None,
+            &ErrorTextScrub::default(),
+        )
+        .await
+        .expect_err("registration still fails");
         assert!(
             err.contains("Dynamic client registration"),
             "a discovery failure must degrade to existing metadata, not abort: {err}"
@@ -865,5 +926,175 @@ mod tests {
 
     fn urlencoding_encode(s: &str) -> String {
         s.replace(':', "%3A").replace('/', "%2F")
+    }
+
+    /// A token endpoint that answers a code exchange after 300 ms, in full even when its client
+    /// hangs up, as an identity provider does. Counts the requests it received.
+    async fn slow_token_endpoint() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let received = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&received);
+        let app = axum::Router::new().route(
+            "/token",
+            axum::routing::post(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let answer = async {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    axum::Json(serde_json::json!({
+                        "access_token": "at-signed-in",
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "refresh_token": "rt-signed-in",
+                    }))
+                };
+                async move { tokio::spawn(answer).await.unwrap() }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}/token"), received)
+    }
+
+    /// The first sign-in's caller gives up after the browser sent the code and while the identity
+    /// provider answers the exchange: the code is spent, so the tokens it bought must still be
+    /// saved.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sign_in_cancelled_during_its_code_exchange_still_saves_the_tokens() {
+        use std::sync::atomic::Ordering;
+
+        let home = tempfile::tempdir().unwrap();
+        let store =
+            xai_grok_secrets::open_at(home.path(), xai_grok_config::CredentialStoreSetting::File)
+                .unwrap();
+        let server_url = url::Url::parse("http://localhost/mcp").unwrap();
+        let (token_endpoint, received) = slow_token_endpoint().await;
+        let (mut mgr, state) = manager_ready_for_exchange(token_endpoint).await;
+        mgr.set_credential_store(crate::credentials::McpCredentialStoreAdapter::with_store(
+            "gh",
+            &server_url,
+            store.clone(),
+        ));
+        let mgr = Arc::new(Mutex::new(mgr));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let callback = format!(
+            "http://{}/callback?code=auth-code&state={state}&iss={}",
+            listener.local_addr().unwrap(),
+            urlencoding_encode(TEST_ISSUER)
+        );
+
+        let mut flow = Box::pin(await_callback_or_disk_token(
+            "gh",
+            server_url.as_str(),
+            &mgr,
+            listener,
+            None,
+        ));
+        tokio::spawn(reqwest::get(callback));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while received.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the code never reached the token endpoint"
+            );
+            tokio::select! {
+                _ = &mut flow => panic!("the exchange finished before the caller gave up"),
+                () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+            }
+        }
+        drop(flow);
+
+        let key = crate::credentials::oauth_key("gh", &server_url);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let saved = loop {
+            if let Some(entry) = store.load().unwrap().oauth.get(&key) {
+                break entry.to_value::<serde_json::Value>().unwrap();
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the tokens of the spent code were never saved"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert_eq!(saved["token_response"]["access_token"], "at-signed-in");
+        assert_eq!(saved["token_response"]["refresh_token"], "rt-signed-in");
+    }
+
+    /// A sign-in that finds a stored refresh token discovers the authorization server, then
+    /// refreshes instead of opening the browser. The session closes while the identity provider
+    /// answers: the rotated token is still stored, though the refresh runs on a connection
+    /// discovery left in the manager's pool.
+    #[cfg(unix)]
+    #[test]
+    fn a_sign_in_refresh_outlives_the_session_runtime_that_ran_its_discovery() {
+        use crate::token_task::tests::{SignedIn, close_the_session_during_the_token_request};
+
+        crate::isolate_grok_home_for_tests();
+        let server = "sign-in-refresh";
+        let signed_in = SignedIn::new(server);
+        let (manager, _) = signed_in.manager();
+        let manager = Arc::new(Mutex::new(manager));
+        let url = signed_in.url.to_string();
+
+        close_the_session_during_the_token_request(
+            authenticate_mcp_server_dedup(
+                server,
+                &url,
+                &manager,
+                None,
+                false,
+                &ErrorTextScrub::default(),
+            ),
+            &signed_in.spent,
+        );
+
+        crate::token_task::wait_for_running(std::time::Duration::from_secs(5));
+        assert_eq!(signed_in.stored_refresh_token().as_deref(), Some("rt-1"));
+    }
+
+    /// A caller that waited for another sign-in of the server loads it into its own manager, and
+    /// the session goes on to refresh with it. It closes while the identity provider answers: the
+    /// rotated token is still stored.
+    #[test]
+    fn a_refresh_after_waiting_for_a_sign_in_outlives_the_session_runtime() {
+        use crate::token_task::tests::{SignedIn, close_the_session_during_the_token_request};
+
+        let server = "waited-for-sign-in";
+        let signed_in = SignedIn::new(server);
+        let (manager, _) = signed_in.manager();
+        let manager = Arc::new(Mutex::new(manager));
+        let url = signed_in.url.to_string();
+        let (signed_in_elsewhere, rx) = watch::channel(Some(Ok(())));
+
+        close_the_session_during_the_token_request(
+            async {
+                IN_FLIGHT_AUTH.lock().await.insert(
+                    server.to_string(),
+                    InFlightEntry {
+                        rx,
+                        generation: u64::MAX,
+                    },
+                );
+                authenticate_mcp_server_dedup(
+                    server,
+                    &url,
+                    &manager,
+                    None,
+                    false,
+                    &ErrorTextScrub::default(),
+                )
+                .await
+                .expect("the other sign-in succeeded");
+                crate::token_task::refresh(&manager).await
+            },
+            &signed_in.spent,
+        );
+        drop(signed_in_elsewhere);
+
+        crate::token_task::wait_for_running(std::time::Duration::from_secs(5));
+        assert_eq!(signed_in.stored_refresh_token().as_deref(), Some("rt-1"));
     }
 }

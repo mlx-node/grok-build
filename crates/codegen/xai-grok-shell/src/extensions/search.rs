@@ -4,9 +4,9 @@
 
 use crate::extensions::agent_runtime::AgentRuntime;
 use crate::session::ExtMethodResult;
-use xai_acp_lib::acp;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use xai_acp_lib::acp;
 use xai_grok_workspace::file_system::ContentSearchRequest as ContentSearchRequestParams;
 use xai_grok_workspace::workspace_ops::{FuzzyChangeReq, FuzzyCloseReq, FuzzyOpenReq};
 
@@ -37,8 +37,7 @@ pub struct FuzzyCloseResponse {
 pub use crate::extensions::routing::{ClientId, NotificationMeta, RequestMeta, TargetClientId};
 
 fn parse<T: for<'de> Deserialize<'de>>(s: &str) -> Result<T, acp::Error> {
-    serde_json::from_str::<T>(s)
-        .map_err(|e| acp::Error::invalid_params().data(format!("invalid params: {}", e)))
+    serde_json::from_str::<T>(s).map_err(|e| super::invalid_params(&e))
 }
 
 /// Resolve the search root, preferring an explicit `cwd` over a `sessionId` lookup.

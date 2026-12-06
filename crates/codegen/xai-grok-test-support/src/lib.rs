@@ -18,7 +18,8 @@
 //! - [`TestProcess`]: Own detached child lifecycle, process-tree teardown, bounded output tails
 //! - [`run_headless`]: Run `grok -p` against the mock server and capture output
 //! - [`git_workdir`]: Create a git-initialized [`TestSandbox`]
-//! - [`grok_binary`]: Resolve the grok binary path (GROK_BINARY env or cargo_bin)
+//! - [`grok_binary`]: Resolve the agent binary path (GROK_BINARY env or cargo_bin)
+//! - [`agent_command`]: Start the agent binary with the test environment ([`AGENT_TEST_ENV`]); every test spawn goes through it
 //! - [`spawn_counting_server`]: Connection-counting HTTP/1.1 server for wire/pooling tests
 //! - [`ResourceSnapshot`]: RSS/threads/fds sampling for soak tests
 //! - [`MockManagedConfigServer`]: mock of the server the managed configuration supervisor fetches policy from
@@ -45,6 +46,7 @@ where
     tokio::task::LocalSet::new().run_until(body()).await;
 }
 mod acp_agent_connection;
+mod agent_command;
 mod acp_agent_process;
 mod acp_ask_user_question;
 mod acp_client;
@@ -100,6 +102,10 @@ pub use acp_policy::{
 pub use acp_test_client::AcpTestClient;
 pub use acp_transcript::TranscriptEntry;
 pub use acp_wire::WireLine;
+pub use agent_command::{
+    AGENT_TEST_ENV, AgentEnvClear, CREDENTIALS_STORE_ENV, agent_command, agent_command_at,
+    agent_pty_command_at, agent_tokio_command_at,
+};
 pub use conversation::ReadConversation;
 pub use conversation_script::{
     CompiledFailure, CompiledTurn, Conversation, MockToolCall, ScriptViolation, mock_call_id,

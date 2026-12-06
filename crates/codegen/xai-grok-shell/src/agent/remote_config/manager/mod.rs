@@ -9,11 +9,11 @@ use parking_lot::RwLock;
 use xai_acp_lib::acp;
 
 use super::{
-    CatalogSource, HttpModelsEndpoint, ModelFetchAuth, ModelsCacheManager, ModelsCacheScope,
-    ModelsEndpoint, allowlist_excludes_all_message, allowlist_matches_nothing, available_models,
-    fallback_model_id, is_campaign_only_flip, models_endpoint_empty_message, models_fetch_enabled,
-    resolve_catalog_key, resolve_default_model, resolve_model_catalog, resolve_models_cache_scope,
-    task_model_error_for_catalog, validate_selectable,
+    HttpModelsEndpoint, ModelFetchAuth, ModelsCacheManager, ModelsCacheScope, ModelsEndpoint,
+    allowlist_excludes_all_message, allowlist_matches_nothing, available_models,
+    is_campaign_only_flip, models_fetch_enabled, resolve_catalog_key, resolve_default_model,
+    resolve_model_catalog, resolve_models_cache_scope, task_model_error_for_catalog,
+    validate_selectable,
 };
 use crate::agent::config::{self, ModelEntry, resolve_credentials, sampling_config_for_model};
 use crate::agent::remote_config::task_model_policy::{
@@ -46,8 +46,6 @@ struct CatalogState {
     has_fetched_real_catalog: bool,
     /// `allowed_models` matched nothing; the prompt path blocks instead.
     allowlist_excludes_all: bool,
-    /// Bumped on identity change; a fetch captured before it must not apply.
-    generation: u64,
 }
 
 struct Inner {
@@ -91,7 +89,6 @@ impl Drop for RefreshInFlightGuard {
 /// Begin before spawning the task; beginning supersedes an earlier `Failed`.
 struct FetchAttemptGuard {
     inner: Arc<Inner>,
-    generation: u64,
 }
 impl FetchAttemptGuard {
     fn begin(inner: &Arc<Inner>) -> Self {
@@ -104,10 +101,8 @@ impl FetchAttemptGuard {
             }
             supersede
         });
-        let generation = inner.catalog.read().generation;
         Self {
             inner: inner.clone(),
-            generation,
         }
     }
 }
@@ -117,11 +112,7 @@ impl Drop for FetchAttemptGuard {
             return;
         }
         // Last attempt out with no outcome: latch so waiters return
-        // The lock makes the generation check atomic against `clear()`
-        let cat = self.inner.catalog.read();
-        if cat.generation != self.generation
-            || self.inner.fetches_in_flight.load(Ordering::Acquire) > 0
-        {
+        if self.inner.fetches_in_flight.load(Ordering::Acquire) > 0 {
             return;
         }
         self.inner.catalog_progress.send_if_modified(|p| {
@@ -136,12 +127,7 @@ impl Drop for FetchAttemptGuard {
 
 impl Default for ModelsManager {
     fn default() -> Self {
-        let grok_home = crate::util::grok_home::grok_home();
-        let auth_manager = Arc::new(AuthManager::new_with_proxy_base_url(
-            &grok_home,
-            GrokComConfig::default(),
-            crate::agent::config::EndpointsConfig::from_effective_config().proxy_url(),
-        ));
+        let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
         Self::new(
             None,
             IndexMap::new(),
@@ -245,7 +231,7 @@ impl ModelsManager {
         *self.inner.model_switch_watch.borrow()
     }
 
-    /// With no models available, the current model is [`fallback_model_id`].
+    /// With no models available, the current model is the built-in default.
     pub(crate) fn from_config(
         cfg: &config::Config,
         prefetched_models: Option<IndexMap<String, ModelEntry>>,
@@ -711,16 +697,6 @@ impl ModelsManager {
         )
     }
 
-    fn rebuild(&self, cfg: &config::Config, prefetched: Option<IndexMap<String, ModelEntry>>) {
-        self.inner.catalog.write().models = resolve_model_catalog(cfg, prefetched);
-    }
-
-    /// Reset to this identity's bundled catalog and reselect a valid default.
-    fn rebuild_bundled(&self, cfg: &config::Config) {
-        self.rebuild(cfg, None);
-        self.reselect_current_model_if_missing(cfg);
-    }
-
     pub(crate) async fn refresh_if_new_etag(&self, etag: String) {
         let same_etag = {
             let cat = self.inner.catalog.read();
@@ -732,68 +708,6 @@ impl ModelsManager {
         }
         tracing::info!(etag = %etag, "models etag changed, refreshing");
         self.spawn_fetch(Some(etag));
-    }
-
-    /// Auth identity changed: invalidate the disk cache and refresh the catalog.
-    pub(crate) async fn on_auth_changed(&self) {
-        let config = self.inner.cfg.read().clone();
-        self.inner.cache.invalidate();
-        // Fetches and the etag from the previous identity are stale now.
-        {
-            let mut cat = self.inner.catalog.write();
-            cat.generation += 1;
-            cat.etag = None;
-        }
-        let has_session = self.inner.auth_manager.current_or_expired().is_some();
-        let fetch_auth = ModelFetchAuth::resolve(&config.endpoints, has_session);
-        *self.inner.fetch_auth.write() = fetch_auth;
-        let remote_fetch_enabled = self.is_models_fetch_enabled();
-        // No session for a session-gated endpoint, or remote fetch is disabled: skip fetching and reset to bundled catalog.
-        if (!has_session && fetch_auth == ModelFetchAuth::Session) || !remote_fetch_enabled {
-            self.clear();
-            self.rebuild_bundled(&config);
-            // No fetch is coming; wake parked waiters. Lock and gate like every other outcome publish.
-            {
-                let _cat = self.inner.catalog.read();
-                self.inner.catalog_progress.send_if_modified(|p| {
-                    let pending = *p == CatalogProgress::Pending;
-                    if pending {
-                        *p = CatalogProgress::Failed;
-                    }
-                    pending
-                });
-            }
-            self.notify_models_updated();
-            return;
-        }
-
-        self.fetch_and_apply_inner(remote_fetch_enabled).await;
-
-        let needs_bundled_fallback = {
-            let cat = self.inner.catalog.read();
-            !cat.has_fetched_real_catalog && cat.prefetched.is_none()
-        };
-        if needs_bundled_fallback {
-            if remote_fetch_enabled {
-                xai_grok_telemetry::unified_log::warn(
-                    "model catalog: falling back to bundled defaults only",
-                    None,
-                    Some(serde_json::json!({
-                        "trigger": "on_auth_changed",
-                        "had_real_catalog": false,
-                    })),
-                );
-            } else {
-                tracing::debug!("model catalog: bundled defaults in use (remote_fetch disabled)");
-            }
-            self.rebuild_bundled(&config);
-
-            if remote_fetch_enabled {
-                self.spawn_catalog_retry(remote_fetch_enabled);
-            }
-        }
-
-        self.notify_models_updated();
     }
 
     fn notify_models_updated(&self) {
@@ -957,83 +871,6 @@ impl ModelsManager {
         self.spawn_catalog_retry(remote_fetch_enabled);
     }
 
-    /// Refresh the model catalog on every auth token refresh.
-    pub fn start_auth_refresh_watcher(&self, notify: Arc<tokio::sync::Notify>) {
-        let mgr = self.clone();
-        let had_catalog_at_start = self.inner.catalog.read().has_fetched_real_catalog;
-        xai_grok_telemetry::unified_log::info(
-            "model catalog: auth refresh watcher started",
-            None,
-            Some(serde_json::json!({
-                "had_real_catalog": had_catalog_at_start,
-                "model_count": self.available().len(),
-            })),
-        );
-        tokio::spawn(async move {
-            loop {
-                notify.notified().await;
-                if !mgr.is_models_fetch_enabled() {
-                    tracing::debug!(
-                        "model catalog: auth refresh watcher skipped (remote_fetch disabled)"
-                    );
-                    continue;
-                }
-                let had_catalog = mgr.inner.catalog.read().has_fetched_real_catalog;
-                let old_count = mgr.available().len();
-                xai_grok_telemetry::unified_log::info(
-                    "model catalog: auth refresh watcher triggered",
-                    None,
-                    Some(serde_json::json!({
-                        "had_real_catalog": had_catalog,
-                        "model_count_before": old_count,
-                    })),
-                );
-                mgr.fetch_and_apply().await;
-                let has_catalog = mgr.inner.catalog.read().has_fetched_real_catalog;
-                let new_count = mgr.available().len();
-                if has_catalog {
-                    if !had_catalog || new_count != old_count {
-                        xai_grok_telemetry::unified_log::info(
-                            "model catalog: auth refresh watcher updated catalog",
-                            None,
-                            Some(serde_json::json!({
-                                "model_count_before": old_count,
-                                "model_count_after": new_count,
-                                "was_recovery": !had_catalog,
-                            })),
-                        );
-                    }
-                    mgr.notify_models_updated();
-                } else {
-                    xai_grok_telemetry::unified_log::warn(
-                        "model catalog: auth refresh watcher fetch failed",
-                        None,
-                        Some(serde_json::json!({
-                            "model_count": old_count,
-                        })),
-                    );
-                }
-            }
-        });
-    }
-
-    /// Wipe in-memory state so a previous identity's catalog doesn't leak.
-    fn clear(&self) {
-        {
-            let mut cat = self.inner.catalog.write();
-            let generation = cat.generation + 1;
-            *cat = CatalogState::default();
-            cat.generation = generation;
-            self.inner
-                .catalog_progress
-                .send_replace(CatalogProgress::Pending);
-        }
-        // A new identity starts fresh: drop the prior user's pick so its first catalog reselects that identity's default
-        self.inner
-            .user_selected_model
-            .store(false, Ordering::Relaxed);
-    }
-
     /// Build a `SamplingConfig` from the current model and auth state.
     pub fn sampling_config(&self) -> SamplingConfig {
         let config = self.inner.cfg.read().clone();
@@ -1047,8 +884,7 @@ impl ModelsManager {
         {
             Some(m) => m,
             None => {
-                let current = Some(current_model_id.0.as_ref()).filter(|id| !id.is_empty());
-                let default_id = fallback_model_id(&config, current);
+                let default_id = crate::models::default_model().to_owned();
                 tracing::warn!(model = %default_id, "no models available in catalog; using the fallback model id");
                 fallback = ModelEntry::fallback(&default_id, &config.endpoints);
                 &fallback
@@ -1125,9 +961,7 @@ impl ModelsManager {
             tracing::debug!("model catalog refresh already in flight, skipping");
             return;
         }
-        // Generation first: an identity change after this point fails the apply fence instead of publishing an old-credential fetch
         let attempt = FetchAttemptGuard::begin(&self.inner);
-        let generation = attempt.generation;
         let cfg = self.inner.cfg.read().clone();
         let endpoints = cfg.endpoints.clone();
         let fetch_auth = *self.inner.fetch_auth.read();
@@ -1151,7 +985,7 @@ impl ModelsManager {
                     None
                 }
             };
-            if !mgr.apply_refresh_result_fenced(&cfg, new_prefetched, new_etag, generation) {
+            if !mgr.apply_refresh_result(&cfg, new_prefetched, new_etag) {
                 return;
             }
             tracing::info!("models manager refreshed");
@@ -1169,8 +1003,7 @@ impl ModelsManager {
             tracing::info!("model catalog refresh skipped: remote_fetch disabled");
             return;
         }
-        let attempt = FetchAttemptGuard::begin(&self.inner);
-        let generation = attempt.generation;
+        let _attempt = FetchAttemptGuard::begin(&self.inner);
         let auth = Self::bounded_startup_auth(&self.inner.auth_manager).await;
         let has_auth = auth.is_some();
         let fetch_auth = *self.inner.fetch_auth.read();
@@ -1199,7 +1032,7 @@ impl ModelsManager {
                 None
             }
         };
-        let success = self.apply_refresh_result_fenced(&cfg, new_prefetched, None, generation);
+        let success = self.apply_refresh_result(&cfg, new_prefetched, None);
         if success {
             xai_grok_telemetry::unified_log::info(
                 "model catalog: fetch succeeded",
@@ -1218,32 +1051,14 @@ impl ModelsManager {
         models: IndexMap<String, ModelEntry>,
         new_etag: Option<String>,
     ) {
-        let _ = self.apply_catalog_fenced(cfg, models, new_etag, None);
-    }
-
-    /// Discards a result captured before an identity change; returns whether the catalog applied.
-    fn apply_catalog_fenced(
-        &self,
-        cfg: &config::Config,
-        models: IndexMap<String, ModelEntry>,
-        new_etag: Option<String>,
-        generation: Option<u64>,
-    ) -> bool {
         let (first_real_catalog, excludes_all) = {
             let mut cat = self.inner.catalog.write();
-            if let Some(generation) = generation
-                && cat.generation != generation
-            {
-                tracing::info!("model catalog result discarded: identity changed during fetch");
-                return false;
-            }
             let first_real_catalog = !cat.has_fetched_real_catalog;
             cat.has_fetched_real_catalog = true;
             cat.prefetched = Some(models);
             cat.models = resolve_model_catalog(cfg, cat.prefetched.clone());
             cat.etag = new_etag;
             cat.allowlist_excludes_all = allowlist_matches_nothing(cfg, &cat.models);
-            // In the lock: the flag and its mirror can't desync vs `clear()`.
             self.inner
                 .catalog_progress
                 .send_replace(CatalogProgress::Ready);
@@ -1260,43 +1075,24 @@ impl ModelsManager {
         } else {
             self.reselect_current_model_if_missing(cfg);
         }
-        true
     }
 
-    /// A same-identity refresh, as the fetch paths see it.
-    #[cfg(test)]
+    /// Applies a fetched catalog; `None` (a failed fetch) keeps the current models and returns false.
     fn apply_refresh_result(
         &self,
         config: &config::Config,
         new_prefetched: Option<IndexMap<String, ModelEntry>>,
         new_etag: Option<String>,
     ) -> bool {
-        let generation = self.inner.catalog.read().generation;
-        self.apply_refresh_result_fenced(config, new_prefetched, new_etag, generation)
-    }
-
-    fn apply_refresh_result_fenced(
-        &self,
-        config: &config::Config,
-        new_prefetched: Option<IndexMap<String, ModelEntry>>,
-        new_etag: Option<String>,
-        generation: u64,
-    ) -> bool {
         let Some(new_prefetched) = new_prefetched else {
             tracing::warn!("model refresh failed, leaving existing models unchanged");
-            // Lock held across the send: atomic against a racing `clear()`.
-            {
-                let cat = self.inner.catalog.read();
-                if cat.generation == generation {
-                    self.inner.catalog_progress.send_if_modified(|p| {
-                        let first_failure = *p == CatalogProgress::Pending;
-                        if first_failure {
-                            *p = CatalogProgress::Failed;
-                        }
-                        first_failure
-                    });
+            self.inner.catalog_progress.send_if_modified(|p| {
+                let first_failure = *p == CatalogProgress::Pending;
+                if first_failure {
+                    *p = CatalogProgress::Failed;
                 }
-            }
+                first_failure
+            });
             xai_grok_telemetry::unified_log::warn(
                 "model catalog refresh failed",
                 None,
@@ -1306,41 +1102,18 @@ impl ModelsManager {
             );
             return false;
         };
-        self.apply_catalog_fenced(config, new_prefetched, new_etag, Some(generation))
+        self.apply_catalog(config, new_prefetched, new_etag);
+        true
     }
 
     pub fn allowlist_excludes_all(&self) -> bool {
         self.inner.catalog.read().allowlist_excludes_all
     }
 
-    /// The message that stops a prompt because no model can serve it, or `None`.
-    pub(crate) async fn prompt_block_message(&self) -> Option<String> {
-        if CatalogSource::for_config(&self.inner.cfg.read()) == CatalogSource::Standard {
-            return self
-                .allowlist_excludes_all()
-                .then(|| allowlist_excludes_all_message(&self.inner.cfg.read()));
-        }
-        self.models_endpoint_block_message(|| self.is_models_fetch_enabled())
-            .await
-    }
-
-    /// External auth with a models endpoint fails closed.
-    /// It waits for a first fetch that is still running, then blocks an empty catalog or one `allowed_models` excludes entirely.
-    /// `remote_fetch_enabled` loads config, so it runs only while a fetch is pending or the catalog is empty.
-    async fn models_endpoint_block_message(
-        &self,
-        remote_fetch_enabled: impl Fn() -> bool,
-    ) -> Option<String> {
-        if *self.inner.catalog_progress.borrow() == CatalogProgress::Pending {
-            self.wait_for_first_catalog(remote_fetch_enabled()).await;
-        }
-        let empty = self.inner.catalog.read().models.is_empty();
-        let cfg = self.inner.cfg.read();
-        if empty {
-            return Some(models_endpoint_empty_message(&cfg, remote_fetch_enabled()));
-        }
-        allowlist_matches_nothing(&cfg, &self.inner.catalog.read().models)
-            .then(|| allowlist_excludes_all_message(&cfg))
+    /// The message that stops a prompt because `allowed_models` excludes every model, or `None`.
+    pub(crate) fn prompt_block_message(&self) -> Option<String> {
+        self.allowlist_excludes_all()
+            .then(|| allowlist_excludes_all_message(&self.inner.cfg.read()))
     }
 
     /// Re-pick the default when the current model is gone or unselectable; auth visibility never evicts an explicit user pick.

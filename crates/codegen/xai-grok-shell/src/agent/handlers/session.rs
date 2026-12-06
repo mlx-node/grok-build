@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use xai_acp_lib::acp::{self as acp};
 use serde::Deserialize;
+use xai_acp_lib::acp::{self as acp};
 
 use super::super::mvp_agent::MvpAgent;
 use crate::session::persistence::{Summary, list_recent_summaries, list_summaries};
@@ -30,7 +30,7 @@ pub(crate) async fn handle(
     match args.method.as_ref() {
         "x.ai/session/info" => handle_session_info(agent, args).await,
         "x.ai/session/close" => handle_session_close(agent, args).await,
-        "x.ai/session/list" => handle_session_list(agent, args).await,
+        "x.ai/session/list" => handle_session_list(args).await,
         "x.ai/sessions/list" => handle_roster_list(agent, args).await,
         m if m.starts_with("x.ai/session_summaries/") => {
             handle_session_summaries(agent, args).await
@@ -68,7 +68,7 @@ async fn handle_session_info(
     args: &acp::ExtRequest,
 ) -> Result<acp::ExtResponse, acp::Error> {
     let req: SessionInfoRequest = serde_json::from_str(args.params.get())
-        .map_err(|e| acp::Error::invalid_params().data(format!("invalid params: {e}")))?;
+        .map_err(|e| crate::extensions::invalid_params(&e))?;
 
     let session_id = req.session_id.or_else(|| {
         agent
@@ -144,7 +144,7 @@ async fn handle_session_close(
     }
 
     let req: CloseRequest = serde_json::from_str(args.params.get())
-        .map_err(|e| acp::Error::invalid_params().data(format!("invalid params: {e}")))?;
+        .map_err(|e| crate::extensions::invalid_params(&e))?;
 
     let sid = acp::SessionId::new(req.session_id);
     let outcome = agent.close_active_session(&sid).await;
@@ -169,7 +169,7 @@ async fn handle_session_summaries(
 ) -> Result<acp::ExtResponse, acp::Error> {
     match args.method.as_ref() {
         "x.ai/session_summaries/session_list" => {
-            let req = serde_json::from_str::<SessionListRequest>(args.params.get())?;
+            let req = crate::extensions::parse_params::<SessionListRequest>(args)?;
             let cwd = req.workspace_directory.to_string_lossy().to_string();
 
             let _timer = crate::instrumentation_timer!("session.list_sessions_for_workspace");
@@ -192,7 +192,7 @@ async fn handle_session_summaries(
         }
         "x.ai/session_summaries/workspace_list" => {
             tracing::debug!("xai/session_summaries/workspace_list is working");
-            let _req = serde_json::from_str::<AllSessionOverviewRequest>(args.params.get())?;
+            let _req = crate::extensions::parse_params::<AllSessionOverviewRequest>(args)?;
 
             let _timer = crate::instrumentation_timer!("session.list_sessions_for_load");
 
@@ -203,7 +203,7 @@ async fn handle_session_summaries(
             summaries_to_overview_response(summaries)
         }
         "x.ai/session_summaries/workspace_list_recent" => {
-            let req = serde_json::from_str::<RecentSessionsRequest>(args.params.get())?;
+            let req = crate::extensions::parse_params::<RecentSessionsRequest>(args)?;
 
             let _timer = crate::instrumentation_timer!("session.list_sessions_recent");
 
@@ -248,22 +248,18 @@ fn summaries_to_overview_response(summaries: Vec<Summary>) -> Result<acp::ExtRes
 }
 // ── Merged session list (local + remote) ─────────────────────────────
 
-async fn handle_session_list(
-    agent: &MvpAgent,
-    args: &acp::ExtRequest,
-) -> Result<acp::ExtResponse, acp::Error> {
+async fn handle_session_list(args: &acp::ExtRequest) -> Result<acp::ExtResponse, acp::Error> {
     use crate::session::unified_list;
 
     // Under chat mode `parse_list_req` rewrites `kind` to conversations unless `local-workspace` is compiled in and the client sent chat or build
     let req = unified_list::parse_list_req(args.params.get())
-        .map_err(|e| acp::Error::invalid_params().data(format!("invalid params: {e}")))?;
+        .map_err(|e| crate::extensions::invalid_params(&e))?;
     tracing::debug!(
         chat_mode_forced_kind = crate::agent::chat_modes::process_chat_mode_enabled(),
         "session/list"
     );
 
-    let registry_client = agent.session_registry_client();
-    let result = unified_list::build_unified_list(registry_client.as_ref(), req).await;
+    let result = unified_list::build_unified_list(req).await;
 
     ExtMethodResult::success(unified_list::ext_list_response(result))
         .to_ext_response()
@@ -273,7 +269,6 @@ async fn handle_session_list(
 /// Build sessions in exactly the requested directory.
 /// A page walk cannot reach past `over_fetch(limit)` rows per cwd: the local scan re-reads that window each page instead of seeking to the cursor.
 pub(crate) async fn handle_list_sessions(
-    agent: &MvpAgent,
     args: acp::ListSessionsRequest,
 ) -> Result<acp::ListSessionsResponse, acp::Error> {
     use crate::session::unified_list;
@@ -293,8 +288,7 @@ pub(crate) async fn handle_list_sessions(
     };
     unified_list::force_kind(&mut req, unified_list::SessionKind::Build);
 
-    let registry_client = agent.session_registry_client();
-    let result = unified_list::build_unified_list(registry_client.as_ref(), req).await;
+    let result = unified_list::build_unified_list(req).await;
 
     let meta = unified_list::acp_response_meta(&result);
     // `CwdScope::Only` already dropped rows the schema cannot represent

@@ -249,7 +249,7 @@ mod tests {
 
     const TIMEOUT: Duration = Duration::from_secs(10);
 
-    /// A hardcoded `sh` fails here on Windows, which silently downgraded `auth_provider_command` to the built-in login.
+    /// A hardcoded `sh` fails here on Windows, which broke `[auth_provider.<name>]` commands there.
     /// `echo hi` is valid in both `sh -c` and `cmd /C`.
     #[tokio::test]
     async fn shell_c_spawns_on_this_platform() {

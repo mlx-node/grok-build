@@ -1,41 +1,28 @@
 //! Data APIs for `grok models`. Rendering is the client's job.
 use crate::agent::config::Config as AgentConfig;
-use xai_acp_lib::acp;
 use anyhow::Result;
+use xai_acp_lib::acp;
 use xai_acp_lib::{AcpAgentTx, acp_send};
 /// Status for the `grok models` banner (the display order is not the sampling priority; see [`AuthStatus::resolve`]).
 #[derive(Debug, PartialEq, Eq)]
 pub enum AuthStatus {
     ApiKey,
-    /// Auth host from `grok_ws_origin` (scheme stripped).
-    LoggedIn(String),
     /// Catalog key of the first model with own `api_key`/`env_key`.
     ModelCredentials(String),
     DeploymentKey,
     NotAuthenticated,
 }
 impl AuthStatus {
-    /// Banner status precedence: env key, then session, then BYOK, then deployment, then none.
-    /// Differs from sampling (`resolve_credentials`: BYOK, then session, then env) so a logged-in user sees the login host.
-    /// BYOK uses [`crate::agent::auth_method::should_advertise_xai_api_key`] so `disable_api_key_auth` is honored.
+    /// Banner status precedence: env key, then BYOK, then deployment, then none.
     pub fn resolve(agent_config: &AgentConfig) -> Self {
         if crate::agent::auth_method::has_xai_api_key_env() {
             return Self::ApiKey;
         }
-        if agent_config.create_auth_manager().current().is_some() {
-            let backend = xai_grok_login::backend::ActiveAuthBackend::default();
-            return Self::LoggedIn(xai_grok_login::backend::AuthBackend::login_host(
-                &backend,
-                &agent_config.grok_com_config,
-            ));
-        }
         let models = crate::agent::config::resolve_model_list(agent_config, None);
-        if crate::agent::auth_method::should_advertise_xai_api_key(
-            agent_config.grok_com_config.api_key_auth_disabled(),
-            models.values(),
-        ) && let Some(name) = models
-            .iter()
-            .find_map(|(name, entry)| entry.has_own_credentials().then(|| name.clone()))
+        if crate::agent::auth_method::should_advertise_xai_api_key(models.values())
+            && let Some(name) = models
+                .iter()
+                .find_map(|(name, entry)| entry.has_own_credentials().then(|| name.clone()))
         {
             return Self::ModelCredentials(name);
         }
@@ -98,20 +85,10 @@ mod tests {
     use crate::agent::auth_method::{LEGACY_XAI_API_KEY_ENV_VAR, XAI_API_KEY_ENV_VAR};
     use crate::agent::config::Config;
     use serial_test::serial;
-    use xai_grok_login::{AuthMode, GrokAuth};
     use xai_grok_test_support::EnvGuard;
-    const EXPECTED_LOGIN_HOST: &str = "grok.com";
-    /// A session the compiled-in backend recognises as its own, which `AuthBackend::owns` requires.
-    fn session_credential() -> GrokAuth {
-        GrokAuth {
-            key: "session-token".into(),
-            auth_mode: AuthMode::WebLogin,
-            ..GrokAuth::test_default()
-        }
-    }
     /// Isolate process-global auth sources that `AuthStatus::resolve` consults.
     /// Uses `GROK_AUTH_PATH` (not `GROK_HOME`) so a OnceLock-cached real home with `auth.json` cannot leak into these tests.
-    fn isolate_auth_sources() -> (tempfile::TempDir, [EnvGuard; 7]) {
+    fn isolate_auth_sources() -> (tempfile::TempDir, [EnvGuard; 6]) {
         let dir = tempfile::tempdir().unwrap();
         let auth_path = dir.path().join("no-auth.json");
         let guards = [
@@ -121,7 +98,6 @@ mod tests {
             EnvGuard::set("GROK_AUTH_PATH", auth_path.to_str().unwrap()),
             EnvGuard::unset("GROK_DEPLOYMENT_KEY"),
             EnvGuard::unset("GROK_WS_ORIGIN"),
-            EnvGuard::unset("GROK_DISABLE_API_KEY_AUTH"),
         ];
         (dir, guards)
     }
@@ -154,17 +130,6 @@ mod tests {
         let (_dir, _g) = isolate_auth_sources();
         let _key = EnvGuard::set(LEGACY_XAI_API_KEY_ENV_VAR, "legacy-key");
         assert_eq!(AuthStatus::resolve(&Config::default()), AuthStatus::ApiKey);
-    }
-    #[test]
-    #[serial]
-    fn resolve_oauth_session() {
-        let (_dir, _g) = isolate_auth_sources();
-        let json = serde_json::to_string(&session_credential()).unwrap();
-        let _auth = EnvGuard::set("GROK_AUTH", &json);
-        assert_eq!(
-            AuthStatus::resolve(&Config::default()),
-            AuthStatus::LoggedIn(EXPECTED_LOGIN_HOST.to_owned())
-        );
     }
     #[test]
     #[serial]
@@ -256,19 +221,6 @@ mod tests {
     }
     #[test]
     #[serial]
-    fn resolve_priority_session_over_byok_and_deployment() {
-        let (_dir, _g) = isolate_auth_sources();
-        let json = serde_json::to_string(&session_credential()).unwrap();
-        let _auth = EnvGuard::set("GROK_AUTH", &json);
-        let dm = crate::models::default_model();
-        let cfg = config_from_toml(&byok_and_deployment_toml(dm));
-        assert_eq!(
-            AuthStatus::resolve(&cfg),
-            AuthStatus::LoggedIn(EXPECTED_LOGIN_HOST.to_owned())
-        );
-    }
-    #[test]
-    #[serial]
     fn resolve_priority_byok_over_deployment() {
         let (_dir, _g) = isolate_auth_sources();
         let dm = crate::models::default_model();
@@ -277,43 +229,6 @@ mod tests {
             AuthStatus::resolve(&cfg),
             AuthStatus::ModelCredentials(dm.to_owned())
         );
-    }
-    #[test]
-    #[serial]
-    fn resolve_disable_api_key_auth_suppresses_byok_banner() {
-        let (_dir, _g) = isolate_auth_sources();
-        let dm = crate::models::default_model();
-        let cfg = config_from_toml(&format!(
-            r#"
-            [grok_com_config]
-            disable_api_key_auth = true
-
-            [model."{dm}"]
-            model = "{dm}"
-            api_key = "sk-byok"
-            "#
-        ));
-        assert_eq!(AuthStatus::resolve(&cfg), AuthStatus::NotAuthenticated);
-    }
-    #[test]
-    #[serial]
-    fn resolve_disable_api_key_auth_falls_through_to_deployment() {
-        let (_dir, _g) = isolate_auth_sources();
-        let dm = crate::models::default_model();
-        let cfg = config_from_toml(&format!(
-            r#"
-            [grok_com_config]
-            disable_api_key_auth = true
-
-            [endpoints]
-            deployment_key = "deploy-key"
-
-            [model."{dm}"]
-            model = "{dm}"
-            api_key = "sk-byok"
-            "#
-        ));
-        assert_eq!(AuthStatus::resolve(&cfg), AuthStatus::DeploymentKey);
     }
     #[test]
     #[serial]

@@ -637,7 +637,9 @@ fn acp_meta_agent_profile_retired_builtin_fails_closed_unless_custom_file_exists
 
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
-        agent.set_auth_method(acp::AuthMethodId::new("cached_token"));
+        agent.set_auth_method(acp::AuthMethodId::new(
+            crate::agent::auth_method::XAI_API_KEY_METHOD_ID,
+        ));
         let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
             acp::ClientCapabilities::new()
                 .fs(acp::FileSystemCapabilities::new())
@@ -772,7 +774,9 @@ fn acp_meta_agent_profile_explore_ignores_project_override_and_stays_read_only()
 
         // End-to-end through session/new: the live workspace toolset must stay read-only.
         let agent = build_minimal_agent_for_tests();
-        agent.set_auth_method(acp::AuthMethodId::new("cached_token"));
+        agent.set_auth_method(acp::AuthMethodId::new(
+            crate::agent::auth_method::XAI_API_KEY_METHOD_ID,
+        ));
         let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
             acp::ClientCapabilities::new()
                 .fs(acp::FileSystemCapabilities::new())
@@ -1346,7 +1350,9 @@ fn untrusted_workspace_ignores_project_agent_for_grok_agent_and_config_name() {
         crate::agent::folder_trust::record_for_test(untrusted.path(), false);
 
         let agent = build_minimal_agent_for_tests();
-        agent.set_auth_method(acp::AuthMethodId::new("cached_token"));
+        agent.set_auth_method(acp::AuthMethodId::new(
+            crate::agent::auth_method::XAI_API_KEY_METHOD_ID,
+        ));
         let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
             acp::ClientCapabilities::new()
                 .fs(acp::FileSystemCapabilities::new())
@@ -1462,6 +1468,7 @@ fn untrusted_workspace_ignores_project_agent_for_grok_agent_and_config_name() {
 /// (so non-session commands don't crash on legacy configs) and fail closed with an actionable
 /// `InvalidParams` error at session spawn instead of silently falling back to `search_replace`.
 #[test]
+#[serial_test::parallel]
 fn file_toolset_hashline_parses_in_config_and_fails_closed_at_session_spawn() {
     let raw: toml::Value = toml::from_str("[toolset]\nfile_toolset = \"hashline\"\n")
         .expect("TOML snippet parses");
@@ -1472,7 +1479,9 @@ fn file_toolset_hashline_parses_in_config_and_fails_closed_at_session_spawn() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
         agent.cfg.borrow_mut().toolset.file_toolset = parsed.toolset.file_toolset;
-        agent.set_auth_method(acp::AuthMethodId::new("cached_token"));
+        agent.set_auth_method(acp::AuthMethodId::new(
+            crate::agent::auth_method::XAI_API_KEY_METHOD_ID,
+        ));
         let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
             acp::ClientCapabilities::new()
                 .fs(acp::FileSystemCapabilities::new())
@@ -1851,7 +1860,6 @@ pub(super) fn make_test_handle(
         context_window_selection: Default::default(),
         cmd_tx,
         persistence_tx,
-        registry_write_order: Default::default(),
         current_prompt_id: std::sync::Arc::new(std::sync::Mutex::new(None)),
         pending_interactions: std::sync::Arc::new(std::sync::Mutex::new(
             std::collections::HashMap::new(),
@@ -1896,7 +1904,6 @@ pub(super) fn make_test_handle(
         )),
         force_compact: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         permission_handle: xai_grok_workspace::permission::PermissionHandle::allow_all(),
-        attribution_callback: None,
         agent_name: "grok-build".to_string(),
         managed_mcp_proxy_base_url: String::new(),
         session_default_agent_profile: None,
@@ -2192,6 +2199,7 @@ fn split_new_session_effort_routes_hint_to_one_slot() {
 /// The chain seeds a `_meta.reasoningEffort` hint into the spawn sampling for a supported model.
 /// It drops the hint (keeping the catalog default) for an unsupported one.
 #[tokio::test]
+#[serial_test::parallel]
 async fn new_session_meta_effort_seeds_spawn_for_supported_model_and_drops_for_unsupported() {
     use crate::agent::config::{EndpointsConfig, ModelEntry};
     use crate::agent::mvp_agent::reasoning_effort::{NewSessionEffort, split_new_session_effort};
@@ -2593,38 +2601,6 @@ async fn drain_respects_deadline() {
     );
     assert!(!thread.is_finished(), "thread should still be running");
 }
-#[tokio::test(flavor = "current_thread")]
-async fn ext_method_routes_auth_cleared_and_refreshes_resident_sessions() {
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
-                key: "eligible".into(),
-                auth_mode: xai_grok_login::AuthMode::WebLogin,
-                ..xai_grok_login::GrokAuth::test_default()
-            });
-            use acp::Agent as _;
-            agent.managed_mcp_cache.lock().await.enable_gateway_tools();
-            let sid = acp::SessionId::new("sess-auth-cleared");
-            let (handle, _tx, mut cmd_rx) = make_live_session_handle(&sid, None);
-            agent.insert_resident(&sid, handle);
-            let params = serde_json::json!({});
-            agent
-                .ext_method(acp::ExtRequest::new(
-                    "x.ai/internal/auth_cleared",
-                    std::sync::Arc::from(serde_json::value::to_raw_value(&params).unwrap()),
-                ))
-                .await
-                .expect("auth_cleared must route through session-admin");
-            let cmd = tokio::time::timeout(std::time::Duration::from_secs(1), cmd_rx.recv())
-                .await
-                .expect("refresh command should be sent")
-                .expect("channel should stay open until command is received");
-            assert!(matches!(cmd, SessionCommand::RefreshMcpSearchIndex));
-            assert!(!agent.managed_mcp_cache.lock().await.gateway_tools_active);
-        })
-        .await;
-}
 fn empty_gateway_catalog() -> crate::session::managed_mcp::GatewayToolCatalog {
     crate::session::managed_mcp::GatewayToolCatalog {
         tools: vec![],
@@ -2648,12 +2624,7 @@ async fn mcp_list_gateway_off_disables_cached_catalog() {
     local
         .run_until(async {
             use crate::session::managed_mcp::GatewayToolCatalogCache;
-            let (agent, _rx) = build_agent_with_auth_and_proxy(
-                xai_grok_login::GrokAuth {
-                    key: "eligible".into(),
-                    auth_mode: xai_grok_login::AuthMode::WebLogin,
-                    ..xai_grok_login::GrokAuth::test_default()
-                },
+            let (agent, _rx) = build_agent_with_proxy(
                 "http://127.0.0.1:1".into(),
                 crate::agent::config::AgentMode::Generic,
             );
@@ -2767,9 +2738,7 @@ fn assert_root_views(
 fn build_minimal_agent_for_tests() -> MvpAgent {
     use crate::agent::config::Config as AgentConfig;
     use xai_grok_login::{AuthManager, GrokComConfig};
-    let temp_dir = tempfile::tempdir().unwrap();
-    let auth_manager =
-        std::sync::Arc::new(AuthManager::new(temp_dir.path(), GrokComConfig::default()));
+    let auth_manager = std::sync::Arc::new(AuthManager::new(GrokComConfig::default()));
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let gateway = GatewaySender::new(tx);
     let cfg = AgentConfig::default();
@@ -2856,6 +2825,42 @@ async fn workflows_stop_route_stops_the_run_through_the_sessions_request_service
         .expect_err("unknown session is a JSON-RPC error");
     assert_eq!(err.code, acp::Error::invalid_params().code);
 }
+/// The agent serves only `xai.api_key`, so another method id is an unsupported parameter.
+#[test]
+fn authenticate_rejects_other_methods_as_unsupported() {
+    run_local_for_bridge_test(|| async {
+        let agent = build_minimal_agent_for_tests();
+        let err = acp::Agent::authenticate(
+            &agent,
+            acp::AuthenticateRequest::new(acp::AuthMethodId::new("cached_token")),
+        )
+        .await
+        .expect_err("cached_token is not served");
+        assert_eq!(err.code, acp::Error::invalid_params().code, "{err:?}");
+    });
+}
+/// Rehydration restored a session from the session registry, which this agent never has.
+#[test]
+fn rehydrate_is_not_an_agent_method() {
+    run_local_for_bridge_test(|| async {
+        let agent = build_minimal_agent_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let request = acp::ExtRequest::new(
+            "x.ai/session/rehydrate",
+            serde_json::value::to_raw_value(&serde_json::json!({
+                "sessionId": "rehydrate-sess",
+                "sourceCwd": dir.path().join("wt").to_string_lossy(),
+                "repoRoot": dir.path().to_string_lossy(),
+            }))
+            .unwrap()
+            .into(),
+        );
+        let err = acp::Agent::ext_method(&agent, request)
+            .await
+            .expect_err("rehydrate is not served");
+        assert_eq!(err.code, acp::Error::method_not_found().code, "{err:?}");
+    });
+}
 #[test]
 #[serial_test::serial]
 fn initialize_advertises_plugin_dirs_and_workflow_control() {
@@ -2892,18 +2897,6 @@ async fn session_usage_dead_chat_state_actor_fails_closed() {
             .expect_err("dead chat-state actor");
     assert_eq!(err.code, acp::Error::internal_error().code);
 }
-fn build_agent_with_auth(auth: xai_grok_login::GrokAuth) -> MvpAgent {
-    use crate::agent::config::Config as AgentConfig;
-    use xai_grok_login::{AuthManager, GrokComConfig};
-    let temp_dir = tempfile::tempdir().unwrap();
-    let auth_manager =
-        std::sync::Arc::new(AuthManager::new(temp_dir.path(), GrokComConfig::default()));
-    auth_manager.hot_swap(auth);
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let gateway = GatewaySender::new(tx);
-    let cfg = AgentConfig::default();
-    MvpAgent::new(gateway, &cfg, auth_manager, None, None).expect("valid test config")
-}
 /// Regression: boot-time plugin discovery is deferred past ACP `initialize`, so the shared plugin registry starts empty. `resolve_mcp_servers` reads that snapshot to merge plugin-contributed MCP servers into a new session.
 /// Without lazy population the servers silently vanished until an explicit `/plugins reload`. `ensure_plugin_registry` must build the snapshot on first use.
 #[tokio::test]
@@ -2925,9 +2918,7 @@ async fn ensure_plugin_registry_lazily_populates_snapshot() {
         r#"{"mcpServers":{"regr-srv":{"command":"echo","args":["hi"]}}}"#,
     )
     .unwrap();
-    let auth_home = tempfile::tempdir().unwrap();
-    let auth_manager =
-        std::sync::Arc::new(AuthManager::new(auth_home.path(), GrokComConfig::default()));
+    let auth_manager = std::sync::Arc::new(AuthManager::new(GrokComConfig::default()));
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let gateway = GatewaySender::new(tx);
     let mut cfg = AgentConfig::default();
@@ -3000,9 +2991,7 @@ async fn shared_plugin_registry_snapshot_reads_plugins_config_from_disk() {
     git2::Repository::init(repo.path()).unwrap();
     let project_config_dir = repo.path().join(".mlx-agent");
     std::fs::create_dir_all(&project_config_dir).unwrap();
-    let auth_home = tempfile::tempdir().unwrap();
-    let auth_manager =
-        std::sync::Arc::new(AuthManager::new(auth_home.path(), GrokComConfig::default()));
+    let auth_manager = std::sync::Arc::new(AuthManager::new(GrokComConfig::default()));
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let gateway = GatewaySender::new(tx);
     let mut cfg = AgentConfig::default();
@@ -3034,7 +3023,7 @@ async fn shared_plugin_registry_snapshot_reads_plugins_config_from_disk() {
 }
 /// Scaffolding for the session-less `x.ai/plugins/reload` regressions: a hermetic GROK_HOME, the
 /// folder-trust feature in its release-build default (`GROK_FOLDER_TRUST` unset), and an agent whose
-/// launch dir is `repo` (captured from the process cwd at construction, so callers hold `serial`).
+/// launch dir is `repo`. The env is process-wide, so callers hold `serial`.
 struct ReloadHarness {
     _env: Vec<xai_grok_test_support::EnvGuard>,
     _home: tempfile::TempDir,
@@ -3052,20 +3041,14 @@ impl ReloadHarness {
             EnvGuard::unset("GROK_FOLDER_TRUST"),
             EnvGuard::set(xai_grok_version::TEST_VERSION_ENV, "0.0.0-sim"),
         ];
-        let previous_cwd = std::env::current_dir().unwrap();
-        std::env::set_current_dir(repo).unwrap();
         let auth_home = tempfile::tempdir().unwrap();
-        let auth_manager =
-            std::sync::Arc::new(AuthManager::new(auth_home.path(), GrokComConfig::default()));
+        let auth_manager = std::sync::Arc::new(AuthManager::new(GrokComConfig::default()));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let agent = MvpAgent::new(GatewaySender::new(tx), cfg, auth_manager, None, None)
+        let mut agent = MvpAgent::new(GatewaySender::new(tx), cfg, auth_manager, None, None)
             .expect("valid test config");
-        std::env::set_current_dir(previous_cwd).unwrap();
-        assert_eq!(
-            dunce::canonicalize(&agent.launch_cwd).unwrap(),
-            dunce::canonicalize(repo).unwrap(),
-            "agent must have captured the repo as its launch dir"
-        );
+        // Set on the agent, never through the process cwd: an agent another test builds meanwhile
+        // would launch in `repo` and record its own trust verdict for it.
+        agent.launch_cwd = repo.to_path_buf();
         Self {
             _env: env,
             _home: home,
@@ -3225,6 +3208,10 @@ async fn lazy_registry_build_resolves_real_remote_trust_before_reading_disk_conf
 }
 mod list_running_heal_tests;
 #[cfg(unix)]
+mod mcp_auth_status_tests;
+#[cfg(unix)]
+mod mcp_delete_tests;
+#[cfg(unix)]
 mod process_scope_reclaim;
 mod session_rename_tests;
 mod session_resume_close_tests;
@@ -3377,9 +3364,7 @@ async fn headless_residents_are_excluded_from_snapshots_and_deltas() {
     use crate::agent::config::Config as AgentConfig;
     use crate::agent::roster::RosterActivity;
     use xai_grok_login::{AuthManager, GrokComConfig};
-    let temp_dir = tempfile::tempdir().unwrap();
-    let auth_manager =
-        std::sync::Arc::new(AuthManager::new(temp_dir.path(), GrokComConfig::default()));
+    let auth_manager = std::sync::Arc::new(AuthManager::new(GrokComConfig::default()));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let gateway = GatewaySender::new(tx);
     let agent = MvpAgent::new(gateway, &AgentConfig::default(), auth_manager, None, None)
@@ -3398,9 +3383,7 @@ async fn push_roster_activity_delta_broadcasts_overridden_activity() {
     use crate::agent::config::Config as AgentConfig;
     use crate::agent::roster::RosterActivity;
     use xai_grok_login::{AuthManager, GrokComConfig};
-    let temp_dir = tempfile::tempdir().unwrap();
-    let auth_manager =
-        std::sync::Arc::new(AuthManager::new(temp_dir.path(), GrokComConfig::default()));
+    let auth_manager = std::sync::Arc::new(AuthManager::new(GrokComConfig::default()));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let gateway = GatewaySender::new(tx);
     let cfg = AgentConfig::default();
@@ -3494,6 +3477,7 @@ fn find_model_by_id_prefers_key_then_falls_back_to_slug() {
         env_key: None,
         auth_provider: None,
         api_base_url: None,
+        api_key_slot: None,
     };
     let mut models = indexmap::IndexMap::new();
     models.insert("a".to_string(), entry("target"));
@@ -3653,31 +3637,6 @@ fn on_demand_enabled_from_remote_settings() {
     let rs: crate::util::config::RemoteSettings = serde_json::from_value(json).unwrap();
     assert_eq!(rs.on_demand_enabled, None);
 }
-/// Regression for a 401 sequence seen in production. After a long idle window, the auth manager may have no live token by the time `session/new` runs.
-/// For session-based auth methods we MUST still report `SessionToken` so chat_state credentials retain the session-token shape. `try_refresh_session_token` then runs on the next prompt instead of early-returning.
-#[tokio::test(flavor = "current_thread")]
-async fn auth_type_session_based_no_current_returns_session_token() {
-    for method_id in [
-        crate::agent::auth_method::CACHED_TOKEN_AUTH_METHOD_ID,
-        crate::agent::auth_method::GROK_COM_METHOD_ID,
-        crate::agent::auth_method::OIDC_METHOD_ID,
-    ] {
-        let agent = build_minimal_agent_for_tests();
-        agent.set_auth_method(acp::AuthMethodId::new(method_id));
-        assert!(
-            agent.auth_manager.current().is_none(),
-            "{method_id}: precondition: AuthManager has no current token",
-        );
-        assert_eq!(
-            agent.auth_type(),
-            xai_chat_state::AuthType::SessionToken,
-            "{method_id}: session-based auth must report SessionToken even \
-                 without a live token -- otherwise chat_state gets locked into \
-                 auth_type = ApiKey and try_refresh_session_token will skip \
-                 every subsequent refresh attempt.",
-        );
-    }
-}
 /// BYOK guard. Users with `xai.api_key` must continue to report `ApiKey` regardless of live-token state.
 /// BYOK sessions have nothing to refresh.
 /// Reporting `SessionToken` would route through cli-chat-proxy paths (image_gen / video_gen base_url) that don't apply to BYOK keys.
@@ -3703,80 +3662,6 @@ async fn auth_type_no_method_id_no_current_returns_api_key() {
     assert!(agent.auth_method_id.load().is_none());
     assert!(agent.auth_manager.current().is_none());
     assert_eq!(agent.auth_type(), xai_chat_state::AuthType::ApiKey,);
-}
-/// Minimal agent whose `grok_com_config` sets `disable_api_key_auth = true`.
-fn build_agent_with_api_key_auth_disabled() -> MvpAgent {
-    use crate::agent::config::Config as AgentConfig;
-    use xai_grok_login::{AuthManager, GrokComConfig};
-    let temp_dir = tempfile::tempdir().unwrap();
-    let auth_manager =
-        std::sync::Arc::new(AuthManager::new(temp_dir.path(), GrokComConfig::default()));
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let gateway = GatewaySender::new(tx);
-    let mut cfg = AgentConfig::default();
-    cfg.grok_com_config.disable_api_key_auth = Some(true);
-    MvpAgent::new(gateway, &cfg, auth_manager, None, None).expect("valid test config")
-}
-/// Deployment-key / managed-config user: `XAI_API_KEY` resolves and the kill switch is off.
-/// A dead `cached_token` MUST then fall through to `xai.api_key` (no browser).
-/// This is the exact regression the fallthrough fixes.
-#[tokio::test(flavor = "current_thread")]
-#[serial_test::serial]
-async fn cached_token_fallthrough_prefers_api_key_for_deployment_key() {
-    use crate::agent::auth_method::{XAI_API_KEY_ENV_VAR, XAI_API_KEY_METHOD_ID};
-    use xai_grok_test_support::EnvGuard;
-    let _lockdown = EnvGuard::unset("GROK_DISABLE_API_KEY_AUTH");
-    let _key = EnvGuard::set(XAI_API_KEY_ENV_VAR, "test-deployment-key");
-    let agent = build_minimal_agent_for_tests();
-    assert_eq!(
-        agent
-            .cached_token_fallthrough_method_id()
-            .as_ref()
-            .map(|id| id.0.as_ref()),
-        Some(XAI_API_KEY_METHOD_ID),
-        "deployment-key user (XAI_API_KEY set, no kill switch) must fall \
-         through to xai.api_key on a dead cached_token -- not interactive login",
-    );
-}
-/// In the local MLX build, `api_key_auth_disabled()` is always `false`, so `XAI_API_KEY`
-/// still falls through to `xai.api_key` even if `disable_api_key_auth = true` is present in config.
-#[tokio::test(flavor = "current_thread")]
-#[serial_test::serial]
-async fn cached_token_fallthrough_keeps_api_key_in_mlx_build() {
-    use crate::agent::auth_method::{XAI_API_KEY_ENV_VAR, XAI_API_KEY_METHOD_ID};
-    use xai_grok_test_support::EnvGuard;
-    let _lockdown = EnvGuard::unset("GROK_DISABLE_API_KEY_AUTH");
-    let _key = EnvGuard::set(XAI_API_KEY_ENV_VAR, "test-deployment-key");
-    let agent = build_agent_with_api_key_auth_disabled();
-    assert_eq!(
-        agent
-            .cached_token_fallthrough_method_id()
-            .as_ref()
-            .map(|id| id.0.as_ref()),
-        Some(XAI_API_KEY_METHOD_ID),
-    );
-}
-/// No advertiseable credentials at all (no env key, no kill switch): the user genuinely needs to log in.
-/// The fallthrough is interactive `grok.com`.
-#[tokio::test(flavor = "current_thread")]
-#[serial_test::serial]
-async fn cached_token_fallthrough_falls_to_grok_com_without_credentials() {
-    use crate::agent::auth_method::{
-        GROK_COM_METHOD_ID, LEGACY_XAI_API_KEY_ENV_VAR, XAI_API_KEY_ENV_VAR,
-    };
-    use xai_grok_test_support::EnvGuard;
-    let _lockdown = EnvGuard::unset("GROK_DISABLE_API_KEY_AUTH");
-    let _new = EnvGuard::unset(XAI_API_KEY_ENV_VAR);
-    let _legacy = EnvGuard::unset(LEGACY_XAI_API_KEY_ENV_VAR);
-    let agent = build_minimal_agent_for_tests();
-    assert_eq!(
-        agent
-            .cached_token_fallthrough_method_id()
-            .as_ref()
-            .map(|id| id.0.as_ref()),
-        Some(GROK_COM_METHOD_ID),
-        "no API-key creds and no kill switch -> interactive grok.com login",
-    );
 }
 #[tokio::test]
 async fn data_collection_and_analytics_disabled_in_mlx_build() {
@@ -3809,7 +3694,7 @@ fn enable_trace_upload_config(agent: &MvpAgent) {
 }
 #[tokio::test]
 async fn product_analytics_disabled_when_telemetry_off() {
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth::test_default());
+    let agent = build_minimal_agent_for_tests();
     agent.cfg.borrow_mut().features.telemetry = Some(crate::agent::config::TelemetryMode::Disabled);
     assert!(!agent.product_analytics_enabled());
 }
@@ -3832,14 +3717,14 @@ async fn search_index_honors_the_session_search_feature() {
     let (_home, _env) = search_index_env();
     {
         let _off = xai_grok_test_support::EnvGuard::set("GROK_SESSION_SEARCH", "0");
-        let agent = build_agent_with_auth(xai_grok_login::GrokAuth::test_default());
+        let agent = build_minimal_agent_for_tests();
         agent.decide_search_index();
         assert!(
             matches!(agent.search_index(), IndexDecision::Off),
             "the switch is off, so this process keeps no index"
         );
     }
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth::test_default());
+    let agent = build_minimal_agent_for_tests();
     agent.decide_search_index();
     assert!(
         matches!(agent.search_index(), IndexDecision::On(_)),
@@ -3850,7 +3735,7 @@ async fn search_index_honors_the_session_search_feature() {
 #[serial_test::serial]
 async fn search_before_the_decision_asks_the_caller_to_retry() {
     let (_home, _env) = search_index_env();
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth::test_default());
+    let agent = build_minimal_agent_for_tests();
     assert!(
         matches!(agent.search_index(), IndexDecision::Pending),
         "precondition: nothing has decided yet"
@@ -3879,7 +3764,7 @@ async fn search_before_the_decision_asks_the_caller_to_retry() {
 #[serial_test::serial]
 async fn kill_switch_after_the_decision_leaves_the_index_up() {
     let (_home, _env) = search_index_env();
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth::test_default());
+    let agent = build_minimal_agent_for_tests();
     agent.cfg.borrow_mut().remote_settings = Some(crate::util::config::RemoteSettings {
         session_search: Some(true),
         ..Default::default()
@@ -3904,7 +3789,7 @@ async fn kill_switch_after_the_decision_leaves_the_index_up() {
 #[serial_test::serial]
 async fn session_opened_before_the_decision_sees_it_land() {
     let (_home, _env) = search_index_env();
-    let agent = build_agent_with_auth(xai_grok_login::GrokAuth::test_default());
+    let agent = build_minimal_agent_for_tests();
     let held_by_a_session = agent.search_index_cell();
     assert!(
         matches!(held_by_a_session.decision(), IndexDecision::Pending),
@@ -4362,7 +4247,9 @@ fn chat_session_spawn_options_matches_thin_profile() {
 }
 /// Drives the real `session/new` path so a later `load_session_inner` is a genuine attach.
 async fn new_root_session(agent: &MvpAgent, cwd: &std::path::Path) -> acp::SessionId {
-    agent.set_auth_method(acp::AuthMethodId::new("cached_token"));
+    agent.set_auth_method(acp::AuthMethodId::new(
+        crate::agent::auth_method::XAI_API_KEY_METHOD_ID,
+    ));
     let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
         acp::ClientCapabilities::new()
             .fs(acp::FileSystemCapabilities::new())
@@ -4418,6 +4305,7 @@ async fn drain_persistence(agent: &MvpAgent, sid: &acp::SessionId) {
         .expect("flush succeeds");
 }
 #[test]
+#[serial_test::parallel]
 fn new_session_registers_root_identity() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
@@ -4499,6 +4387,7 @@ fn new_session_registers_root_identity() {
     });
 }
 #[test]
+#[serial_test::parallel]
 fn new_session_records_setup_phases_for_bisection() {
     xai_grok_telemetry::unified_log::redirect_to_temp_for_tests();
     run_local_for_bridge_test(|| async {
@@ -4529,6 +4418,7 @@ fn new_session_records_setup_phases_for_bisection() {
     });
 }
 #[test]
+#[serial_test::parallel]
 fn cold_load_stamps_identity_exactly_once() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
@@ -4561,6 +4451,7 @@ async fn assert_toolset_released(
     }
 }
 #[test]
+#[serial_test::parallel]
 fn failed_identity_stamp_fails_the_cold_load_closed() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
@@ -4610,6 +4501,7 @@ fn failed_identity_stamp_fails_the_cold_load_closed() {
 /// The binding follows the registry's decision: an install the registry refuses never touches the
 /// workspace map, whether the id was closed or superseded while its actor was spawning.
 #[test]
+#[serial_test::parallel]
 fn stale_install_takes_no_workspace_binding() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
@@ -4674,6 +4566,7 @@ fn stale_install_takes_no_workspace_binding() {
 /// result is acted on. A bind from the loser's spawn would replace the winner's live binding and
 /// its rollback would then unmap it; the loser must never reach the workspace map at all.
 #[test]
+#[serial_test::parallel]
 fn stale_install_never_binds_over_the_winners_workspace_session() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
@@ -4722,6 +4615,7 @@ fn stale_install_never_binds_over_the_winners_workspace_session() {
     });
 }
 #[test]
+#[serial_test::parallel]
 fn stamp_rollback_leaves_an_overlapping_attach_binding_intact() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
@@ -4765,6 +4659,7 @@ fn stamp_rollback_leaves_an_overlapping_attach_binding_intact() {
 /// No second `session/load` can bind here (one that starts before the install refuses it, one that
 /// starts after adopts it), so the re-bind goes through the workspace directly.
 #[test]
+#[serial_test::parallel]
 fn stamp_rollback_leaves_a_binding_taken_during_the_stamp_intact() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
@@ -4890,6 +4785,7 @@ async fn adopting_attach_fails_with_the_stamp(
     agent.remove_session(&sid);
 }
 #[test]
+#[serial_test::parallel]
 fn adopting_attach_waits_for_the_installed_actors_stamp() {
     run_local_for_bridge_test(|| adopting_attach_fails_with_the_stamp(async |_, _| {}));
 }
@@ -4931,6 +4827,7 @@ async fn install_then_settle_ahead_of_the_stamp(
 /// `Failed` against a record a superseding guard already settled: no guard is left, so the record
 /// withdraws itself the way a cold attach that produced nothing does, entry and all.
 #[test]
+#[serial_test::parallel]
 fn stamp_failure_on_a_settled_resident_releases_the_entry() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
@@ -4968,6 +4865,7 @@ fn stamp_failure_on_a_settled_resident_releases_the_entry() {
     });
 }
 #[test]
+#[serial_test::parallel]
 fn stamp_landing_on_a_settled_resident_publishes_it_once() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
@@ -5013,6 +4911,7 @@ fn stamp_landing_on_a_settled_resident_publishes_it_once() {
 /// A load cancelled with its actor installed and its stamp unresolved must withdraw that actor
 /// itself: a `Pending` slot nobody resolves would make every later adopter wait it out.
 #[test]
+#[serial_test::parallel]
 fn a_cancelled_installer_withdraws_its_unstamped_actor() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
@@ -5117,6 +5016,7 @@ fn a_cancelled_installers_thread_stays_tracked_beside_the_displaced_one() {
 /// on the real path, and its install takes that slot: the displaced thread must be retired for the
 /// sweep, not dropped with its `JoinHandle`.
 #[test]
+#[serial_test::parallel]
 fn a_cancelled_installer_retires_its_thread_when_a_reinstall_takes_the_slot() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
@@ -5222,12 +5122,15 @@ fn a_cancelled_installer_retires_its_thread_when_a_reinstall_takes_the_slot() {
     });
 }
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::parallel]
 async fn spawn_seeds_root_conversation_group_in_turn_config() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
             let agent = build_minimal_agent_for_tests();
-            agent.set_auth_method(acp::AuthMethodId::new("cached_token"));
+            agent.set_auth_method(acp::AuthMethodId::new(
+                crate::agent::auth_method::XAI_API_KEY_METHOD_ID,
+            ));
             let temp_dir = tempfile::tempdir().expect("temp session cwd");
             let cwd = xai_grok_paths::AbsPathBuf::new(temp_dir.path().to_path_buf())
                 .expect("absolute temp session cwd");
@@ -5285,7 +5188,9 @@ async fn active_session_lease_follows_actor_lifetime() {
     local
         .run_until(async {
             let agent = build_minimal_agent_for_tests();
-            agent.set_auth_method(acp::AuthMethodId::new("cached_token"));
+            agent.set_auth_method(acp::AuthMethodId::new(
+                crate::agent::auth_method::XAI_API_KEY_METHOD_ID,
+            ));
             let temp_dir = tempfile::tempdir().expect("temp session cwd");
             let cwd = xai_grok_paths::AbsPathBuf::new(temp_dir.path().to_path_buf())
                 .expect("absolute temp session cwd");
@@ -5664,7 +5569,7 @@ async fn drive_disconnect_many(agent: &MvpAgent, sids: &[&acp::SessionId]) {
         .expect("evict_sessions notification must be handled");
 }
 /// Drive `x.ai/session/close` through the real `ext_method` dispatch (`ext_method`, then `handlers::session::handle`, then `handle_session_close`).
-/// This exercises the exact production path that finalizes the replica.
+/// This exercises the production close path.
 async fn drive_close(agent: &MvpAgent, session_id: &str) -> Result<acp::ExtResponse, acp::Error> {
     use acp::Agent as _;
     let params = serde_json::json!({ "sessionId": session_id });
@@ -5925,9 +5830,9 @@ async fn ext_notification_queue_edit_survives_dropped_actor_mailbox() {
         .expect("queue edit must not error when the session actor mailbox is gone");
 }
 /// No-evict keystone: a client disconnecting mid-turn must NOT destroy the session. The actor stays resident and no `Shutdown` is sent.
-/// The resident session's command channel still **delivers** commands, so a reconnecting `session/load` can keep driving the turn. `finalize()` is NOT called on a mere disconnect.
+/// The resident session's command channel still **delivers** commands, so a reconnecting `session/load` can keep driving the turn.
 #[test]
-fn disconnect_keeps_live_session_resident_without_finalize() {
+fn disconnect_keeps_live_session_resident() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
         let sid = acp::SessionId::new("sess-live");
@@ -5961,10 +5866,6 @@ fn disconnect_keeps_live_session_resident_without_finalize() {
                 Ok(TestSessionCommand::ResetPermissionState)
             ),
             "the resident session's receiver must observe the delivered command"
-        );
-        assert!(
-            agent.finalize_spy.borrow().is_empty(),
-            "finalize() must NOT fire on client disconnect"
         );
         assert_eq!(
             agent.session_live_state_for(&sid),
@@ -6049,9 +5950,9 @@ fn remove_session_keeps_a_running_thread_tracked() {
     });
 }
 /// Idle-unload stub (memory bound) and its supervisor interaction. A *fully idle* session is unloaded to disk on disconnect (actor `Shutdown`, handle dropped).
-/// The `SessionThread` is **retained** for `drain_old_session_thread`. It is not finalized, and once the kept thread finishes the supervisor reaps it as a *clean* exit, never `DeadFailed`.
+/// The `SessionThread` is **retained** for `drain_old_session_thread`. Once the kept thread finishes the supervisor reaps it as a *clean* exit, never `DeadFailed`.
 #[test]
-fn disconnect_unloads_idle_session_without_finalize() {
+fn disconnect_unloads_idle_session() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
         let sid = acp::SessionId::new("sess-idle");
@@ -6082,10 +5983,6 @@ fn disconnect_unloads_idle_session_without_finalize() {
         assert!(
             matches!(shutdown, TestSessionCommand::Shutdown(_)),
             "idle-unload must send SessionCommand::Shutdown"
-        );
-        assert!(
-            agent.finalize_spy.borrow().is_empty(),
-            "idle-unload on disconnect must NOT finalize the cloud replica"
         );
         assert_eq!(
             agent.session_live_state_for(&sid),
@@ -6287,10 +6184,6 @@ fn disconnect_mixed_batch_keeps_busy_unloads_idle() {
             ),
             "the busy session must not be sent Shutdown in a mixed batch"
         );
-        assert!(
-            agent.finalize_spy.borrow().is_empty(),
-            "neither batch outcome may finalize on a mere disconnect"
-        );
     });
 }
 /// The bounded `session_live_state` map does not grow without bound across repeated create/close cycles.
@@ -6318,9 +6211,9 @@ fn session_live_state_map_is_bounded_across_cycles() {
         );
     });
 }
-/// Finalize fires on a genuine terminal close, driven through the real `x.ai/session/close` dispatch rather than the internal helper.
+/// A genuine terminal close, driven through the real `x.ai/session/close` dispatch rather than the internal helper, cancels the turn and removes the session.
 #[test]
-fn explicit_close_finalizes_the_replica() {
+fn explicit_close_removes_the_session() {
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
         let sid = acp::SessionId::new("sess-close");
@@ -6330,10 +6223,6 @@ fn explicit_close_finalizes_the_replica() {
         drive_close(&agent, "no-such-session")
             .await
             .expect("close of a missing session must succeed as a no-op");
-        assert!(
-            agent.finalize_spy.borrow().is_empty(),
-            "closing a missing session must NOT finalize"
-        );
         drive_close(&agent, sid.0.as_ref())
             .await
             .expect("session close must be handled");
@@ -6371,11 +6260,6 @@ fn explicit_close_finalizes_the_replica() {
              turn; a graceful one would let the turn answer EndTurn as the \
              actor tears down"
         );
-        assert_eq!(
-            agent.finalize_spy.borrow().as_slice(),
-            &[sid.0.to_string()],
-            "explicit close must finalize the cloud replica exactly once"
-        );
         assert!(
             !agent.is_resident(&sid),
             "explicit close removes the session"
@@ -6396,7 +6280,7 @@ fn explicit_close_finalizes_the_replica() {
     });
 }
 /// Join-handle supervisor: a *resident* actor that panics is reaped promptly. It is removed from `sessions`/`session_threads` and demoted to `DeadFailed` (seen via the roster delta; the live-state entry is dropped).
-/// It is NOT finalized (the conversation persists). Polls in real time (the panic unwinds on a real OS thread, independent of the tokio clock); the reap lands within a few supervisor ticks.
+/// Polls in real time (the panic unwinds on a real OS thread, independent of the tokio clock); the reap lands within a few supervisor ticks.
 /// The injected-panic backtrace on stderr is expected and harmless.
 #[test]
 fn supervisor_reaps_panicked_resident_actor() {
@@ -6440,15 +6324,10 @@ fn supervisor_reaps_panicked_resident_actor() {
                 .any(|(id, st)| id == sid.0.as_ref() && *st == SessionLiveState::DeadFailed),
             "a reaped resident actor must emit a DeadFailed roster delta"
         );
-        assert!(
-            agent.finalize_spy.borrow().is_empty(),
-            "reaping a dead actor must NOT finalize (conversation persists)"
-        );
     });
 }
-/// Agent with pre-loaded auth, a gateway receiver (to assert emitted notifications), and the proxy URL pointed at a mock `/v1/settings`.
-pub(super) fn build_agent_with_auth_and_proxy(
-    auth: xai_grok_login::GrokAuth,
+/// Agent with a gateway receiver (to assert emitted notifications) and the proxy URL pointed at a mock `/v1/settings`.
+pub(super) fn build_agent_with_proxy(
     proxy_url: String,
     mode: crate::agent::config::AgentMode,
 ) -> (
@@ -6457,10 +6336,7 @@ pub(super) fn build_agent_with_auth_and_proxy(
 ) {
     use crate::agent::config::Config as AgentConfig;
     use xai_grok_login::{AuthManager, GrokComConfig};
-    let temp_dir = tempfile::tempdir().unwrap();
-    let auth_manager =
-        std::sync::Arc::new(AuthManager::new(temp_dir.path(), GrokComConfig::default()));
-    auth_manager.hot_swap(auth);
+    let auth_manager = std::sync::Arc::new(AuthManager::new(GrokComConfig::default()));
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let gateway = GatewaySender::new(tx);
     let mut cfg = AgentConfig {
@@ -6526,9 +6402,7 @@ fn build_agent_with_gateway_rx() -> (
 ) {
     use crate::agent::config::Config as AgentConfig;
     use xai_grok_login::{AuthManager, GrokComConfig};
-    let temp_dir = tempfile::tempdir().unwrap();
-    let auth_manager =
-        std::sync::Arc::new(AuthManager::new(temp_dir.path(), GrokComConfig::default()));
+    let auth_manager = std::sync::Arc::new(AuthManager::new(GrokComConfig::default()));
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let gateway = GatewaySender::new(tx);
     let cfg = AgentConfig::default();
@@ -7343,11 +7217,7 @@ mod soft_default_settings_emit {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                let temp_dir = tempfile::tempdir().unwrap();
-                let auth_manager = std::sync::Arc::new(AuthManager::new(
-                    temp_dir.path(),
-                    GrokComConfig::default(),
-                ));
+                let auth_manager = std::sync::Arc::new(AuthManager::new(GrokComConfig::default()));
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                 let gateway = GatewaySender::new(tx);
                 let cfg = AgentConfig {
@@ -7603,12 +7473,15 @@ fn user_message_echo_session_meta_outranks_the_client_that_started_the_process()
 /// while `spawn_session_on_thread(...).await` is pending, concurrent ACP requests (e.g. model
 /// reload calling `self.cfg.borrow_mut()`) must succeed without panicking.
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::parallel]
 async fn spawn_and_register_session_releases_cfg_borrow_before_await() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
             let agent = build_minimal_agent_for_tests();
-            agent.set_auth_method(acp::AuthMethodId::new("cached_token"));
+            agent.set_auth_method(acp::AuthMethodId::new(
+                crate::agent::auth_method::XAI_API_KEY_METHOD_ID,
+            ));
             let temp_dir = tempfile::tempdir().expect("temp session cwd");
             let cwd = xai_grok_paths::AbsPathBuf::new(temp_dir.path().to_path_buf())
                 .expect("absolute temp session cwd");

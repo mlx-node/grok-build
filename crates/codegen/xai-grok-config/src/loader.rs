@@ -13,16 +13,14 @@ fn parse_toml_source(path: &Path, source: &str) -> std::io::Result<toml::Value> 
     if source.trim().is_empty() {
         return Ok(toml::Value::Table(toml::map::Map::new()));
     }
-    toml::from_str::<toml::Value>(source).map_err(|e| {
-        // The detail is built from the span, never from Display: Display echoes the offending source line, which may carry a secret
-        // Safe to log and to return to a client
-        let detail = toml_error_detail(source, &e);
-        tracing::error!(file = %path.display(), "config toml has syntax errors: {detail}");
-        std::io::Error::other(detail)
+    crate::toml_de::parse_value(source).map_err(|error| {
+        tracing::error!(file = %path.display(), "config toml has syntax errors: {error}");
+        std::io::Error::other(error)
     })
 }
 
-/// Load and parse a TOML file, expanding `$VAR` references. Empty table if absent.
+/// Load and parse a TOML file, expanding `$VAR` references (see [`expand_env_vars_in_config`]).
+/// Empty table if absent.
 pub fn load_toml_file(path: &Path) -> std::io::Result<toml::Value> {
     let mut v = match std::fs::read_to_string(path) {
         Ok(s) => parse_toml_source(path, &s)?,
@@ -34,42 +32,8 @@ pub fn load_toml_file(path: &Path) -> std::io::Result<toml::Value> {
             return Err(e);
         }
     };
-    expand_env_vars_in_toml(&mut v);
+    expand_env_vars_in_config(&mut v);
     Ok(v)
-}
-
-/// A snippet-free description of a TOML parse error: `"TOML parse error at line L, column C: <what>"` (or just the message when there's no span).
-/// Never includes the offending source line (`Display` echoes it and it may carry a secret), so this is safe to log or return to a client.
-/// Shared with the trace `config_files` artifact so the redaction rule lives in one place.
-pub fn toml_error_detail(src: &str, e: &toml::de::Error) -> String {
-    match e.span() {
-        Some(span) => {
-            let (line, col) = line_col(src, span.start);
-            format!(
-                "TOML parse error at line {line}, column {col}: {}",
-                e.message()
-            )
-        }
-        None => e.message().to_owned(),
-    }
-}
-
-/// 1-based (line, column) of a byte offset within `src`.
-fn line_col(src: &str, byte: usize) -> (usize, usize) {
-    let mut line = 1;
-    let mut col = 1;
-    for (i, ch) in src.char_indices() {
-        if i >= byte {
-            break;
-        }
-        if ch == '\n' {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
-        }
-    }
-    (line, col)
 }
 
 /// [`load_toml_file`] plus that layer's `[[version_overrides]]`.
@@ -561,6 +525,43 @@ pub fn expand_env_vars_in_toml(value: &mut toml::Value) {
     }
 }
 
+/// [`expand_env_vars_in_toml`] for a config file, except the strings of each server under an
+/// `mcp_servers` table, at any depth, that a server build expands
+/// ([`crate::mcp_server_config::EXPANDED_WHEN_BUILT`]).
+pub fn expand_env_vars_in_config(value: &mut toml::Value) {
+    match value {
+        toml::Value::Table(table) => {
+            for (key, item) in table.iter_mut() {
+                match item {
+                    toml::Value::Table(servers) if key == "mcp_servers" => {
+                        servers
+                            .iter_mut()
+                            .for_each(|(_, server)| expand_mcp_server_strings(server));
+                    }
+                    _ => expand_env_vars_in_config(item),
+                }
+            }
+        }
+        toml::Value::Array(items) => items.iter_mut().for_each(expand_env_vars_in_config),
+        _ => expand_env_vars_in_toml(value),
+    }
+}
+
+fn expand_mcp_server_strings(server: &mut toml::Value) {
+    let toml::Value::Table(fields) = server else {
+        expand_env_vars_in_toml(server);
+        return;
+    };
+    for (key, item) in fields.iter_mut() {
+        // These strings are expanded when a server is built from them, and setup values once they
+        // are put into them; expanding here too would read `$$` twice
+        if key != "setup" && !crate::mcp_server_config::EXPANDED_WHEN_BUILT.contains(&key.as_str())
+        {
+            expand_env_vars_in_toml(item);
+        }
+    }
+}
+
 /// Expand `$VAR` / `${VAR}` in a single string.
 pub fn expand_env_vars_in_string(input: &str) -> String {
     let context = |name: &str| std::env::var(name).ok();
@@ -887,6 +888,112 @@ mod tests {
             Some("from_file")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every string of a config file is expanded when it is read, except the MCP server strings
+    /// a server build expands, under `mcp_servers` at any depth (a `[[version_overrides]]` patch
+    /// too).
+    #[test]
+    fn a_config_file_leaves_the_server_strings_a_build_expands() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(USER_CONFIG_FILENAME);
+        write(
+            dir.path(),
+            USER_CONFIG_FILENAME,
+            r#"
+note = "${HOME}"
+
+[mcp_servers.gh]
+command = "${HOME}/gh"
+args = ["${HOME}"]
+env = { A = "${HOME}" }
+oauth_client_id = "${HOME}"
+oauth = { clientId = "${HOME}" }
+
+[[version_overrides]]
+minimum_version = "0.0.0"
+[version_overrides.mcp_servers.api]
+url = "${HOME}/mcp"
+headers = { H = "${HOME}" }
+oauth_client_id = "${HOME}"
+"#,
+        );
+        let home = std::env::var("HOME").expect("tests run with HOME set");
+
+        let loaded = load_toml_file(&path).unwrap();
+
+        let at = |keys: &[&str]| {
+            keys.iter()
+                .try_fold(&loaded, |value, key| match key.parse::<usize>() {
+                    Ok(index) => value.get(index),
+                    Err(_) => value.get(*key),
+                })
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+        };
+        let expanded = Some(home);
+        let written = Some("${HOME}".to_owned());
+        assert_eq!(expanded, at(&["note"]));
+        assert_eq!(
+            Some("${HOME}/gh".to_owned()),
+            at(&["mcp_servers", "gh", "command"])
+        );
+        assert_eq!(written, at(&["mcp_servers", "gh", "args", "0"]));
+        assert_eq!(written, at(&["mcp_servers", "gh", "env", "A"]));
+        assert_eq!(expanded, at(&["mcp_servers", "gh", "oauth_client_id"]));
+        assert_eq!(expanded, at(&["mcp_servers", "gh", "oauth", "clientId"]));
+        let api = ["version_overrides", "0", "mcp_servers", "api"];
+        assert_eq!(
+            Some("${HOME}/mcp".to_owned()),
+            at(&[&api[..], &["url"]].concat())
+        );
+        assert_eq!(written, at(&[&api[..], &["headers", "H"]].concat()));
+        assert_eq!(expanded, at(&[&api[..], &["oauth_client_id"]].concat()));
+    }
+
+    /// A setup value is put into the server's URL before the build expands it, so `$$` in it is
+    /// one `$`, as in `.mcp.json`.
+    #[test]
+    fn a_setup_value_in_a_config_file_is_expanded_once() {
+        use crate::{
+            McpServerConfig, McpServerPreferences, McpServerTransportConfig, McpSetupResolution,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(USER_CONFIG_FILENAME);
+        write(
+            dir.path(),
+            USER_CONFIG_FILENAME,
+            r#"
+[mcp_servers.acme]
+urlTemplate = "{{url}}"
+[mcp_servers.acme.setup]
+fields = [{ id = "site", label = "Site", type = "select", options = [{ label = "US1", value = "us1" }] }]
+values = { url = { from = "site", map = { us1 = "https://mcp.example.com/$$HOME" } } }
+"#,
+        );
+        let loaded = load_toml_file(&path).unwrap();
+        let server = loaded
+            .get("mcp_servers")
+            .and_then(|servers| servers.get("acme"))
+            .expect("the server is loaded");
+        let config: McpServerConfig = crate::toml_de::from_value(server).unwrap();
+        let preferences = McpServerPreferences {
+            values: std::collections::HashMap::from([("site".to_owned(), "us1".to_owned())]),
+            source: None,
+            updated_at: None,
+        };
+
+        let McpSetupResolution::Resolved(mut built) = config.resolve_setup(Some(&preferences))
+        else {
+            panic!("the chosen site resolves the setup");
+        };
+        built.expand_strings(&expand_env_vars_in_string);
+
+        let McpServerTransportConfig::StreamableHttp { url, .. } = &built.transport else {
+            panic!("a URL server");
+        };
+        assert_eq!("https://mcp.example.com/$HOME", url);
     }
 
     /// The returned error keeps the parser's kind and location but never the source snippet, which can carry a secret and would reach clients.

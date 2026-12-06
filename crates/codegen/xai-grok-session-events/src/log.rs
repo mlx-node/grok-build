@@ -31,11 +31,15 @@ struct EventWriterInner {
 }
 
 impl EventWriter {
+    /// A file this creates is owner-only (`0600`) on Unix, whatever the umask; an existing file
+    /// keeps its mode.
     pub fn open(session_dir: &Path) -> Self {
         let path = session_dir.join(EVENTS_FILE);
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options
             .open(&path)
             .map_err(|e| {
                 tracing::warn!(path = %path.display(), error = %e, "failed to open {EVENTS_FILE}");
@@ -168,6 +172,43 @@ mod tests {
         assert_eq!(fourth.get("type"), Some(&serde_json::json!("turn_ended")));
         assert_eq!(fourth.get("outcome"), Some(&serde_json::json!("completed")));
         assert!(fourth.get("cancellation_category").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_event_log_is_owner_only_under_a_permissive_umask() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        // SAFETY: umask only swaps the process file-mode mask; the old mask is put back at once.
+        let previous = unsafe { libc::umask(0o000) };
+        let writer = EventWriter::open(dir.path());
+        // SAFETY: as above.
+        unsafe { libc::umask(previous) };
+        writer.emit(Event::FirstToken);
+
+        let mode = std::fs::metadata(dir.path().join(EVENTS_FILE))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(0o600, mode, "{mode:o}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_event_log_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(EVENTS_FILE);
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        EventWriter::open(dir.path()).emit(Event::FirstToken);
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(0o640, mode, "{mode:o}");
     }
 
     #[test]

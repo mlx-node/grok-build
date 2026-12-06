@@ -14,11 +14,11 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use tracing::Subscriber;
 use tracing::field::{Field, Visit};
+use tracing::{Level, Subscriber};
 use tracing_appender::non_blocking::NonBlocking;
-use tracing_subscriber::filter::{EnvFilter, LevelFilter};
-use tracing_subscriber::layer::{Context, Layer};
+use tracing_subscriber::filter::{EnvFilter, FilterExt as _, LevelFilter, filter_fn};
+use tracing_subscriber::layer::{Context, Filter, Layer};
 use tracing_subscriber::registry::LookupSpan;
 
 use crate::session_ctx::SESSION_ID_FIELD;
@@ -82,7 +82,22 @@ fn default_file_filter() -> EnvFilter {
         )
 }
 
-// Open `path` as a non-blocking flat `fmt` layer with `filter`; ansi off, target on.
+/// `filter` without the ACP SDK's TRACE spans and events: at TRACE the SDK prints every message a
+/// client sends, MCP env and header values included. Holds when `RUST_LOG` names an SDK module too.
+pub fn without_sdk_message_bodies<S>(filter: EnvFilter) -> impl Filter<S>
+where
+    S: Subscriber + for<'span> LookupSpan<'span>,
+{
+    filter.and(
+        filter_fn(|metadata| {
+            !(metadata.target().starts_with("agent_client_protocol")
+                && *metadata.level() == Level::TRACE)
+        })
+        .with_max_level_hint(LevelFilter::TRACE),
+    )
+}
+
+// Open `path` as a non-blocking flat `fmt` layer with `filter`, minus the ACP SDK's TRACE output; ansi off, target on.
 // JsonFields: the default text fields append every `span.record` to the stored span string, so a turn span re-recorded
 // once per model call grew by its whole field set each call, on every line under it. JSON merges by key, last value wins.
 fn build_file_layer<S>(path: &Path, filter: EnvFilter) -> std::io::Result<impl Layer<S>>
@@ -95,7 +110,7 @@ where
         .with_target(true)
         .with_ansi(false)
         .with_writer(non_blocking)
-        .with_filter(filter);
+        .with_filter(without_sdk_message_bodies(filter));
     Ok(fmt_layer)
 }
 
@@ -510,6 +525,64 @@ mod tests {
         }
     }
 
+    /// Records the level and target of every span and event its filter lets through.
+    #[derive(Clone, Default)]
+    struct Seen(std::sync::Arc<Mutex<Vec<String>>>);
+
+    impl<S: Subscriber> Layer<S> for Seen {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            _: &tracing::span::Id,
+            _: Context<'_, S>,
+        ) {
+            let metadata = attrs.metadata();
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("span {} {}", metadata.level(), metadata.target()));
+        }
+
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            let metadata = event.metadata();
+            self.0.lock().unwrap().push(format!(
+                "event {} {}",
+                metadata.level(),
+                metadata.target()
+            ));
+        }
+    }
+
+    #[test]
+    fn rust_log_trace_never_enables_sdk_message_bodies() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        for directives in [
+            "trace",
+            "agent_client_protocol::jsonrpc=trace,xai_grok_shell=trace",
+        ] {
+            let seen = Seen::default();
+            let subscriber = tracing_subscriber::registry().with(
+                seen.clone()
+                    .with_filter(without_sdk_message_bodies(EnvFilter::new(directives))),
+            );
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::trace_span!(target: "agent_client_protocol::jsonrpc", "into_typed_dispatch")
+                    .in_scope(|| tracing::trace!(target: "agent_client_protocol::jsonrpc", "return"));
+                tracing::debug!(target: "agent_client_protocol::jsonrpc", "sent");
+                tracing::trace!(target: "xai_grok_shell", "turn");
+            });
+            assert_eq!(
+                vec![
+                    "event DEBUG agent_client_protocol::jsonrpc",
+                    "event TRACE xai_grok_shell",
+                ],
+                *seen.0.lock().unwrap(),
+                "{directives}"
+            );
+        }
+    }
+
     #[test]
     fn build_file_layer_creates_parent_dir_and_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -566,6 +639,31 @@ mod tests {
             !line.contains("n=1") && !line.contains(r#""n":1"#),
             "{line}"
         );
+    }
+
+    #[test]
+    fn the_file_layer_keeps_sdk_trace_output_out_when_rust_log_asks_for_it() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let _lock = flush_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("debug.log");
+        let layer = build_file_layer::<tracing_subscriber::Registry>(
+            &path,
+            EnvFilter::new("agent_client_protocol=trace"),
+        )
+        .unwrap();
+        let subscriber = tracing_subscriber::registry().with(layer);
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::trace!(target: "agent_client_protocol::jsonrpc", "message body");
+            tracing::debug!(target: "agent_client_protocol::jsonrpc", "message sent");
+        });
+        crate::appender::flush_file_log_guards();
+
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(log.contains("message sent"), "{log:?}");
+        assert!(!log.contains("message body"), "{log:?}");
     }
 
     #[test]

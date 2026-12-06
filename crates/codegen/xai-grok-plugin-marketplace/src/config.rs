@@ -60,7 +60,7 @@ pub fn load_sources(config: &toml::Value) -> Vec<MarketplaceSource> {
         Some(s) => s,
         None => {
             // Try direct toml deserialization.
-            match sources_val.clone().try_into::<Vec<RawSource>>() {
+            match xai_grok_config::toml_de::from_value::<Vec<RawSource>>(sources_val) {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::warn!("failed to parse marketplace.sources: {e}");
@@ -381,6 +381,50 @@ mod tests {
             &layers.effective_config_base_without_overlay()
         ));
         assert!(!load_require_sha(&layers.effective_config_base()));
+    }
+
+    /// A source holds a git URL, which can carry a token.
+    #[test]
+    fn a_malformed_sources_list_is_logged_without_its_value() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        #[derive(Clone, Default)]
+        struct Logged(std::sync::Arc<std::sync::Mutex<String>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                struct Fields<'a>(&'a mut String);
+                impl tracing::field::Visit for Fields<'_> {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        use std::fmt::Write as _;
+                        let _ = write!(self.0, " {}={value:?}", field.name());
+                    }
+                }
+                event.record(&mut Fields(&mut self.0.lock().unwrap()));
+            }
+        }
+        const SENTINEL: &str = "https://sk-source-sentinel-60f2@example.com/p.git";
+        let config: toml::Value =
+            toml::from_str(&format!("[marketplace]\nsources = \"{SENTINEL}\"\n")).unwrap();
+        let logged = Logged::default();
+        let sources = tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(logged.clone()),
+            || load_sources(&config),
+        );
+        assert!(sources.is_empty());
+        let logs = logged.0.lock().unwrap().clone();
+        assert!(
+            logs.contains("failed to parse marketplace.sources"),
+            "{logs}"
+        );
+        assert!(!logs.contains(SENTINEL), "{logs}");
     }
 
     #[test]

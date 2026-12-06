@@ -569,7 +569,6 @@ impl SessionActor {
             }
             map
         };
-        let shared_recovery = Arc::new(tokio::sync::OnceCell::<bool>::const_new());
         let workspace_ops = self.workspace_ops.clone();
         let workflow_smoke_check_cwd = self.tool_context.cwd.to_path_buf();
         let workflow_smoke_check_display_cwd = self.display_cwd.get().map(std::path::PathBuf::from);
@@ -648,8 +647,6 @@ impl SessionActor {
             .iter()
             .enumerate()
             .map(|(idx, prepared)| {
-                let am = self.auth_manager.clone();
-                let shared_recovery = Arc::clone(&shared_recovery);
                 let workspace_ops = workspace_ops.clone();
                 let session_id = session_id.clone();
                 let workflow_smoke_check_cwd = workflow_smoke_check_cwd.clone();
@@ -810,12 +807,7 @@ impl SessionActor {
                         async {
                             tokio::select! {
                                 biased;
-                                result = call_with_auth_retry(
-                                    am.as_ref(),
-                                    Some(&shared_recovery),
-                                    &prepared.tool_name,
-                                    run_tool,
-                                ) => (result, false),
+                                result = run_tool() => (result, false),
                                 cause = wait_for_wait_interrupt(
                                     &pending_interjections,
                                     &parent_interject,
@@ -845,17 +837,7 @@ impl SessionActor {
                         .instrument(tool_span)
                         .await
                     } else {
-                        (
-                            call_with_auth_retry(
-                                am.as_ref(),
-                                Some(&shared_recovery),
-                                &prepared.tool_name,
-                                run_tool,
-                            )
-                            .instrument(tool_span)
-                            .await,
-                            false,
-                        )
+                        (run_tool().instrument(tool_span).await, false)
                     };
                     if let Some(guard) = wait_guard.as_ref() {
                         let waited = wait_task_ids_from_args(prepared.authored_arguments());

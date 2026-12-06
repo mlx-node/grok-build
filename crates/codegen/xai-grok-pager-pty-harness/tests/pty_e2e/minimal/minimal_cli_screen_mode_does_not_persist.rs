@@ -19,7 +19,7 @@ async fn minimal_cli_screen_mode_does_not_persist() {
     wait_minimal_ready(&mut first);
 
     // If a background config write still existed it gets time to land here; pump the PTY so the pager never blocks on a full buffer
-    let config_path = content.home().join(".grok").join("config.toml");
+    let config_path = content.sandbox().grok_home().join("config.toml");
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         first.update(Duration::from_millis(100));

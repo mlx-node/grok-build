@@ -42,7 +42,6 @@ fn test_actor_inner(
             pending_notification: None,
             rx,
             summary,
-            registry_title_sync: None,
             gateway: None,
             search_index: crate::session::storage::search::SharedSearchIndex::never_indexed(),
             disk_full_tx,

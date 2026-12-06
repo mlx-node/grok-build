@@ -29,9 +29,7 @@ impl LeaderCluster {
             .await
             .context("start content controller")?;
         // One shared GROK_HOME means one leader; the socket lives beneath it so every client (sharing the same env) elects/attaches to the same one
-        let grok_home = content.home().join(".grok");
-        std::fs::create_dir_all(&grok_home).context("create grok home")?;
-        let socket = grok_home.join("leader-e2e.sock");
+        let socket = content.sandbox().grok_home().join("leader-e2e.sock");
         let binary = pager_binary().context("resolve pager binary")?;
         Ok(Self {
             content,
@@ -70,7 +68,7 @@ impl LeaderCluster {
 
     /// The cluster's sessions root: `GROK_HOME/sessions` (layout below is `sessions/<encoded-cwd>/<session-id>/updates.jsonl`).
     fn sessions_dir(&self) -> PathBuf {
-        self.content.home().join(".grok").join("sessions")
+        self.content.sandbox().grok_home().join("sessions")
     }
 
     /// `params.update` from every session file. A vanished or torn multi-byte tail is skipped; the next call retries.

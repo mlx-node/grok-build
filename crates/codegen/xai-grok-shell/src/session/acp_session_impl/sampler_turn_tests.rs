@@ -286,3 +286,21 @@ mod subagent_sampling_gate_tests {
             .await;
     }
 }
+
+/// The JWT reload re-reads `[model.*]` for a fresh token; a stored api_key is never one, and its
+/// ref text never becomes the session's key.
+#[test]
+fn the_jwt_reload_never_reads_a_ref_as_a_token() {
+    let model = |api_key: &str| crate::agent::config::ConfigModelOverride {
+        api_key: Some(api_key.to_owned()),
+        ..Default::default()
+    };
+    assert_eq!(
+        None,
+        super::reloadable_token(&model("secret:model.m.api_key.1a2b3c4d"), "m")
+    );
+    assert_eq!(
+        Some("eyJ.fresh.jwt".to_owned()),
+        super::reloadable_token(&model("eyJ.fresh.jwt"), "m")
+    );
+}

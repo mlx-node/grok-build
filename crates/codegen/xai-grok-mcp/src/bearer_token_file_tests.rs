@@ -90,11 +90,21 @@ async fn stalled_read_makes_later_reads_fail_fast() {
     assert_eq!(io::ErrorKind::TimedOut, second.kind());
     assert!(second.to_string().ends_with("has not returned"), "{second}");
 
-    // Release the blocked thread so it does not outlive the test.
-    drop(
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&fifo)
-            .expect("open fifo writer"),
-    );
+    // Release the blocked thread, or the runtime's shutdown waits for it forever. Closing a
+    // writer alone does not release it every time: the reader can miss that close and stay in
+    // read(2) with no writer left (seen on macOS). A read that reaches its size cap ends
+    // without an end of file.
+    let mut writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&fifo)
+        .expect("open fifo writer");
+    let over_the_cap = usize::try_from(MAX_TOKEN_FILE_BYTES + 1).expect("fits");
+    std::io::Write::write_all(&mut writer, &vec![b'a'; over_the_cap]).expect("fill the read");
+    drop(writer);
+    let stalled = file.stalled_read.lock().take().expect("the stalled read");
+    let released = stalled
+        .await
+        .expect("the read task")
+        .expect_err("more than the cap");
+    assert_eq!(io::ErrorKind::InvalidData, released.kind(), "{released}");
 }

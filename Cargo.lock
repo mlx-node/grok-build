@@ -9594,6 +9594,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -9820,13 +9821,17 @@ dependencies = [
  "indexmap 2.14.2",
  "semver",
  "serde",
+ "serde_ignored",
  "serde_json",
+ "serde_path_to_error",
  "shellexpand",
  "strum",
  "tempfile",
  "thiserror 2.0.21",
  "toml",
+ "toml_edit",
  "tracing",
+ "url",
  "urlencoding",
  "which",
  "xai-acp-lib",
@@ -9883,6 +9888,7 @@ dependencies = [
  "tracing",
  "xai-dirs",
  "xai-grok-config",
+ "xai-grok-secrets",
 ]
 
 [[package]]
@@ -10001,8 +10007,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tokio-util",
- "toml",
  "tracing",
  "xai-grok-auth",
  "xai-grok-config",
@@ -10053,6 +10057,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "dunce",
  "futures",
  "http",
  "libc",
@@ -10070,12 +10075,15 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "url",
  "webbrowser",
  "which",
  "xai-acp-lib",
+ "xai-dirs",
  "xai-grok-config",
  "xai-grok-extra-ca",
+ "xai-grok-secrets",
  "xai-grok-session-events",
  "xai-grok-telemetry",
  "xai-grok-tools",
@@ -10084,6 +10092,7 @@ dependencies = [
  "xai-tool-protocol",
  "xai-tool-runtime",
  "xai-tool-types",
+ "zeroize",
 ]
 
 [[package]]
@@ -10170,10 +10179,12 @@ dependencies = [
  "xai-grok-hooks",
  "xai-grok-login",
  "xai-grok-markdown",
+ "xai-grok-mcp",
  "xai-grok-pager-diff",
  "xai-grok-pager-render",
  "xai-grok-plugin-marketplace",
  "xai-grok-sampling-types",
+ "xai-grok-secrets",
  "xai-grok-shell",
  "xai-grok-status-line",
  "xai-grok-telemetry",
@@ -10219,10 +10230,13 @@ dependencies = [
  "xai-dirs",
  "xai-grok-config",
  "xai-grok-extra-ca",
+ "xai-grok-mcp",
  "xai-grok-pager",
  "xai-grok-pager-minimal",
+ "xai-grok-secrets",
  "xai-grok-shell",
  "xai-grok-telemetry",
+ "xai-grok-test-support",
  "xai-grok-version",
  "xai-grok-workspace",
  "xai-tty-utils",
@@ -10286,6 +10300,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-width",
+ "xai-dirs",
  "xai-grok-test-support",
  "xai-interjection-core",
  "xai-tty-utils",
@@ -10396,6 +10411,7 @@ dependencies = [
  "thiserror 2.0.21",
  "toml",
  "tracing",
+ "tracing-subscriber",
  "xai-dirs",
  "xai-grok-agent",
  "xai-grok-config",
@@ -10458,10 +10474,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "xai-grok-secrets"
+version = "0.1.0"
+dependencies = [
+ "async-io",
+ "base64 0.23.1",
+ "blake3",
+ "core-foundation",
+ "dunce",
+ "futures-util",
+ "parking_lot 0.13.0",
+ "ring",
+ "security-framework",
+ "security-framework-sys",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-subscriber",
+ "windows 0.101.0",
+ "xai-dirs",
+ "xai-grok-config",
+ "xai-grok-file-lock",
+ "zbus",
+ "zeroize",
+]
+
+[[package]]
 name = "xai-grok-session-events"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "libc",
  "serde",
  "serde_json",
  "strum",
@@ -10570,7 +10615,6 @@ dependencies = [
  "rustls",
  "semver",
  "serde",
- "serde_ignored",
  "serde_json",
  "serial_test",
  "sha2 0.11.3",
@@ -10620,6 +10664,7 @@ dependencies = [
  "xai-grok-plugin-marketplace",
  "xai-grok-sampler",
  "xai-grok-sampling-types",
+ "xai-grok-secrets",
  "xai-grok-session-events",
  "xai-grok-session-search",
  "xai-grok-shared",
@@ -10779,6 +10824,8 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "xai-acp-lib",
+ "xai-dirs",
+ "xai-grok-secrets",
  "xai-tty-utils",
 ]
 
@@ -11317,6 +11364,7 @@ version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 dependencies = [
+ "serde",
  "zeroize_derive",
 ]
 

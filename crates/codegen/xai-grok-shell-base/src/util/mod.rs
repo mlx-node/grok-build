@@ -108,7 +108,7 @@ pub fn is_trusted_cli_chat_proxy_url(url: &str) -> bool {
 pub fn is_cli_chat_proxy_url(url: &str) -> bool {
     is_trusted_cli_chat_proxy_url(url)
 }
-/// True for xAI-operated endpoints (`*.x.ai`, cli-chat-proxy, and optional non-production xAI hosts when that feature is enabled). `disable_api_key_auth` refuses keys only for these; other hosts are BYOK and exempt.
+/// True for xAI-operated endpoints (`*.x.ai`, cli-chat-proxy, and optional non-production xAI hosts when that feature is enabled).
 /// Safe against invalid URLs and suffix attacks (`evil-x.ai.example`). Scheme-agnostic so credential *refusal* fails closed. To decide where to *attach* a credential, use [`is_xai_api_bearer_url`].
 pub fn is_xai_api_url(url: &str) -> bool {
     is_xai_api_url_impl(url, false)

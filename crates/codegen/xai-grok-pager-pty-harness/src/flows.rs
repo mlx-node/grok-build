@@ -145,10 +145,8 @@ fn seed_fake_oauth_raw(
     opted_out: bool,
     team_fields: &str,
 ) {
-    let grok_home = content.home().join(".grok");
-    std::fs::create_dir_all(&grok_home).expect("create temp .grok");
     std::fs::write(
-        grok_home.join("auth.json"),
+        content.sandbox().grok_home().join("auth.json"),
         format!(
             r#"{{
   "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828": {{

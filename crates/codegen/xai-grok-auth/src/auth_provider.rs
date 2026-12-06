@@ -1,5 +1,5 @@
 //! Credentials for outbound HTTP made by the data-collector.
-//! Shell installs `ShellAuthCredentialProvider` wrapping `AuthManager` + `TokenRefresher`.
+//! Shell installs `ShellAuthCredentialProvider` wrapping `AuthManager`.
 //! Data-collector code holds an `Arc<dyn AuthCredentialProvider>`.
 
 use reqwest::RequestBuilder;
@@ -7,7 +7,7 @@ use reqwest::RequestBuilder;
 use crate::visibility::HttpAuth;
 
 /// Snapshot of the currently effective credentials.
-/// Used by callers that build their own header maps (the OTel OTLP exporter) or that need the bearer prefix for 401-attribution telemetry.
+/// Used by callers that build their own header maps (the OTel OTLP exporter).
 #[derive(Clone, Debug, Default)]
 pub struct CredentialSnapshot {
     /// Bearer token. `None` when no auth is configured (CI / `--api-key` headless).
@@ -31,9 +31,7 @@ pub struct CredentialSnapshot {
 /// Callers add headers via `HttpAuth::apply`.
 #[async_trait::async_trait]
 pub trait AuthCredentialProvider: HttpAuth + Send + Sync + 'static {
-    /// Implementations should issue a cheap disk re-read (`AuthManager::refresh`) before snapshotting.
-    /// This lets callers see updates from sibling processes (`grok-desktop`, `grok login`).
-    /// The `token` field MUST mirror the bearer that `HttpAuth::apply` would send on the wire so 401-attribution prefixes match the actual request.
+    /// The `token` field MUST mirror the bearer that `HttpAuth::apply` would send on the wire: `AuthRetryMiddleware` stamps `token` itself.
     fn snapshot(&self) -> CredentialSnapshot;
 
     /// Attempt to obtain a fresh token.
@@ -56,7 +54,7 @@ pub trait AuthCredentialProvider: HttpAuth + Send + Sync + 'static {
 }
 
 /// Static credential provider for tests and callers with a raw token and no `AuthManager`.
-/// `bearer` is the wire bearer; stored so `snapshot().token` matches what goes out (401-attribution).
+/// `bearer` is the wire bearer; stored so `snapshot().token` matches what goes out.
 /// `None` when no bearer is configured.
 pub struct StaticAuthCredentialProvider {
     inner: Box<dyn HttpAuth>,

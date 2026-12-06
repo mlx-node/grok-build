@@ -19,6 +19,8 @@ pub mod compat;
 mod config_layers;
 pub mod config_override;
 mod config_requirements;
+pub mod config_write;
+mod credentials_store;
 pub mod deserialize;
 mod display_refresh;
 mod distribution;
@@ -32,11 +34,14 @@ pub mod managed_text;
 mod mcp_bearer_token_file;
 mod mcp_server_config;
 pub mod mcp_servers;
+pub mod model_keys;
 mod paths;
 mod remote_fetch;
 mod remote_settings;
 mod resolved;
+pub mod secret_refs;
 pub mod shell;
+pub mod toml_de;
 mod validation;
 pub mod version_overrides;
 
@@ -57,6 +62,10 @@ pub use claude_import::{ClaudeImport, is_claude_import_marked, user_config_file}
 pub use config_layers::{
     CampaignsState, ConfigLayers, campaigns_application_disabled, campaigns_state_path,
     load_dismissed_ids, load_dismissed_ids_from_home, load_effective_config_disk_only,
+};
+pub use credentials_store::{
+    CREDENTIALS_STORE_CONFIG_PATH, CredentialStoreSetting, CredentialStoreSettingError,
+    credential_store_setting, load_credential_store_setting,
 };
 pub use display_refresh::DisplayRefreshSettings;
 pub use distribution::{Capability, Distribution};
@@ -81,7 +90,7 @@ pub use loader::{
     apply_version_overrides_with_registered, deep_merge_toml, expand_env_vars_in_string,
     expand_env_vars_in_toml, hook_config_layers, hook_config_layers_at, load_config_file,
     load_from_disk, load_managed_config, load_system_managed_config, load_toml_file,
-    managed_config_layers, managed_config_layers_at, toml_error_detail,
+    managed_config_layers, managed_config_layers_at,
 };
 pub use mcp_bearer_token_file::{BearerTokenPath, BearerTokenPathError};
 pub use mcp_server_config::{

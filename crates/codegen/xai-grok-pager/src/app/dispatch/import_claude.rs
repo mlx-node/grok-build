@@ -30,7 +30,8 @@ pub(super) fn dispatch_import_claude(app: &mut AppView) -> Vec<Effect> {
     vec![]
 }
 
-/// Apply the user's selection from the import modal and close it.
+/// Close the import modal and hand the user's selection to [`Effect::ApplyClaudeImport`]: the
+/// import writes config files and opens the credential store, which can wait on the keychain.
 pub(super) fn dispatch_import_claude_confirm(app: &mut AppView) -> Vec<Effect> {
     let Some(modal) = app.import_claude_modal.take() else {
         return vec![];
@@ -38,40 +39,54 @@ pub(super) fn dispatch_import_claude_confirm(app: &mut AppView) -> Vec<Effect> {
     let cwd = modal.cwd.clone();
     let total_in_modal = modal.total_count();
     let filtered = modal.filtered_plan();
-    let selected_count = filtered.global_items.len() + filtered.project_items.len();
+    if filtered.is_empty() {
+        finish_import(app, &cwd, "No items selected.".to_string());
+        return vec![];
+    }
+    let summary = filtered.summary(&cwd).trim_end().to_string();
+    vec![Effect::ApplyClaudeImport {
+        plan: Box::new(filtered),
+        cwd,
+        summary,
+        total_in_modal,
+    }]
+}
 
-    let mut summary = if selected_count == 0 {
-        "No items selected.".to_string()
-    } else {
-        filtered.summary(&cwd).trim_end().to_string()
-    };
-
-    if selected_count > 0 {
-        match xai_grok_external_agent_migration::apply_import(&filtered, &cwd) {
-            Ok(result) => {
-                summary.push_str(&format!(
-                    "\nImported {} of {} setting(s).",
-                    result.total(),
-                    total_in_modal
-                ));
-                for path in &result.modified_files {
-                    summary.push_str(&format!("\n  Updated: {}", path));
-                }
+/// Report the import an [`Effect::ApplyClaudeImport`] ran.
+pub(super) fn dispatch_claude_import_applied(
+    app: &mut AppView,
+    cwd: &std::path::Path,
+    mut summary: String,
+    total_in_modal: usize,
+    result: Result<xai_grok_external_agent_migration::ImportResult, String>,
+) -> Vec<Effect> {
+    match result {
+        Ok(result) => {
+            summary.push_str(&format!(
+                "\nImported {} of {} setting(s).",
+                result.total(),
+                total_in_modal
+            ));
+            for path in &result.modified_files {
+                summary.push_str(&format!("\n  Updated: {}", path));
             }
-            Err(e) => {
-                app.startup_warnings.push(crate::startup::StartupWarning {
-                    severity: crate::startup::WarningSeverity::Warning,
-                    message: format!("Failed to import Claude settings: {}", e),
-                    action: None,
-                });
-                return vec![];
-            }
+            finish_import(app, cwd, summary);
+        }
+        Err(e) => {
+            app.startup_warnings.push(crate::startup::StartupWarning {
+                severity: crate::startup::WarningSeverity::Warning,
+                message: format!("Failed to import Claude settings: {}", e),
+                action: None,
+            });
         }
     }
+    vec![]
+}
 
+fn finish_import(app: &mut AppView, cwd: &std::path::Path, summary: String) {
     // Mark the current Claude state as seen so the startup warning won't re-fire for the same content
     // Skipped items remain importable via re-running the slash command
-    xai_grok_shell::claude_import_state::mark_imported(&cwd);
+    xai_grok_shell::claude_import_state::mark_imported(cwd);
     if let Err(e) = xai_grok_shell::claude_import::mark_claude_imported() {
         tracing::warn!(error = %e, "Failed to write Claude import marker");
     }
@@ -83,7 +98,6 @@ pub(super) fn dispatch_import_claude_confirm(app: &mut AppView) -> Vec<Effect> {
         message: summary,
         action: None,
     });
-    vec![]
 }
 
 pub(super) fn dispatch_import_claude_cancel(app: &mut AppView) -> Vec<Effect> {

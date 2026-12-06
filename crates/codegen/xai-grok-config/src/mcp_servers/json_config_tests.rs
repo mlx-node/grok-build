@@ -158,3 +158,24 @@ fn nearest_mcp_json_wins_a_shared_name() {
         commands
     );
 }
+
+/// A skipped JSON entry is reported by the path of the value that does not fit, never the value.
+#[test]
+fn an_invalid_json_entry_is_reported_by_path_only() {
+    const SENTINEL: &str = "SENTINEL-sk-json-entry-2a7e";
+    let value = serde_json::json!({
+        "mcpServers": {
+            "flag": { "command": "npx", "enabled": SENTINEL },
+            "transport": { "command": "npx", "env": { "TOKEN": [SENTINEL] } },
+        }
+    });
+    let mut invalid = parse_mcp_json_value(&value).invalid;
+    invalid.sort();
+    assert_eq!(
+        vec![
+            ("flag".to_owned(), "`enabled` is not valid".to_owned()),
+            ("transport".to_owned(), "the entry is not valid".to_owned()),
+        ],
+        invalid
+    );
+}

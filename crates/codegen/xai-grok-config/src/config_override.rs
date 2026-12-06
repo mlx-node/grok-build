@@ -16,7 +16,7 @@ pub struct ConfigOverrideEntry<M> {
 pub fn take_patch_array<M>(
     config: &mut toml::Value,
     key: &str,
-) -> Result<Vec<ConfigOverrideEntry<M>>, toml::de::Error>
+) -> Result<Vec<ConfigOverrideEntry<M>>, crate::toml_de::Error>
 where
     M: DeserializeOwned,
 {
@@ -35,7 +35,7 @@ where
         patch: toml::Table,
     }
 
-    let entries: Vec<FlatEntry<M>> = array_value.try_into()?;
+    let entries: Vec<FlatEntry<M>> = crate::toml_de::from_value(&array_value)?;
     Ok(entries
         .into_iter()
         .map(|e| ConfigOverrideEntry {
@@ -86,14 +86,13 @@ pub const PATCH_STRIP_KEYS: &[&str] = &[
 pub const PATCH_STRIP_PATHS: &[PatchPath] =
     &[&["ui", "status_line"], &["ui", "notifications", "hooks"]];
 
-/// Additionally stripped from campaign and remote patches: those patches cannot set auth policy tables, while trusted version_overrides may.
-/// The stripped tables carry `preferred_method`, `force_login_team_uuid`, and `disable_api_key_auth`.
+/// Additionally stripped from campaign and remote patches: those patches cannot set `[grok_com_config]`
+/// (the remote-control websocket origin, URL, and token header), while trusted version_overrides may.
 pub const CAMPAIGN_STRIP_KEYS: &[&str] = &[
     "version_overrides",
     "campaigns",
     "auth_provider",
     "model_providers",
-    "auth",
     "grok_com_config",
 ];
 
@@ -513,11 +512,10 @@ mod tests {
     }
 
     #[test]
-    fn campaign_strip_removes_auth_policy_tables() {
+    fn campaign_strip_removes_the_grok_com_config_table() {
         let mut cfg = toml::Value::Table(toml::Table::new());
         let patch = table(
-            "[auth]\npreferred_method = \"api_key\"\n\
-             [grok_com_config]\nforce_login_team_uuid = \"team-uuid\"\n\
+            "[grok_com_config]\ngrok_ws_url = \"wss://relay.example\"\n\
              [models]\ndefault = \"m\"\n",
         );
         apply_patches(&mut cfg, std::iter::once(patch), CAMPAIGN_STRIP_KEYS);
@@ -528,11 +526,10 @@ mod tests {
     }
 
     #[test]
-    fn version_override_strip_keeps_auth_policy_tables() {
+    fn version_override_strip_keeps_the_grok_com_config_table() {
         let mut cfg = toml::Value::Table(toml::Table::new());
         let patch = table(
-            "[auth]\npreferred_method = \"api_key\"\n\
-             [grok_com_config]\nforce_login_team_uuid = \"team-uuid\"\n\
+            "[grok_com_config]\ngrok_ws_url = \"wss://relay.example\"\n\
              [models]\ndefault = \"m\"\n",
         );
         apply_patches(&mut cfg, std::iter::once(patch.clone()), PATCH_STRIP_KEYS);

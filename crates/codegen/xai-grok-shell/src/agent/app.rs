@@ -18,7 +18,7 @@ use xai_acp_lib::{
     AcpAgentGatewayReceiver as GatewayReceiver, AcpAgentGatewaySender as GatewaySender,
     LineBufferedRead,
 };
-use xai_grok_login::{AuthManager, GrokAuth};
+use xai_grok_login::AuthManager;
 const MAX_BUFFER_SIZE: usize = 8 * 1024 * 1024;
 use indexmap::IndexMap;
 /// Configuration for periodic auto-update checking in leader mode. A long-running leader periodically calls `check_fn` to check for updates.
@@ -263,8 +263,6 @@ pub async fn run_stdio_agent(
                 let _ = tx.shutdown().await;
             });
             let auth_manager = Arc::new(agent_config.create_auth_manager());
-            auth_manager.start_proactive_refresh(cancel_for_agent.clone());
-            auth_manager.start_system_power_listener();
             let boot = crate::agent::init::resolve_boot_startup_settings(
                 &mut agent_config,
                 &cancel_for_agent,
@@ -310,9 +308,8 @@ fn refuse_in_flight_leader_lock(e: crate::leader::LockError) -> anyhow::Error {
     );
     anyhow::Error::new(e).context("refusing to start a second leader-lock acquirer")
 }
-/// Run the agent in leader mode, accepting IPC connections from multiple clients. When a grok.com session is present, the leader connects to the websocket relay after startup (post-auth, post-prefetch).
-/// BYOK / no-session leaders start serving clients over IPC only. A relay-eligible token hot-reloaded later arms the relay via [`DeferredRelayArm`]. IPC server started (`tokio::spawn`); socket bound HERE, before auth.
-/// Bounded non-interactive auth (no blocking model/settings prefetch; those stream in after readiness). `None` (BYOK / no session) is not an error: the relay stays off and a background cold-mint / re-login can start it later.
+/// Run the agent in leader mode, accepting IPC connections from multiple clients.
+/// The IPC socket is bound and reported ready before the agent boots; the model and settings refresh runs in the background after that.
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn run_leader(
     agent_config: &AgentConfig,
@@ -452,17 +449,6 @@ pub async fn run_leader(
     }
     debug!("IPC socket created");
     let _lock = lock;
-    let ctx = &agent_config.grok_com_config;
-    let auth: Option<GrokAuth> =
-        xai_grok_login::try_noninteractive_auth_no_mint(ctx, agent_config.endpoints.proxy_url())
-            .await;
-    let has_session = auth.is_some()
-        || agent_config
-            .create_auth_manager()
-            .read_disk_auth()
-            .is_some();
-    let session_pending =
-        !has_session && agent_config.grok_com_config.auth_provider_command.is_some();
     let _ = ready_tx.send(true);
     info!(
         "Leader ready: local-only boot (model/settings refresh runs in background), ACP forwarding enabled"
@@ -476,23 +462,8 @@ pub async fn run_leader(
     let agent_to_ipc_tx_clone = agent_to_ipc_tx.clone();
     let cancel_clone = cancel.clone();
     let shared_auth_manager = Arc::new(agent_config_for_spawn.create_auth_manager());
-    shared_auth_manager.start_proactive_refresh(cancel_clone.clone());
-    shared_auth_manager.start_system_power_listener();
-    if let Some(session) = auth.as_ref() {
-        let should_seed = match shared_auth_manager.current_or_expired() {
-            None => true,
-            Some(existing) => {
-                existing.key != session.key && session.create_time >= existing.create_time
-            }
-        };
-        if should_seed {
-            shared_auth_manager.hot_swap(session.clone());
-        }
-    }
     cursor_worker_control.set_auth_manager(shared_auth_manager.clone());
     let auth_manager_for_agent = shared_auth_manager.clone();
-    let auth_manager_for_config = shared_auth_manager.clone();
-    let auth_manager_for_mint = shared_auth_manager.clone();
     let boot = crate::agent::init::resolve_boot_startup_settings(
         &mut agent_config_for_spawn,
         &cancel_clone,
@@ -512,8 +483,7 @@ pub async fn run_leader(
         Err(e) => exit_on_config_error(e),
     };
     shared_models_manager.spawn_background_refresh();
-    let models_manager_for_agent = shared_models_manager.clone();
-    let models_manager_for_config = shared_models_manager;
+    let models_manager_for_agent = shared_models_manager;
     let recursive_config_watch_enabled = {
         let user_cfg = crate::config::load_from_disk().ok();
         let requirements = crate::agent::config::read_requirements_toml();
@@ -613,26 +583,6 @@ pub async fn run_leader(
                 }
             });
             tokio::task::spawn_local(run_changed_notifier(external_roster, fan_out));
-            if session_pending {
-                let mint_auth_manager = auth_manager_for_mint;
-                let mint_cancel = cancel_clone.clone();
-                tokio::task::spawn_local(async move {
-                    tokio::select! {
-                        biased;
-                        _ = mint_cancel.cancelled() => {}
-                        minted = xai_grok_login::mint_session_noninteractive(&mint_auth_manager)
-                            => match minted {
-                            Some(session) => info!(
-                                is_xai = session.is_xai_auth(),
-                                "background cold-mint acquired a session post-readiness"
-                            ),
-                            None => warn!(
-                                "background cold-mint found no session; leader remains session-less"
-                            ),
-                        },
-                    }
-                });
-            }
             {
                 let control = cursor_worker_control;
                 let cancel = cancel_clone.clone();
@@ -662,15 +612,6 @@ pub async fn run_leader(
             if let Some(home) = xai_dirs::home_dir() {
                 watch_paths.push(home.join(".claude.json"));
             }
-            let auth_scope = agent_config.grok_com_config.auth_scope();
-            let initial_auth_key_hash = xai_grok_config::user_grok_home()
-                .map(|g| g.join("auth.json"))
-                .and_then(|auth_path| xai_grok_login::read_auth_json(&auth_path).ok())
-                .and_then(|store| {
-                    xai_grok_login::lookup_auth(&store, &auth_scope)
-                        .map(|a| crate::config::reloader::hash_auth_key(&a.key))
-                })
-                .unwrap_or(0);
             let (config_update_tx, mut config_update_rx) = mpsc::unbounded_channel::<
                 crate::config::reloader::ConfigUpdate,
             >();
@@ -701,13 +642,8 @@ pub async fn run_leader(
                 }
                 let initial_config = crate::config::load_from_disk()
                     .unwrap_or_else(|_| toml::Value::Table(toml::map::Map::new()));
-                let reloader = crate::config::reloader::ConfigReloader::new(
-                    grok_home::grok_home(),
-                    initial_auth_key_hash,
-                    initial_config,
-                    auth_scope,
-                    config_update_tx,
-                );
+                let reloader =
+                    crate::config::reloader::ConfigReloader::new(initial_config, config_update_tx);
                 tokio::spawn(reloader.run(events_rx, cancel_clone.clone()));
                 Some(watcher)
             } else {
@@ -724,53 +660,6 @@ pub async fn run_leader(
                 use crate::config::reloader::ConfigUpdate;
                 while let Some(update) = config_update_rx.recv().await {
                     match update {
-                        ConfigUpdate::Auth(auth) => {
-                            info!(
-                                key_len = auth.key.len(),
-                                expires_at = ?auth.expires_at,
-                                "Auth token hot-reloaded from config watcher"
-                            );
-                            xai_grok_telemetry::unified_log::info(
-                                "auth hot-swapped from disk",
-                                None,
-                                Some(
-                                    serde_json::json!({
-                                    "key_len": auth.key.len(),
-                                    "expires_at": auth.expires_at.map(|e| e.to_rfc3339()),
-                                }),
-                                ),
-                            );
-                            auth_manager_for_config.hot_swap(*auth);
-                            models_manager_for_config.on_auth_changed().await;
-                            let line = internal_reload_request_line(
-                                "config-auth-reloaded",
-                                InternalMethod::ReloadAllMcpServers,
-                                serde_json::json!({}),
-                            );
-                            let mut tx = acp_tx_for_config.lock().await;
-                            if let Err(e) = tx.write_all(line.as_bytes()).await {
-                                warn!(error = %e, "failed to inject MCP reload after auth hot-swap");
-                            }
-                        }
-                        ConfigUpdate::AuthCleared => {
-                            auth_manager_for_config.clear_in_memory();
-                            let line = internal_reload_request_line(
-                                "config-auth-cleared",
-                                InternalMethod::AuthCleared,
-                                serde_json::json!({}),
-                            );
-                            let mut tx = acp_tx_for_config.lock().await;
-                            if let Err(e) = tx.write_all(line.as_bytes()).await {
-                                warn!(error = %e, "failed to inject auth-cleared cleanup into ACP stream");
-                            }
-                            models_manager_for_config.on_auth_changed().await;
-                            xai_grok_telemetry::unified_log::warn(
-                                "auth cleared from disk",
-                                None,
-                                None,
-                            );
-                            info!("Auth cleared by config watcher");
-                        }
                         ConfigUpdate::McpServersChanged => {
                             info!("MCP server config change detected — reloading active sessions");
                             let line = internal_reload_request_line(
@@ -937,16 +826,6 @@ mod tests {
                 .and_then(|p| p.get("cwd"))
                 .and_then(|v| v.as_str()),
             Some("/repo/x")
-        );
-        let line = internal_reload_request_line(
-            "config-auth-cleared",
-            InternalMethod::AuthCleared,
-            serde_json::json!({}),
-        );
-        let msg: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
-        assert_eq!(
-            msg.get("method").and_then(|v| v.as_str()),
-            Some("_x.ai/internal/auth_cleared")
         );
     }
     #[tokio::test]

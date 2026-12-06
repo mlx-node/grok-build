@@ -15,6 +15,7 @@ pub mod agent_view;
 pub mod app_view;
 pub mod cli;
 pub(crate) mod command_catalog;
+pub mod credential_notices;
 pub(crate) mod deferred_subagent_finishes;
 pub use crate::link_opener;
 use xai_grok_telemetry::region;
@@ -902,6 +903,8 @@ pub async fn run(mut args: PagerArgs) -> anyhow::Result<bool> {
                 let _ = writeln!(io::stderr(), "{msg}");
             }
             if let Some(relaunch) = run_result.relaunch.as_ref() {
+                // The new image never runs this process's exit, so token saves finish first.
+                let _ = tokio::task::spawn_blocking(xai_grok_mcp::token_task::finish_at_exit).await;
                 if let Err(e) = screen_mode_relaunch::exec_screen_mode_relaunch(
                     &relaunch.session_id,
                     relaunch.minimal,

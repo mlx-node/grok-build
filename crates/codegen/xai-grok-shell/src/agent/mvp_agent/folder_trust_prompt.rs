@@ -328,7 +328,10 @@ async fn reload_project_servers_after_grant(ctx: ReloadAfterGrant<'_>) {
         crate::util::config::load_mcp_servers(ctx.prompt_cwd, ctx.compat),
     );
     let local = crate::session::managed_mcp::filter_policy_blocked_agent_mcp(local, ctx.prompt_cwd);
-    crate::extensions::mcp::notify_servers_updated(ctx.gateway, &local).await;
+    let written =
+        crate::extensions::mcp::mcp_written_servers(ctx.prompt_cwd.to_path_buf(), *ctx.compat)
+            .await;
+    crate::extensions::mcp::notify_servers_updated(ctx.gateway, &local, &written).await;
 }
 
 #[cfg(test)]

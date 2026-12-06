@@ -1,11 +1,13 @@
-use xai_acp_lib::acp;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::path::PathBuf;
+use xai_acp_lib::acp;
 
-use crate::mcp_servers::{McpServerOAuth, McpServerTransport};
+use crate::mcp_servers::{
+    McpServerOAuth, McpServerTransport, RefPlace, SecretRef, WrittenTarget, query_pairs_raw,
+};
 
 /// The external `acp::McpServer` type has no field for OAuth client settings.
 #[derive(Debug, Clone, Default)]
@@ -75,6 +77,21 @@ pub struct McpServerConfigProblem {
     pub severity: McpServerProblemSeverity,
     pub message: String,
 }
+
+/// The server keys, as a config file may spell them, whose strings
+/// [`McpServerConfig::expand_strings`] expands when a server is built: the config loader leaves
+/// them as written. Kept in step with `try_for_each_substitutable_field`.
+pub(crate) const EXPANDED_WHEN_BUILT: &[&str] = &[
+    "command",
+    "args",
+    "env",
+    "cwd",
+    "url",
+    "urlTemplate",
+    "url_template",
+    "headers",
+    "bearer_token_file",
+];
 
 /// Listed by hand because `serde_ignored` cannot see unknown keys inside the flattened untagged transport enum.
 pub const KNOWN_MCP_SERVER_FIELDS: &[&str] = &[
@@ -281,6 +298,65 @@ impl McpServerConfig {
             Ok(()) => McpSetupResolution::Resolved(Box::new(resolved)),
             Err(e) => McpSetupResolution::Invalid(e),
         }
+    }
+
+    /// The places whose value is a whole `secret:` ref: env (stdio) or header (HTTP) names, args,
+    /// and the URL's query values. Call it before [`Self::expand_strings`]: a ref that only
+    /// appears after `${VAR}` expansion is a literal.
+    pub fn secret_ref_places(&self) -> BTreeSet<RefPlace> {
+        let is_ref = |value: &str| SecretRef::parse(value).is_some();
+        let (values, places): (_, Vec<RefPlace>) = match &self.transport {
+            McpServerTransportConfig::Stdio { env, args, .. } => (
+                env,
+                args.iter()
+                    .enumerate()
+                    .filter(|(_, arg)| is_ref(arg))
+                    .map(|(index, _)| RefPlace::Arg(index + 1))
+                    .collect(),
+            ),
+            McpServerTransportConfig::StreamableHttp { headers, url, .. } => (
+                headers,
+                query_pairs_raw(url)
+                    .into_iter()
+                    .filter(|pair| pair.value.is_some_and(is_ref))
+                    .map(|pair| RefPlace::Query(pair.name.to_owned()))
+                    .collect(),
+            ),
+        };
+        values
+            .iter()
+            .flatten()
+            .filter(|(_, value)| is_ref(value))
+            .map(|(key, _)| RefPlace::Value(key.clone()))
+            .chain(places)
+            .collect()
+    }
+
+    /// The command and args, or the URL, as this definition holds them.
+    pub fn written_target(&self) -> WrittenTarget {
+        match &self.transport {
+            McpServerTransportConfig::Stdio { command, args, .. } => WrittenTarget::Command {
+                command: command.clone(),
+                args: args.clone(),
+            },
+            McpServerTransportConfig::StreamableHttp { url, .. } => WrittenTarget::Url(url.clone()),
+        }
+    }
+
+    /// Where `name`'s stored values are sent, as the agent computes it when it starts the server:
+    /// `${VAR}` expanded from this process's environment. `None` for a definition that needs
+    /// setup (its command or URL is not known yet), whose URL has no host, or whose command is a
+    /// relative path.
+    pub fn secret_dest(&self, name: &str) -> Option<String> {
+        if self.setup.is_some() {
+            return None;
+        }
+        let mut expanded = self.clone();
+        expanded.expand_strings(&crate::expand_env_vars_in_string);
+        let server = expanded
+            .resolve_transport(name)?
+            .into_acp_mcp_server(name.to_owned());
+        crate::mcp_servers::secret_dest(&server)
     }
 
     pub fn expand_strings(&mut self, sub: &dyn Fn(&str) -> String) {

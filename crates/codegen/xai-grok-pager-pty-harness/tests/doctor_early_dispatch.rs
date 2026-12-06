@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::process::{Command, Stdio};
 
 use xai_grok_pager_pty_harness::pager_binary;
+use xai_grok_test_support::{AgentEnvClear as _, agent_command_at};
 
 #[test]
 #[ignore = "spawns the real pager binary; CI/Bazel provides PAGER_BINARY"]
@@ -632,9 +633,9 @@ fn base_pager_command(
     grok_home: &std::path::Path,
     shell: &str,
 ) -> Command {
-    let mut command = Command::new(binary);
+    let mut command = agent_command_at(binary);
     command
-        .env_clear()
+        .agent_env_clear()
         .env("HOME", home)
         .env("GROK_HOME", grok_home)
         .env("SHELL", shell)

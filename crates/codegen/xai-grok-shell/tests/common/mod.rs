@@ -313,24 +313,9 @@ pub async fn start_seeded_mock(
         .await
         .expect("start mock server");
     std::fs::write(home.join("agent_id"), "test-agent-id").expect("seed agent_id");
-    let scope = xai_grok_login::GrokComConfig::default().auth_scope();
-    let auth = serde_json::json!({
-        scope: {
-            "key": "test-session-token",
-            "auth_mode": "oidc",
-            "oidc_issuer": xai_grok_login::xai_oauth2_issuer(),
-            "create_time": "2026-01-01T00:00:00Z",
-            "expires_at": "2099-01-01T00:00:00Z",
-            "user_id": "test-user",
-        }
-    });
-    std::fs::write(home.join("auth.json"), auth.to_string()).expect("write auth.json");
     std::fs::write(
         home.join("config.toml"),
-        format!(
-            "[endpoints]\ncli_chat_proxy_base_url = \"{}\"\n",
-            server.url()
-        ),
+        format!("[endpoints]\nxai_api_base_url = \"{}\"\n", server.url()),
     )
     .expect("write config.toml");
     server

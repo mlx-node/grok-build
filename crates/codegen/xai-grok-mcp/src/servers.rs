@@ -5,15 +5,16 @@ use std::ffi::OsString;
 use std::future::Future;
 use std::sync::{Arc, LazyLock};
 use xai_grok_config::BearerTokenPath;
+use xai_grok_config::mcp_servers::{SecretBindings, redact_url, redact_urls_in_text};
 use xai_grok_telemetry::region;
 use xai_grok_telemetry::region::Parent;
 
-use xai_acp_lib::acp;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     process::{ChildStderr, Command},
     sync::{Mutex, Notify},
 };
+use xai_acp_lib::acp;
 
 use rmcp::{
     ClientHandler, ClientLifecycleMode, ClientServiceExt,
@@ -36,9 +37,11 @@ pub use crate::auth_status::McpOauthDiscovery;
 use crate::auth_status::{HttpAuthDecision, decide_http_auth_from_disk};
 use crate::bearer_token_file::BearerTokenFile;
 use crate::call_result::mcp_output_from_call_result;
+use crate::credentials::McpCredentialError;
 pub use crate::generation::{Generation, Replacement, Superseded};
 use crate::oauth::OAUTH_DISCOVERY_TIMEOUT;
 use crate::oauth_config::McpOAuthConfig;
+use crate::origin_bound_client::{ErrorTextScrub, OriginBoundClient, RedirectMode};
 pub use crate::shared_mcp_state::SharedMcpState;
 
 use xai_grok_tools::types::{
@@ -445,6 +448,10 @@ pub struct McpState {
     /// Servers whose background init failed (handshake error, `tools/list` error, or overall init timeout) even though a client object exists.
     /// Surfaced as `Unavailable` in status snapshots, so a server that never finished init does not show as `Ready`.
     pub init_failed: std::collections::HashMap<McpServerName, String>,
+    /// Servers whose last spawn failed because the credential store could not be read, with what
+    /// the failure was (`credentials_locked`, ...). Its keys are a subset of
+    /// [`Self::init_failed`]'s; cleared together with it.
+    credential_failures: std::collections::HashMap<McpServerName, CredentialFailure>,
     /// Servers whose last spawn failed because the endpoint was unreachable (connectivity, not auth; see [`McpError::Unreachable`]).
     /// Its keys are a subset of [`Self::init_failed`]'s; cleared together with it.
     /// Drives `retry_unreachable_servers` so a transient network blip in a handshake does not permanently strip the session of the server's tools.
@@ -487,6 +494,7 @@ impl McpState {
             mcp_tool_icons: HashMap::new(),
             auth_required: std::collections::HashSet::new(),
             init_failed: HashMap::new(),
+            credential_failures: HashMap::new(),
             unreachable_retry: HashMap::new(),
             unreachable_attempt_counter: 0,
             disabled_tools: HashMap::new(),
@@ -656,6 +664,7 @@ impl McpState {
         self.cancel_any_init();
         self.auth_required.clear();
         self.init_failed.clear();
+        self.credential_failures.clear();
         self.unreachable_retry.clear();
         self.advance_generation(Replacement::ServerSetChange);
         true
@@ -685,6 +694,7 @@ impl McpState {
         self.owned_clients.remove(name);
         self.auth_required.remove(name);
         self.init_failed.remove(name);
+        self.credential_failures.remove(name);
         self.unreachable_retry.remove(name);
         self.init_progress.mark_handshake_complete(name);
         let prefix = format!("{}{}", name, MCP_TOOL_NAME_DELIMITER);
@@ -917,7 +927,30 @@ impl McpState {
     /// Used by the reactive managed re-auth path so a server that recovers is no longer reported as `Unavailable` with a stale non-auth `detail`.
     pub fn clear_init_failed(&mut self, name: &str) {
         self.init_failed.remove(name);
+        self.credential_failures.remove(name);
         self.unreachable_retry.remove(name);
+    }
+
+    /// Record a spawn failure for a credential reason ([`McpError::Credentials`]): an unreadable
+    /// store or a missing secret value. Not retried on a timer: both last until the user acts
+    /// (unlock, restart, set the value).
+    pub fn record_credential_failure(
+        &mut self,
+        name: &str,
+        failure: CredentialFailure,
+        detail: String,
+    ) {
+        self.auth_required.remove(name);
+        self.init_failed.insert(name.to_string(), detail);
+        self.credential_failures.insert(name.to_string(), failure);
+    }
+
+    /// Servers that could not start because the credential store could not be read, with what
+    /// the failure was.
+    pub fn credential_failures(&self) -> impl Iterator<Item = (&McpServerName, CredentialFailure)> {
+        self.credential_failures
+            .iter()
+            .map(|(name, failure)| (name, *failure))
     }
 
     /// Minimum wait between spawn attempts for an unreachable server.
@@ -1231,6 +1264,26 @@ pub fn parse_mcp_meta_config(
 /// MCP initialization strategy. Defined in `xai-grok-telemetry`; re-exported here so existing call sites continue to work.
 pub use xai_grok_telemetry::enums::McpInitStrategy;
 
+/// Why a server could not get what it needs from the credential store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CredentialFailure {
+    /// Stable status code, e.g. `credentials_locked`.
+    pub status: &'static str,
+    /// A finer stable code where the status alone would send the user the wrong way, e.g.
+    /// `no_session` ([`McpCredentialError::reason`]).
+    pub reason: Option<&'static str>,
+}
+
+impl CredentialFailure {
+    /// A failure its status says all about.
+    pub const fn of_status(status: &'static str) -> Self {
+        Self {
+            status,
+            reason: None,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum McpError {
     #[error("MCP client error: {0}")]
@@ -1263,6 +1316,18 @@ pub enum McpError {
     #[error("MCP server '{server}': unreachable during startup (connection failed; will retry)")]
     Unreachable { server: String },
 
+    /// Pre-spawn gate: the server needs something from the credential store that it cannot get.
+    /// Either the store could not be read while the server needs a sign-in (it challenged the
+    /// configured headers, or the store holds an unreadable entry for it) or a `secret:` ref of
+    /// the server, or a ref has no stored value this definition may use (`needs_secret`). Not an
+    /// auth verdict: a browser sign-in cannot help.
+    #[error("MCP server '{server}': {detail}")]
+    Credentials {
+        server: String,
+        failure: CredentialFailure,
+        detail: String,
+    },
+
     #[error("MCP service error: {0}")]
     ServiceError(#[from] ServiceError),
 }
@@ -1288,7 +1353,9 @@ impl McpError {
             Self::AuthRequired { .. } => McpErrorCategory::AuthRequired,
             // Connectivity failure surfaced at spawn time.
             Self::Unreachable { .. } => McpErrorCategory::SpawnFailed,
-            Self::ClientError(_) | Self::ServiceError(_) => McpErrorCategory::ClientError,
+            Self::ClientError(_) | Self::ServiceError(_) | Self::Credentials { .. } => {
+                McpErrorCategory::ClientError
+            }
         }
     }
 
@@ -1298,7 +1365,8 @@ impl McpError {
             | Self::Timeout { server, .. }
             | Self::HandshakeFailed { server, .. }
             | Self::AuthRequired { server }
-            | Self::Unreachable { server } => Some(server),
+            | Self::Unreachable { server }
+            | Self::Credentials { server, .. } => Some(server),
             Self::ClientError(_) | Self::ServiceError(_) => None,
         }
     }
@@ -1311,7 +1379,30 @@ impl McpError {
             Self::HandshakeFailed { source, .. } => is_auth_rejection_message(&source.to_string()),
             Self::ServiceError(e) => is_auth_rejection_message(&e.to_string()),
             Self::ClientError(s) => is_auth_rejection_message(s),
-            Self::Timeout { .. } | Self::SpawnFailed { .. } | Self::Unreachable { .. } => false,
+            Self::Timeout { .. }
+            | Self::SpawnFailed { .. }
+            | Self::Unreachable { .. }
+            | Self::Credentials { .. } => false,
+        }
+    }
+
+    /// `server` could not read the credential store.
+    pub(crate) fn credentials(server: String, error: &McpCredentialError) -> Self {
+        Self::Credentials {
+            server,
+            failure: CredentialFailure {
+                status: error.status(),
+                reason: error.reason(),
+            },
+            detail: error.to_string(),
+        }
+    }
+
+    /// What a credential store failure was (see [`Self::Credentials`]).
+    pub fn credential_failure(&self) -> Option<CredentialFailure> {
+        match self {
+            Self::Credentials { failure, .. } => Some(*failure),
+            _ => None,
         }
     }
 
@@ -1328,7 +1419,9 @@ impl McpError {
             Self::HandshakeFailed { source, .. } => is_transport_error_message(&source.to_string()),
             Self::ClientError(s) => is_transport_error_message(s),
             Self::ServiceError(e) => is_transport_error_message(&e.to_string()),
-            Self::SpawnFailed { .. } | Self::AuthRequired { .. } => false,
+            Self::SpawnFailed { .. } | Self::AuthRequired { .. } | Self::Credentials { .. } => {
+                false
+            }
         }
     }
 
@@ -1342,8 +1435,79 @@ impl McpError {
             }
             Self::ClientError(s) => is_connect_failure_message(s),
             Self::ServiceError(e) => is_connect_failure_message(&e.to_string()),
-            Self::Timeout { .. } | Self::SpawnFailed { .. } | Self::AuthRequired { .. } => false,
+            Self::Timeout { .. }
+            | Self::SpawnFailed { .. }
+            | Self::AuthRequired { .. }
+            | Self::Credentials { .. } => false,
         }
+    }
+}
+
+/// `error` with each text the server chose in it (a JSON-RPC error, an answer it should not have
+/// sent, a request id, protocol versions) passed through `scrub`. An answer that no longer reads
+/// as its type once cleaned is left out.
+fn init_error_without_secrets(
+    scrub: &ErrorTextScrub,
+    error: ClientInitializeError,
+) -> ClientInitializeError {
+    match error {
+        ClientInitializeError::JsonRpcError(mut data) => {
+            scrub.error_data(&mut data);
+            ClientInitializeError::JsonRpcError(data)
+        }
+        ClientInitializeError::ExpectedInitResponse(message) => {
+            ClientInitializeError::ExpectedInitResponse(
+                message.and_then(|message| scrubbed_message(scrub, &message)),
+            )
+        }
+        ClientInitializeError::ExpectedInitResult(result) => {
+            ClientInitializeError::ExpectedInitResult(
+                result.and_then(|result| scrubbed_message(scrub, &result)),
+            )
+        }
+        ClientInitializeError::ConflictInitResponseId(expected, received) => {
+            ClientInitializeError::ConflictInitResponseId(expected, scrubbed_id(scrub, received))
+        }
+        ClientInitializeError::UncorrelatedErrorResponse { expected, received } => {
+            ClientInitializeError::UncorrelatedErrorResponse {
+                expected,
+                received: scrubbed_id(scrub, received),
+            }
+        }
+        ClientInitializeError::NoCompatibleProtocolVersion {
+            client_supported,
+            server_supported,
+        } => ClientInitializeError::NoCompatibleProtocolVersion {
+            client_supported,
+            server_supported: scrubbed_message(scrub, &server_supported).unwrap_or_default(),
+        },
+        ClientInitializeError::LegacyFallbackFailed { discover, fallback } => {
+            ClientInitializeError::LegacyFallbackFailed {
+                discover: Box::new(init_error_without_secrets(scrub, *discover)),
+                fallback: Box::new(init_error_without_secrets(scrub, *fallback)),
+            }
+        }
+        other => other,
+    }
+}
+
+/// `message` cleaned as JSON by [`ErrorTextScrub::json`]; `None` when that is no `T`.
+fn scrubbed_message<T>(scrub: &ErrorTextScrub, message: &T) -> Option<T>
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let mut json = serde_json::to_value(message).ok()?;
+    scrub.json(&mut json);
+    serde_json::from_value(json).ok()
+}
+
+fn scrubbed_id(scrub: &ErrorTextScrub, id: rmcp::model::RequestId) -> rmcp::model::RequestId {
+    let text = id.to_string();
+    let scrubbed = scrub.text(&text);
+    if scrubbed == text {
+        id
+    } else {
+        rmcp::model::RequestId::String(scrubbed.into())
     }
 }
 
@@ -2186,18 +2350,21 @@ async fn stored_token_disk_gate(
     server_name: &str,
     server_url: &str,
     mode: OauthInteractivity,
+    scrub: &ErrorTextScrub,
 ) -> Option<OauthProbeOutcome> {
-    let HttpAuthDecision::ManagerReady { manager, observed } =
-        decide_http_auth_from_disk(server_name, server_url).await
-    else {
-        return None;
+    let (manager, observed) = match decide_http_auth_from_disk(server_name, server_url).await {
+        HttpAuthDecision::ManagerReady { manager, observed } => (manager, observed),
+        unreadable @ HttpAuthDecision::CredentialsUnavailable(_) => {
+            return Some(OauthProbeOutcome::Resolved(unreadable));
+        }
+        _ => return None,
     };
     match mode {
         OauthInteractivity::Interactive => Some(OauthProbeOutcome::Resolved(
             HttpAuthDecision::ManagerReady { manager, observed },
         )),
         OauthInteractivity::NonInteractive => {
-            let usable = manager.lock().await.get_access_token().await;
+            let usable = crate::token_task::access_token(&manager).await;
             match usable {
                 Ok(_) => Some(OauthProbeOutcome::Resolved(
                     HttpAuthDecision::ManagerReady { manager, observed },
@@ -2205,7 +2372,7 @@ async fn stored_token_disk_gate(
                 Err(e) => {
                     tracing::info!(
                         server = server_name,
-                        error = %e,
+                        error = %scrub.text(&e.to_string()),
                         "Stored token not usable without hydration; continuing to the network probe"
                     );
                     None
@@ -2215,12 +2382,15 @@ async fn stored_token_disk_gate(
     }
 }
 
+/// Every failure it logs passes through `scrub`: the server's metadata and its authorization
+/// server's answers may repeat what the server was sent.
 async fn discover_and_prepare_auth(
     server_name: &str,
     server_url: &str,
     mode: OauthInteractivity,
+    scrub: &ErrorTextScrub,
 ) -> OauthProbeOutcome {
-    if let Some(outcome) = stored_token_disk_gate(server_name, server_url, mode).await {
+    if let Some(outcome) = stored_token_disk_gate(server_name, server_url, mode, scrub).await {
         return outcome;
     }
 
@@ -2234,29 +2404,27 @@ async fn discover_and_prepare_auth(
     let mut manager = match rmcp::transport::auth::AuthorizationManager::new(server_url).await {
         Ok(m) => m,
         Err(e) => {
-            tracing::warn!(server = server_name, %e, "Failed to create OAuth manager");
+            tracing::warn!(server = server_name, error = %scrub.text(&e.to_string()), "Failed to create OAuth manager");
             return OauthProbeOutcome::on_probe_failure(mode);
         }
     };
     manager.set_credential_store(adapter);
+    let manager = Arc::new(tokio::sync::Mutex::new(manager));
 
-    let ready = crate::oauth::ensure_oauth_ready(server_name, &mut manager).await;
+    let ready = crate::token_task::ready(server_name, &manager, scrub).await;
     if ready.hydrated {
         if mode == OauthInteractivity::NonInteractive
-            && let Err(e) = manager.get_access_token().await
+            && let Err(e) = crate::token_task::access_token(&manager).await
         {
             tracing::warn!(
                 server = server_name,
-                error = %e,
+                error = %scrub.text(&e.to_string()),
                 "Skipping OAuth MCP in non-interactive mode (stored credentials unusable); re-authenticate in TUI"
             );
             return OauthProbeOutcome::Resolved(HttpAuthDecision::NeedsInteractiveLogin);
         }
         tracing::info!(server = server_name, "Loaded stored OAuth credentials");
-        return OauthProbeOutcome::Resolved(HttpAuthDecision::ManagerReady {
-            manager: Arc::new(tokio::sync::Mutex::new(manager)),
-            observed,
-        });
+        return OauthProbeOutcome::Resolved(HttpAuthDecision::ManagerReady { manager, observed });
     }
 
     match ready.discovery {
@@ -2272,17 +2440,14 @@ async fn discover_and_prepare_auth(
                 server = server_name,
                 "Server supports OAuth but has no stored tokens"
             );
-            OauthProbeOutcome::Resolved(HttpAuthDecision::ManagerReady {
-                manager: Arc::new(tokio::sync::Mutex::new(manager)),
-                observed,
-            })
+            OauthProbeOutcome::Resolved(HttpAuthDecision::ManagerReady { manager, observed })
         }
         Err(rmcp::transport::auth::AuthError::NoAuthorizationSupport) => {
             tracing::debug!(server = server_name, "Server does not support OAuth");
             OauthProbeOutcome::Resolved(HttpAuthDecision::NoOauthSupport)
         }
         Err(e) => {
-            tracing::warn!(server = server_name, %e, "OAuth discovery failed");
+            tracing::warn!(server = server_name, error = %scrub.text(&e.to_string()), "OAuth discovery failed");
             OauthProbeOutcome::on_probe_failure(mode)
         }
     }
@@ -2301,6 +2466,7 @@ async fn probe_anonymous_access(
     server_name: &str,
     url: &str,
     headers: &[(String, String)],
+    scrub: &ErrorTextScrub,
 ) -> AnonymousAccess {
     // Redirects are not followed: a gateway that redirects an anonymous POST to a login page is challenging, not accepting
     // reqwest 0.13; the policy chokepoint is typed for 0.12 and cannot wrap this builder.
@@ -2355,8 +2521,87 @@ async fn probe_anonymous_access(
             }
         }
         Err(e) => {
-            tracing::warn!(server = server_name, error = %e, "anonymous-access probe failed");
+            tracing::warn!(server = server_name, error = %scrub.text(&e.to_string()), "anonymous-access probe failed");
             AnonymousAccess::Unreachable
+        }
+    }
+}
+
+/// The credential store could not be read, so whether this server has a sign-in is unknown. A
+/// server that answers the configured headers alone and offers no OAuth needs none and connects
+/// as configured. The store error stands when the server challenges for credentials, when it
+/// offers OAuth (it may also serve signed-in users, and the store may hold their sign-in), when
+/// that cannot be told, or when the store holds an entry for it that cannot be read.
+async fn decide_http_auth_without_store(
+    server_name: &str,
+    url: &str,
+    headers: &[(String, String)],
+    error: McpCredentialError,
+    scrub: &ErrorTextScrub,
+) -> HttpAuthDecision {
+    if error.has_stored_entry() {
+        return HttpAuthDecision::CredentialsUnavailable(error);
+    }
+    match probe_anonymous_access(server_name, url, headers, scrub).await {
+        AnonymousAccess::Accepted => match oauth_offered(server_name, url, scrub).await {
+            OauthOffer::NotOffered => {
+                tracing::warn!(
+                    server = server_name,
+                    status = error.status(),
+                    error = %error,
+                    "credential store unreadable; the server answers without a sign-in and offers no OAuth, connecting without OAuth"
+                );
+                HttpAuthDecision::NoOauthSupport
+            }
+            OauthOffer::Offered | OauthOffer::Unknown => {
+                HttpAuthDecision::CredentialsUnavailable(error)
+            }
+            OauthOffer::Unreachable => HttpAuthDecision::Unreachable,
+        },
+        AnonymousAccess::AuthChallenged => HttpAuthDecision::CredentialsUnavailable(error),
+        AnonymousAccess::Unreachable => HttpAuthDecision::Unreachable,
+    }
+}
+
+/// Whether an MCP server publishes OAuth metadata.
+enum OauthOffer {
+    Offered,
+    NotOffered,
+    /// Discovery failed or timed out without a transport failure.
+    Unknown,
+    /// A discovery request never got an answer.
+    Unreachable,
+}
+
+/// Read from the server's metadata alone: this manager has no credential store set, so nothing
+/// is read from the agent's store.
+async fn oauth_offered(server_name: &str, url: &str, scrub: &ErrorTextScrub) -> OauthOffer {
+    use rmcp::transport::auth::AuthError;
+
+    let manager = match rmcp::transport::auth::AuthorizationManager::new(url).await {
+        Ok(manager) => manager,
+        Err(e) => {
+            tracing::warn!(server = server_name, error = %scrub.text(&e.to_string()), "OAuth manager for discovery failed");
+            return OauthOffer::Unknown;
+        }
+    };
+    match crate::oauth::discover_metadata_bounded(&manager).await {
+        Ok(_) => OauthOffer::Offered,
+        Err(AuthError::NoAuthorizationSupport) => OauthOffer::NotOffered,
+        Err(e) => {
+            tracing::warn!(server = server_name, error = %scrub.text(&e.to_string()), "OAuth discovery failed");
+            let transport = match &e {
+                AuthError::HttpError(_) => true,
+                AuthError::DiscoveryRequestFailed { source, .. } => {
+                    source.downcast_ref::<reqwest::Error>().is_some()
+                }
+                _ => false,
+            };
+            if transport {
+                OauthOffer::Unreachable
+            } else {
+                OauthOffer::Unknown
+            }
         }
     }
 }
@@ -2367,6 +2612,7 @@ async fn decide_http_auth_over_network(
     headers: &[(String, String)],
     ctx: &McpSpawnCtx<'_>,
     discovery_timeout: std::time::Duration,
+    scrub: &ErrorTextScrub,
 ) -> HttpAuthDecision {
     // No timer around the discovery await: `InstrumentationTimer` holds a
     // Chrome-mode span guard that must not cross an await (`!Send`, and
@@ -2374,7 +2620,7 @@ async fn decide_http_auth_over_network(
     let outcome = {
         match tokio::time::timeout(
             discovery_timeout,
-            discover_and_prepare_auth(server_name, url, ctx.mode),
+            discover_and_prepare_auth(server_name, url, ctx.mode, scrub),
         )
         .await
         {
@@ -2382,7 +2628,7 @@ async fn decide_http_auth_over_network(
             Err(_) => {
                 tracing::warn!(
                     server = server_name,
-                    url = %url,
+                    url = %redact_url(url),
                     mode = ?ctx.mode,
                     timeout_secs = discovery_timeout.as_secs(),
                     "OAuth discovery timed out"
@@ -2390,7 +2636,7 @@ async fn decide_http_auth_over_network(
                 ctx.event_writer
                     .emit(xai_grok_session_events::Event::McpOAuthDiscoveryTimeout {
                         server_name: server_name.to_string(),
-                        url: url.to_string(),
+                        url: redact_url(url),
                     });
                 OauthProbeOutcome::on_probe_failure(ctx.mode)
             }
@@ -2399,7 +2645,8 @@ async fn decide_http_auth_over_network(
     match outcome {
         OauthProbeOutcome::Resolved(decision) => decision,
         OauthProbeOutcome::Inconclusive => {
-            let (verdict, decision) = match probe_anonymous_access(server_name, url, headers).await
+            let (verdict, decision) = match probe_anonymous_access(server_name, url, headers, scrub)
+                .await
             {
                 AnonymousAccess::Accepted => {
                     tracing::info!(
@@ -2442,12 +2689,20 @@ pub struct HttpConfig {
     pub local_agent_endpoint: bool,
     /// `bearer_token_file` from config; it replaces any configured `Authorization` header.
     pub bearer_token_file: Option<BearerTokenFile>,
+    /// `url` holds a stored secret query value, so the URL itself is the credential: OAuth is
+    /// skipped and a redirect to another origin is not followed.
+    pub url_carries_secret: bool,
+    /// The stored values that went into `url` and `headers`; error text the server writes never
+    /// shows them.
+    pub secret_values: Vec<zeroize::Zeroizing<String>>,
 }
 
 impl HttpConfig {
-    /// Config supplies the credential: an `Authorization` header or a bearer token file.
+    /// Config supplies the credential: an `Authorization` header, a bearer token file or a stored
+    /// query value in the URL.
     fn has_configured_auth(&self) -> bool {
         self.bearer_token_file.is_some()
+            || self.url_carries_secret
             || self
                 .headers
                 .iter()
@@ -2477,9 +2732,11 @@ where
     write: Arc<Mutex<Option<W>>>,
     server_name: String,
     event_writer: xai_grok_session_events::EventWriter,
+    /// Stored values the server was started with; a decode-error sample never shows them.
+    secret_values: Vec<zeroize::Zeroizing<String>>,
 }
 
-/// Max bytes of an offending line copied into the decode-error event.
+/// Max chars of an offending line copied into the decode-error event.
 const DECODE_ERROR_SAMPLE_LEN: usize = 200;
 
 /// A line that failed to deserialize but is a JSON *notification* (an object with a `method` and no `id`) is benign.
@@ -2502,19 +2759,27 @@ where
         write: W,
         server_name: String,
         event_writer: xai_grok_session_events::EventWriter,
+        secret_values: Vec<zeroize::Zeroizing<String>>,
     ) -> Self {
         Self {
             read: BufReader::new(read),
             write: Arc::new(Mutex::new(Some(write))),
             server_name,
             event_writer,
+            secret_values,
         }
     }
 
     /// Record a skipped, undecodable stdout line: a `warn!` log plus an `McpTransportDecodeError` event.
     /// The event carries the serde error and a truncated sample of the raw line (the diagnostic the untagged-enum serde error alone lacks).
+    /// The line is scrubbed like the stderr log before it is cut, so a cut never leaves part of a value.
     fn record_decode_error(&self, line: &[u8], err: &serde_json::Error) {
-        let sample: String = String::from_utf8_lossy(line)
+        let mut scrubber = crate::stderr_log::StderrScrubber::new(
+            self.secret_values.iter().map(|value| value.as_str()),
+        );
+        let mut scrubbed = zeroize::Zeroizing::new(scrubber.feed(line));
+        scrubbed.extend(scrubber.finish());
+        let sample: String = String::from_utf8_lossy(&scrubbed)
             .chars()
             .take(DECODE_ERROR_SAMPLE_LEN)
             .collect();
@@ -2668,14 +2933,15 @@ impl Drop for SpawnGuard {
 }
 
 impl SafeTokioChildProcess {
-    /// `server_name` and `event_writer` are passed to the transport.
-    /// A skipped unreadable output line then reports an `McpTransportDecodeError` event for that server.
+    /// `server_name`, `event_writer` and `secret_values` are passed to the transport.
+    /// A skipped unreadable output line then reports an `McpTransportDecodeError` event for that server, with `secret_values` redacted.
     /// `scope`, when set, registers the child's group so it is cleaned up when the session closes.
     async fn spawn(
         mut cmd: Command,
         scope: Option<&ProcessScope>,
         server_name: String,
         event_writer: xai_grok_session_events::EventWriter,
+        secret_values: Vec<zeroize::Zeroizing<String>>,
     ) -> std::io::Result<(Self, Option<ChildStderr>)> {
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -2736,7 +3002,13 @@ impl SafeTokioChildProcess {
             Self {
                 child: Some(child),
                 process_group,
-                transport: ResilientRwTransport::new(stdout, stdin, server_name, event_writer),
+                transport: ResilientRwTransport::new(
+                    stdout,
+                    stdin,
+                    server_name,
+                    event_writer,
+                    secret_values,
+                ),
             },
             stderr,
         ))
@@ -3088,11 +3360,14 @@ pub struct McpClient {
     /// See [`McpServerMetaConfig::expose_image_base64`].
     expose_image_base64: bool,
     /// Shared `AuthorizationManager` for OAuth-enabled servers.
-    /// `AuthClient` inside the transport holds a clone of this Arc so token updates are visible to both the transport and the re-auth path.
+    /// `OAuthHttpClient` inside the transport holds a clone of this Arc so token updates are visible to both the transport and the re-auth path.
     auth_manager: Option<Arc<tokio::sync::Mutex<rmcp::transport::auth::AuthorizationManager>>>,
     observed_token: Option<crate::credentials::ObservedAccessToken>,
     /// Stored for OAuth clients so we can rebuild the transport after re-auth.
     http_config: Option<HttpConfig>,
+    /// Cleans the text the server writes into a handshake error or an OAuth discovery failure.
+    /// Set for every HTTP server and for a stdio server started with stored values.
+    error_scrub: Option<ErrorTextScrub>,
     /// BYO OAuth config for the full browser flow fallback (when refresh fails).
     byo_oauth_config: Option<McpOAuthConfig>,
     /// Rate limit on this server's reconnect warnings; passed to each HTTP transport so rebuilds keep the limit.
@@ -3214,6 +3489,9 @@ impl McpClient {
             expose_image_base64,
             auth_manager,
             observed_token,
+            error_scrub: http_config
+                .as_ref()
+                .map(|config| ErrorTextScrub::new(&config.secret_values)),
             http_config,
             byo_oauth_config,
             warn_budget: crate::mcp_http_client::WarnBudget::default(),
@@ -3253,6 +3531,30 @@ impl McpClient {
         self.auth_manager.is_some()
     }
 
+    /// Discovery and the load from the store in a token task ([`crate::token_task::ready`]).
+    /// `(hydrated, fresh)`: `fresh` when the load found an access token other than the one this
+    /// client was last served.
+    async fn ready_from_store(&self, auth_mgr: &crate::token_task::SharedManager) -> (bool, bool) {
+        let server_name = self.server_name.to_string();
+        let observed = self.observed_token.clone();
+        let scrub = self.error_scrub.clone().unwrap_or_default();
+        crate::token_task::run(auth_mgr, move |mgr| {
+            Box::pin(async move {
+                let token_before = observed.as_ref().and_then(|o| o.snapshot());
+                let hydrated = crate::oauth::ensure_oauth_ready(&server_name, mgr, &scrub)
+                    .await
+                    .hydrated;
+                let token_after = observed.as_ref().and_then(|o| o.snapshot());
+                Ok((
+                    hydrated,
+                    token_after.is_some() && token_after != token_before,
+                ))
+            })
+        })
+        .await
+        .unwrap_or((false, false))
+    }
+
     /// Try to recover tokens from disk or via refresh; no browser flow.
     /// Returns true if valid tokens were found (from another session/process writing to the credential store, or a successful token refresh).
     /// Used by `retry_auth_required_servers` on overlay refresh.
@@ -3261,35 +3563,24 @@ impl McpClient {
             return false;
         };
 
-        {
-            let mut mgr = auth_mgr.lock().await;
-            let token_before = self.observed_token.as_ref().and_then(|o| o.snapshot());
-            let ready = crate::oauth::ensure_oauth_ready(&self.server_name, &mut mgr)
-                .await
-                .hydrated;
-            let token_after = self.observed_token.as_ref().and_then(|o| o.snapshot());
-            if token_after.is_some() && token_after != token_before {
-                tracing::info!(
-                    server = self.server_name.as_str(),
-                    "Loaded fresh tokens from disk"
-                );
-                drop(mgr);
-                self.replace_state(ClientState::Pending(PendingTransport::HttpAuth {
-                    config: config.clone(),
-                    auth_manager: auth_mgr.clone(),
-                }))
-                .await;
-                return true;
-            }
-            if !ready {
-                return false;
-            }
+        let (ready, fresh) = self.ready_from_store(auth_mgr).await;
+        if fresh {
+            tracing::info!(
+                server = self.server_name.as_str(),
+                "Loaded fresh tokens from disk"
+            );
+            self.replace_state(ClientState::Pending(PendingTransport::HttpAuth {
+                config: config.clone(),
+                auth_manager: auth_mgr.clone(),
+            }))
+            .await;
+            return true;
+        }
+        if !ready {
+            return false;
         }
 
-        let refresh_ok = {
-            let mgr = auth_mgr.lock().await;
-            mgr.refresh_token().await.is_ok()
-        };
+        let refresh_ok = crate::token_task::refresh(auth_mgr).await.is_ok();
 
         if refresh_ok {
             self.replace_state(ClientState::Pending(PendingTransport::HttpAuth {
@@ -3310,34 +3601,22 @@ impl McpClient {
             return false;
         };
 
-        let ready = {
-            let mut mgr = auth_mgr.lock().await;
-            let token_before = self.observed_token.as_ref().and_then(|o| o.snapshot());
-            let ready = crate::oauth::ensure_oauth_ready(&self.server_name, &mut mgr)
-                .await
-                .hydrated;
-            let token_after = self.observed_token.as_ref().and_then(|o| o.snapshot());
-            if token_after.is_some() && token_after != token_before {
-                tracing::info!(
-                    server = self.server_name.as_str(),
-                    "Loaded fresh tokens from disk (background auth or other process)"
-                );
-                drop(mgr);
-                self.replace_state(ClientState::Pending(PendingTransport::HttpAuth {
-                    config: config.clone(),
-                    auth_manager: auth_mgr.clone(),
-                }))
-                .await;
-                return true;
-            }
-            ready
-        };
+        let (ready, fresh) = self.ready_from_store(auth_mgr).await;
+        if fresh {
+            tracing::info!(
+                server = self.server_name.as_str(),
+                "Loaded fresh tokens from disk (background auth or other process)"
+            );
+            self.replace_state(ClientState::Pending(PendingTransport::HttpAuth {
+                config: config.clone(),
+                auth_manager: auth_mgr.clone(),
+            }))
+            .await;
+            return true;
+        }
 
         if ready {
-            let refresh_result = {
-                let mgr = auth_mgr.lock().await;
-                mgr.refresh_token().await
-            };
+            let refresh_result = crate::token_task::refresh(auth_mgr).await;
 
             match refresh_result {
                 Ok(_) => {
@@ -3355,15 +3634,25 @@ impl McpClient {
                 Err(ref e) if !force && mcp_refresh_failure_is_transient(e) => {
                     tracing::warn!(
                         server = self.server_name.as_str(),
-                        error = %e,
+                        error = %redact_urls_in_text(&e.to_string()),
                         "Token refresh failed transiently (network); skipping browser escalation"
+                    );
+                    return false;
+                }
+                Err(ref e @ rmcp::transport::auth::AuthError::CredentialStoreError(_))
+                    if !force =>
+                {
+                    tracing::warn!(
+                        server = self.server_name.as_str(),
+                        error = %redact_urls_in_text(&e.to_string()),
+                        "Credential store unavailable; a browser sign-in could not be saved either"
                     );
                     return false;
                 }
                 Err(e) => {
                     tracing::info!(
                         server = self.server_name.as_str(),
-                        error = %e,
+                        error = %redact_urls_in_text(&e.to_string()),
                         "Token refresh failed terminally; falling back to browser auth"
                     );
                 }
@@ -3388,12 +3677,13 @@ impl McpClient {
                 auth_mgr,
                 self.byo_oauth_config.as_ref(),
                 force,
+                &self.error_scrub.clone().unwrap_or_default(),
             )
             .await
             {
                 tracing::warn!(
                     server = self.server_name.as_str(),
-                    %e,
+                    error = %redact_urls_in_text(&e.to_string()),
                     "Full re-authentication failed"
                 );
                 return false;
@@ -3429,7 +3719,7 @@ impl McpClient {
         self.http_config.is_some()
     }
 
-    /// `true` when config supplies the transport's credential: an `Authorization` header or a `bearer_token_file`.
+    /// `true` when config supplies the transport's credential: an `Authorization` header, a `bearer_token_file` or a stored query value in the URL.
     /// Its 401s are a config problem OAuth login cannot fix (spawn and the login rebuild both skip discovery for such servers).
     pub fn has_configured_auth(&self) -> bool {
         self.http_config
@@ -3666,7 +3956,7 @@ impl McpClient {
         let handshake_elapsed = handshake_start.elapsed().as_micros() as u64;
         tracing::info!(target: xai_grok_telemetry::instrumentation::TARGET, event = "timing", name = "mcp_try_handshake", server_name = %self.server_name, elapsed_us = handshake_elapsed);
         // On handshake failure, if we have an auth_manager, try refreshing the token and retrying once
-        // Handles expired access tokens loaded from disk: the handshake fails at the transport layer before rmcp's transparent 401 refresh kicks in We attempt refresh on any failure (not just auth errors): the cost is low
+        // Handles expired access tokens loaded from disk: the handshake fails at the transport layer before the transport's 401 refresh kicks in We attempt refresh on any failure (not just auth errors): the cost is low
         // Also, error strings from different MCP servers are not reliable to match
         if result.is_err()
             && let (Some(auth_mgr), Some(config)) = (&self.auth_manager, &self.http_config)
@@ -3675,13 +3965,18 @@ impl McpClient {
                 server = %self.server_name,
                 "Handshake failed, attempting token refresh and retry"
             );
-            let refresh_ok = {
-                let mut mgr = auth_mgr.lock().await;
-                crate::oauth::ensure_oauth_ready(&self.server_name, &mut mgr)
-                    .await
-                    .hydrated
-                    && mgr.refresh_token().await.is_ok()
-            };
+            let server_name = self.server_name.to_string();
+            let scrub = self.error_scrub.clone().unwrap_or_default();
+            let refresh_ok = crate::token_task::run(auth_mgr, move |mgr| {
+                Box::pin(async move {
+                    Ok(crate::oauth::ensure_oauth_ready(&server_name, mgr, &scrub)
+                        .await
+                        .hydrated
+                        && mgr.refresh_token().await.is_ok())
+                })
+            })
+            .await
+            .unwrap_or(false);
             if refresh_ok {
                 let retry_transport = PendingTransport::HttpAuth {
                     config: config.clone(),
@@ -3787,7 +4082,7 @@ impl McpClient {
                 config,
                 auth_manager,
             } => {
-                let http_client = self.build_oauth_http_client(&config, &auth_manager).await?;
+                let http_client = self.build_oauth_http_client(&config, &auth_manager)?;
                 self.probe_then_legacy(|| {
                     StreamableHttpClientTransport::with_client(
                         http_client.clone(),
@@ -3902,6 +4197,7 @@ impl McpClient {
         {
             Ok(Ok(service)) => Ok(ProbeVerdict::Modern(Box::new(service))),
             Ok(Err(probe_error)) => {
+                let probe_error = self.without_secrets(probe_error);
                 if init_error_is_connect_phase(&probe_error)
                     || is_connect_failure_message(&probe_error.to_string())
                 {
@@ -3955,8 +4251,18 @@ impl McpClient {
         .map_err(|_| McpError::timeout(&self.server_name, timeout))?
         .map_err(|e| McpError::HandshakeFailed {
             server: self.server_name.to_string(),
-            source: Box::new(e),
+            source: Box::new(self.without_secrets(e)),
         })
+    }
+
+    /// `error` with the text the server wrote into it passed through the client's
+    /// [`ErrorTextScrub`]; an HTTP server's transport errors were cleaned by
+    /// [`OriginBoundClient`] already.
+    fn without_secrets(&self, error: ClientInitializeError) -> ClientInitializeError {
+        match &self.error_scrub {
+            Some(scrub) => init_error_without_secrets(scrub, error),
+            None => error,
+        }
     }
 
     fn build_acp_transport(
@@ -3973,13 +4279,15 @@ impl McpClient {
 
     /// OAuth flavor of [`Self::build_http_client`]: one shared, cloneable
     /// client for both handshake phases, with per-request `Authorization`
-    /// injected by the shared [`rmcp::transport::auth::AuthClient`].
-    async fn build_oauth_http_client(
+    /// injected by the shared [`crate::oauth_http_client::OAuthHttpClient`].
+    fn build_oauth_http_client(
         &self,
         config: &HttpConfig,
         auth_manager: &Arc<tokio::sync::Mutex<rmcp::transport::auth::AuthorizationManager>>,
     ) -> Result<
-        crate::mcp_http_client::McpHttpClient<rmcp::transport::auth::AuthClient<reqwest::Client>>,
+        crate::mcp_http_client::McpHttpClient<
+            crate::oauth_http_client::OAuthHttpClient<OriginBoundClient>,
+        >,
         McpError,
     > {
         let name = &self.server_name;
@@ -3988,7 +4296,7 @@ impl McpClient {
             !config.local_agent_endpoint,
             "a local agent endpoint must not reach the OAuth transport"
         );
-        // Authorization is injected per-request by `AuthClient`, never
+        // Authorization is injected per-request by `OAuthHttpClient`, never
         // carried in `default_headers`.
         let mut headers = parse_config_headers(
             name,
@@ -3996,24 +4304,16 @@ impl McpClient {
             config.headers_except_authorization(),
         );
         apply_user_agent_policy(&mut headers, name, &config.url);
-        // reqwest 0.13; the policy chokepoint is typed for 0.12 and cannot wrap this builder.
-        #[allow(clippy::disallowed_methods)]
-        let http_client = with_extra_root_certificates(
-            reqwest::Client::builder()
-                .default_headers(headers)
-                .connect_timeout(HTTP_CONNECT_TIMEOUT),
+        let http_client = OriginBoundClient::build(
+            headers,
+            policy_user_agent(name, &config.url),
+            RedirectMode::Follow,
+            |builder| with_extra_root_certificates(builder.connect_timeout(HTTP_CONNECT_TIMEOUT)),
         )
-        .build()
-        .map_err(|e| McpError::ClientError(format!("Failed to build HTTP client: {e}")))?;
-        // `AuthClient::new` wants an owned manager, but ours is shared (`Arc`) with the OAuth flow
-        // The struct is non_exhaustive, so build with a throwaway manager and swap in the shared one
-        let placeholder_manager =
-            rmcp::transport::auth::AuthorizationManager::new(config.url.as_str())
-                .await
-                .map_err(|e| McpError::ClientError(format!("Failed to build OAuth client: {e}")))?;
-        let mut auth_client =
-            rmcp::transport::auth::AuthClient::new(http_client, placeholder_manager);
-        auth_client.auth_manager = auth_manager.clone();
+        .map_err(|e| McpError::ClientError(format!("Failed to build HTTP client: {e}")))?
+        .with_stored_values(&config.secret_values);
+        let auth_client =
+            crate::oauth_http_client::OAuthHttpClient::new(http_client, auth_manager.clone());
         let mcp_http_client = crate::mcp_http_client::McpHttpClient::new(
             auth_client,
             name.as_str(),
@@ -4155,7 +4455,7 @@ impl McpClient {
         config: &HttpConfig,
         server_name: &str,
         warn_budget: crate::mcp_http_client::WarnBudget,
-    ) -> Result<crate::mcp_http_client::McpHttpClient<reqwest::Client>, McpError> {
+    ) -> Result<crate::mcp_http_client::McpHttpClient<OriginBoundClient>, McpError> {
         let mut headers = if config.bearer_token_file.is_some() {
             parse_config_headers(
                 server_name,
@@ -4173,25 +4473,28 @@ impl McpClient {
             )
         };
         apply_user_agent_policy(&mut headers, server_name, &config.url);
-        // reqwest 0.13; the policy chokepoint is typed for 0.12 and cannot wrap this builder.
-        #[allow(clippy::disallowed_methods)]
-        let mut builder = with_extra_root_certificates(
-            reqwest::Client::builder()
-                .default_headers(headers)
-                .connect_timeout(HTTP_CONNECT_TIMEOUT),
-        );
-        if config.local_agent_endpoint {
-            // A local app endpoint must never see its agent-id header travel
-            // through a proxy or follow a redirect off the machine.
-            builder = builder
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none());
-        }
-        // rmcp requires reqwest 0.13; the approved xai helper is typed for 0.12.
-        #[allow(clippy::disallowed_methods)]
-        let client = builder
-            .build()
-            .map_err(|e| McpError::ClientError(format!("Failed to build HTTP client: {e}")))?;
+        // A local app endpoint must never see its agent-id header travel through a proxy or
+        // follow a redirect off the machine.
+        let local = config.local_agent_endpoint;
+        let mode = if local {
+            RedirectMode::Never
+        } else if config.url_carries_secret {
+            RedirectMode::SameOrigin
+        } else {
+            RedirectMode::Follow
+        };
+        let client = OriginBoundClient::build(
+            headers,
+            policy_user_agent(server_name, &config.url),
+            mode,
+            |builder| {
+                let builder =
+                    with_extra_root_certificates(builder.connect_timeout(HTTP_CONNECT_TIMEOUT));
+                if local { builder.no_proxy() } else { builder }
+            },
+        )
+        .map_err(|e| McpError::ClientError(format!("Failed to build HTTP client: {e}")))?
+        .with_stored_values(&config.secret_values);
         Ok(
             crate::mcp_http_client::McpHttpClient::new(client, server_name, warn_budget)
                 .with_bearer_token_file(config.bearer_token_file.clone()),
@@ -4520,61 +4823,6 @@ fn contains_session_placeholder(value: &str) -> bool {
     value.contains("{{session_id}}") || value.contains("${session_id}")
 }
 
-/// Sanitize an MCP server name into a safe filename component.
-fn sanitize_mcp_log_filename(name: &str) -> String {
-    let sanitized: String = name
-        .chars()
-        .take(96)
-        .map(|c| match c {
-            c if c.is_ascii_alphanumeric() => c,
-            '.' | '_' | '-' => c,
-            _ => '_',
-        })
-        .collect();
-    if sanitized.is_empty() {
-        "server".into()
-    } else {
-        sanitized
-    }
-}
-
-/// Copy an MCP server's stderr to `~/.grok/logs/mcp/<server>.stderr.log`
-/// in a background task. Truncated per spawn.
-fn drain_mcp_stderr_to_log(server_name: &str, mut stderr: tokio::process::ChildStderr) {
-    let log_dir = xai_grok_config::grok_home().join("logs").join("mcp");
-    if let Err(e) = std::fs::create_dir_all(&log_dir) {
-        tracing::warn!("MCP stderr drain: failed to create log dir: {e}");
-        return;
-    }
-    let log_path = log_dir.join(format!(
-        "{}.stderr.log",
-        sanitize_mcp_log_filename(server_name)
-    ));
-
-    let file = match std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&log_path)
-    {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::warn!(
-                "MCP stderr drain: failed to open {}: {e}",
-                log_path.display()
-            );
-            return;
-        }
-    };
-    let mut file = tokio::fs::File::from_std(file);
-    let server_name = server_name.to_string();
-    tokio::spawn(async move {
-        if let Err(e) = tokio::io::copy(&mut stderr, &mut file).await {
-            tracing::warn!("MCP stderr drain '{server_name}': {e}");
-        }
-    });
-}
-
 fn expand_session_id_headers(
     headers: Vec<acp::HttpHeader>,
     session_id: Option<&str>,
@@ -4599,14 +4847,15 @@ fn expand_session_id_headers(
 
 /// Decide the actual (program, args) to spawn for a stdio MCP server.
 /// `CreateProcessW` only appends `.exe` and ignores `PATHEXT`, so `Command::new("npx")` fails with "file not found".
-/// On non-Windows we never touch the command. A command containing a path separator is used as-is.
+/// A child given a working folder has its bare command resolved on every OS, so relative `PATH` entries name that folder whatever the OS does after the chdir; otherwise non-Windows never touches the command. A command containing a path separator is used as-is.
 fn plan_stdio_spawn(
     command: &str,
     args: &[String],
     is_windows: bool,
+    has_working_dir: bool,
     resolve: impl Fn(&str) -> Option<std::path::PathBuf>,
 ) -> (OsString, Vec<String>) {
-    if is_windows
+    if (is_windows || has_working_dir)
         && !command.contains('/')
         && !command.contains('\\')
         && let Some(resolved) = resolve(command)
@@ -4669,6 +4918,15 @@ fn apply_user_agent_policy(headers: &mut reqwest::header::HeaderMap, server_name
     ensure_default_user_agent(headers);
 }
 
+/// The `User-Agent` the policy gives a server with none configured.
+fn policy_user_agent(server_name: &str, url: &str) -> reqwest::header::HeaderValue {
+    let mut headers = reqwest::header::HeaderMap::new();
+    apply_user_agent_policy(&mut headers, server_name, url);
+    headers
+        .remove(reqwest::header::USER_AGENT)
+        .unwrap_or_else(|| DEFAULT_USER_AGENT.clone())
+}
+
 /// Convert configured header pairs to a `HeaderMap` for every MCP streamable-HTTP request path.
 /// One bad configured pair is reported by both the anonymous probe and the transport build on a single connection attempt.
 fn parse_config_headers<'a>(
@@ -4720,6 +4978,8 @@ pub struct McpSpawnCtx<'a> {
     pub(crate) scope: Option<&'a ProcessScope>,
     pub(crate) discovery: McpOauthDiscovery,
     send_grok_agent_id_header: bool,
+    /// The definitions the agent loaded itself. Without them no `secret:` ref resolves.
+    secret_bindings: Option<&'a SecretBindings>,
 }
 
 impl<'a> McpSpawnCtx<'a> {
@@ -4736,6 +4996,7 @@ impl<'a> McpSpawnCtx<'a> {
             scope,
             discovery: McpOauthDiscovery::Disk,
             send_grok_agent_id_header: false,
+            secret_bindings: None,
         }
     }
 
@@ -4752,12 +5013,20 @@ impl<'a> McpSpawnCtx<'a> {
             scope: None,
             discovery: McpOauthDiscovery::Disk,
             send_grok_agent_id_header: false,
+            secret_bindings: None,
         }
     }
 
     #[must_use]
     pub fn with_oauth_discovery(mut self, discovery: McpOauthDiscovery) -> Self {
         self.discovery = discovery;
+        self
+    }
+
+    /// Lets the servers among `bindings` use their stored `secret:` values.
+    #[must_use]
+    pub fn with_secret_bindings(mut self, bindings: &'a SecretBindings) -> Self {
+        self.secret_bindings = Some(bindings);
         self
     }
 }
@@ -4770,6 +5039,13 @@ pub async fn start_mcp_server(
     ctx: &McpSpawnCtx<'_>,
 ) -> Result<McpClient, McpError> {
     // No whole-start timer here: `InstrumentationTimer` holds a Chrome-mode span guard that must not cross an await (it is `!Send` and tracing's span stack is per-thread), and this fn awaits on every transport. Durations are carried by the per-transport telemetry events instead.
+    // The only place a stored secret value enters a server definition; never log `mcp_server` below.
+    let crate::secret_refs::ResolvedServer {
+        server: mcp_server,
+        values: secret_values,
+        working_dir,
+        url_carries_secret,
+    } = crate::secret_refs::resolve_secret_refs(mcp_server, ctx.secret_bindings).await?;
     match mcp_server {
         acp::McpServer::Stdio(acp::McpServerStdio {
             name,
@@ -4781,6 +5057,20 @@ pub async fn start_mcp_server(
             if let Some(mc) = meta_config {
                 tracing::info!(server = %name, ?mc, "MCP stdio: meta config override");
             }
+            if let Some(dir) = &working_dir
+                && !dir.is_dir()
+            {
+                return Err(McpError::SpawnFailed {
+                    server: name,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!(
+                            "the folder {} this server runs in does not exist",
+                            dir.display()
+                        ),
+                    ),
+                });
+            }
 
             let command_str = command.to_string_lossy().into_owned();
             // Scoped to the sync spawn-planning prologue: the timer's
@@ -4790,19 +5080,35 @@ pub async fn start_mcp_server(
                     xai_grok_telemetry::instrumentation::timer("mcp_stdio_spawn");
                 stdio_spawn_timer.with_server(name.as_str());
                 let path_override = stdio_path_override(&env);
-                let (program, spawn_args) =
-                    plan_stdio_spawn(&command_str, &args, cfg!(windows), |c| {
-                        if let Some(path) = path_override
+                let (program, spawn_args) = plan_stdio_spawn(
+                    &command_str,
+                    &args,
+                    cfg!(windows),
+                    working_dir.is_some(),
+                    |c| {
+                        if let Some(dir) = &working_dir {
+                            let path = path_override
+                                .map(OsString::from)
+                                .or_else(|| std::env::var_os("PATH"));
+                            which::which_in(c, path, dir).ok()
+                        } else if let Some(path) = path_override
                             && let Ok(cwd) = std::env::current_dir()
                         {
                             which::which_in(c, Some(path), cwd).ok()
                         } else {
                             which::which(c).ok()
                         }
-                    });
+                    },
+                );
                 let mut cmd = Command::new(&program);
                 cmd.kill_on_drop(true).args(&spawn_args);
                 apply_stdio_env(&mut cmd, &env, ctx.session_id);
+                if let Some(dir) = &working_dir {
+                    cmd.current_dir(dir);
+                    if !env.iter().any(|variable| variable.name == "PWD") {
+                        cmd.env("PWD", dir);
+                    }
+                }
                 xai_grok_tools::util::detach_command(&mut cmd);
                 cmd
             };
@@ -4814,11 +5120,17 @@ pub async fn start_mcp_server(
                     server_name = %name,
                     elapsed_ms = tracing::field::Empty,
                 ));
+            let stderr_scrubber = crate::stderr_log::StderrScrubber::new(
+                secret_values.iter().map(|value| value.as_str()),
+            );
+            let error_scrub =
+                (!secret_values.is_empty()).then(|| ErrorTextScrub::new(&secret_values));
             let spawn_result = SafeTokioChildProcess::spawn(
                 cmd,
                 ctx.scope,
                 name.clone(),
                 ctx.event_writer.clone(),
+                secret_values,
             )
             .await;
             spawn_child_span
@@ -4836,15 +5148,12 @@ pub async fn start_mcp_server(
             tracing::debug!("MCP server '{}' spawned: PID={:?}", name, transport.id());
 
             if let Some(stderr) = stderr_handle {
-                drain_mcp_stderr_to_log(&name, stderr);
+                crate::stderr_log::drain_to_log(&name, stderr, stderr_scrubber);
             }
 
-            Ok(McpClient::new_stdio(
-                name.clone(),
-                transport,
-                overrides,
-                meta_config,
-            ))
+            let mut client = McpClient::new_stdio(name.clone(), transport, overrides, meta_config);
+            client.error_scrub = error_scrub;
+            Ok(client)
         }
         acp::McpServer::Http(acp::McpServerHttp {
             name,
@@ -4861,7 +5170,7 @@ pub async fn start_mcp_server(
             ..
         }) => {
             if let Some(mc) = meta_config {
-                tracing::info!(server = %name, %url, ?mc, "MCP http: meta config override");
+                tracing::info!(server = %name, url = %redact_url(&url), ?mc, "MCP http: meta config override");
             }
 
             let mut headers = expand_session_id_headers(headers, ctx.session_id);
@@ -4883,12 +5192,15 @@ pub async fn start_mcp_server(
                 headers,
                 local_agent_endpoint,
                 bearer_token_file,
+                url_carries_secret,
+                secret_values,
             };
 
+            let error_scrub = ErrorTextScrub::new(&http_config.secret_values);
             let auth_decision = if http_config.has_configured_auth() {
                 tracing::debug!(
                     server = %name,
-                    "Skipping OAuth discovery: config supplies an Authorization header or bearer_token_file"
+                    "Skipping OAuth discovery: config supplies an Authorization header, bearer_token_file or stored URL query value"
                 );
                 HttpAuthDecision::NoOauthSupport
             } else if http_config.local_agent_endpoint {
@@ -4897,7 +5209,7 @@ pub async fn start_mcp_server(
                 // would only add latency.
                 HttpAuthDecision::NoOauthSupport
             } else {
-                match ctx.discovery {
+                let decision = match ctx.discovery {
                     McpOauthDiscovery::Disk => decide_http_auth_from_disk(&name, &url).await,
                     McpOauthDiscovery::Network => {
                         decide_http_auth_over_network(
@@ -4906,9 +5218,23 @@ pub async fn start_mcp_server(
                             &http_config.headers,
                             ctx,
                             OAUTH_DISCOVERY_TIMEOUT,
+                            &error_scrub,
                         )
                         .await
                     }
+                };
+                match decision {
+                    HttpAuthDecision::CredentialsUnavailable(error) => {
+                        decide_http_auth_without_store(
+                            &name,
+                            &url,
+                            &http_config.headers,
+                            error,
+                            &error_scrub,
+                        )
+                        .await
+                    }
+                    decided => decided,
                 }
             };
             match auth_decision {
@@ -4936,6 +5262,9 @@ pub async fn start_mcp_server(
                 HttpAuthDecision::Unreachable => Err(McpError::Unreachable {
                     server: name.clone(),
                 }),
+                HttpAuthDecision::CredentialsUnavailable(e) => {
+                    Err(McpError::credentials(name.clone(), &e))
+                }
             }
         }
         // TODO(acp-0.10): `McpServer` is #[non_exhaustive]; reject unknown transports.
@@ -5009,7 +5338,7 @@ pub fn mcp_target_str(server: &acp::McpServer) -> String {
             }
         }
         acp::McpServer::Http(acp::McpServerHttp { url, .. })
-        | acp::McpServer::Sse(acp::McpServerSse { url, .. }) => url.clone(),
+        | acp::McpServer::Sse(acp::McpServerSse { url, .. }) => redact_url(url),
         // TODO(acp-0.10): `McpServer` is #[non_exhaustive].
         _ => String::new(),
     }

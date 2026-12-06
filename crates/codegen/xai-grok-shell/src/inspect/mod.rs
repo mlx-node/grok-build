@@ -18,7 +18,6 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use xai_grok_login::ForceLoginTeam;
 use xai_grok_tools::types::config_source::ConfigSource;
 use xai_grok_tools::util::truncate::estimate_tokens;
 use xai_grok_workspace::permission::resolution::{
@@ -66,7 +65,6 @@ pub(crate) struct InspectReport {
     pub project_trusted: bool,
     pub project_instructions: Vec<InstructionFile>,
     pub permissions: PermissionsReport,
-    pub login_policy: LoginPolicyReport,
     pub hooks: Vec<HookEntry>,
     pub skills: Vec<SkillEntry>,
     pub agents: Vec<AgentEntry>,
@@ -218,20 +216,6 @@ pub(crate) enum EnforcedSetting {
 pub(crate) struct SkippedRule {
     pub rule: String,
     pub reason: String,
-}
-
-/// Enterprise login-hardening policy resolved from `[grok_com_config]` (TOML and env).
-/// Shown so admins can verify the deployment loaded it.
-/// The team pin is admin policy, not a secret, so it is shown verbatim.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct LoginPolicyReport {
-    /// Raw `disable_api_key_auth` knob (env `GROK_DISABLE_API_KEY_AUTH`).
-    pub disable_api_key_auth: Option<bool>,
-    /// Configured team pin: single string, list, or null when unset.
-    pub force_login_team_uuid: Option<ForceLoginTeam>,
-    /// Resolved verdict: true when either knob forces first-party login.
-    pub api_key_auth_disabled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -499,7 +483,6 @@ async fn build_report(cwd: &Path) -> InspectReport {
         project_trusted,
         project_instructions: instructions,
         permissions,
-        login_policy: login_policy_report(parsed_config.as_ref()),
         hooks,
         skills,
         agents,
@@ -796,19 +779,6 @@ fn permission_policy_report(
     PermissionPolicyReport {
         enforced,
         claude_bypass_lock_advisory: claude_bypass_lock_request(&ms.features),
-    }
-}
-
-/// Resolves the enterprise login-hardening knobs from the merged config (`[grok_com_config]`, the `[auth]` alias, and env overrides).
-/// Admins use this to confirm the deployment's auth policy actually loaded.
-fn login_policy_report(config: Option<&crate::agent::config::Config>) -> LoginPolicyReport {
-    let grok_com_config = config
-        .map(|c| c.grok_com_config.clone())
-        .unwrap_or_default();
-    LoginPolicyReport {
-        api_key_auth_disabled: grok_com_config.api_key_auth_disabled(),
-        disable_api_key_auth: grok_com_config.disable_api_key_auth,
-        force_login_team_uuid: grok_com_config.force_login_team_uuid,
     }
 }
 
@@ -1333,18 +1303,6 @@ fn print_columns<T>(
     Ok(())
 }
 
-/// Render the team pin for the human view: single value, comma-joined list, or an explicit empty-list marker (which fails closed at login).
-fn format_force_login_team(team: &Option<ForceLoginTeam>) -> String {
-    match team {
-        None => "(none)".to_string(),
-        Some(ForceLoginTeam::Single(s)) => s.clone(),
-        Some(ForceLoginTeam::AnyOf(list)) if list.is_empty() => {
-            "(empty -- fail closed)".to_string()
-        }
-        Some(ForceLoginTeam::AnyOf(list)) => list.join(", "),
-    }
-}
-
 /// Human label for an enforced setting.
 /// Uses product vocabulary, not the internal field names (no `ui.yolo` / `--yolo` / `permission_mode`).
 fn enforced_label(p: &EnforcedPolicy) -> String {
@@ -1565,27 +1523,6 @@ fn print_human(r: &InspectReport, out: &mut impl Write) -> std::io::Result<()> {
         }
     }
 
-    writeln!(out)?;
-    writeln!(out, "  Login Policy")?;
-    writeln!(
-        out,
-        "  {TREE} disable_api_key_auth: {}",
-        match r.login_policy.disable_api_key_auth {
-            Some(v) => v.to_string(),
-            None => "(unset)".to_string(),
-        }
-    )?;
-    writeln!(
-        out,
-        "  {TREE} force_login_team_uuid: {}",
-        format_force_login_team(&r.login_policy.force_login_team_uuid)
-    )?;
-    writeln!(
-        out,
-        "  {TREE} api_key_auth_disabled: {}",
-        r.login_policy.api_key_auth_disabled
-    )?;
-
     print_columns(
         out,
         "Skills",
@@ -1660,7 +1597,7 @@ fn print_human(r: &InspectReport, out: &mut impl Write) -> std::io::Result<()> {
     if r.mcp_servers.is_empty() {
         writeln!(out)?;
         writeln!(out, "  MCP Servers (0)")?;
-        writeln!(out, "  {TREE} (none) \u{2014} see `grok mcp add --help`")?;
+        writeln!(out, "  {TREE} (none) \u{2014} see `mlx agent mcp add --help`")?;
     } else {
         print_columns(
             out,
@@ -2751,11 +2688,6 @@ mod tests {
                 enforced: vec![],
                 claude_bypass_lock_advisory: false,
             },
-            login_policy: LoginPolicyReport {
-                disable_api_key_auth: None,
-                force_login_team_uuid: None,
-                api_key_auth_disabled: false,
-            },
             hooks: vec![],
             skills: vec![],
             agents: vec![],
@@ -2831,6 +2763,100 @@ mod tests {
             !text.contains("MCP managed servers only: enforced"),
             "{text}"
         );
+    }
+
+    /// An empty MCP section points at the fork's own command.
+    #[test]
+    fn print_human_with_no_mcp_servers_names_the_add_command() {
+        let mut out = Vec::new();
+        print_human(&empty_report(), &mut out).expect("buffer write succeeds");
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("(none) \u{2014} see `mlx agent mcp add --help`"),
+            "{text}"
+        );
+        assert!(!text.contains("grok mcp"), "{text}");
+    }
+
+    /// This build has no account login, so the login keys of `[grok_com_config]` and the
+    /// `[auth]` table configure nothing: a config that still has them loads, names each one as an
+    /// unrecognized key, keeps its `[model.*]` tables, and the report shows no login policy.
+    #[test]
+    fn login_only_grok_com_config_keys_are_ignored() {
+        use crate::agent::config_model_override_parse::ConfigWarningKind;
+        use std::collections::BTreeSet;
+        let raw: toml::Value = toml::from_str(
+            r#"
+            [grok_com_config]
+            token_header = "custom"
+            auth_provider_command = "/usr/local/bin/provider"
+            auth_provider_label = "Corp"
+            auth_token_ttl = 3600
+            disable_api_key_auth = true
+            force_login_team_uuid = ["team-a", "team-b"]
+            preferred_method = "oidc"
+            login_device_flow = true
+
+            [grok_com_config.oidc]
+            issuer = "https://sso.corp.example"
+            client_id = "corp-client"
+
+            [grok_com_config.oauth2]
+            issuer = "https://auth.corp.example"
+            client_id = "corp-client"
+
+            [auth]
+            preferred_method = "api_key"
+
+            [endpoints]
+            models_base_url = "https://proxy.example.com/v1"
+
+            [model.corp-build]
+            model = "corp-build"
+            base_url = "https://proxy.example.com/v1/"
+            context_window = 500000
+            "#,
+        )
+        .unwrap();
+        let cfg = crate::agent::config::Config::new_from_toml_cfg(&raw)
+            .expect("a config with login keys loads");
+        assert_eq!("custom", cfg.grok_com_config.token_header);
+        assert!(
+            cfg.config_models.contains_key("corp-build"),
+            "{:?}",
+            cfg.config_models.keys().collect::<Vec<_>>()
+        );
+        let unrecognized: BTreeSet<String> = cfg
+            .config_warnings
+            .iter()
+            .filter(|w| w.kind == ConfigWarningKind::UnknownField)
+            .map(|w| w.target.label())
+            .collect();
+        assert_eq!(
+            BTreeSet::from(
+                [
+                    "auth",
+                    "grok_com_config.auth_provider_command",
+                    "grok_com_config.auth_provider_label",
+                    "grok_com_config.auth_token_ttl",
+                    "grok_com_config.disable_api_key_auth",
+                    "grok_com_config.force_login_team_uuid",
+                    "grok_com_config.login_device_flow",
+                    "grok_com_config.oauth2",
+                    "grok_com_config.oidc",
+                    "grok_com_config.preferred_method",
+                ]
+                .map(str::to_owned)
+            ),
+            unrecognized
+        );
+
+        let mut out = Vec::new();
+        print_human(&empty_report(), &mut out).expect("buffer write succeeds");
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("Login Policy"), "{text}");
+        let json = serde_json::to_value(empty_report()).unwrap();
+        assert_eq!(None, json.get("loginPolicy"), "{json}");
     }
 
     fn native_lockdown(source: &str) -> LockdownSource {

@@ -22,37 +22,13 @@ use crate::process::TestProcess;
 use crate::scaled;
 
 const API_KEY_AUTH_METHOD: &str = "xai.api_key";
-/// The non-interactive session-login method the agent advertises when a cached `auth.json` login is
-/// present and no first-party env key is set.
-const CACHED_TOKEN_AUTH_METHOD: &str = "cached_token";
-/// The `_meta` flag on the login method the agent runs through `auth_provider_command`.
-const EXTERNAL_PROVIDER_META: &str = "external_provider";
 
-/// Prefer the env-key method, then the cached login, then a login backed by the operator's
-/// `auth_provider_command` (`_meta.external_provider`); each authenticates without a browser. Returns
-/// `None` when the agent offers only interactive methods, which a headless test cannot complete.
+/// The agent's only method is the env-key one; `None` when it is not offered.
 fn select_auth_method(methods: &[acp::AuthMethod]) -> Option<acp::AuthMethodId> {
-    let by_id = |wanted: &str| {
-        methods
-            .iter()
-            .find(|method| method.id().0.as_ref() == wanted)
-            .map(|method| method.id().clone())
-    };
-    let external_provider = || {
-        methods
-            .iter()
-            .find(|method| {
-                method
-                    .meta()
-                    .and_then(|meta| meta.get(EXTERNAL_PROVIDER_META))
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
-            })
-            .map(|method| method.id().clone())
-    };
-    by_id(API_KEY_AUTH_METHOD)
-        .or_else(|| by_id(CACHED_TOKEN_AUTH_METHOD))
-        .or_else(external_provider)
+    methods
+        .iter()
+        .find(|method| method.id().0.as_ref() == API_KEY_AUTH_METHOD)
+        .map(|method| method.id().clone())
 }
 
 /// The `client_capabilities.meta` that advertises `x.ai/folderTrust.interactive`, so the agent knows
@@ -180,9 +156,7 @@ impl AgentConnection {
                 .collect();
             acp::Error::new(
                 i32::from(acp::ErrorCode::AuthRequired),
-                format!(
-                    "no non-interactive auth method ({API_KEY_AUTH_METHOD} or {CACHED_TOKEN_AUTH_METHOD}); the agent offered {offered:?}"
-                ),
+                format!("no {API_KEY_AUTH_METHOD} auth method; the agent offered {offered:?}"),
             )
         })?;
         self.authenticate(chosen.0.as_ref(), serde_json::json!({ "headless": true }))

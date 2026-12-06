@@ -1,6 +1,7 @@
 //! Merges configured and client MCP servers into one session list keyed by name alone.
-//! Clients are re-admitted here, and a client keeps a configured tier only with an identical
-//! definition, else it is foreign. Name order keeps a no-op reload equal, so MCP is not restarted.
+//! Clients are re-admitted here, and a client keeps a configured tier and secret origin only with
+//! an identical definition, else it is foreign with the `Client` origin. Name order keeps a no-op
+//! reload equal, so MCP is not restarted.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -8,7 +9,10 @@ use std::path::Path;
 use xai_acp_lib::acp;
 
 use crate::mcp_servers::server_list::UserMcpConfig;
-use crate::mcp_servers::{McpServerOrigin, McpServerSources, PluginMcpServers, mcp_server_name};
+use crate::mcp_servers::{
+    McpServerOrigin, McpServerSources, PluginMcpServers, SecretBinding, SecretOrigin,
+    mcp_server_name,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionMcpTier {
@@ -20,6 +24,7 @@ pub enum SessionMcpTier {
 pub struct SessionMcpServer {
     pub server: acp::McpServer,
     pub tier: SessionMcpTier,
+    pub secrets: SecretBinding,
 }
 
 pub fn resolve_session_mcp_servers(
@@ -36,7 +41,7 @@ pub fn resolve_session_mcp_servers(
 }
 
 impl UserMcpConfig {
-    fn session_servers_at(
+    pub(crate) fn session_servers_at(
         &self,
         sources: &McpServerSources,
         plugins: &[PluginMcpServers],
@@ -47,10 +52,18 @@ impl UserMcpConfig {
         for details in self.configured_servers(sources, plugins, home) {
             let origin = McpServerOrigin::from_source(details.source.clone(), &sources.cwd);
             let tier = SessionMcpTier::from(&origin);
+            let secrets = SecretBinding {
+                origin: SecretOrigin::from_source(&details.source),
+                ref_places: details.secret_ref_places.clone(),
+            };
             let server = acp::McpServer::from(details);
             by_name.insert(
                 mcp_server_name(&server).to_owned(),
-                SessionMcpServer { server, tier },
+                SessionMcpServer {
+                    server,
+                    tier,
+                    secrets,
+                },
             );
         }
 
@@ -73,6 +86,10 @@ impl UserMcpConfig {
                 SessionMcpServer {
                     server,
                     tier: SessionMcpTier::Foreign,
+                    secrets: SecretBinding {
+                        origin: SecretOrigin::Client,
+                        ref_places: Default::default(),
+                    },
                 },
             );
         }
