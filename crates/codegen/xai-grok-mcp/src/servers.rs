@@ -2613,7 +2613,8 @@ pub struct HttpConfig {
     pub local_agent_endpoint: bool,
     /// `bearer_token_file` from config; it replaces any configured `Authorization` header.
     pub bearer_token_file: Option<BearerTokenFile>,
-    /// `url` holds a stored secret query value, so the URL itself is the credential.
+    /// `url` holds a stored secret query value, so the URL itself is the credential: OAuth is
+    /// skipped and a redirect to another origin is not followed.
     pub url_carries_secret: bool,
 }
 
@@ -4377,6 +4378,8 @@ impl McpClient {
         let local = config.local_agent_endpoint;
         let mode = if local {
             RedirectMode::Never
+        } else if config.url_carries_secret {
+            RedirectMode::SameOrigin
         } else {
             RedirectMode::Follow
         };

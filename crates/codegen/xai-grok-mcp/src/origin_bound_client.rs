@@ -13,7 +13,9 @@
 //!               │                                   its redirects followed
 //!               │   a POST answered 301/302/303 ──► not sent again (those make it a GET
 //!               │   or leaving after a hop on its       without its body, and an earlier hop
-//!               ▼   own origin                          may have); the call fails
+//!               │   own origin                          may have); the call fails
+//!               │   SameOrigin mode ──► never sent again: the call fails
+//!               ▼
 //!            response, or an error whose URL has its query values, userinfo and fragment
 //!            redacted: the URL may hold a stored secret query value
 //! ```
@@ -37,7 +39,8 @@ use xai_grok_config::mcp_servers::redact_url;
 #[derive(Clone)]
 pub struct OriginBoundClient {
     bound: reqwest::Client,
-    /// `None` when the bound client follows no redirect at all.
+    /// `None` when no call is sent again off the configured origin ([`RedirectMode::Never`],
+    /// [`RedirectMode::SameOrigin`]).
     unbound: Option<reqwest::Client>,
 }
 
@@ -46,6 +49,9 @@ pub struct OriginBoundClient {
 pub enum RedirectMode {
     /// Same-origin redirects keep the headers; a redirect to another origin is followed without them.
     Follow,
+    /// Same-origin redirects keep the headers; a redirect to another origin fails the call. For a
+    /// URL that holds a stored value: a redirect target may repeat it.
+    SameOrigin,
     /// No redirect is followed; the 3xx response is the answer.
     Never,
 }
@@ -90,7 +96,7 @@ impl OriginBoundClient {
         configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
     ) -> reqwest::Result<Self> {
         let unbound = match mode {
-            RedirectMode::Never => None,
+            RedirectMode::Never | RedirectMode::SameOrigin => None,
             RedirectMode::Follow => {
                 let mut unbound_headers = reqwest::header::HeaderMap::new();
                 unbound_headers.insert(reqwest::header::USER_AGENT, unbound_user_agent);
@@ -104,7 +110,7 @@ impl OriginBoundClient {
         };
         let policy = match mode {
             RedirectMode::Never => Policy::none(),
-            RedirectMode::Follow => same_origin_policy(),
+            RedirectMode::Follow | RedirectMode::SameOrigin => same_origin_policy(),
         };
         // reqwest 0.13; the policy chokepoint is typed for 0.12 and cannot wrap this builder.
         #[allow(clippy::disallowed_methods)]

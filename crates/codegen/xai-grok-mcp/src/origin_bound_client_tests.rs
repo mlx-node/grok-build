@@ -264,18 +264,79 @@ async fn a_stream_and_a_session_delete_follow_the_same_rule() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_same_origin_redirect_keeps_the_configured_headers() {
-    let (a, a_seen, b_seen) = pair(StatusCode::TEMPORARY_REDIRECT).await;
-    let client = client(RedirectMode::Follow);
+    for mode in [RedirectMode::Follow, RedirectMode::SameOrigin] {
+        let (a, a_seen, b_seen) = pair(StatusCode::TEMPORARY_REDIRECT).await;
+        let client = client(mode);
 
-    post(&client, format!("{a}/same")).await;
+        post(&client, format!("{a}/same")).await;
 
-    let a_requests = a_seen.lock().clone();
-    let paths: Vec<&str> = a_requests.iter().map(|(_, p, _)| p.as_str()).collect();
-    assert_eq!(paths, vec!["/same", "/mcp"]);
-    for (_, _, headers) in &a_requests {
-        assert_eq!(headers.get("x-api-key").unwrap(), API_KEY);
+        let a_requests = a_seen.lock().clone();
+        let paths: Vec<&str> = a_requests.iter().map(|(_, p, _)| p.as_str()).collect();
+        assert_eq!(paths, vec!["/same", "/mcp"], "{mode:?}");
+        for (_, _, headers) in &a_requests {
+            assert_eq!(headers.get("x-api-key").unwrap(), API_KEY, "{mode:?}");
+        }
+        assert!(b_seen.lock().is_empty(), "{mode:?}");
     }
-    assert!(b_seen.lock().is_empty());
+}
+
+/// A URL that holds a stored value stays on its origin: a redirect elsewhere whose target repeats
+/// the value is sent nowhere, a POST that keeps its body (307, 308) and a GET or DELETE alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_same_origin_client_never_reaches_another_origin() {
+    const QUERY_KEY: &str = "sk-same-origin-sentinel-2e61b0c4";
+    for status in [
+        StatusCode::FOUND,
+        StatusCode::TEMPORARY_REDIRECT,
+        StatusCode::PERMANENT_REDIRECT,
+    ] {
+        let (b, b_seen) = spawn_server(None, StatusCode::OK).await;
+        let (a, a_seen) = spawn_server(Some(format!("{b}/mcp?key={QUERY_KEY}")), status).await;
+        let client = client(RedirectMode::SameOrigin);
+        let hop = format!("{a}/hop?key={QUERY_KEY}");
+
+        let post = client
+            .post_message(
+                Arc::from(hop.clone()),
+                ping(),
+                Some(Arc::from("session-1")),
+                Some(OAUTH_TOKEN.to_owned()),
+                HashMap::new(),
+            )
+            .await
+            .expect_err("the redirect leaves the origin");
+        let stream = client
+            .get_stream(
+                Arc::from(hop.clone()),
+                Some(Arc::from("session-1")),
+                None,
+                Some(OAUTH_TOKEN.to_owned()),
+                HashMap::new(),
+            )
+            .await
+            .err()
+            .expect("the redirect leaves the origin");
+        let delete = client
+            .delete_session(
+                Arc::from(hop),
+                Arc::from("session-1"),
+                Some(OAUTH_TOKEN.to_owned()),
+                HashMap::new(),
+            )
+            .await
+            .expect_err("the redirect leaves the origin");
+
+        assert!(
+            b_seen.lock().is_empty(),
+            "{status}: the other origin got a request"
+        );
+        assert_eq!(3, a_seen.lock().len(), "{status}");
+        for error in [post, stream, delete] {
+            for text in [error.to_string(), format!("{error:?}")] {
+                assert!(!text.contains(QUERY_KEY), "{status}: {text}");
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

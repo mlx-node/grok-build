@@ -553,6 +553,46 @@ async fn a_redirect_to_another_port_gets_neither_a_stored_nor_a_configured_heade
     assert_no_value_logged();
 }
 
+/// The URL of a server with a stored query value is its credential: a redirect to another origin
+/// whose target repeats the value is not followed.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_query_secret_server_never_follows_a_redirect_to_another_origin() {
+    captured_logs();
+    let (target, target_seen) = spawn_open_server().await;
+    let (base, redirect_seen) = spawn_redirecting_server(format!("{target}?key={SENTINEL}")).await;
+    let url = format!("{base}?key={QUERY_REF}");
+    store_value(
+        QUERY_REF,
+        "queried",
+        "user",
+        &http_secret_dest(&url).expect("dest"),
+    );
+    let server = acp::McpServer::Http(acp::McpServerHttp::new("queried", url));
+    let bindings = binding_at(
+        &server,
+        SecretOrigin::UserToml,
+        [RefPlace::Query("key".to_owned())],
+    );
+
+    let client = start(server, &bindings).await.expect("resolves");
+    let error = client
+        .ensure_initialized()
+        .await
+        .expect_err("the handshake stops at the redirect");
+    drop(client);
+
+    assert!(!redirect_seen.lock().expect("seen").is_empty());
+    assert!(
+        target_seen.lock().expect("seen").is_empty(),
+        "the other origin got a request"
+    );
+    for text in [error.to_string(), format!("{error:?}")] {
+        assert!(!text.contains(SENTINEL), "{text}");
+    }
+    assert_no_value_logged();
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
