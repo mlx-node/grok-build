@@ -832,7 +832,10 @@ fn resolve_model_override_to_config(
     model_id: &str,
     ctx: &SubagentSpawnContext,
 ) -> Option<(xai_grok_sampler::SamplerConfig, acp::ModelId)> {
-    let entry = crate::agent::config::find_model_by_id(&ctx.available_models, model_id).cloned()?;
+    // The child session takes its stored api_key from the entry `resolve_catalog_key` picks, so its
+    // settings come from that entry too, also when several entries send the same id.
+    let catalog_key = resolve_catalog_key(&ctx.available_models, &acp::ModelId::new(model_id))?;
+    let entry = ctx.available_models.get(catalog_key.0.as_ref())?.clone();
     if !entry.info.user_selectable {
         let user_picker_only = ctx
             .agent_config

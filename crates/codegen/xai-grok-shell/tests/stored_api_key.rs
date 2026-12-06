@@ -10,9 +10,9 @@ use acp_harness::{
 use xai_acp_lib::acp::{self as acp, Agent as _};
 use xai_grok_config::model_keys::{ModelKeyRef, ModelKeySlot};
 use xai_grok_secrets::{SecretsError, ValueBinding, Zeroizing};
-use xai_grok_shell::agent::config::Config;
-use xai_grok_test_support::MockInferenceServer;
+use xai_grok_shell::agent::config::{Config, RuntimeResolutionContext};
 use xai_grok_test_support::mock_server::LogEntry;
+use xai_grok_test_support::{Conversation, MockInferenceServer, MockToolCall, Tool};
 
 const KEY: &str = "sk-provider-SENTINEL-71c2";
 const INFERENCE_PATHS: [&str; 3] = ["/v1/chat/completions", "/v1/responses", "/v1/messages"];
@@ -37,6 +37,28 @@ fn write_user_config(text: &str) -> Config {
     std::fs::write(std::path::Path::new(&home).join("config.toml"), text)
         .expect("write config.toml");
     Config::new_from_toml_cfg(&toml::from_str(text).expect("config parses")).expect("valid config")
+}
+
+/// `config` with the runtime fields every entrypoint resolves from the user `config.toml`, such as
+/// `[subagents]`.
+fn with_runtime_fields(mut config: Config) -> Config {
+    let home = std::env::var_os("GROK_HOME").expect("the harness sets GROK_HOME");
+    let text = std::fs::read_to_string(std::path::Path::new(&home).join("config.toml"))
+        .expect("read config.toml");
+    let raw: toml::Value = toml::from_str(&text).expect("config parses");
+    config.resolve_runtime_fields(&RuntimeResolutionContext {
+        raw_config: &raw,
+        remote_settings: None,
+        is_headless: false,
+        cli_subagents: None,
+        cli_web_search_model: None,
+        cli_session_summary_model: None,
+        disable_web_search: false,
+        todo_gate: false,
+        laziness_debug_log: None,
+        storage_mode: None,
+    });
+    config
 }
 
 fn store_key(server: &MockInferenceServer) {
@@ -180,22 +202,24 @@ const SHARED_MODEL: &str = "shared-model";
 const WORK_KEY: &str = "sk-work-SENTINEL-3b81";
 const HOME_KEY: &str = "sk-home-SENTINEL-9d04";
 
+/// The header each table of [`two_tables_on_one_model_id`] sends: its name.
+const TABLE_HEADER: &str = "x-table";
+
 /// Writes `[model.gpt-work]` and `[model.gpt-home]`, which send one model id to the mock through
 /// providers `work` and `home`, stores each provider's key, and returns the config the agent
-/// starts from. `default` goes to `[models] default`.
-fn two_tables_on_one_model_id(server: &MockInferenceServer, default: Option<&str>) -> Config {
+/// starts from. `head` goes before the tables.
+fn two_tables_on_one_model_id(server: &MockInferenceServer, head: &str) -> Config {
     let slot = |table: &str| ModelKeySlot::provider(table);
     let work_ref = ModelKeyRef::new(&slot("work"), 0x0b0b_0001);
     let home_ref = ModelKeyRef::new(&slot("home"), 0x0b0b_0002);
     let url = server.url();
-    let default = default
-        .map(|key| format!("[models]\ndefault = \"{key}\"\n\n"))
-        .unwrap_or_default();
     let config = write_user_config(&format!(
-        "{default}[model_providers.work]\nbase_url = \"{url}\"\napi_key = \"{work_ref}\"\n\n\
+        "{head}[model_providers.work]\nbase_url = \"{url}\"\napi_key = \"{work_ref}\"\n\n\
          [model_providers.home]\nbase_url = \"{url}\"\napi_key = \"{home_ref}\"\n\n\
-         [model.gpt-work]\nmodel = \"{SHARED_MODEL}\"\nmodel_provider = \"work\"\n\n\
-         [model.gpt-home]\nmodel = \"{SHARED_MODEL}\"\nmodel_provider = \"home\"\n"
+         [model.gpt-work]\nmodel = \"{SHARED_MODEL}\"\nmodel_provider = \"work\"\n\
+         extra_headers = {{ \"{TABLE_HEADER}\" = \"work\" }}\n\n\
+         [model.gpt-home]\nmodel = \"{SHARED_MODEL}\"\nmodel_provider = \"home\"\n\
+         extra_headers = {{ \"{TABLE_HEADER}\" = \"home\" }}\n"
     ));
     store_value(server, &work_ref, "model_providers.work", WORK_KEY);
     store_value(server, &home_ref, "model_providers.home", HOME_KEY);
@@ -255,7 +279,7 @@ async fn turn_authorizations(
 #[test]
 fn two_tables_on_one_model_id_and_host_each_send_their_own_stored_key() {
     run_agent_test(|cwd, server| async move {
-        let config = two_tables_on_one_model_id(&server, None);
+        let config = two_tables_on_one_model_id(&server, "");
         let (conn, _init) =
             connect_and_auth_with_config(AutoApproveClient, "test-client", config).await;
         let work = Some(format!("Bearer {WORK_KEY}"));
@@ -288,7 +312,10 @@ fn two_tables_on_one_model_id_and_host_each_send_their_own_stored_key() {
 fn a_session_on_the_default_model_sends_the_default_tables_stored_key() {
     for (default, key) in [("gpt-work", WORK_KEY), ("gpt-home", HOME_KEY)] {
         run_agent_test(|cwd, server| async move {
-            let config = two_tables_on_one_model_id(&server, Some(default));
+            let config = two_tables_on_one_model_id(
+                &server,
+                &format!("[models]\ndefault = \"{default}\"\n\n"),
+            );
             let (conn, _init) =
                 connect_and_auth_with_config(AutoApproveClient, "test-client", config).await;
             let session = new_session_on(&conn, &cwd, None).await;
@@ -297,4 +324,59 @@ fn a_session_on_the_default_model_sends_the_default_tables_stored_key() {
             }
         });
     }
+}
+
+/// A subagent pinned by `[subagents.models]` to the model id two tables send runs on one of them:
+/// each of its requests carries the stored key of the table whose settings it sends.
+#[test]
+fn a_subagent_pinned_to_a_shared_model_id_sends_the_key_of_the_table_it_runs_on() {
+    run_agent_test(|cwd, server| async move {
+        let config = with_runtime_fields(two_tables_on_one_model_id(
+            &server,
+            &format!("[subagents.models]\ngeneral-purpose = \"{SHARED_MODEL}\"\n\n"),
+        ));
+        server.set_conversations([
+            Conversation::nth(1)
+                .calls([MockToolCall::new(
+                    Tool::Task,
+                    serde_json::json!({
+                        "description": "pinned child",
+                        "prompt": "Reply with done.",
+                        "subagent_type": "general-purpose",
+                        "background": false,
+                    }),
+                )])
+                .reply("parent done"),
+            Conversation::nth(2).reply("child done"),
+        ]);
+        let (conn, _init) =
+            connect_and_auth_with_config(AutoApproveClient, "test-client", config).await;
+        let session = new_session_on(&conn, &cwd, Some("gpt-work")).await;
+        prompt_turn(&conn, &session, "spawn the child").await;
+
+        let requests = model_requests(&server, SHARED_MODEL);
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.conversation == Some(2)),
+            "the child sent no request: {}\n{:?}",
+            server.request_log_summary(),
+            server.script_violations()
+        );
+        for request in &requests {
+            let key = match request.header(TABLE_HEADER) {
+                Some("work") => WORK_KEY,
+                Some("home") => HOME_KEY,
+                other => panic!("{TABLE_HEADER}: {other:?}"),
+            };
+            assert_eq!(
+                Some(format!("Bearer {key}")),
+                request.authorization,
+                "conversation {:?} on {:?}",
+                request.conversation,
+                request.header(TABLE_HEADER)
+            );
+        }
+        assert_no_ref_text_sent(&server);
+    });
 }
