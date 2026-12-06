@@ -425,8 +425,13 @@ async fn run_prompt(
         .build()
         .await
         .map_err(call_error)?;
-    // Subscribed before `Prompt`, so an answer that comes at once is not missed.
-    let completed = prompt.receive_completed().await.map_err(call_error)?;
+    // Subscribed before `Prompt`, so an answer that comes at once is not missed. Bounded here: the
+    // subscription asks the bus who owns the service with no call timeout, and an add or delete
+    // holds the store lock until it returns. Nothing is shown yet, so there is nothing to dismiss.
+    let completed = within(KEY_WAIT, prompt.receive_completed())
+        .await
+        .ok_or(Failure::TimedOut)?
+        .map_err(call_error)?;
     prompt.prompt("").await.map_err(call_error)?;
     let answers = completed.map(|signal| {
         signal

@@ -868,3 +868,94 @@ fn a_bus_that_never_finishes_the_handshake_times_out() {
     });
     assert!(matches!(read, Some(KeyRead::TimedOut)), "{read:?}");
 }
+
+/// A socket in front of a [`PrivateBus`] that passes everything both ways until the client asks
+/// the bus who owns a name (`GetNameOwner`, which zbus sends with no call timeout when a proxy
+/// subscribes to a signal). That call and all after it are dropped, with both sockets left open:
+/// a bus daemon that stopped answering.
+struct StallingBus {
+    address: String,
+    stalled: Arc<std::sync::atomic::AtomicBool>,
+    _dir: tempfile::TempDir,
+}
+
+impl StallingBus {
+    fn in_front_of(bus: &PrivateBus) -> Self {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const MARKER: &[u8] = b"GetNameOwner";
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stalling");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let daemon = bus.dir.path().join("bus");
+        let stalled = Arc::new(AtomicBool::new(false));
+        let seen = stalled.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(client) = client else { return };
+                let upstream = UnixStream::connect(&daemon).unwrap();
+                let (mut from_daemon, mut to_client) =
+                    (upstream.try_clone().unwrap(), client.try_clone().unwrap());
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from_daemon, &mut to_client);
+                });
+                let (mut from_client, mut to_daemon) = (client, upstream);
+                let seen = seen.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    let mut held = false;
+                    loop {
+                        let n = match from_client.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        held |= buf[..n].windows(MARKER.len()).any(|w| w == MARKER);
+                        if held {
+                            seen.store(true, Ordering::SeqCst);
+                        } else if to_daemon.write_all(&buf[..n]).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            address: format!("unix:path={}", socket.display()),
+            stalled,
+            _dir: dir,
+        }
+    }
+}
+
+/// An add that meets a locked keyring subscribes to the unlock prompt's answer before it shows
+/// the prompt. A bus that stops answering right then ends the add in the call wait: the add holds
+/// the store lock until it returns.
+#[test]
+#[ignore = "starts a private dbus-daemon and waits out the call timeout; run with --ignored"]
+fn a_bus_that_stops_answering_while_a_prompt_subscribes_ends_the_add_in_the_call_wait() {
+    let bus = PrivateBus::start();
+    let _fake = FakeSecretService::serve(
+        &bus,
+        FakeState {
+            keyring_locked: true,
+            ..FakeState::default()
+        },
+        Vec::new(),
+    );
+    let stalling = StallingBus::in_front_of(&bus);
+    let keys = SecretServiceKeyStore::on_bus(&stalling.address, Duration::from_secs(5));
+    let started = Instant::now();
+    let added = within_wait(KEY_WAIT + Duration::from_secs(10), move || {
+        keys.add(OTHER_ACCOUNT, &DataKey::new([1; 32]))
+    });
+    assert!(
+        stalling.stalled.load(std::sync::atomic::Ordering::SeqCst),
+        "the bus stopped at the subscription"
+    );
+    assert!(
+        matches!(&added, Some(KeyAdd::Failed { detail }) if detail.contains("did not answer")),
+        "{added:?}"
+    );
+    assert!(started.elapsed() < KEY_WAIT + Duration::from_secs(5));
+}
