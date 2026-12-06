@@ -342,6 +342,7 @@ async fn create_test_actor_inner(
         },
         auth_method_id: test_auth_method_id("test-auth"),
         model_auth_memo: std::cell::RefCell::new(None),
+        selected_model_key: std::cell::RefCell::new(None),
         auth_manager: None,
         is_chat_kind: false,
         state,

@@ -715,12 +715,15 @@ async fn read_parent_sampling_config(
                 creds.alpha_test_key.as_deref(),
                 &cfg.base_url,
             );
-            let auth = crate::agent::config::resolve_model_auth_state(&cfg.model);
+            let catalog_model_id = parent_catalog_model_id(ctx, &cfg.model);
+            let auth = crate::agent::config::resolve_model_auth_state(
+                &cfg.model,
+                Some(catalog_model_id.0.as_ref()),
+            );
             let inherited_base_url = cfg.base_url.clone();
             let bearer_resolver = auth
                 .stored_key
                 .map(|key| crate::agent::model_keys::shared(key, &inherited_base_url));
-            let catalog_model_id = parent_catalog_model_id(ctx, &cfg.model);
             let supports_backend_search = ctx
                 .models_manager
                 .model_supports_backend_search(catalog_model_id.0.as_ref());

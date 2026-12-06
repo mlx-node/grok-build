@@ -24,29 +24,36 @@ fn gw_ref() -> ModelKeyRef {
 /// Writes the user `config.toml` with `test-model` on the `gw` provider and returns the config the
 /// agent starts from.
 fn write_config(server: &MockInferenceServer) -> Config {
-    let text = format!(
+    write_user_config(&format!(
         "[model_providers.gw]\nbase_url = \"{}\"\napi_key = \"{}\"\n\n[model.test-model]\n\
          model_provider = \"gw\"\n",
         server.url(),
         gw_ref()
-    );
+    ))
+}
+
+fn write_user_config(text: &str) -> Config {
     let home = std::env::var_os("GROK_HOME").expect("the harness sets GROK_HOME");
-    std::fs::write(std::path::Path::new(&home).join("config.toml"), &text)
+    std::fs::write(std::path::Path::new(&home).join("config.toml"), text)
         .expect("write config.toml");
-    Config::new_from_toml_cfg(&toml::from_str(&text).expect("config parses")).expect("valid config")
+    Config::new_from_toml_cfg(&toml::from_str(text).expect("config parses")).expect("valid config")
 }
 
 fn store_key(server: &MockInferenceServer) {
+    store_value(server, &gw_ref(), "model_providers.gw", KEY);
+}
+
+fn store_value(server: &MockInferenceServer, key_ref: &ModelKeyRef, table: &str, value: &str) {
     let dest = xai_grok_config::mcp_servers::http_secret_dest(&server.url()).expect("a host");
     xai_grok_secrets::open_default()
         .expect("the test store")
         .update(|credentials| {
             assert!(credentials.insert_value(
-                &gw_ref(),
-                Zeroizing::new(KEY.to_owned()),
+                key_ref,
+                Zeroizing::new(value.to_owned()),
                 ValueBinding {
                     origin: "user",
-                    server: "model_providers.gw",
+                    server: table,
                     dest: &dest,
                 },
             ));
@@ -58,6 +65,10 @@ fn store_key(server: &MockInferenceServer) {
 /// The inference requests of `test-model`; side calls on other models (the session title) are
 /// not this model's.
 fn turn_requests(server: &MockInferenceServer) -> Vec<LogEntry> {
+    model_requests(server, "test-model")
+}
+
+fn model_requests(server: &MockInferenceServer, model: &str) -> Vec<LogEntry> {
     server
         .requests()
         .into_iter()
@@ -67,7 +78,7 @@ fn turn_requests(server: &MockInferenceServer) -> Vec<LogEntry> {
                 .body
                 .as_ref()
                 .and_then(|body| body.get("model"))
-                .is_some_and(|model| model == "test-model")
+                .is_some_and(|sent| sent == model)
         })
         .collect()
 }
@@ -163,4 +174,127 @@ fn a_local_model_without_an_api_key_sends_the_agent_key_as_before() {
             );
         }
     });
+}
+
+const SHARED_MODEL: &str = "shared-model";
+const WORK_KEY: &str = "sk-work-SENTINEL-3b81";
+const HOME_KEY: &str = "sk-home-SENTINEL-9d04";
+
+/// Writes `[model.gpt-work]` and `[model.gpt-home]`, which send one model id to the mock through
+/// providers `work` and `home`, stores each provider's key, and returns the config the agent
+/// starts from. `default` goes to `[models] default`.
+fn two_tables_on_one_model_id(server: &MockInferenceServer, default: Option<&str>) -> Config {
+    let slot = |table: &str| ModelKeySlot::provider(table);
+    let work_ref = ModelKeyRef::new(&slot("work"), 0x0b0b_0001);
+    let home_ref = ModelKeyRef::new(&slot("home"), 0x0b0b_0002);
+    let url = server.url();
+    let default = default
+        .map(|key| format!("[models]\ndefault = \"{key}\"\n\n"))
+        .unwrap_or_default();
+    let config = write_user_config(&format!(
+        "{default}[model_providers.work]\nbase_url = \"{url}\"\napi_key = \"{work_ref}\"\n\n\
+         [model_providers.home]\nbase_url = \"{url}\"\napi_key = \"{home_ref}\"\n\n\
+         [model.gpt-work]\nmodel = \"{SHARED_MODEL}\"\nmodel_provider = \"work\"\n\n\
+         [model.gpt-home]\nmodel = \"{SHARED_MODEL}\"\nmodel_provider = \"home\"\n"
+    ));
+    store_value(server, &work_ref, "model_providers.work", WORK_KEY);
+    store_value(server, &home_ref, "model_providers.home", HOME_KEY);
+    config
+}
+
+/// `session/new`, with `model` as its `modelId` when given.
+async fn new_session_on(
+    conn: &acp::ClientSideConnection,
+    cwd: &std::path::Path,
+    model: Option<&str>,
+) -> acp::SessionId {
+    let mut request = acp::NewSessionRequest::new(cwd.to_path_buf());
+    if let Some(model) = model {
+        request = request.meta(serde_json::json!({ "modelId": model }).as_object().cloned());
+    }
+    tokio::time::timeout(RPC_TIMEOUT, conn.new_session(request))
+        .await
+        .expect("session/new timed out")
+        .expect("session/new failed")
+        .session_id
+}
+
+async fn switch_model(conn: &acp::ClientSideConnection, session: &acp::SessionId, model: &str) {
+    tokio::time::timeout(
+        RPC_TIMEOUT,
+        conn.set_session_model(acp::SetSessionModelRequest::new(
+            session.clone(),
+            acp::ModelId::new(model),
+        )),
+    )
+    .await
+    .expect("session/set_model timed out")
+    .expect("session/set_model failed");
+}
+
+/// Runs a turn on `session` and returns the `Authorization` of each request it sent.
+async fn turn_authorizations(
+    conn: &acp::ClientSideConnection,
+    server: &MockInferenceServer,
+    session: &acp::SessionId,
+) -> Vec<Option<String>> {
+    let before = model_requests(server, SHARED_MODEL).len();
+    prompt_turn(conn, session, "hi").await;
+    let sent: Vec<_> = model_requests(server, SHARED_MODEL)
+        .into_iter()
+        .skip(before)
+        .map(|request| request.authorization)
+        .collect();
+    assert!(!sent.is_empty(), "{}", server.request_log_summary());
+    sent
+}
+
+/// Two `[model.*]` tables send the same model id to the same host, each with its own stored key.
+/// A session started on either table, or switched to it, sends that table's key: never the key of
+/// the other table that sends the same id.
+#[test]
+fn two_tables_on_one_model_id_and_host_each_send_their_own_stored_key() {
+    run_agent_test(|cwd, server| async move {
+        let config = two_tables_on_one_model_id(&server, None);
+        let (conn, _init) =
+            connect_and_auth_with_config(AutoApproveClient, "test-client", config).await;
+        let work = Some(format!("Bearer {WORK_KEY}"));
+        let home = Some(format!("Bearer {HOME_KEY}"));
+
+        let started_on_work = new_session_on(&conn, &cwd, Some("gpt-work")).await;
+        let started_on_home = new_session_on(&conn, &cwd, Some("gpt-home")).await;
+        for sent in turn_authorizations(&conn, &server, &started_on_work).await {
+            assert_eq!(work, sent, "a session started on gpt-work");
+        }
+        for sent in turn_authorizations(&conn, &server, &started_on_home).await {
+            assert_eq!(home, sent, "a session started on gpt-home");
+        }
+
+        switch_model(&conn, &started_on_work, "gpt-home").await;
+        switch_model(&conn, &started_on_home, "gpt-work").await;
+        for sent in turn_authorizations(&conn, &server, &started_on_work).await {
+            assert_eq!(home, sent, "a session switched to gpt-home");
+        }
+        for sent in turn_authorizations(&conn, &server, &started_on_home).await {
+            assert_eq!(work, sent, "a session switched to gpt-work");
+        }
+        assert_no_ref_text_sent(&server);
+    });
+}
+
+/// A `session/new` with no model id runs the default model with no model switch: the session
+/// sends the stored key of the table `[models] default` names.
+#[test]
+fn a_session_on_the_default_model_sends_the_default_tables_stored_key() {
+    for (default, key) in [("gpt-work", WORK_KEY), ("gpt-home", HOME_KEY)] {
+        run_agent_test(|cwd, server| async move {
+            let config = two_tables_on_one_model_id(&server, Some(default));
+            let (conn, _init) =
+                connect_and_auth_with_config(AutoApproveClient, "test-client", config).await;
+            let session = new_session_on(&conn, &cwd, None).await;
+            for sent in turn_authorizations(&conn, &server, &session).await {
+                assert_eq!(Some(format!("Bearer {key}")), sent, "default {default}");
+            }
+        });
+    }
 }

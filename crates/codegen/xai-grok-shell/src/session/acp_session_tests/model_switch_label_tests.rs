@@ -33,6 +33,7 @@ async fn model_switch_relabels_live_agent_and_system_head() {
                         context_window: 256_000,
                         ..xai_grok_sampler::SamplerConfig::default()
                     },
+                    model_key: xai_acp_lib::acp::ModelId::new("switch-target"),
                     use_concise: false,
                     is_family_switch: false,
                     apply_prompt_override: true,
@@ -151,6 +152,7 @@ async fn model_switch_preserves_human_rules_in_system_head() {
                         context_window: 256_000,
                         ..xai_grok_sampler::SamplerConfig::default()
                     },
+                    model_key: xai_acp_lib::acp::ModelId::new("switch-target"),
                     use_concise: false,
                     is_family_switch: false,
                     apply_prompt_override: true,
@@ -259,6 +261,7 @@ async fn concise_model_switch_preserves_human_rules_and_syncs_system_prompt_file
                         context_window: 256_000,
                         ..xai_grok_sampler::SamplerConfig::default()
                     },
+                    model_key: xai_acp_lib::acp::ModelId::new("concise-target"),
                     use_concise: true,
                     is_family_switch: false,
                     apply_prompt_override: true,
@@ -346,6 +349,7 @@ async fn replace_system_prompt_clears_cached_human_rules_across_model_switch() {
                         context_window: 256_000,
                         ..xai_grok_sampler::SamplerConfig::default()
                     },
+                    model_key: xai_acp_lib::acp::ModelId::new("switch-target"),
                     use_concise: false,
                     is_family_switch: false,
                     apply_prompt_override: true,
@@ -367,6 +371,7 @@ async fn replace_system_prompt_clears_cached_human_rules_across_model_switch() {
                         context_window: 256_000,
                         ..xai_grok_sampler::SamplerConfig::default()
                     },
+                    model_key: xai_acp_lib::acp::ModelId::new("concise-target"),
                     use_concise: true,
                     is_family_switch: false,
                     apply_prompt_override: true,

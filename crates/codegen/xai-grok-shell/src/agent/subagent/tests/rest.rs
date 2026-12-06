@@ -3365,3 +3365,35 @@ async fn a_subagent_inheriting_a_stored_key_parent_gets_its_resolver() {
     let resolver = format!("{:?}", config.bearer_resolver.expect("a stored-key resolver"));
     assert!(resolver.contains("base_url: \"https://api.test/v1\""), "{resolver}");
 }
+/// Two tables send one model id to one host, each with its own stored key. A subagent that inherits
+/// the parent gets the key of the table the parent selected, not of the first table with that id.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_subagent_inherits_the_stored_key_of_the_table_its_parent_selected() {
+    use xai_grok_config::model_keys::{ModelKeyRef, ModelKeySlot};
+    let home = tempfile::tempdir().unwrap();
+    let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+    let mut config = String::new();
+    let mut models = indexmap::IndexMap::new();
+    for table in ["work", "home"] {
+        let slot = ModelKeySlot::provider(table);
+        let key_ref = ModelKeyRef::new(&slot, 7);
+        config.push_str(&format!(
+            "[model_providers.{table}]\nbase_url = \"https://api.test/v1\"\napi_key = \"{key_ref}\"\n\n[model.gw-{table}]\nmodel = \"gw-routing\"\nmodel_provider = \"{table}\"\n\n"
+        ));
+        let mut entry = test_model_entry("gw-routing");
+        entry.info.base_url = "https://api.test/v1".to_owned();
+        entry.api_key = Some(key_ref.to_string());
+        entry.api_key_slot = Some(slot);
+        models.insert(format!("gw-{table}"), entry);
+    }
+    std::fs::write(home.path().join("config.toml"), config).unwrap();
+    for table in ["work", "home"] {
+        let selected = format!("gw-{table}");
+        let ctx = ctx_with_parent_chat_state(&selected, "gw-routing", &selected, models.clone());
+        let (config, _) = read_parent_sampling_config(&ctx).await;
+        let resolver = format!("{:?}", config.bearer_resolver.expect("a stored-key resolver"));
+        let slot = format!("slot: {:?}", Some(ModelKeySlot::provider(table)));
+        assert!(resolver.contains(&slot), "{selected}: {resolver}");
+    }
+}

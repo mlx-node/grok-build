@@ -24,6 +24,7 @@ impl SessionActor {
     ) -> Result<acp::ModelId, acp::Error> {
         let crate::session::SessionModelSwitch {
             mut sampling_config,
+            model_key,
             use_concise,
             is_family_switch,
             apply_prompt_override,
@@ -92,6 +93,7 @@ impl SessionActor {
                 "supports_backend_search": sampling_config.supports_backend_search,
             })),
         );
+        self.selected_model_key.replace(Some(model_key));
         self.chat_state_handle
             .update_sampling_config(xai_grok_sampling_types::SamplingConfig {
                 base_url: sampling_config.base_url.clone(),

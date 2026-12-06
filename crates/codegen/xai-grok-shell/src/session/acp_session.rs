@@ -647,10 +647,11 @@ impl PreparedToolCall {
 #[cfg(test)]
 pub(crate) use crate::session::streaming_capture::STREAMING_CAPTURE_MAX_BYTES;
 pub(crate) use crate::session::streaming_capture::StreamingTurnCapture;
-/// One memoized model's auth state, keyed by model id; see [`SessionActor::model_auth_memo`] for the invalidation contract.
+/// One memoized model's auth state, keyed by model id and the selected catalog key; see [`SessionActor::model_auth_memo`] for the invalidation contract.
 #[derive(Clone)]
 pub(crate) struct ModelAuthMemo {
     pub(crate) model_id: String,
+    pub(crate) model_key: Option<acp::ModelId>,
     pub(crate) facts: crate::agent::config::ModelAuthFacts,
     pub(crate) provider: Option<xai_grok_login::AuthProviderRef>,
     pub(crate) stored_key: Option<crate::agent::model_keys::StoredApiKey>,
@@ -753,6 +754,10 @@ pub(crate) struct SessionActor {
     /// Because a config edit can turn the selected model into a per-model BYOK model without changing its id, keying on the id alone is insufficient.
     /// Each model/credential chokepoint must clear this memo (`replace(None)`).
     pub(crate) model_auth_memo: std::cell::RefCell<Option<ModelAuthMemo>>,
+    /// The catalog key of the model the session runs: set at spawn and by each model switch.
+    /// Two catalog entries may send the same model id; the stored api_key sent is this entry's.
+    /// `None` when the session's model id matched no catalog entry.
+    pub(crate) selected_model_key: std::cell::RefCell<Option<acp::ModelId>>,
     /// `None` for tests and BYOK sessions.
     pub(crate) auth_manager: Option<Arc<AuthManager>>,
     /// Set from the `session/new` / `session/load` `_meta` chat kind and sticky for the session.

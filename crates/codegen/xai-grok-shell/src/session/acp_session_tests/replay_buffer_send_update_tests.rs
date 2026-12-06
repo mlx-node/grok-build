@@ -99,6 +99,7 @@ pub(super) async fn make_replay_send_update_fixture() -> ReplaySendUpdateFixture
         },
         auth_method_id: test_auth_method_id("test-auth"),
         model_auth_memo: std::cell::RefCell::new(None),
+        selected_model_key: std::cell::RefCell::new(None),
         auth_manager: None,
         is_chat_kind: false,
         state,
@@ -586,6 +587,7 @@ async fn preserve_switch_applies_the_live_selection_while_supported() {
                             context_window: 256_000,
                             ..xai_grok_sampler::SamplerConfig::default()
                         },
+                        model_key: acp::ModelId::new("test-model"),
                         use_concise: false,
                         is_family_switch: false,
                         apply_prompt_override: false,

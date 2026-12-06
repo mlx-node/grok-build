@@ -4182,7 +4182,9 @@ pub(crate) struct ModelAuthState {
 /// Resolve `model_id` to its [`ModelAuthState`]. All of it rides the same memo (see `SessionActor::model_auth_memo`).
 /// A load/parse failure yields `byok = Unknown`; a model absent from the catalog yields `NotByok`.
 /// An empty `model_id` (no sampling config yet) yields `Unknown`, not `NotByok`, so the gate isn't activated for an unidentified model.
-pub(crate) fn resolve_model_auth_state(model_id: &str) -> ModelAuthState {
+/// `model_key` is the catalog key the session selected. Two entries may send the same `model_id`, so the stored api_key
+/// comes from that entry while it sends `model_id`; otherwise from the first entry that does.
+pub(crate) fn resolve_model_auth_state(model_id: &str, model_key: Option<&str>) -> ModelAuthState {
     if model_id.is_empty() {
         return ModelAuthState {
             facts: ModelAuthFacts {
@@ -4193,7 +4195,7 @@ pub(crate) fn resolve_model_auth_state(model_id: &str) -> ModelAuthState {
             stored_key: None,
         };
     }
-    with_resolved_model(model_id, |lookup| {
+    with_resolved_model(model_id, model_key, |lookup, selected| {
         let facts = ModelAuthFacts {
             byok: byok_from_lookup(&lookup),
             auth_scheme: match lookup {
@@ -4202,10 +4204,11 @@ pub(crate) fn resolve_model_auth_state(model_id: &str) -> ModelAuthState {
             },
         };
         let (provider, stored_key) = match lookup {
-            ModelLookup::Loaded(Some(e)) => {
-                (e.effective_auth_provider().cloned(), e.stored_api_key())
-            }
-            _ => (None, None),
+            ModelLookup::Loaded(by_id) => (
+                by_id.and_then(|e| e.effective_auth_provider().cloned()),
+                selected.or(by_id).and_then(ModelEntry::stored_api_key),
+            ),
+            ModelLookup::ConfigUnavailable => (None, None),
         };
         ModelAuthState {
             facts,
@@ -4226,23 +4229,34 @@ enum ModelLookup<'a> {
     Loaded(Option<&'a ModelEntry>),
     ConfigUnavailable,
 }
-/// Load and parse the effective config and hand the `model_id` lookup to `f`.
+/// Load and parse the effective config and hand the `model_id` lookup to `f`, with the entry under `model_key` when
+/// that entry sends `model_id`.
 /// Keeps "config unavailable" distinct from "model absent" so callers can stay conservative on a transient config failure.
-fn with_resolved_model<T>(model_id: &str, f: impl FnOnce(ModelLookup) -> T) -> T {
+fn with_resolved_model<T>(
+    model_id: &str,
+    model_key: Option<&str>,
+    f: impl FnOnce(ModelLookup, Option<&ModelEntry>) -> T,
+) -> T {
     let Some(raw) = crate::config::load_effective_config()
         .map_err(|e| tracing::warn!(error = %e, "config load failed for model auth lookup"))
         .ok()
     else {
-        return f(ModelLookup::ConfigUnavailable);
+        return f(ModelLookup::ConfigUnavailable, None);
     };
     let Some(cfg) = Config::new_from_toml_cfg(&raw)
         .map_err(|e| tracing::warn!(error = %e, "config parse failed for model auth lookup"))
         .ok()
     else {
-        return f(ModelLookup::ConfigUnavailable);
+        return f(ModelLookup::ConfigUnavailable, None);
     };
     let models = resolve_model_list(&cfg, None);
-    f(ModelLookup::Loaded(find_model_by_id(&models, model_id)))
+    let selected = model_key
+        .and_then(|key| models.get(key))
+        .filter(|entry| entry.info.has_model_id(model_id));
+    f(
+        ModelLookup::Loaded(find_model_by_id(&models, model_id)),
+        selected,
+    )
 }
 /// Resolve a standalone `SamplerConfig` for an auxiliary model slug (image description, session summary, ...).
 /// Resolved through the catalog so a `[model.*]` override redirects it to its own endpoint, credentials, and routing `model`.

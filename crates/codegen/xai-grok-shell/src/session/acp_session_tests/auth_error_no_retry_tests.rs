@@ -331,6 +331,7 @@ async fn model_auth_memo_serves_cached_status_and_keys_on_model() {
                 .model_auth_memo
                 .replace(Some(crate::session::acp_session::ModelAuthMemo {
                     model_id: "model-a".to_string(),
+                    model_key: None,
                     facts: ModelAuthFacts {
                         byok: ModelByok::Byok,
                         auth_scheme: Default::default(),
@@ -474,6 +475,7 @@ async fn set_session_model_invalidates_byok_memo_for_same_model_id() {
                 .model_auth_memo
                 .replace(Some(crate::session::acp_session::ModelAuthMemo {
                     model_id: model.clone(),
+                    model_key: None,
                     facts: ModelAuthFacts {
                         byok: ModelByok::NotByok,
                         auth_scheme: Default::default(),
@@ -530,6 +532,7 @@ async fn seed_provider_memo(actor: &Arc<SessionActor>, provider: xai_grok_login:
         .model_auth_memo
         .replace(Some(crate::session::acp_session::ModelAuthMemo {
             model_id: model,
+            model_key: None,
             facts: crate::agent::config::ModelAuthFacts {
                 byok: crate::agent::auth_method::ModelByok::Byok,
                 auth_scheme: Default::default(),
@@ -592,6 +595,7 @@ fn config_only_model_switch(
     sampling_config: xai_grok_sampler::SamplerConfig,
 ) -> crate::session::SessionModelSwitch {
     crate::session::SessionModelSwitch {
+        model_key: xai_acp_lib::acp::ModelId::new(sampling_config.model.as_str()),
         sampling_config,
         use_concise: false,
         is_family_switch: false,
@@ -861,6 +865,46 @@ async fn a_stored_key_set_again_reaches_the_next_request() {
             assert_eq!(Some(first.to_string()), stored_text());
             write(&second);
             assert_eq!(Some(second.to_string()), stored_text());
+        })
+        .await;
+}
+
+/// Two tables send one model id, each with its own stored key. The memo holds the stored key of
+/// the table the session selected, and a new selection reads again.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn the_auth_memo_follows_the_selected_table() {
+    use xai_grok_config::model_keys::{ModelKeyRef, ModelKeySlot};
+    let home = tempfile::tempdir().unwrap();
+    let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+    let config: String = ["work", "home"]
+        .iter()
+        .map(|table| {
+            format!(
+                "[model_providers.{table}]\nbase_url = \"https://gw.example/v1\"\napi_key = \"{}\"\n\n\
+                 [model.m-{table}]\nmodel = \"gw-routing\"\nmodel_provider = \"{table}\"\n\n",
+                ModelKeyRef::new(&ModelKeySlot::provider(*table), 7)
+            )
+        })
+        .collect();
+    std::fs::write(home.path().join("config.toml"), config).unwrap();
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (actor, _rx) = make_actor_with_auth_manager(None).await;
+            for table in ["home", "work", "home"] {
+                actor
+                    .selected_model_key
+                    .replace(Some(xai_acp_lib::acp::ModelId::new(format!("m-{table}"))));
+                assert_eq!(
+                    Some(ModelKeySlot::provider(table)),
+                    actor
+                        .model_auth_state("gw-routing")
+                        .stored_key
+                        .and_then(|key| key.slot),
+                    "{table}"
+                );
+            }
         })
         .await;
 }

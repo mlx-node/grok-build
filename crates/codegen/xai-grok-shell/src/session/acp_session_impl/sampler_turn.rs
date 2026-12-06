@@ -371,13 +371,16 @@ impl SessionActor {
         use crate::agent::auth_method::ModelByok;
         use crate::agent::config::ModelAuthState;
         use crate::session::acp_session::ModelAuthMemo;
+        let model_key = self.selected_model_key.borrow().clone();
         let memo_state = |memo: &ModelAuthMemo| ModelAuthState {
             facts: memo.facts,
             provider: memo.provider.clone(),
             stored_key: memo.stored_key.clone(),
         };
+        let memo_is_for =
+            |memo: &ModelAuthMemo| memo.model_id == model_id && memo.model_key == model_key;
         if let Some(memo) = self.model_auth_memo.borrow().as_ref()
-            && memo.model_id == model_id
+            && memo_is_for(memo)
             && memo.facts.byok != ModelByok::Unknown
             && memo
                 .stored_key
@@ -386,10 +389,13 @@ impl SessionActor {
         {
             return memo_state(memo);
         }
-        let fresh = crate::agent::config::resolve_model_auth_state(model_id);
+        let fresh = crate::agent::config::resolve_model_auth_state(
+            model_id,
+            model_key.as_ref().map(|key| key.0.as_ref()),
+        );
         if fresh.facts.byok == ModelByok::Unknown {
             if let Some(memo) = self.model_auth_memo.borrow().as_ref()
-                && memo.model_id == model_id
+                && memo_is_for(memo)
             {
                 return memo_state(memo);
             }
@@ -397,6 +403,7 @@ impl SessionActor {
         }
         *self.model_auth_memo.borrow_mut() = Some(ModelAuthMemo {
             model_id: model_id.to_string(),
+            model_key,
             facts: fresh.facts,
             provider: fresh.provider.clone(),
             stored_key: fresh.stored_key.clone(),

@@ -1286,6 +1286,10 @@ pub(crate) async fn spawn_session_actor(
     let vcs_root = discover_vcs_root(&prefix_cwd);
     drop(git_scan);
     let actor_build = spawn_step!("actor_build");
+    let selected_model_key = crate::agent::remote_config::resolve_catalog_key(
+        &models_manager.models(),
+        &session_model_id,
+    );
     let context_window_selection = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let shared_human_rules = std::sync::Arc::new(std::sync::Mutex::new(effective_human_rules));
     let session = Arc::new_cyclic(|weak: &std::sync::Weak<SessionActor>| SessionActor {
@@ -1301,6 +1305,7 @@ pub(crate) async fn spawn_session_actor(
         transient_episode_start: std::cell::Cell::new(None),
         auth_method_id,
         model_auth_memo: std::cell::RefCell::new(None),
+        selected_model_key: std::cell::RefCell::new(selected_model_key),
         auth_manager,
         is_chat_kind,
         state,

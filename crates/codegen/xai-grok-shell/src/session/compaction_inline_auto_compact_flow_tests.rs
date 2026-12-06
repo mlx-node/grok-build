@@ -87,6 +87,7 @@ async fn create_test_actor(
         },
         auth_method_id: test_auth_method_id("test-auth"),
         model_auth_memo: std::cell::RefCell::new(None),
+        selected_model_key: std::cell::RefCell::new(None),
         auth_manager: None,
         is_chat_kind: false,
         state,
@@ -909,6 +910,7 @@ async fn family_switch_compacts_lossy_with_new_model() {
             actor
                 .handle_set_session_model(crate::session::SessionModelSwitch {
                     sampling_config: switch_target_config("new-model", server.url()),
+                    model_key: acp::ModelId::new("new-model"),
                     use_concise: false,
                     is_family_switch: true,
                     apply_prompt_override: false,

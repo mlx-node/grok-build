@@ -1330,6 +1330,13 @@ impl MvpAgent {
         &self,
         requested: &acp::ModelId,
     ) -> Result<ModelEntry, acp::Error> {
+        self.resolve_catalog_entry(requested).map(|(_, entry)| entry)
+    }
+    /// [`Self::resolve_model_id`] with the catalog key of the entry.
+    pub(crate) fn resolve_catalog_entry(
+        &self,
+        requested: &acp::ModelId,
+    ) -> Result<(acp::ModelId, ModelEntry), acp::Error> {
         let requested_str = requested.0.as_ref();
         let models = self.models_manager.models();
         let Some(catalog_key) = resolve_catalog_key(&models, requested) else {
@@ -1354,7 +1361,7 @@ impl MvpAgent {
             requested_str,
             entry.info.model
         );
-        Ok(entry.clone())
+        Ok((catalog_key, entry.clone()))
     }
     pub(crate) fn prepare_sampling_config_for_model(
         &self,

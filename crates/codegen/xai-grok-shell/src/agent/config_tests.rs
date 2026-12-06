@@ -1792,7 +1792,75 @@ fn byok_from_lookup_classifies_all_states() {
 }
 #[test]
 fn resolve_model_auth_facts_empty_model_id_is_unknown() {
-    assert_eq!(resolve_model_auth_state("").facts.byok, ModelByok::Unknown);
+    assert_eq!(
+        resolve_model_auth_state("", None).facts.byok,
+        ModelByok::Unknown
+    );
+}
+/// Two tables send one model id, each with its own stored key. The stored api_key is the selected
+/// table's while that table sends the id; with no such table, the first that sends the id gives it.
+#[test]
+#[serial]
+fn the_stored_api_key_comes_from_the_selected_table_while_it_sends_the_model_id() {
+    use xai_grok_config::model_keys::{ModelKeyRef, ModelKeySlot};
+    let home = tempfile::tempdir().unwrap();
+    let _home = EnvGuard::set("GROK_HOME", home.path());
+    let key_ref = |table: &str| ModelKeyRef::new(&ModelKeySlot::provider(table), 7).to_string();
+    let table_pair = |table: &str, model_id: &str| {
+        format!(
+            "[model_providers.{table}]\nbase_url = \"https://gw.example/v1\"\napi_key = \"{}\"\n\n\
+             [model.m-{table}]\nmodel = \"{model_id}\"\nmodel_provider = \"{table}\"\n\n",
+            key_ref(table)
+        )
+    };
+    let stored_text = |model_id: &str, model_key: Option<&str>| {
+        resolve_model_auth_state(model_id, model_key)
+            .stored_key
+            .map(|stored| stored.text)
+    };
+    for order in [["work", "home"], ["home", "work"]] {
+        let config: String = order
+            .iter()
+            .map(|table| table_pair(table, "shared"))
+            .collect();
+        std::fs::write(home.path().join("config.toml"), config).unwrap();
+        for table in order {
+            let selected = format!("m-{table}");
+            assert_eq!(
+                Some(key_ref(table)),
+                stored_text("shared", Some(&selected)),
+                "{order:?}: {selected}"
+            );
+        }
+        for model_key in [None, Some("m-gone")] {
+            assert_eq!(
+                Some(key_ref(order[0])),
+                stored_text("shared", model_key),
+                "{order:?}: {model_key:?}"
+            );
+        }
+    }
+
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            "{}{}[model.m-literal]\nmodel = \"shared\"\nbase_url = \"https://gw.example/v1\"\n\
+             api_key = \"sk-literal\"\n",
+            table_pair("work", "shared"),
+            table_pair("home", "renamed")
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        None,
+        stored_text("shared", Some("m-literal")),
+        "the selected table writes its key as text: no other table's stored key"
+    );
+    assert_eq!(
+        Some(key_ref("work")),
+        stored_text("shared", Some("m-home")),
+        "the selected table no longer sends the id: the first table that does"
+    );
 }
 const LISTING_BASE_URL: &str = "http://127.0.0.1:1/v1";
 /// The row `LISTING_BASE_URL`'s `/models` returns.
