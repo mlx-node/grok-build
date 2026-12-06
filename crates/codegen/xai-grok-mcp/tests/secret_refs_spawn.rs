@@ -1200,6 +1200,100 @@ async fn a_signed_in_servers_failed_discovery_never_logs_the_stored_value() {
     }
 }
 
+/// An MCP endpoint with OAuth metadata whose authorization server refuses every token refresh
+/// with a description that repeats [`ECHOED`] in each form.
+async fn spawn_refresh_refusing_server() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let metadata = json!({
+        "issuer": format!("http://{addr}/mcp"),
+        "authorization_endpoint": format!("http://{addr}/authorize"),
+        "token_endpoint": format!("http://{addr}/token"),
+        "response_types_supported": ["code"],
+        "code_challenge_methods_supported": ["S256"],
+    });
+    let refusal = json!({
+        "error": "invalid_request",
+        "error_description": format!(
+            "key {ECHOED}, as a query value {}, as a form value {}",
+            encode_query_value(ECHOED),
+            encode_query_value(ECHOED).replace("%20", "+")
+        ),
+    });
+    let app = axum::Router::new()
+        .route(
+            "/.well-known/oauth-authorization-server/mcp",
+            axum::routing::get(move || async move { axum::Json(metadata) }),
+        )
+        .route(
+            "/token",
+            axum::routing::post(
+                move || async move { (StatusCode::BAD_REQUEST, axum::Json(refusal)) },
+            ),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}/mcp")
+}
+
+/// A non-interactive start of a server whose stored sign-in has expired: the authorization
+/// server refuses the refresh with a text that repeats the server's stored header value, and the
+/// start logs that refusal without the value.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_refused_refresh_at_start_never_logs_the_stored_value() {
+    captured_logs();
+    let forms = echoed_forms();
+    let url = spawn_refresh_refusing_server().await;
+    store_text(
+        KEY_REF,
+        ECHOED,
+        "linear",
+        "user",
+        &http_secret_dest(&url).expect("dest"),
+    );
+    seed_sign_in(
+        "linear",
+        &url,
+        json!({
+            "client_id": "c",
+            "token_response": {
+                "access_token": "at-expired",
+                "token_type": "bearer",
+                "expires_in": 60,
+                "refresh_token": "rt-refused",
+            },
+            "token_received_at": 1,
+        }),
+    )
+    .await;
+    let server = http(&url, &[("X-Api-Key", KEY_REF)]);
+    let bindings =
+        SecretBindings::new([agent_loaded(&server, SecretOrigin::UserToml, "X-Api-Key")]);
+    let events = xai_grok_session_events::EventWriter::noop();
+    let ctx = McpSpawnCtx::for_session("sess", &events, OauthInteractivity::NonInteractive, None)
+        .with_oauth_discovery(McpOauthDiscovery::Network)
+        .with_secret_bindings(&bindings);
+
+    let started = start_mcp_server(server, None, None, None, &ctx).await;
+
+    assert!(
+        matches!(started, Err(McpError::AuthRequired { .. })),
+        "the expired sign-in must ask for a new one"
+    );
+    let logs = String::from_utf8_lossy(&captured_logs().lock().expect("log buffer")).into_owned();
+    assert!(
+        logs.lines()
+            .any(|line| line.contains("stored credentials unusable")
+                && line.contains("[REDACTED]")),
+        "no `stored credentials unusable` line with the refusal"
+    );
+    for form in &forms {
+        assert!(!logs.contains(form.as_str()), "{form} reached the log");
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
