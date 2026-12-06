@@ -203,7 +203,11 @@ fn a_home_keeps_its_first_selection_for_the_process() {
 fn auto_in_a_test_process_uses_the_file() {
     let home = tempfile::tempdir().unwrap();
     let store = open_at(&home.path().join("auto"), CredentialStoreSetting::Auto).unwrap();
-    let expected = if !cfg!(any(target_os = "macos", target_os = "windows")) {
+    let expected = if !cfg!(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux"
+    )) {
         UnavailableReason::Platform
     } else if cfg!(feature = "os-keychain") {
         UnavailableReason::NotAllowed

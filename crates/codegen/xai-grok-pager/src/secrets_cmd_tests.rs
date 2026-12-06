@@ -267,9 +267,8 @@ fn reset_on_a_file_store_says_credentials_json_was_kept_and_asks_for_no_sign_in(
         ),
         format!(
             "/h has no encrypted credential store to delete.\nThe keychain key item {ITEM} could \
-             not be checked: Windows Credential Manager is not available in this logon session \
-             (for example an SSH key logon or a service); run mlx agent from the desktop \
-             session.\n{KEPT}"
+             not be checked: {}.\n{KEPT}",
+            SecretsError::NoSession
         )
     );
 }

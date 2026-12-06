@@ -32,8 +32,9 @@ fn store_statuses_are_grouped_into_one_notice_each_with_what_to_run() {
     assert!(found[1].text.contains("mlx agent secrets reset"));
 }
 
-/// A Windows logon session with no Credential Manager (an SSH key logon) fails closed as
-/// `credentials_locked`, but nothing is locked: the notice says what the store said.
+/// A login with no OS key store (a Windows SSH key logon, a Linux SSH login with no desktop
+/// session) fails closed as `credentials_locked`, but nothing is locked: the notice says what the
+/// store said.
 #[test]
 fn a_store_with_no_logon_session_is_not_told_to_unlock() {
     let found = notices(serde_json::json!({

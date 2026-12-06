@@ -7,7 +7,11 @@
 use std::process::{Command, Stdio};
 
 fn expected_reason() -> &'static str {
-    if cfg!(not(any(target_os = "macos", target_os = "windows"))) {
+    if cfg!(not(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux"
+    ))) {
         "platform"
     } else if cfg!(feature = "os-keychain") {
         "temp-home"

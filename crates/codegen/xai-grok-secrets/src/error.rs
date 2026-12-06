@@ -15,6 +15,25 @@ const LOCKED: &str = "the system keychain is locked or cannot show its access pr
 #[cfg(not(target_os = "macos"))]
 const LOCKED: &str = "the system keychain is locked; unlock it and try again";
 
+#[cfg(target_os = "linux")]
+const NO_SESSION: &str = "the Secret Service (GNOME Keyring) is not available in this logon \
+                          session: no D-Bus session bus, no Secret Service on it, or no login \
+                          keyring yet (for example an SSH login with no desktop session); log in \
+                          to the desktop session and run mlx agent there";
+#[cfg(not(target_os = "linux"))]
+const NO_SESSION: &str = "Windows Credential Manager is not available in this logon session (for \
+                          example an SSH key logon or a service); run mlx agent from the desktop \
+                          session";
+
+/// GNOME Keyring dismisses an unlock prompt it cannot show (an SSH login with no desktop), which
+/// reads the same as the user cancelling it.
+#[cfg(target_os = "linux")]
+const DENIED: &str = "the system keyring refused access, or its unlock prompt was dismissed or \
+                      could not be shown (an SSH login with no desktop session cannot show it); \
+                      unlock the login keyring in the desktop session and try again";
+#[cfg(not(target_os = "linux"))]
+const DENIED: &str = "access to the system keychain was denied";
+
 /// Every way the credential store can fail. No variant carries a secret value.
 #[derive(Debug, thiserror::Error)]
 pub enum SecretsError {
@@ -32,13 +51,12 @@ pub enum SecretsError {
     KeychainUnavailable { reason: UnavailableReason },
     #[error("{LOCKED}")]
     Locked,
-    /// Only Windows answers this (`ERROR_NO_SUCH_LOGON_SESSION`): unlocking cannot help.
-    #[error(
-        "Windows Credential Manager is not available in this logon session (for example an SSH \
-         key logon or a service); run mlx agent from the desktop session"
-    )]
+    /// The logon session has no OS key store, so unlocking cannot help: Windows
+    /// (`ERROR_NO_SUCH_LOGON_SESSION`), and Linux (no session bus, no Secret Service on it, or no
+    /// login keyring).
+    #[error("{NO_SESSION}")]
     NoSession,
-    #[error("access to the system keychain was denied")]
+    #[error("{DENIED}")]
     Denied,
     #[error("the system keychain did not answer within {}s", .after.as_secs())]
     TimedOut { after: Duration },

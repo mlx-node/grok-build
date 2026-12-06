@@ -29,19 +29,27 @@ security-framework-sys = { workspace = true, optional = true }
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, optional = true, features = ["Win32_Foundation", "Win32_Security_Credentials"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+async-io = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+zbus = { workspace = true, optional = true }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["fmt"] }
 
 [features]
-# Lets `auto` and `keychain` use the OS key store (macOS Keychain, Windows Credential Manager).
-# Off by default so test and dev builds can never reach the user's real keychain; release builds
-# for macOS and Windows turn it on.
+# Lets `auto` and `keychain` use the OS key store (macOS Keychain, Windows Credential Manager, the
+# Linux Secret Service). Off by default so test and dev builds can never reach the user's real
+# keychain; release builds turn it on.
 os-keychain = [
+    "dep:async-io",
     "dep:core-foundation",
+    "dep:futures-util",
     "dep:security-framework",
     "dep:security-framework-sys",
     "dep:windows",
+    "dep:zbus",
 ]
 
 [lints]

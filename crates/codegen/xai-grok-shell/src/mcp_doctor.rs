@@ -1036,7 +1036,8 @@ fn credentials_lines(status: &CredentialsStatus) -> Vec<String> {
     }
     let state = match status.error {
         None => "readable".to_owned(),
-        // Nothing is locked: the Windows logon session has no Credential Manager.
+        // Nothing is locked: the login has no OS key store (Windows Credential Manager, the Linux
+        // Secret Service).
         Some("credentials_locked") if status.error_reason == Some("no_session") => {
             format!("unavailable: {}", xai_grok_secrets::SecretsError::NoSession)
         }
@@ -1096,8 +1097,9 @@ mod tests {
         }
     }
 
-    /// A Windows logon session with no Credential Manager is `credentials_locked`, but nothing is
-    /// locked: the doctor says what the store said and never asks to unlock.
+    /// A login with no OS key store (no Windows Credential Manager, no Linux Secret Service) is
+    /// `credentials_locked`, but nothing is locked: the doctor says what the store said and never
+    /// asks to unlock.
     #[test]
     fn a_store_with_no_logon_session_is_not_told_to_unlock() {
         let lines = credentials_lines(&CredentialsStatus {

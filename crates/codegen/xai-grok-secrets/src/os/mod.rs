@@ -12,8 +12,12 @@ use zeroize::Zeroizing;
 pub(crate) mod credman;
 #[cfg(test)]
 pub(crate) mod fake;
+#[cfg(all(feature = "os-keychain", target_os = "linux"))]
+pub(crate) mod linux;
 #[cfg(all(feature = "os-keychain", target_os = "macos"))]
 pub(crate) mod macos;
+#[cfg(any(test, all(feature = "os-keychain", target_os = "linux")))]
+pub(crate) mod secret_service;
 #[cfg(all(feature = "os-keychain", windows))]
 pub(crate) mod windows;
 
@@ -47,7 +51,8 @@ pub enum KeyRead {
     NotFound,
     /// The keychain exists but is locked and could not be unlocked.
     Locked,
-    /// This logon session has no credential store (Windows: a service or SSH key logon).
+    /// This logon session has no credential store (Windows: a service or SSH key logon; Linux: no
+    /// session bus, no Secret Service on it, or no login keyring).
     NoSession,
     /// The user or the system refused this binary access to the item.
     Denied,
@@ -99,7 +104,8 @@ pub enum KeyDelete {
 pub enum Protection {
     /// A per-item access list: other apps get a prompt (macOS).
     Acl,
-    /// Any process of the same user can read the item (Windows Credential Manager).
+    /// Any process of the same user can read the item (Windows Credential Manager, the Linux
+    /// Secret Service).
     UserReadable,
 }
 
@@ -122,20 +128,36 @@ pub trait OsKeyStore: Send + Sync {
     fn protection(&self) -> Protection;
 }
 
-/// The OS key store this build links: the login keychain on macOS, Credential Manager on Windows.
+/// Whether this platform has an OS key store this crate can use, linked or not.
+pub(crate) const PLATFORM_HAS_KEY_STORE: bool =
+    cfg!(any(target_os = "macos", windows, target_os = "linux"));
+
+/// The OS key store this build links: the login keychain on macOS, Credential Manager on Windows,
+/// the Secret Service of the desktop session on Linux.
 #[cfg(all(feature = "os-keychain", target_os = "macos"))]
 pub(crate) fn platform_key_store() -> Option<Arc<dyn OsKeyStore>> {
     Some(Arc::new(self::macos::MacKeyStore::login()))
 }
 
-/// The OS key store this build links: the login keychain on macOS, Credential Manager on Windows.
+/// The OS key store this build links: the login keychain on macOS, Credential Manager on Windows,
+/// the Secret Service of the desktop session on Linux.
 #[cfg(all(feature = "os-keychain", windows))]
 pub(crate) fn platform_key_store() -> Option<Arc<dyn OsKeyStore>> {
     Some(Arc::new(self::windows::WindowsKeyStore))
 }
 
+/// The OS key store this build links: the login keychain on macOS, Credential Manager on Windows,
+/// the Secret Service of the desktop session on Linux.
+#[cfg(all(feature = "os-keychain", target_os = "linux"))]
+pub(crate) fn platform_key_store() -> Option<Arc<dyn OsKeyStore>> {
+    Some(Arc::new(self::linux::SecretServiceKeyStore::session()))
+}
+
 /// No OS key store is linked: built without `os-keychain`, or a platform without one.
-#[cfg(not(all(feature = "os-keychain", any(target_os = "macos", windows))))]
+#[cfg(not(all(
+    feature = "os-keychain",
+    any(target_os = "macos", windows, target_os = "linux")
+)))]
 pub(crate) fn platform_key_store() -> Option<Arc<dyn OsKeyStore>> {
     None
 }

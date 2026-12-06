@@ -10477,10 +10477,12 @@ dependencies = [
 name = "xai-grok-secrets"
 version = "0.1.0"
 dependencies = [
+ "async-io",
  "base64 0.23.1",
  "blake3",
  "core-foundation",
  "dunce",
+ "futures-util",
  "parking_lot 0.13.0",
  "ring",
  "security-framework",
@@ -10495,6 +10497,7 @@ dependencies = [
  "xai-dirs",
  "xai-grok-config",
  "xai-grok-file-lock",
+ "zbus",
  "zeroize",
 ]
 

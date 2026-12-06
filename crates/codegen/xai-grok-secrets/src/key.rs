@@ -182,8 +182,9 @@ impl KeyFetcher {
         let store = Arc::clone(&self.store);
         let account = self.account.clone();
         // The add runs to its end even when the wait gives up, and holds the store lock until it
-        // does: a Windows add checks, then overwrites, so a writer let in early would have its
-        // new key replaced after it sealed the file with it.
+        // does: Windows and Linux adds check, then write. A writer let in early would have its new
+        // key replaced after it sealed the file with it (Windows overwrites the item), or would
+        // add a second item (the Secret Service has no add-only create).
         let held = lock.keep_held();
         let add = move || {
             let added = store.add(&account, &key);

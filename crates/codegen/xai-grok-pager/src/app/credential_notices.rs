@@ -58,7 +58,8 @@ const LOCKED: &str =
 /// `reason`; `None` for a status shown elsewhere (`needs_auth` in the MCP list) or unknown.
 fn status_text(status: &str, reason: Option<&str>, servers: &str) -> Option<String> {
     let text = match (status, reason) {
-        // Nothing is locked: the Windows logon session has no Credential Manager.
+        // Nothing is locked: the login has no OS key store (Windows Credential Manager, the Linux
+        // Secret Service).
         ("credentials_locked", Some("no_session")) => format!(
             "MCP servers {servers} did not start: {}.",
             xai_grok_secrets::SecretsError::NoSession

@@ -114,8 +114,9 @@ release-dist = [
     "stock",
     "xai-grok-pager/release-dist",
     ]
-# Keep MCP secrets under a key in the macOS Keychain / Windows Credential Manager. Not default:
-# only the macOS and Windows release jobs pass it, so test and dev builds never touch the keychain.
+# Keep MCP secrets under a key in the macOS Keychain / Windows Credential Manager / Linux Secret
+# Service. Not default: only the release jobs pass it, so test and dev builds never touch the
+# keychain.
 os-keychain = ["xai-grok-secrets/os-keychain"]
 
 [lints]

@@ -5150,7 +5150,7 @@ fn credential_store_error_is_not_auth_and_keeps_its_status() {
             status: "credentials_locked",
             reason: Some("no_session"),
         }),
-        "a logon session with no Credential Manager is not a locked keychain"
+        "a login with no OS key store is not a locked keychain"
     );
     assert_eq!(
         McpError::AuthRequired {

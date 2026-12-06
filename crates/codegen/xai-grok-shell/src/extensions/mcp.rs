@@ -1770,8 +1770,9 @@ pub struct McpAuthStatusEntry {
     /// `credentials_reset`, `credentials_store_changed`, `credentials_error`.
     pub status: &'static str,
     /// A finer code under `status` where the status alone would send the user the wrong way:
-    /// `no_session` (`credentials_locked` from a Windows logon session with no Credential
-    /// Manager, where nothing is locked).
+    /// `no_session` (`credentials_locked` from a login with no OS key store: a Windows logon
+    /// session with no Credential Manager, or on Linux no session bus, no Secret Service or no
+    /// login keyring; nothing is locked).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
 }

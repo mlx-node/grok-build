@@ -39,7 +39,8 @@ pub struct CredentialsStatus {
     pub locked: bool,
     /// `acl`: encrypted, and the key is released to this program only (macOS keychain).
     /// `user-readable`: encrypted at rest, but any program of the same user can read the key
-    /// (Windows Credential Manager), or nothing is on disk (memory). `file`: a 0600 file.
+    /// (Windows Credential Manager, the Linux Secret Service), or nothing is on disk (memory).
+    /// `file`: a 0600 file.
     pub protection: Option<&'static str>,
     /// Secret values written as text in the user and project `config.toml` files: MCP values and
     /// model API keys.
@@ -50,8 +51,9 @@ pub struct CredentialsStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<&'static str>,
     /// A finer code under `error` where the code alone would send the user the wrong way:
-    /// `no_session` (`credentials_locked` from a Windows logon session with no Credential
-    /// Manager, where nothing is locked and unlocking cannot help).
+    /// `no_session` (`credentials_locked` from a login with no OS key store: a Windows logon
+    /// session with no Credential Manager, or on Linux no session bus, no Secret Service or no
+    /// login keyring; nothing is locked and unlocking cannot help).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_reason: Option<&'static str>,
     /// What the store did that the user has not been told yet (old sign-ins reset, a plaintext

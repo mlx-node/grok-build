@@ -123,6 +123,17 @@ fn availability_reasons_come_in_a_fixed_order() {
     assert_eq!(reason(true, true, true, false), None);
 }
 
+/// Linux has the Secret Service: a build without `os-keychain` says so, not that the platform has
+/// no keychain.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_has_a_key_store_and_a_build_without_it_says_not_built() {
+    assert_eq!(
+        os_availability(crate::os::PLATFORM_HAS_KEY_STORE, None, true, false).err(),
+        Some(UnavailableReason::NotBuilt)
+    );
+}
+
 #[test]
 fn file_and_memory_requests_never_touch_the_os_store() {
     let store = FakeStore::new(|| KeyRead::Locked);

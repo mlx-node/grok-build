@@ -1,8 +1,9 @@
 //! Which backend a process uses. Decided once per agent home and pinned for the life of the process.
 //!
-//! The OS store is used only when all of these hold: the platform has one (macOS, Windows), the
-//! build links it (feature `os-keychain`), the binary's `main()` called [`allow_os_store`], and the
-//! agent home is not under a temp directory. Test binaries and library users never call
+//! The OS store is used only when all of these hold: the platform has one (the macOS keychain,
+//! Windows Credential Manager, the Linux Secret Service), the build links it (feature
+//! `os-keychain`), the binary's `main()` called [`allow_os_store`], and the agent home is not under
+//! a temp directory. Test binaries and library users never call
 //! `allow_os_store`, and test homes live under the temp dir, so neither can reach the user's keychain.
 
 use std::ffi::OsString;
@@ -16,7 +17,7 @@ use xai_grok_config::CredentialStoreSetting;
 use crate::ENCRYPTED_FILE;
 use crate::error::{Result, SecretsError};
 use crate::key::{KEY_WAIT, KeyFetcher};
-use crate::os::{OsKeyStore, key_account, platform_key_store};
+use crate::os::{OsKeyStore, PLATFORM_HAS_KEY_STORE, key_account, platform_key_store};
 
 #[cfg(test)]
 #[path = "select_tests.rs"]
@@ -60,7 +61,7 @@ impl StoreKind {
 /// Why the OS key store cannot be used by this process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnavailableReason {
-    /// No supported OS store on this platform (Linux).
+    /// No supported OS store on this platform (not macOS, Windows or Linux).
     Platform,
     /// This binary was built without one.
     NotBuilt,
@@ -176,7 +177,7 @@ pub(crate) fn select(
         None => (Request::from(setting()?), SelectionReason::Setting),
     };
     let availability = os_availability(
-        cfg!(any(target_os = "macos", target_os = "windows")),
+        PLATFORM_HAS_KEY_STORE,
         platform_key_store(),
         os_store_allowed(),
         is_under_temp_dir(canonical_home),

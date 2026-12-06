@@ -97,6 +97,7 @@ anyhow = { version = "1", features = ["backtrace"] }
 arboard = "3.6"
 arc-swap = "1.7"
 assert_matches = "1.5.0"
+async-io = "2.6"
 async-openai = { version = "0.43.0", default-features = false, features = ["response-types"] }
 async-stream = "0.3"
 async-trait = "0.1"
@@ -300,6 +301,7 @@ xai-tool-protocol = { path = "crates/common/xai-tool-protocol" }
 xai-tool-runtime = { path = "crates/common/xai-tool-runtime" }
 xai-tool-types = { path = "crates/common/xai-tool-types" }
 xai-tty-utils = { path = "crates/codegen/xai-tty-utils" }
+zbus = { version = "5.19", default-features = false, features = ["async-io"] }
 zeroize = "1"
 zstd = "0.14"
 
