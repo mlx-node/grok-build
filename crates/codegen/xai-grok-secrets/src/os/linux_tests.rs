@@ -459,3 +459,412 @@ fn no_bus_and_a_bus_without_a_secret_service_are_no_session() {
         );
     }
 }
+
+const SERVICE_PATH: &str = "/org/freedesktop/secrets";
+const LOGIN_PATH: &str = "/org/freedesktop/secrets/collection/login";
+const PROMPT_PATH: &str = "/org/freedesktop/secrets/prompt/p1";
+
+fn item_path(n: u32) -> String {
+    format!("{LOGIN_PATH}/{n}")
+}
+
+fn object_path(path: &str) -> OwnedObjectPath {
+    OwnedObjectPath::try_from(path).unwrap()
+}
+
+fn object_paths(paths: &[String]) -> Vec<OwnedObjectPath> {
+    paths.iter().map(|path| object_path(path)).collect()
+}
+
+/// What the fake Secret Service answers.
+#[derive(Default)]
+struct FakeState {
+    /// Item paths `SearchItems` lists as unlocked, in this order.
+    unlocked: Vec<String>,
+    locked: Vec<String>,
+    keyring_locked: bool,
+    /// `Some(dismissed)`: `Prompt` answers `Completed(dismissed)`; `None`: it never answers.
+    answer: Option<bool>,
+    /// Items an accepted prompt lists from then on, as if another program added them meanwhile.
+    added_during_prompt: Vec<String>,
+    dismissed: bool,
+    deleted: Vec<String>,
+    search_never_answers: bool,
+}
+
+type Shared = Arc<parking_lot::Mutex<FakeState>>;
+
+/// An item of the fake: its number in the login keyring, `Created`, and the byte its key repeats.
+struct Stored {
+    n: u32,
+    created: u64,
+    byte: u8,
+    /// `GetSecret` answers `NoSuchObject` this many times first.
+    gone_reads: usize,
+    gone_on_delete: bool,
+}
+
+impl Stored {
+    fn new(n: u32, created: u64, byte: u8) -> Self {
+        Self {
+            n,
+            created,
+            byte,
+            gone_reads: 0,
+            gone_on_delete: false,
+        }
+    }
+}
+
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.freedesktop.Secret.Error")]
+enum FakeError {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    NoSuchObject(String),
+}
+
+/// `GetSecret`'s one out-arg, `(oayays)`.
+#[derive(Serialize, Type)]
+struct SecretReply {
+    session: OwnedObjectPath,
+    parameters: Vec<u8>,
+    value: Vec<u8>,
+    content_type: String,
+}
+
+struct FakeService(Shared);
+
+#[zbus::interface(name = "org.freedesktop.Secret.Service")]
+impl FakeService {
+    fn open_session(
+        &self,
+        _algorithm: String,
+        _input: OwnedValue,
+    ) -> (Value<'static>, OwnedObjectPath) {
+        (
+            Value::from(""),
+            object_path("/org/freedesktop/secrets/session/s1"),
+        )
+    }
+
+    async fn search_items(
+        &self,
+        _attributes: HashMap<String, String>,
+    ) -> (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) {
+        let (never, unlocked, locked) = {
+            let state = self.0.lock();
+            (
+                state.search_never_answers,
+                object_paths(&state.unlocked),
+                object_paths(&state.locked),
+            )
+        };
+        if never {
+            std::future::pending::<()>().await;
+        }
+        (unlocked, locked)
+    }
+
+    fn unlock(&self, _objects: Vec<OwnedObjectPath>) -> (Vec<OwnedObjectPath>, OwnedObjectPath) {
+        (Vec::new(), object_path(PROMPT_PATH))
+    }
+
+    fn read_alias(&self, _name: String) -> OwnedObjectPath {
+        object_path(LOGIN_PATH)
+    }
+}
+
+struct FakeCollection(Shared);
+
+#[zbus::interface(name = "org.freedesktop.Secret.Collection")]
+impl FakeCollection {
+    #[zbus(property)]
+    fn locked(&self) -> bool {
+        self.0.lock().keyring_locked
+    }
+}
+
+struct FakeItem {
+    state: Shared,
+    path: String,
+    created: u64,
+    key: [u8; 32],
+    gone_reads: parking_lot::Mutex<usize>,
+    gone_on_delete: bool,
+}
+
+#[zbus::interface(name = "org.freedesktop.Secret.Item")]
+impl FakeItem {
+    fn get_secret(&self, session: OwnedObjectPath) -> Result<(SecretReply,), FakeError> {
+        let mut gone = self.gone_reads.lock();
+        if *gone > 0 {
+            *gone -= 1;
+            return Err(FakeError::NoSuchObject(self.path.clone()));
+        }
+        Ok((SecretReply {
+            session,
+            parameters: Vec::new(),
+            value: self.key.to_vec(),
+            content_type: CONTENT_TYPE.to_owned(),
+        },))
+    }
+
+    fn delete(&self) -> Result<OwnedObjectPath, FakeError> {
+        let mut state = self.state.lock();
+        state.unlocked.retain(|path| *path != self.path);
+        state.locked.retain(|path| *path != self.path);
+        if self.gone_on_delete {
+            return Err(FakeError::NoSuchObject(self.path.clone()));
+        }
+        state.deleted.push(self.path.clone());
+        Ok(object_path(NONE))
+    }
+
+    #[zbus(property)]
+    fn created(&self) -> u64 {
+        self.created
+    }
+}
+
+struct FakePrompt(Shared);
+
+#[zbus::interface(name = "org.freedesktop.Secret.Prompt")]
+impl FakePrompt {
+    async fn prompt(
+        &self,
+        _window_id: String,
+        #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let answer = {
+            let mut state = self.0.lock();
+            if state.answer == Some(false) {
+                state.keyring_locked = false;
+                let locked = std::mem::take(&mut state.locked);
+                let added = std::mem::take(&mut state.added_during_prompt);
+                state.unlocked.extend(locked.into_iter().chain(added));
+            }
+            state.answer
+        };
+        if let Some(dismissed) = answer {
+            Self::completed(&emitter, dismissed, Value::from("")).await?;
+        }
+        Ok(())
+    }
+
+    fn dismiss(&self) {
+        self.0.lock().dismissed = true;
+    }
+
+    #[zbus(signal)]
+    async fn completed(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        dismissed: bool,
+        result: Value<'_>,
+    ) -> zbus::Result<()>;
+}
+
+/// A Secret Service of the test's own on a private bus, for answers GNOME Keyring cannot be made
+/// to give: items listed out of age order, items that go away between the search and the call, a
+/// prompt nobody answers or that ends after another program added the item, a call that never
+/// returns.
+struct FakeSecretService {
+    state: Shared,
+    _connection: Connection,
+}
+
+impl FakeSecretService {
+    fn serve(bus: &PrivateBus, state: FakeState, items: Vec<Stored>) -> Self {
+        let state = Arc::new(parking_lot::Mutex::new(state));
+        let mut builder = zbus::connection::Builder::address(bus.address.as_str())
+            .unwrap()
+            .name(SECRETS_NAME)
+            .unwrap()
+            .serve_at(SERVICE_PATH, FakeService(state.clone()))
+            .unwrap()
+            .serve_at(LOGIN_PATH, FakeCollection(state.clone()))
+            .unwrap()
+            .serve_at(PROMPT_PATH, FakePrompt(state.clone()))
+            .unwrap();
+        for item in items {
+            let path = item_path(item.n);
+            builder = builder
+                .serve_at(
+                    object_path(&path),
+                    FakeItem {
+                        state: state.clone(),
+                        path: path.clone(),
+                        created: item.created,
+                        key: [item.byte; 32],
+                        gone_reads: parking_lot::Mutex::new(item.gone_reads),
+                        gone_on_delete: item.gone_on_delete,
+                    },
+                )
+                .unwrap();
+        }
+        let connection = async_io::block_on(builder.build()).unwrap();
+        Self {
+            state,
+            _connection: connection,
+        }
+    }
+}
+
+/// `call` on its own thread; `None` when it has not returned after `wait`.
+fn within_wait<T: Send + 'static>(
+    wait: Duration,
+    call: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(call());
+    });
+    receiver.recv_timeout(wait).ok()
+}
+
+#[test]
+#[ignore = "starts a private dbus-daemon; run with --ignored"]
+fn the_oldest_item_is_read_wherever_the_search_lists_it() {
+    let bus = PrivateBus::start();
+    let _fake = FakeSecretService::serve(
+        &bus,
+        FakeState {
+            unlocked: vec![item_path(2), item_path(1), item_path(3)],
+            ..FakeState::default()
+        },
+        vec![
+            Stored::new(1, 3, 1),
+            Stored::new(2, 7, 2),
+            Stored::new(3, 9, 3),
+        ],
+    );
+    let read = bus.store().read(OTHER_ACCOUNT);
+    assert_eq!(found(read).as_bytes(), &[1; 32]);
+}
+
+#[test]
+#[ignore = "starts a private dbus-daemon; run with --ignored"]
+fn an_item_that_goes_away_during_a_read_is_read_once_more_then_fails() {
+    let bus = PrivateBus::start();
+    let _fake = FakeSecretService::serve(
+        &bus,
+        FakeState {
+            unlocked: vec![item_path(1)],
+            ..FakeState::default()
+        },
+        vec![Stored {
+            gone_reads: 3,
+            ..Stored::new(1, 3, 1)
+        }],
+    );
+    let keys = bus.store();
+    let read = keys.read(OTHER_ACCOUNT);
+    assert!(
+        matches!(&read, KeyRead::Failed { detail } if detail.contains("twice")),
+        "gone on both tries: {read:?}"
+    );
+    assert_eq!(
+        found(keys.read(OTHER_ACCOUNT)).as_bytes(),
+        &[1; 32],
+        "gone on the first try only"
+    );
+}
+
+#[test]
+#[ignore = "starts a private dbus-daemon; run with --ignored"]
+fn a_delete_skips_an_item_that_went_away_and_removes_the_others() {
+    let bus = PrivateBus::start();
+    let fake = FakeSecretService::serve(
+        &bus,
+        FakeState {
+            unlocked: vec![item_path(1), item_path(2)],
+            ..FakeState::default()
+        },
+        vec![
+            Stored {
+                gone_on_delete: true,
+                ..Stored::new(1, 3, 1)
+            },
+            Stored::new(2, 7, 2),
+        ],
+    );
+    let keys = bus.store();
+    let delete = keys.delete(OTHER_ACCOUNT);
+    assert!(matches!(delete, KeyDelete::Deleted), "{delete:?}");
+    assert_eq!(fake.state.lock().deleted, vec![item_path(2)]);
+    let delete = keys.delete(OTHER_ACCOUNT);
+    assert!(matches!(delete, KeyDelete::NotFound), "{delete:?}");
+}
+
+#[test]
+#[ignore = "starts a private dbus-daemon; run with --ignored"]
+fn an_unlock_prompt_nobody_answers_is_dismissed_and_reads_as_locked() {
+    let bus = PrivateBus::start();
+    let fake = FakeSecretService::serve(
+        &bus,
+        FakeState {
+            locked: vec![item_path(1)],
+            ..FakeState::default()
+        },
+        vec![Stored::new(1, 3, 1)],
+    );
+    let keys = SecretServiceKeyStore::on_bus(&bus.address, Duration::from_millis(200));
+    let started = Instant::now();
+    let read = keys.read(OTHER_ACCOUNT);
+    assert!(matches!(read, KeyRead::Locked), "{read:?}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(fake.state.lock().dismissed, "the prompt was taken down");
+}
+
+#[test]
+#[ignore = "starts a private dbus-daemon; run with --ignored"]
+fn an_item_added_while_the_keyring_unlocks_is_read_not_reported_missing() {
+    let bus = PrivateBus::start();
+    let _fake = FakeSecretService::serve(
+        &bus,
+        FakeState {
+            keyring_locked: true,
+            answer: Some(false),
+            added_during_prompt: vec![item_path(1)],
+            ..FakeState::default()
+        },
+        vec![Stored::new(1, 3, 1)],
+    );
+    let read = bus.store().read(OTHER_ACCOUNT);
+    assert_eq!(found(read).as_bytes(), &[1; 32]);
+}
+
+#[test]
+#[ignore = "starts a private dbus-daemon and waits out the call timeout; run with --ignored"]
+fn a_secret_service_that_never_answers_times_out() {
+    let bus = PrivateBus::start();
+    let _fake = FakeSecretService::serve(
+        &bus,
+        FakeState {
+            search_never_answers: true,
+            ..FakeState::default()
+        },
+        Vec::new(),
+    );
+    let keys = bus.store();
+    let read = within_wait(KEY_WAIT + Duration::from_secs(10), move || {
+        keys.read(OTHER_ACCOUNT)
+    });
+    assert!(matches!(read, Some(KeyRead::TimedOut)), "{read:?}");
+}
+
+/// A socket that accepts but never answers the D-Bus handshake.
+#[test]
+fn a_bus_that_never_finishes_the_handshake_times_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("bus");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let keys = SecretServiceKeyStore::on_bus(
+        &format!("unix:path={}", socket.display()),
+        Duration::from_secs(5),
+    );
+    let read = within_wait(KEY_WAIT + Duration::from_secs(10), move || {
+        keys.read(OTHER_ACCOUNT)
+    });
+    assert!(matches!(read, Some(KeyRead::TimedOut)), "{read:?}");
+}
