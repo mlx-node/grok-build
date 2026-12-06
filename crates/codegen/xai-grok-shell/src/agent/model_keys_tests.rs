@@ -381,18 +381,21 @@ async fn the_failure_and_the_resolver_debug_never_hold_the_value() {
     assert_eq!(None, elsewhere.current_bearer());
 }
 
+/// Two requests on one resolver: the second one's resolve fails between the first one's resolve
+/// and its send. The failed request is never sent; the first still sends the value it resolved.
 #[tokio::test]
 #[serial_test::serial]
-async fn a_failed_resolve_drops_the_value_it_held() {
+async fn a_failed_resolve_leaves_the_value_another_request_just_resolved() {
     let home = Home::with_config(&provider_config("gw", &gw_ref().to_string()));
     home.store(&gw_ref(), bound_to("model_providers.gw", DEST));
     let resolver = shared(stored_key(gw_ref().to_string(), Some(gw())), BASE_URL);
+    let other_request = Arc::clone(&resolver);
     resolver.prepare_for_send().await.unwrap();
-    assert_eq!(Some(KEY.to_owned()), resolver.current_bearer());
 
     std::fs::write(home.config(), provider_config("gw", "${GW_KEY}")).unwrap();
-    resolver.prepare_for_send().await.unwrap_err();
-    assert_eq!(None, resolver.current_bearer());
+    let failure = other_request.prepare_for_send().await.unwrap_err();
+    assert!(failure.message.starts_with("needs_secret: "), "{failure:?}");
+    assert_eq!(Some(KEY.to_owned()), resolver.current_bearer());
 }
 
 /// A Messages model that authenticates with `x-api-key` gets the stored value there, and no

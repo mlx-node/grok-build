@@ -202,9 +202,9 @@ pub(crate) fn shown_dest(dest: &str) -> &str {
     dest.strip_prefix("url:").unwrap_or(dest)
 }
 
-/// The bearer of a model whose api_key is a stored ref. Each request resolves it again; the value
-/// is held from that resolve until the next one. Bound to the `base_url` it was made for: a config
-/// sent elsewhere needs its own.
+/// The bearer of a model whose api_key is a stored ref. Each request resolves it again and is sent
+/// only when that resolve succeeds; the value of the last successful resolve is held. Bound to the
+/// `base_url` it was made for: a config sent elsewhere needs its own.
 pub(crate) struct StoredApiKeyResolver {
     key: StoredApiKey,
     base_url: String,
@@ -246,18 +246,15 @@ impl BearerResolver for StoredApiKeyResolver {
                         detail: format!("reading the credential store stopped: {join}"),
                     })
                 });
-            let mut held = self.value.lock();
             match resolved {
                 Ok(value) => {
-                    *held = Some(value);
+                    *self.value.lock() = Some(value);
                     Ok(())
                 }
-                Err(unavailable) => {
-                    *held = None;
-                    Err(BearerUnavailable {
-                        message: unavailable.to_string(),
-                    })
-                }
+                // The held value may be another request's, between its resolve and its send.
+                Err(unavailable) => Err(BearerUnavailable {
+                    message: unavailable.to_string(),
+                }),
             }
         })
     }
