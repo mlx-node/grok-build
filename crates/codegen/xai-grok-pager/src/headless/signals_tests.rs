@@ -179,6 +179,36 @@ async fn a_signal_after_a_parked_one_exits_without_before_exit() {
     );
 }
 
+/// The store notices bound their wait with a timer: on a watcher runtime without one, they panic
+/// the watcher and the signal never exits.
+#[tokio::test(flavor = "current_thread")]
+async fn a_signal_exits_after_store_notices_bounded_by_a_timer() {
+    let (sender, received) = mpsc::unbounded_channel();
+    let (exited, exit_code) = std::sync::mpsc::channel();
+    spawn_watcher(
+        move || received,
+        Arc::default(),
+        async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            crate::headless::credential_notices::write_store_notices_until(
+                Vec::new,
+                deadline,
+                &mut Vec::new(),
+            )
+            .await;
+        },
+        move |code| {
+            exited.send(code).expect("the test waits for the exit");
+        },
+    )
+    .await
+    .expect("the watcher starts");
+
+    sender.send(143).expect("the watcher is listening");
+
+    assert_eq!(Ok(143), exit_code.recv_timeout(Duration::from_secs(5)));
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn install_claims_every_mapped_signal() {
