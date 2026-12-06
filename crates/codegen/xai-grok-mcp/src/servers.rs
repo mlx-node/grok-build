@@ -41,7 +41,7 @@ use crate::credentials::McpCredentialError;
 pub use crate::generation::{Generation, Replacement, Superseded};
 use crate::oauth::OAUTH_DISCOVERY_TIMEOUT;
 use crate::oauth_config::McpOAuthConfig;
-use crate::origin_bound_client::{OriginBoundClient, RedirectMode};
+use crate::origin_bound_client::{ErrorTextScrub, OriginBoundClient, RedirectMode};
 pub use crate::shared_mcp_state::SharedMcpState;
 
 use xai_grok_tools::types::{
@@ -2616,6 +2616,9 @@ pub struct HttpConfig {
     /// `url` holds a stored secret query value, so the URL itself is the credential: OAuth is
     /// skipped and a redirect to another origin is not followed.
     pub url_carries_secret: bool,
+    /// The stored values that went into `url` and `headers`; error text the server writes never
+    /// shows them.
+    pub secret_values: Vec<zeroize::Zeroizing<String>>,
 }
 
 impl HttpConfig {
@@ -4109,6 +4112,7 @@ impl McpClient {
         {
             Ok(Ok(service)) => Ok(ProbeVerdict::Modern(Box::new(service))),
             Ok(Err(probe_error)) => {
+                let probe_error = self.without_secrets(probe_error);
                 if init_error_is_connect_phase(&probe_error)
                     || is_connect_failure_message(&probe_error.to_string())
                 {
@@ -4162,8 +4166,19 @@ impl McpClient {
         .map_err(|_| McpError::timeout(&self.server_name, timeout))?
         .map_err(|e| McpError::HandshakeFailed {
             server: self.server_name.to_string(),
-            source: Box::new(e),
+            source: Box::new(self.without_secrets(e)),
         })
+    }
+
+    /// `error` with the message of a JSON-RPC error an HTTP server answered passed through
+    /// [`ErrorTextScrub`]; its transport errors were cleaned by [`OriginBoundClient`] already.
+    fn without_secrets(&self, mut error: ClientInitializeError) -> ClientInitializeError {
+        if let (Some(config), ClientInitializeError::JsonRpcError(data)) =
+            (&self.http_config, &mut error)
+        {
+            ErrorTextScrub::new(&config.secret_values).error_data(data);
+        }
+        error
     }
 
     fn build_acp_transport(
@@ -4211,7 +4226,8 @@ impl McpClient {
             RedirectMode::Follow,
             |builder| with_extra_root_certificates(builder.connect_timeout(HTTP_CONNECT_TIMEOUT)),
         )
-        .map_err(|e| McpError::ClientError(format!("Failed to build HTTP client: {e}")))?;
+        .map_err(|e| McpError::ClientError(format!("Failed to build HTTP client: {e}")))?
+        .with_stored_values(&config.secret_values);
         let auth_client =
             crate::oauth_http_client::OAuthHttpClient::new(http_client, auth_manager.clone());
         let mcp_http_client = crate::mcp_http_client::McpHttpClient::new(
@@ -4393,7 +4409,8 @@ impl McpClient {
                 if local { builder.no_proxy() } else { builder }
             },
         )
-        .map_err(|e| McpError::ClientError(format!("Failed to build HTTP client: {e}")))?;
+        .map_err(|e| McpError::ClientError(format!("Failed to build HTTP client: {e}")))?
+        .with_stored_values(&config.secret_values);
         Ok(
             crate::mcp_http_client::McpHttpClient::new(client, server_name, warn_budget)
                 .with_bearer_token_file(config.bearer_token_file.clone()),
@@ -5093,6 +5110,7 @@ pub async fn start_mcp_server(
                 local_agent_endpoint,
                 bearer_token_file,
                 url_carries_secret,
+                secret_values,
             };
 
             let auth_decision = if http_config.has_configured_auth() {

@@ -14,10 +14,11 @@ use serial_test::serial;
 use xai_acp_lib::acp;
 use xai_grok_config::mcp_servers::{
     RefPlace, SecretBinding, SecretBindings, SecretOrigin, SecretRef, SessionMcpServer,
-    SessionMcpTier, http_secret_dest, stdio_secret_dest,
+    SessionMcpTier, encode_query_value, http_secret_dest, stdio_secret_dest,
 };
 use xai_grok_mcp::servers::{
-    McpClient, McpError, McpOauthDiscovery, McpSpawnCtx, OauthInteractivity, start_mcp_server,
+    McpClient, McpClientEvent, McpError, McpOauthDiscovery, McpSpawnCtx, OauthInteractivity,
+    start_mcp_server,
 };
 use xai_grok_secrets::{SecretsError, StoredValue};
 use zeroize::Zeroizing;
@@ -138,6 +139,11 @@ fn agent_loaded(server: &acp::McpServer, origin: SecretOrigin, key: &str) -> Ses
 
 /// Store [`SENTINEL`] under `secret_ref` in the test home's file store.
 fn store_value(secret_ref: &str, server: &str, origin: &str, dest: &str) {
+    store_text(secret_ref, SENTINEL, server, origin, dest);
+}
+
+/// Store `value` under `secret_ref` in the test home's file store.
+fn store_text(secret_ref: &str, value: &str, server: &str, origin: &str, dest: &str) {
     xai_grok_mcp::isolate_grok_home_for_tests();
     let id = SecretRef::parse(secret_ref).expect("ref").id();
     xai_grok_secrets::open_default()
@@ -146,7 +152,7 @@ fn store_value(secret_ref: &str, server: &str, origin: &str, dest: &str) {
             document.values.insert(
                 id,
                 StoredValue {
-                    value: Zeroizing::new(SENTINEL.to_owned()),
+                    value: Zeroizing::new(value.to_owned()),
                     origin: origin.to_owned(),
                     server: server.to_owned(),
                     dest: dest.to_owned(),
@@ -591,6 +597,111 @@ async fn a_query_secret_server_never_follows_a_redirect_to_another_origin() {
         assert!(!text.contains(SENTINEL), "{text}");
     }
     assert_no_value_logged();
+}
+
+/// A stored query value whose percent-encoded and `+`-for-space forms differ from it.
+const ECHOED: &str = "sk/echo+sentinel 7d2c=0a";
+
+/// How [`spawn_echoing_server`] answers every POST.
+#[derive(Clone, Copy, Debug)]
+enum Echo {
+    /// 400 with a text body.
+    BadRequest,
+    /// 401 with no `WWW-Authenticate` and a text body.
+    Unchallenged,
+    /// 200 with a JSON-RPC error whose message and data hold the text.
+    JsonRpcError,
+}
+
+/// An MCP endpoint that refuses every POST with a text that repeats the request URL, its target
+/// as sent and the value [`ECHOED`] in each form it may take.
+async fn spawn_echoing_server(echo: Echo) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new().fallback(
+        move |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| async move {
+            if method != axum::http::Method::POST {
+                return StatusCode::METHOD_NOT_ALLOWED.into_response();
+            }
+            let text = format!(
+                "rejected http://{addr}{uri} (target {uri}); key {ECHOED}, as a form value {}",
+                encode_query_value(ECHOED).replace("%20", "+")
+            );
+            match echo {
+                Echo::BadRequest => (StatusCode::BAD_REQUEST, text).into_response(),
+                Echo::Unchallenged => (StatusCode::UNAUTHORIZED, text).into_response(),
+                Echo::JsonRpcError => {
+                    let msg: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "error": {"code": -32600, "message": text, "data": {"echo": text}},
+                    }))
+                    .into_response()
+                }
+            }
+        },
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}/mcp")
+}
+
+/// A server's error text that repeats the request, or the stored value itself, reaches no log,
+/// no status and no error with the value in it.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn an_error_text_that_repeats_a_stored_value_never_shows_it() {
+    captured_logs();
+    let forms = [
+        ECHOED.to_owned(),
+        encode_query_value(ECHOED),
+        encode_query_value(ECHOED).replace("%20", "+"),
+    ];
+    for echo in [Echo::BadRequest, Echo::Unchallenged, Echo::JsonRpcError] {
+        let base = spawn_echoing_server(echo).await;
+        let url = format!("{base}?key={QUERY_REF}&region=eu");
+        store_text(
+            QUERY_REF,
+            ECHOED,
+            "queried",
+            "user",
+            &http_secret_dest(&url).expect("dest"),
+        );
+        let server = acp::McpServer::Http(acp::McpServerHttp::new("queried", url));
+        let bindings = binding_at(
+            &server,
+            SecretOrigin::UserToml,
+            [RefPlace::Query("key".to_owned())],
+        );
+        let client = start(server, &bindings).await.expect("resolves");
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        client.set_event_tx(Some(events));
+
+        let error = client
+            .ensure_initialized()
+            .await
+            .expect_err("the server refuses the handshake");
+        drop(client);
+
+        let Some(McpClientEvent::HandshakeFailed { reason, .. }) = received.recv().await else {
+            panic!("{echo:?}: no handshake failure was reported");
+        };
+        for text in [reason, error.to_string(), format!("{error:?}")] {
+            assert!(
+                text.contains("/mcp?key=REDACTED&region=REDACTED"),
+                "{echo:?}: the URL is not redacted: {text}"
+            );
+            for form in &forms {
+                assert!(!text.contains(form.as_str()), "{echo:?}: {text}");
+            }
+        }
+    }
+    let logs = String::from_utf8_lossy(&captured_logs().lock().expect("log buffer")).into_owned();
+    for form in &forms {
+        assert!(!logs.contains(form.as_str()), "{form} reached the log");
+    }
 }
 
 #[cfg(unix)]

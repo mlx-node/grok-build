@@ -17,9 +17,11 @@
 //!               │   SameOrigin mode ──► never sent again: the call fails
 //!               ▼
 //!            response, or an error whose URL has its query values, userinfo and fragment
-//!            redacted: the URL may hold a stored secret query value
+//!            redacted: the URL may hold a stored secret query value; a response body in an
+//!            error passes through [`ErrorTextScrub`]: a server may repeat the request in it
 //! ```
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -27,13 +29,17 @@ use futures::stream::BoxStream;
 use http::{HeaderName, HeaderValue};
 use reqwest::StatusCode;
 use reqwest::redirect::{Attempt, Policy};
-use rmcp::model::ClientJsonRpcMessage;
+use rmcp::model::{ClientJsonRpcMessage, ErrorData};
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClient, StreamableHttpError, StreamableHttpPostResponse,
 };
+use serde_json::Value;
 use sse_stream::{Error as SseError, Sse};
 use url::Url;
-use xai_grok_config::mcp_servers::redact_url;
+use xai_grok_config::mcp_servers::{encode_query_value, redact_url, redact_urls_in_text};
+use zeroize::Zeroizing;
+
+use crate::stderr_log::StderrScrubber;
 
 /// One client per server definition; clones share both connection pools.
 #[derive(Clone)]
@@ -42,6 +48,58 @@ pub struct OriginBoundClient {
     /// `None` when no call is sent again off the configured origin ([`RedirectMode::Never`],
     /// [`RedirectMode::SameOrigin`]).
     unbound: Option<reqwest::Client>,
+    scrub: ErrorTextScrub,
+}
+
+/// Cleans text a server writes into an error (a response body, a JSON-RPC error message), which
+/// may repeat the request: every absolute URL is redacted, then each stored value the server is
+/// sent, as it is, percent-encoded as a query value is sent, and with `+` for its spaces, and
+/// every `Authorization` value and bearer token, become `[REDACTED]` (by the stderr log's rules,
+/// so a value shorter than 8 bytes stays).
+#[derive(Clone, Default)]
+pub(crate) struct ErrorTextScrub {
+    forms: Arc<[Zeroizing<String>]>,
+}
+
+impl ErrorTextScrub {
+    pub(crate) fn new(values: &[Zeroizing<String>]) -> Self {
+        let mut forms = Vec::with_capacity(values.len() * 3);
+        for value in values {
+            let encoded = Zeroizing::new(encode_query_value(value));
+            forms.push(Zeroizing::new(encoded.replace("%20", "+")));
+            forms.push(encoded);
+            forms.push(value.clone());
+        }
+        Self {
+            forms: forms.into(),
+        }
+    }
+
+    pub(crate) fn text(&self, text: &str) -> String {
+        // URLs first: the `]` of a `[REDACTED]` would end a URL before the rest of its query.
+        let text = Zeroizing::new(redact_urls_in_text(text));
+        let mut scrubber = StderrScrubber::new(self.forms.iter().map(|form| form.as_str()));
+        let mut scrubbed = Zeroizing::new(scrubber.feed(text.as_bytes()));
+        scrubbed.extend(scrubber.finish());
+        String::from_utf8_lossy(&scrubbed).into_owned()
+    }
+
+    /// `data`'s message and every string in its `data`.
+    pub(crate) fn error_data(&self, data: &mut ErrorData) {
+        data.message = Cow::Owned(self.text(&data.message));
+        if let Some(value) = &mut data.data {
+            self.json(value);
+        }
+    }
+
+    fn json(&self, value: &mut Value) {
+        match value {
+            Value::String(text) => *text = self.text(text),
+            Value::Array(items) => items.iter_mut().for_each(|item| self.json(item)),
+            Value::Object(fields) => fields.values_mut().for_each(|item| self.json(item)),
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
 }
 
 /// How an [`OriginBoundClient`] treats redirects.
@@ -118,7 +176,18 @@ impl OriginBoundClient {
             .default_headers(headers)
             .redirect(policy)
             .build()?;
-        Ok(Self { bound, unbound })
+        Ok(Self {
+            bound,
+            unbound,
+            scrub: ErrorTextScrub::default(),
+        })
+    }
+
+    /// The stored values that went into the server's URL and headers, kept out of the error text
+    /// it writes.
+    pub(crate) fn with_stored_values(mut self, values: &[Zeroizing<String>]) -> Self {
+        self.scrub = ErrorTextScrub::new(values);
+        self
     }
 
     /// The unbound client and the URL to call on it, when `result` failed because a redirect left
@@ -147,6 +216,35 @@ impl OriginBoundClient {
             "MCP HTTP redirect to another origin; following it without the configured headers"
         );
         Some((unbound, Arc::from(left.to.as_str())))
+    }
+
+    /// `error` with the URL a reqwest error names passed through [`redact_url`], or dropped when
+    /// the redacted text is no URL, and a response body passed through [`ErrorTextScrub`]. Runs
+    /// after [`OriginBoundClient::reroute`], which reads the error's source chain.
+    fn without_secrets(
+        &self,
+        error: StreamableHttpError<reqwest::Error>,
+    ) -> StreamableHttpError<reqwest::Error> {
+        let mut error = match error {
+            StreamableHttpError::Client(error) => error,
+            StreamableHttpError::UnexpectedServerResponse(text) => {
+                return StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
+                    self.scrub.text(&text),
+                ));
+            }
+            other => return other,
+        };
+        let redacted = error
+            .url()
+            .and_then(|url| Url::parse(&redact_url(url.as_str())).ok());
+        StreamableHttpError::Client(match (error.url_mut(), redacted) {
+            (Some(url), Some(redacted)) => {
+                *url = redacted;
+                error
+            }
+            (Some(_), None) => error.without_url(),
+            (None, _) => error,
+        })
     }
 }
 
@@ -232,7 +330,7 @@ impl StreamableHttpClient for OriginBoundClient {
             }
             _ => result,
         };
-        result.map_err(without_secret_url)
+        result.map_err(|error| self.without_secrets(error))
     }
 
     async fn delete_session(
@@ -259,7 +357,7 @@ impl StreamableHttpClient for OriginBoundClient {
             }
             None => result,
         };
-        result.map_err(without_secret_url)
+        result.map_err(|error| self.without_secrets(error))
     }
 
     async fn get_stream(
@@ -288,30 +386,8 @@ impl StreamableHttpClient for OriginBoundClient {
             }
             None => result,
         };
-        result.map_err(without_secret_url)
+        result.map_err(|error| self.without_secrets(error))
     }
-}
-
-/// `error` with the URL a reqwest error names passed through [`redact_url`], or dropped when the
-/// redacted text is no URL. Runs after [`OriginBoundClient::reroute`], which reads the error's
-/// source chain.
-fn without_secret_url(
-    error: StreamableHttpError<reqwest::Error>,
-) -> StreamableHttpError<reqwest::Error> {
-    let StreamableHttpError::Client(mut error) = error else {
-        return error;
-    };
-    let redacted = error
-        .url()
-        .and_then(|url| Url::parse(&redact_url(url.as_str())).ok());
-    StreamableHttpError::Client(match (error.url_mut(), redacted) {
-        (Some(url), Some(redacted)) => {
-            *url = redacted;
-            error
-        }
-        (Some(_), None) => error.without_url(),
-        (None, _) => error,
-    })
 }
 
 #[cfg(test)]
