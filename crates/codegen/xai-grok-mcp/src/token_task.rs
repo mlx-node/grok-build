@@ -26,6 +26,7 @@ use rmcp::transport::auth::{AuthError, AuthorizationManager};
 use tokio::sync::Mutex;
 
 use crate::oauth::OauthReadiness;
+use crate::origin_bound_client::ErrorTextScrub;
 
 pub(crate) type SharedManager = Arc<Mutex<AuthorizationManager>>;
 
@@ -123,10 +124,15 @@ pub(crate) fn wait_for_running(bound: Duration) -> bool {
 }
 
 /// [`ensure_oauth_ready`](crate::oauth::ensure_oauth_ready) in a token task.
-pub(crate) async fn ready(server_name: &str, manager: &SharedManager) -> OauthReadiness {
+pub(crate) async fn ready(
+    server_name: &str,
+    manager: &SharedManager,
+    scrub: &ErrorTextScrub,
+) -> OauthReadiness {
     let server_name = server_name.to_owned();
+    let scrub = scrub.clone();
     run(manager, move |m| {
-        Box::pin(async move { Ok(crate::oauth::ensure_oauth_ready(&server_name, m).await) })
+        Box::pin(async move { Ok(crate::oauth::ensure_oauth_ready(&server_name, m, &scrub).await) })
     })
     .await
     .unwrap_or_else(|e| OauthReadiness {

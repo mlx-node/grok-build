@@ -18,18 +18,20 @@
 //!               ▼
 //!            response, or an error whose URL has its query values, userinfo and fragment
 //!            redacted: the URL may hold a stored secret query value; a response body in an
-//!            error passes through [`ErrorTextScrub`]: a server may repeat the request in it
+//!            error, and a JSON-RPC error answering `initialize`, pass through
+//!            [`ErrorTextScrub`]: a server may repeat the request in them
 //! ```
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use futures::StreamExt;
 use futures::stream::BoxStream;
 use http::{HeaderName, HeaderValue};
 use reqwest::StatusCode;
 use reqwest::redirect::{Attempt, Policy};
-use rmcp::model::{ClientJsonRpcMessage, ErrorData};
+use rmcp::model::{ClientJsonRpcMessage, ClientRequest, ErrorData, ServerJsonRpcMessage};
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClient, StreamableHttpError, StreamableHttpPostResponse,
 };
@@ -84,7 +86,7 @@ impl ErrorTextScrub {
         String::from_utf8_lossy(&scrubbed).into_owned()
     }
 
-    /// `data`'s message and every string in its `data`.
+    /// `data`'s message and its `data` as [`ErrorTextScrub::json`] cleans it.
     pub(crate) fn error_data(&self, data: &mut ErrorData) {
         data.message = Cow::Owned(self.text(&data.message));
         if let Some(value) = &mut data.data {
@@ -92,13 +94,64 @@ impl ErrorTextScrub {
         }
     }
 
-    fn json(&self, value: &mut Value) {
+    /// Every string and object key in `value`; a number whose digits hold a stored value becomes
+    /// the cleaned string.
+    pub(crate) fn json(&self, value: &mut Value) {
         match value {
             Value::String(text) => *text = self.text(text),
+            Value::Number(number) => {
+                let digits = number.to_string();
+                let scrubbed = self.text(&digits);
+                if scrubbed != digits {
+                    *value = Value::String(scrubbed);
+                }
+            }
             Value::Array(items) => items.iter_mut().for_each(|item| self.json(item)),
-            Value::Object(fields) => fields.values_mut().for_each(|item| self.json(item)),
-            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            Value::Object(fields) => {
+                *fields = std::mem::take(fields)
+                    .into_iter()
+                    .map(|(key, mut item)| {
+                        self.json(&mut item);
+                        (self.text(&key), item)
+                    })
+                    .collect();
+            }
+            Value::Null | Value::Bool(_) => {}
         }
+    }
+
+    /// The JSON-RPC errors in an answer to `initialize`. rmcp turns the answer to the
+    /// `initialize` it sends again to recover an expired session into an error of its own, which
+    /// no handshake cleaning sees.
+    fn initialize_answer(&self, answer: StreamableHttpPostResponse) -> StreamableHttpPostResponse {
+        match answer {
+            StreamableHttpPostResponse::Json(ServerJsonRpcMessage::Error(mut error), session) => {
+                self.error_data(&mut error.error);
+                StreamableHttpPostResponse::Json(ServerJsonRpcMessage::Error(error), session)
+            }
+            StreamableHttpPostResponse::Sse(events, session) => {
+                let scrub = self.clone();
+                StreamableHttpPostResponse::Sse(
+                    events
+                        .map(move |event| event.map(|event| scrub.sse_event(event)))
+                        .boxed(),
+                    session,
+                )
+            }
+            other => other,
+        }
+    }
+
+    fn sse_event(&self, mut event: Sse) -> Sse {
+        let error = event
+            .data
+            .as_deref()
+            .and_then(|data| serde_json::from_str::<ServerJsonRpcMessage>(data).ok());
+        if let Some(ServerJsonRpcMessage::Error(mut error)) = error {
+            self.error_data(&mut error.error);
+            event.data = serde_json::to_string(&ServerJsonRpcMessage::Error(error)).ok();
+        }
+        event
     }
 }
 
@@ -314,6 +367,11 @@ impl StreamableHttpClient for OriginBoundClient {
         auth_token: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        let initialize = matches!(
+            &message,
+            ClientJsonRpcMessage::Request(request)
+                if matches!(request.request, ClientRequest::InitializeRequest(_))
+        );
         let replay = self
             .unbound
             .is_some()
@@ -330,7 +388,11 @@ impl StreamableHttpClient for OriginBoundClient {
             }
             _ => result,
         };
-        result.map_err(|error| self.without_secrets(error))
+        match result {
+            Ok(answer) if initialize => Ok(self.scrub.initialize_answer(answer)),
+            Ok(answer) => Ok(answer),
+            Err(error) => Err(self.without_secrets(error)),
+        }
     }
 
     async fn delete_session(

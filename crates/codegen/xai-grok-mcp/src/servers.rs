@@ -1443,6 +1443,74 @@ impl McpError {
     }
 }
 
+/// `error` with each text the server chose in it (a JSON-RPC error, an answer it should not have
+/// sent, a request id, protocol versions) passed through `scrub`. An answer that no longer reads
+/// as its type once cleaned is left out.
+fn init_error_without_secrets(
+    scrub: &ErrorTextScrub,
+    error: ClientInitializeError,
+) -> ClientInitializeError {
+    match error {
+        ClientInitializeError::JsonRpcError(mut data) => {
+            scrub.error_data(&mut data);
+            ClientInitializeError::JsonRpcError(data)
+        }
+        ClientInitializeError::ExpectedInitResponse(message) => {
+            ClientInitializeError::ExpectedInitResponse(
+                message.and_then(|message| scrubbed_message(scrub, &message)),
+            )
+        }
+        ClientInitializeError::ExpectedInitResult(result) => {
+            ClientInitializeError::ExpectedInitResult(
+                result.and_then(|result| scrubbed_message(scrub, &result)),
+            )
+        }
+        ClientInitializeError::ConflictInitResponseId(expected, received) => {
+            ClientInitializeError::ConflictInitResponseId(expected, scrubbed_id(scrub, received))
+        }
+        ClientInitializeError::UncorrelatedErrorResponse { expected, received } => {
+            ClientInitializeError::UncorrelatedErrorResponse {
+                expected,
+                received: scrubbed_id(scrub, received),
+            }
+        }
+        ClientInitializeError::NoCompatibleProtocolVersion {
+            client_supported,
+            server_supported,
+        } => ClientInitializeError::NoCompatibleProtocolVersion {
+            client_supported,
+            server_supported: scrubbed_message(scrub, &server_supported).unwrap_or_default(),
+        },
+        ClientInitializeError::LegacyFallbackFailed { discover, fallback } => {
+            ClientInitializeError::LegacyFallbackFailed {
+                discover: Box::new(init_error_without_secrets(scrub, *discover)),
+                fallback: Box::new(init_error_without_secrets(scrub, *fallback)),
+            }
+        }
+        other => other,
+    }
+}
+
+/// `message` cleaned as JSON by [`ErrorTextScrub::json`]; `None` when that is no `T`.
+fn scrubbed_message<T>(scrub: &ErrorTextScrub, message: &T) -> Option<T>
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let mut json = serde_json::to_value(message).ok()?;
+    scrub.json(&mut json);
+    serde_json::from_value(json).ok()
+}
+
+fn scrubbed_id(scrub: &ErrorTextScrub, id: rmcp::model::RequestId) -> rmcp::model::RequestId {
+    let text = id.to_string();
+    let scrubbed = scrub.text(&text);
+    if scrubbed == text {
+        id
+    } else {
+        rmcp::model::RequestId::String(scrubbed.into())
+    }
+}
+
 fn init_error_is_connect_phase(err: &ClientInitializeError) -> bool {
     use rmcp::transport::streamable_http_client::StreamableHttpError;
     let ClientInitializeError::TransportError { error, .. } = err else {
@@ -2282,6 +2350,7 @@ async fn stored_token_disk_gate(
     server_name: &str,
     server_url: &str,
     mode: OauthInteractivity,
+    scrub: &ErrorTextScrub,
 ) -> Option<OauthProbeOutcome> {
     let (manager, observed) = match decide_http_auth_from_disk(server_name, server_url).await {
         HttpAuthDecision::ManagerReady { manager, observed } => (manager, observed),
@@ -2303,7 +2372,7 @@ async fn stored_token_disk_gate(
                 Err(e) => {
                     tracing::info!(
                         server = server_name,
-                        error = %redact_urls_in_text(&e.to_string()),
+                        error = %scrub.text(&e.to_string()),
                         "Stored token not usable without hydration; continuing to the network probe"
                     );
                     None
@@ -2313,12 +2382,15 @@ async fn stored_token_disk_gate(
     }
 }
 
+/// Every failure it logs passes through `scrub`: the server's metadata and its authorization
+/// server's answers may repeat what the server was sent.
 async fn discover_and_prepare_auth(
     server_name: &str,
     server_url: &str,
     mode: OauthInteractivity,
+    scrub: &ErrorTextScrub,
 ) -> OauthProbeOutcome {
-    if let Some(outcome) = stored_token_disk_gate(server_name, server_url, mode).await {
+    if let Some(outcome) = stored_token_disk_gate(server_name, server_url, mode, scrub).await {
         return outcome;
     }
 
@@ -2332,21 +2404,21 @@ async fn discover_and_prepare_auth(
     let mut manager = match rmcp::transport::auth::AuthorizationManager::new(server_url).await {
         Ok(m) => m,
         Err(e) => {
-            tracing::warn!(server = server_name, error = %redact_urls_in_text(&e.to_string()), "Failed to create OAuth manager");
+            tracing::warn!(server = server_name, error = %scrub.text(&e.to_string()), "Failed to create OAuth manager");
             return OauthProbeOutcome::on_probe_failure(mode);
         }
     };
     manager.set_credential_store(adapter);
     let manager = Arc::new(tokio::sync::Mutex::new(manager));
 
-    let ready = crate::token_task::ready(server_name, &manager).await;
+    let ready = crate::token_task::ready(server_name, &manager, scrub).await;
     if ready.hydrated {
         if mode == OauthInteractivity::NonInteractive
             && let Err(e) = crate::token_task::access_token(&manager).await
         {
             tracing::warn!(
                 server = server_name,
-                error = %redact_urls_in_text(&e.to_string()),
+                error = %scrub.text(&e.to_string()),
                 "Skipping OAuth MCP in non-interactive mode (stored credentials unusable); re-authenticate in TUI"
             );
             return OauthProbeOutcome::Resolved(HttpAuthDecision::NeedsInteractiveLogin);
@@ -2375,7 +2447,7 @@ async fn discover_and_prepare_auth(
             OauthProbeOutcome::Resolved(HttpAuthDecision::NoOauthSupport)
         }
         Err(e) => {
-            tracing::warn!(server = server_name, error = %redact_urls_in_text(&e.to_string()), "OAuth discovery failed");
+            tracing::warn!(server = server_name, error = %scrub.text(&e.to_string()), "OAuth discovery failed");
             OauthProbeOutcome::on_probe_failure(mode)
         }
     }
@@ -2394,6 +2466,7 @@ async fn probe_anonymous_access(
     server_name: &str,
     url: &str,
     headers: &[(String, String)],
+    scrub: &ErrorTextScrub,
 ) -> AnonymousAccess {
     // Redirects are not followed: a gateway that redirects an anonymous POST to a login page is challenging, not accepting
     // reqwest 0.13; the policy chokepoint is typed for 0.12 and cannot wrap this builder.
@@ -2448,7 +2521,7 @@ async fn probe_anonymous_access(
             }
         }
         Err(e) => {
-            tracing::warn!(server = server_name, error = %redact_urls_in_text(&e.to_string()), "anonymous-access probe failed");
+            tracing::warn!(server = server_name, error = %scrub.text(&e.to_string()), "anonymous-access probe failed");
             AnonymousAccess::Unreachable
         }
     }
@@ -2464,12 +2537,13 @@ async fn decide_http_auth_without_store(
     url: &str,
     headers: &[(String, String)],
     error: McpCredentialError,
+    scrub: &ErrorTextScrub,
 ) -> HttpAuthDecision {
     if error.has_stored_entry() {
         return HttpAuthDecision::CredentialsUnavailable(error);
     }
-    match probe_anonymous_access(server_name, url, headers).await {
-        AnonymousAccess::Accepted => match oauth_offered(server_name, url).await {
+    match probe_anonymous_access(server_name, url, headers, scrub).await {
+        AnonymousAccess::Accepted => match oauth_offered(server_name, url, scrub).await {
             OauthOffer::NotOffered => {
                 tracing::warn!(
                     server = server_name,
@@ -2501,13 +2575,13 @@ enum OauthOffer {
 
 /// Read from the server's metadata alone: this manager has no credential store set, so nothing
 /// is read from the agent's store.
-async fn oauth_offered(server_name: &str, url: &str) -> OauthOffer {
+async fn oauth_offered(server_name: &str, url: &str, scrub: &ErrorTextScrub) -> OauthOffer {
     use rmcp::transport::auth::AuthError;
 
     let manager = match rmcp::transport::auth::AuthorizationManager::new(url).await {
         Ok(manager) => manager,
         Err(e) => {
-            tracing::warn!(server = server_name, error = %redact_urls_in_text(&e.to_string()), "OAuth manager for discovery failed");
+            tracing::warn!(server = server_name, error = %scrub.text(&e.to_string()), "OAuth manager for discovery failed");
             return OauthOffer::Unknown;
         }
     };
@@ -2515,7 +2589,7 @@ async fn oauth_offered(server_name: &str, url: &str) -> OauthOffer {
         Ok(_) => OauthOffer::Offered,
         Err(AuthError::NoAuthorizationSupport) => OauthOffer::NotOffered,
         Err(e) => {
-            tracing::warn!(server = server_name, error = %redact_urls_in_text(&e.to_string()), "OAuth discovery failed");
+            tracing::warn!(server = server_name, error = %scrub.text(&e.to_string()), "OAuth discovery failed");
             let transport = match &e {
                 AuthError::HttpError(_) => true,
                 AuthError::DiscoveryRequestFailed { source, .. } => {
@@ -2538,6 +2612,7 @@ async fn decide_http_auth_over_network(
     headers: &[(String, String)],
     ctx: &McpSpawnCtx<'_>,
     discovery_timeout: std::time::Duration,
+    scrub: &ErrorTextScrub,
 ) -> HttpAuthDecision {
     // No timer around the discovery await: `InstrumentationTimer` holds a
     // Chrome-mode span guard that must not cross an await (`!Send`, and
@@ -2545,7 +2620,7 @@ async fn decide_http_auth_over_network(
     let outcome = {
         match tokio::time::timeout(
             discovery_timeout,
-            discover_and_prepare_auth(server_name, url, ctx.mode),
+            discover_and_prepare_auth(server_name, url, ctx.mode, scrub),
         )
         .await
         {
@@ -2570,7 +2645,8 @@ async fn decide_http_auth_over_network(
     match outcome {
         OauthProbeOutcome::Resolved(decision) => decision,
         OauthProbeOutcome::Inconclusive => {
-            let (verdict, decision) = match probe_anonymous_access(server_name, url, headers).await
+            let (verdict, decision) = match probe_anonymous_access(server_name, url, headers, scrub)
+                .await
             {
                 AnonymousAccess::Accepted => {
                     tracing::info!(
@@ -3289,6 +3365,9 @@ pub struct McpClient {
     observed_token: Option<crate::credentials::ObservedAccessToken>,
     /// Stored for OAuth clients so we can rebuild the transport after re-auth.
     http_config: Option<HttpConfig>,
+    /// Cleans the text the server writes into a handshake error or an OAuth discovery failure.
+    /// Set for every HTTP server and for a stdio server started with stored values.
+    error_scrub: Option<ErrorTextScrub>,
     /// BYO OAuth config for the full browser flow fallback (when refresh fails).
     byo_oauth_config: Option<McpOAuthConfig>,
     /// Rate limit on this server's reconnect warnings; passed to each HTTP transport so rebuilds keep the limit.
@@ -3410,6 +3489,9 @@ impl McpClient {
             expose_image_base64,
             auth_manager,
             observed_token,
+            error_scrub: http_config
+                .as_ref()
+                .map(|config| ErrorTextScrub::new(&config.secret_values)),
             http_config,
             byo_oauth_config,
             warn_budget: crate::mcp_http_client::WarnBudget::default(),
@@ -3455,10 +3537,11 @@ impl McpClient {
     async fn ready_from_store(&self, auth_mgr: &crate::token_task::SharedManager) -> (bool, bool) {
         let server_name = self.server_name.to_string();
         let observed = self.observed_token.clone();
+        let scrub = self.error_scrub.clone().unwrap_or_default();
         crate::token_task::run(auth_mgr, move |mgr| {
             Box::pin(async move {
                 let token_before = observed.as_ref().and_then(|o| o.snapshot());
-                let hydrated = crate::oauth::ensure_oauth_ready(&server_name, mgr)
+                let hydrated = crate::oauth::ensure_oauth_ready(&server_name, mgr, &scrub)
                     .await
                     .hydrated;
                 let token_after = observed.as_ref().and_then(|o| o.snapshot());
@@ -3594,6 +3677,7 @@ impl McpClient {
                 auth_mgr,
                 self.byo_oauth_config.as_ref(),
                 force,
+                &self.error_scrub.clone().unwrap_or_default(),
             )
             .await
             {
@@ -3882,9 +3966,10 @@ impl McpClient {
                 "Handshake failed, attempting token refresh and retry"
             );
             let server_name = self.server_name.to_string();
+            let scrub = self.error_scrub.clone().unwrap_or_default();
             let refresh_ok = crate::token_task::run(auth_mgr, move |mgr| {
                 Box::pin(async move {
-                    Ok(crate::oauth::ensure_oauth_ready(&server_name, mgr)
+                    Ok(crate::oauth::ensure_oauth_ready(&server_name, mgr, &scrub)
                         .await
                         .hydrated
                         && mgr.refresh_token().await.is_ok())
@@ -4170,15 +4255,14 @@ impl McpClient {
         })
     }
 
-    /// `error` with the message of a JSON-RPC error an HTTP server answered passed through
-    /// [`ErrorTextScrub`]; its transport errors were cleaned by [`OriginBoundClient`] already.
-    fn without_secrets(&self, mut error: ClientInitializeError) -> ClientInitializeError {
-        if let (Some(config), ClientInitializeError::JsonRpcError(data)) =
-            (&self.http_config, &mut error)
-        {
-            ErrorTextScrub::new(&config.secret_values).error_data(data);
+    /// `error` with the text the server wrote into it passed through the client's
+    /// [`ErrorTextScrub`]; an HTTP server's transport errors were cleaned by
+    /// [`OriginBoundClient`] already.
+    fn without_secrets(&self, error: ClientInitializeError) -> ClientInitializeError {
+        match &self.error_scrub {
+            Some(scrub) => init_error_without_secrets(scrub, error),
+            None => error,
         }
-        error
     }
 
     fn build_acp_transport(
@@ -5039,6 +5123,8 @@ pub async fn start_mcp_server(
             let stderr_scrubber = crate::stderr_log::StderrScrubber::new(
                 secret_values.iter().map(|value| value.as_str()),
             );
+            let error_scrub =
+                (!secret_values.is_empty()).then(|| ErrorTextScrub::new(&secret_values));
             let spawn_result = SafeTokioChildProcess::spawn(
                 cmd,
                 ctx.scope,
@@ -5065,12 +5151,9 @@ pub async fn start_mcp_server(
                 crate::stderr_log::drain_to_log(&name, stderr, stderr_scrubber);
             }
 
-            Ok(McpClient::new_stdio(
-                name.clone(),
-                transport,
-                overrides,
-                meta_config,
-            ))
+            let mut client = McpClient::new_stdio(name.clone(), transport, overrides, meta_config);
+            client.error_scrub = error_scrub;
+            Ok(client)
         }
         acp::McpServer::Http(acp::McpServerHttp {
             name,
@@ -5113,6 +5196,7 @@ pub async fn start_mcp_server(
                 secret_values,
             };
 
+            let error_scrub = ErrorTextScrub::new(&http_config.secret_values);
             let auth_decision = if http_config.has_configured_auth() {
                 tracing::debug!(
                     server = %name,
@@ -5134,14 +5218,21 @@ pub async fn start_mcp_server(
                             &http_config.headers,
                             ctx,
                             OAUTH_DISCOVERY_TIMEOUT,
+                            &error_scrub,
                         )
                         .await
                     }
                 };
                 match decision {
                     HttpAuthDecision::CredentialsUnavailable(error) => {
-                        decide_http_auth_without_store(&name, &url, &http_config.headers, error)
-                            .await
+                        decide_http_auth_without_store(
+                            &name,
+                            &url,
+                            &http_config.headers,
+                            error,
+                            &error_scrub,
+                        )
+                        .await
                     }
                     decided => decided,
                 }

@@ -7,6 +7,7 @@ use xai_grok_config::mcp_servers::redact_url;
 
 use crate::credentials::stored_access_token;
 use crate::oauth_config::McpOAuthConfig;
+use crate::origin_bound_client::ErrorTextScrub;
 use crate::rmcp::transport::auth::{
     AuthError, AuthorizationManager, AuthorizationMetadata, AuthorizationMetadataSource,
     OAuthClientConfig,
@@ -66,6 +67,7 @@ pub(crate) async fn authenticate_mcp_server_dedup(
     auth_manager: &Arc<Mutex<AuthorizationManager>>,
     byo_config: Option<&McpOAuthConfig>,
     force: bool,
+    scrub: &ErrorTextScrub,
 ) -> Result<(), String> {
     let mut in_flight = IN_FLIGHT_AUTH.lock().await;
 
@@ -94,7 +96,7 @@ pub(crate) async fn authenticate_mcp_server_dedup(
                 let snapshot = rx.borrow_and_update().clone();
                 if let Some(result) = snapshot {
                     if result.is_ok()
-                        && !crate::token_task::ready(server_name, auth_manager)
+                        && !crate::token_task::ready(server_name, auth_manager, scrub)
                             .await
                             .hydrated
                     {
@@ -118,13 +120,28 @@ pub(crate) async fn authenticate_mcp_server_dedup(
 
     #[cfg(unix)]
     let result = if force {
-        run_browser_auth_flow(server_name, server_url, auth_manager, byo_config, None).await
+        run_browser_auth_flow(
+            server_name,
+            server_url,
+            auth_manager,
+            byo_config,
+            None,
+            scrub,
+        )
+        .await
     } else {
-        authenticate_with_fs_lock(server_name, server_url, auth_manager, byo_config).await
+        authenticate_with_fs_lock(server_name, server_url, auth_manager, byo_config, scrub).await
     };
     #[cfg(not(unix))]
-    let result =
-        run_browser_auth_flow(server_name, server_url, auth_manager, byo_config, None).await;
+    let result = run_browser_auth_flow(
+        server_name,
+        server_url,
+        auth_manager,
+        byo_config,
+        None,
+        scrub,
+    )
+    .await;
 
     let _ = tx.send(Some(result.clone()));
     let mut in_flight = IN_FLIGHT_AUTH.lock().await;
@@ -144,6 +161,7 @@ async fn authenticate_with_fs_lock(
     server_url: &str,
     auth_manager: &Arc<Mutex<AuthorizationManager>>,
     byo_config: Option<&McpOAuthConfig>,
+    scrub: &ErrorTextScrub,
 ) -> Result<(), String> {
     let lock_path = auth_lock_path(server_name);
 
@@ -164,8 +182,15 @@ async fn authenticate_with_fs_lock(
         Ok(f) => f,
         Err(e) => {
             tracing::warn!(%e, "Failed to create auth lock file; proceeding without cross-process dedup");
-            return run_browser_auth_flow(server_name, server_url, auth_manager, byo_config, None)
-                .await;
+            return run_browser_auth_flow(
+                server_name,
+                server_url,
+                auth_manager,
+                byo_config,
+                None,
+                scrub,
+            )
+            .await;
         }
     };
 
@@ -199,7 +224,7 @@ async fn authenticate_with_fs_lock(
     }
     let _lock_guard = lock_file;
 
-    let readiness = crate::token_task::ready(server_name, auth_manager).await;
+    let readiness = crate::token_task::ready(server_name, auth_manager, scrub).await;
     if readiness.hydrated {
         let token_after = stored_access_token(server_name, server_url)
             .await
@@ -219,6 +244,7 @@ async fn authenticate_with_fs_lock(
         auth_manager,
         byo_config,
         Some(readiness),
+        scrub,
     )
     .await
 }
@@ -245,8 +271,9 @@ async fn run_browser_auth_flow(
     auth_manager: &Arc<Mutex<AuthorizationManager>>,
     byo_config: Option<&McpOAuthConfig>,
     readiness: Option<OauthReadiness>,
+    scrub: &ErrorTextScrub,
 ) -> Result<(), String> {
-    if try_token_refresh(server_name, auth_manager, readiness).await {
+    if try_token_refresh(server_name, auth_manager, readiness, scrub).await {
         return Ok(());
     }
 
@@ -274,14 +301,16 @@ async fn try_token_refresh(
     server_name: &str,
     auth_manager: &Arc<Mutex<AuthorizationManager>>,
     readiness: Option<OauthReadiness>,
+    scrub: &ErrorTextScrub,
 ) -> bool {
     let name = server_name.to_string();
+    let scrub = scrub.clone();
     let hydrated_before = readiness.map(|r| r.hydrated);
     let refreshed = crate::token_task::run(auth_manager, move |mgr| {
         Box::pin(async move {
             let hydrated = match hydrated_before {
                 Some(hydrated) => hydrated,
-                None => ensure_oauth_ready(&name, mgr).await.hydrated,
+                None => ensure_oauth_ready(&name, mgr, &scrub).await.hydrated,
             };
             if !hydrated {
                 return Ok(false);
@@ -321,9 +350,11 @@ pub(crate) struct OauthReadiness {
 /// The one prelude to `refresh_token`: bounded discovery (degrading to held metadata), then hydrate the oauth client from the store.
 /// The sole caller of `initialize_from_store`; discovery runs at most once per flow.
 /// Runs inside a token task ([`crate::token_task::ready`]): the token requests after it reuse the connections its discovery opened.
+/// A discovery failure is logged through `scrub`: its text holds what the server's metadata says.
 pub(crate) async fn ensure_oauth_ready(
     server_name: &str,
     mgr: &mut AuthorizationManager,
+    scrub: &ErrorTextScrub,
 ) -> OauthReadiness {
     let discovery = match discover_metadata_bounded(mgr).await {
         Ok(metadata) => {
@@ -333,7 +364,7 @@ pub(crate) async fn ensure_oauth_ready(
         Err(e) => {
             tracing::warn!(
                 server = server_name,
-                %e,
+                error = %scrub.text(&e.to_string()),
                 "OAuth metadata discovery failed; continuing with existing metadata"
             );
             Err(e)
@@ -828,9 +859,16 @@ mod tests {
                 .unwrap(),
         ));
 
-        let err = run_browser_auth_flow("fake", &server_url, &mgr, None, None)
-            .await
-            .expect_err("no registration endpoint: flow must fail before the browser");
+        let err = run_browser_auth_flow(
+            "fake",
+            &server_url,
+            &mgr,
+            None,
+            None,
+            &ErrorTextScrub::default(),
+        )
+        .await
+        .expect_err("no registration endpoint: flow must fail before the browser");
         assert_eq!(
             discovery_hits.load(Ordering::SeqCst),
             1,
@@ -842,9 +880,16 @@ mod tests {
         );
 
         poison_prm.store(true, Ordering::SeqCst);
-        let err = run_browser_auth_flow("fake", &server_url, &mgr, None, None)
-            .await
-            .expect_err("registration still fails");
+        let err = run_browser_auth_flow(
+            "fake",
+            &server_url,
+            &mgr,
+            None,
+            None,
+            &ErrorTextScrub::default(),
+        )
+        .await
+        .expect_err("registration still fails");
         assert!(
             err.contains("Dynamic client registration"),
             "a discovery failure must degrade to existing metadata, not abort: {err}"
@@ -989,7 +1034,14 @@ mod tests {
         let url = signed_in.url.to_string();
 
         close_the_session_during_the_token_request(
-            authenticate_mcp_server_dedup(server, &url, &manager, None, false),
+            authenticate_mcp_server_dedup(
+                server,
+                &url,
+                &manager,
+                None,
+                false,
+                &ErrorTextScrub::default(),
+            ),
             &signed_in.spent,
         );
 
@@ -1020,9 +1072,16 @@ mod tests {
                         generation: u64::MAX,
                     },
                 );
-                authenticate_mcp_server_dedup(server, &url, &manager, None, false)
-                    .await
-                    .expect("the other sign-in succeeded");
+                authenticate_mcp_server_dedup(
+                    server,
+                    &url,
+                    &manager,
+                    None,
+                    false,
+                    &ErrorTextScrub::default(),
+                )
+                .await
+                .expect("the other sign-in succeeded");
                 crate::token_task::refresh(&manager).await
             },
             &signed_in.spent,

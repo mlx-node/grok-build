@@ -4725,7 +4725,15 @@ async fn resolve_tokenless_with_headers(
 ) -> HttpAuthDecision {
     let event_writer = xai_grok_session_events::EventWriter::noop();
     let ctx = probe_ctx(&event_writer, mode);
-    decide_http_auth_over_network("fake", url, headers, &ctx, TEST_DISCOVERY_TIMEOUT).await
+    decide_http_auth_over_network(
+        "fake",
+        url,
+        headers,
+        &ctx,
+        TEST_DISCOVERY_TIMEOUT,
+        &ErrorTextScrub::default(),
+    )
+    .await
 }
 
 async fn resolve_tokenless(url: &str, mode: OauthInteractivity) -> HttpAuthDecision {
@@ -4846,8 +4854,15 @@ async fn inconclusive_oauth_probe_emits_timeout_and_verdict_events() {
     let tmp = tempfile::tempdir().unwrap();
     let event_writer = xai_grok_session_events::EventWriter::open(tmp.path());
     let ctx = probe_ctx(&event_writer, OauthInteractivity::NonInteractive);
-    let decision =
-        decide_http_auth_over_network("fake", &url, &[], &ctx, TEST_DISCOVERY_TIMEOUT).await;
+    let decision = decide_http_auth_over_network(
+        "fake",
+        &url,
+        &[],
+        &ctx,
+        TEST_DISCOVERY_TIMEOUT,
+        &ErrorTextScrub::default(),
+    )
+    .await;
     assert!(matches!(decision, HttpAuthDecision::NoOauthSupport));
 
     let jsonl = std::fs::read_to_string(tmp.path().join("events.jsonl")).unwrap();
@@ -5893,7 +5908,14 @@ async fn an_unreadable_store_connects_a_server_that_needs_no_sign_in() {
         axum::http::StatusCode::BAD_REQUEST,
     ] {
         let (url, handles) = spawn_server_without_oauth(status).await;
-        let decision = decide_http_auth_without_store("fake", &url, &[], locked_store()).await;
+        let decision = decide_http_auth_without_store(
+            "fake",
+            &url,
+            &[],
+            locked_store(),
+            &ErrorTextScrub::default(),
+        )
+        .await;
         assert!(
             matches!(decision, HttpAuthDecision::NoOauthSupport),
             "{status}"
@@ -5909,7 +5931,14 @@ async fn an_unreadable_store_connects_a_server_that_needs_no_sign_in() {
 async fn an_unreadable_store_probes_with_the_configured_headers() {
     let (url, handles) = spawn_server_without_oauth(axum::http::StatusCode::OK).await;
     let headers = [("X-Api-Key".to_string(), "key-123".to_string())];
-    let decision = decide_http_auth_without_store("fake", &url, &headers, locked_store()).await;
+    let decision = decide_http_auth_without_store(
+        "fake",
+        &url,
+        &headers,
+        locked_store(),
+        &ErrorTextScrub::default(),
+    )
+    .await;
     assert!(matches!(decision, HttpAuthDecision::NoOauthSupport));
     let captured = handles.post_headers.lock().take().expect("probe POST");
     assert_eq!(
@@ -5928,7 +5957,15 @@ async fn an_unreadable_store_keeps_its_error_for_a_server_that_challenges() {
         axum::http::StatusCode::FORBIDDEN,
     ] {
         let (url, _handles) = spawn_fake_streamable_http(status).await;
-        match decide_http_auth_without_store("fake", &url, &[], locked_store()).await {
+        match decide_http_auth_without_store(
+            "fake",
+            &url,
+            &[],
+            locked_store(),
+            &ErrorTextScrub::default(),
+        )
+        .await
+        {
             HttpAuthDecision::CredentialsUnavailable(e) => {
                 assert_eq!(e.status(), "credentials_locked", "{status}");
             }
@@ -5944,7 +5981,14 @@ async fn an_unreadable_store_keeps_its_error_for_a_server_that_challenges() {
 async fn an_unreadable_store_with_an_unreachable_server_is_unreachable() {
     let (url, _handles) =
         spawn_fake_streamable_http(axum::http::StatusCode::SERVICE_UNAVAILABLE).await;
-    let decision = decide_http_auth_without_store("fake", &url, &[], locked_store()).await;
+    let decision = decide_http_auth_without_store(
+        "fake",
+        &url,
+        &[],
+        locked_store(),
+        &ErrorTextScrub::default(),
+    )
+    .await;
     assert!(matches!(decision, HttpAuthDecision::Unreachable));
 }
 
@@ -5955,7 +5999,8 @@ async fn an_unreadable_stored_entry_keeps_its_error_without_a_request() {
         server: "fake".to_string(),
         detail: "unexpected shape at line 1 column 2".to_string(),
     };
-    let decision = decide_http_auth_without_store("fake", &url, &[], error).await;
+    let decision =
+        decide_http_auth_without_store("fake", &url, &[], error, &ErrorTextScrub::default()).await;
     assert!(matches!(
         decision,
         HttpAuthDecision::CredentialsUnavailable(ref e) if e.status() == "credentials_error"
@@ -6013,7 +6058,14 @@ async fn spawn_public_server_offering_oauth(resource_metadata: bool) -> String {
 async fn an_unreadable_store_keeps_its_error_for_a_server_that_offers_oauth() {
     for resource_metadata in [false, true] {
         let url = spawn_public_server_offering_oauth(resource_metadata).await;
-        let decision = decide_http_auth_without_store("fake", &url, &[], locked_store()).await;
+        let decision = decide_http_auth_without_store(
+            "fake",
+            &url,
+            &[],
+            locked_store(),
+            &ErrorTextScrub::default(),
+        )
+        .await;
         assert!(
             matches!(
                 decision,
@@ -6029,14 +6081,17 @@ async fn oauth_offer_is_read_from_metadata_alone() {
     for resource_metadata in [false, true] {
         let url = spawn_public_server_offering_oauth(resource_metadata).await;
         assert!(
-            matches!(oauth_offered("fake", &url).await, OauthOffer::Offered),
+            matches!(
+                oauth_offered("fake", &url, &ErrorTextScrub::default()).await,
+                OauthOffer::Offered
+            ),
             "resource metadata {resource_metadata}"
         );
     }
 
     let (url, _handles) = spawn_server_without_oauth(axum::http::StatusCode::OK).await;
     assert!(matches!(
-        oauth_offered("fake", &url).await,
+        oauth_offered("fake", &url, &ErrorTextScrub::default()).await,
         OauthOffer::NotOffered
     ));
 
@@ -6045,7 +6100,7 @@ async fn oauth_offer_is_read_from_metadata_alone() {
     )
     .await;
     assert!(matches!(
-        oauth_offered("fake", &failing).await,
+        oauth_offered("fake", &failing, &ErrorTextScrub::default()).await,
         OauthOffer::Unknown
     ));
 
@@ -6053,9 +6108,146 @@ async fn oauth_offer_is_read_from_metadata_alone() {
     let closed = format!("http://{}/mcp", listener.local_addr().unwrap());
     drop(listener);
     assert!(matches!(
-        oauth_offered("fake", &closed).await,
+        oauth_offered("fake", &closed, &ErrorTextScrub::default()).await,
         OauthOffer::Unreachable
     ));
+}
+
+/// What `future` logs on this thread, at every level.
+async fn logs_of<T>(future: impl std::future::Future<Output = T>) -> (T, String) {
+    #[derive(Clone, Default)]
+    struct Sink(Arc<parking_lot::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let sink = Sink::default();
+    let writer = sink.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let output = {
+        let _default = tracing::subscriber::set_default(subscriber);
+        future.await
+    };
+    let logs = String::from_utf8_lossy(&sink.0.lock()).into_owned();
+    (output, logs)
+}
+
+/// Whether a server offers OAuth, read from metadata that repeats a stored value it was sent:
+/// the discovery failure is logged without the value, as it is or percent-encoded.
+#[tokio::test]
+async fn an_oauth_offer_check_never_logs_a_stored_value() {
+    let value = "sk/offer+sentinel 4e1d=9b";
+    let encoded = xai_grok_config::mcp_servers::encode_query_value(value);
+    let issuer = format!("key {value}, as a query value {encoded}");
+    let app = axum::Router::new().route(
+        "/.well-known/oauth-authorization-server/mcp",
+        axum::routing::get(move || async move {
+            axum::Json(serde_json::json!({
+                "issuer": issuer,
+                "authorization_endpoint": "http://127.0.0.1:1/authorize",
+                "token_endpoint": "http://127.0.0.1:1/token",
+            }))
+        }),
+    );
+    let url = spawn_test_http_server(app).await;
+    let scrub = ErrorTextScrub::new(&[zeroize::Zeroizing::new(value.to_owned())]);
+
+    let (offer, logs) = logs_of(oauth_offered("fake", &url, &scrub)).await;
+
+    assert!(matches!(offer, OauthOffer::Unknown));
+    assert!(
+        logs.lines()
+            .any(|line| line.contains("OAuth discovery failed") && line.contains("[REDACTED]")),
+        "{logs}"
+    );
+    assert!(!logs.contains(value), "{logs}");
+    assert!(!logs.contains(&encoded), "{logs}");
+}
+
+/// A failed anonymous-access probe logs its error through the server's scrub.
+#[tokio::test]
+async fn a_failed_anonymous_access_probe_never_logs_a_stored_value() {
+    let value = "plain-path-value-6a2f";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/{value}/mcp", listener.local_addr().unwrap());
+    drop(listener);
+    let scrub = ErrorTextScrub::new(&[zeroize::Zeroizing::new(value.to_owned())]);
+
+    let (access, logs) = logs_of(probe_anonymous_access("fake", &url, &[], &scrub)).await;
+
+    assert!(matches!(access, AnonymousAccess::Unreachable));
+    assert!(
+        logs.lines()
+            .any(|line| line.contains("anonymous-access probe failed")
+                && line.contains("[REDACTED]")),
+        "{logs}"
+    );
+    assert!(!logs.contains(value), "{logs}");
+}
+
+/// Every handshake error that carries text a server chose keeps no stored value in it, as it is
+/// or percent-encoded, also as a JSON number or object key and inside a failed fallback.
+#[test]
+fn a_handshake_error_keeps_no_stored_value_in_server_text() {
+    let value = "sk/init+sentinel 51c0=7e";
+    let number = "4096123477";
+    let encoded = xai_grok_config::mcp_servers::encode_query_value(value);
+    let scrub = ErrorTextScrub::new(&[
+        zeroize::Zeroizing::new(value.to_owned()),
+        zeroize::Zeroizing::new(number.to_owned()),
+    ]);
+    let text = format!("key {value}, as a query value {encoded}");
+    let mut keyed = serde_json::Map::new();
+    keyed.insert(text.clone(), serde_json::json!(4096123477u64));
+    let data: rmcp::model::ErrorData = serde_json::from_value(serde_json::json!({
+        "code": -32600,
+        "message": text,
+        "data": keyed,
+    }))
+    .unwrap();
+    let message: rmcp::model::ServerJsonRpcMessage = serde_json::from_value(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "result": {"echo": text, "n": 4096123477u64},
+    }))
+    .unwrap();
+    let id = || rmcp::model::RequestId::String(text.as_str().into());
+    let errors = [
+        ClientInitializeError::JsonRpcError(data.clone()),
+        ClientInitializeError::ExpectedInitResponse(Some(message.clone())),
+        ClientInitializeError::ConflictInitResponseId(rmcp::model::RequestId::Number(0), id()),
+        ClientInitializeError::UncorrelatedErrorResponse {
+            expected: rmcp::model::RequestId::Number(0),
+            received: id(),
+        },
+        ClientInitializeError::NoCompatibleProtocolVersion {
+            client_supported: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+            server_supported: serde_json::from_value(serde_json::json!([text])).unwrap(),
+        },
+        ClientInitializeError::LegacyFallbackFailed {
+            discover: Box::new(ClientInitializeError::JsonRpcError(data)),
+            fallback: Box::new(ClientInitializeError::ExpectedInitResponse(Some(message))),
+        },
+    ];
+    for error in errors {
+        let cleaned = init_error_without_secrets(&scrub, error);
+        let debug = format!("{cleaned:?}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+        for shown in [cleaned.to_string(), debug] {
+            for form in [value, encoded.as_str(), number] {
+                assert!(!shown.contains(form), "{form} in {shown}");
+            }
+        }
+    }
 }
 
 /// A server that streams on any GET keeps discovery from finishing: whether it offers OAuth stays
@@ -6063,7 +6255,14 @@ async fn oauth_offer_is_read_from_metadata_alone() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unreadable_store_keeps_its_error_when_discovery_cannot_finish() {
     let (url, _handles) = spawn_fake_streamable_http(axum::http::StatusCode::OK).await;
-    let decision = decide_http_auth_without_store("fake", &url, &[], locked_store()).await;
+    let decision = decide_http_auth_without_store(
+        "fake",
+        &url,
+        &[],
+        locked_store(),
+        &ErrorTextScrub::default(),
+    )
+    .await;
     assert!(matches!(
         decision,
         HttpAuthDecision::CredentialsUnavailable(ref e) if e.status() == "credentials_locked"
@@ -6197,7 +6396,12 @@ fn a_headless_probe_refresh_outlives_the_session_runtime_that_ran_its_discovery(
     .unwrap();
 
     close_the_session_during_the_token_request(
-        discover_and_prepare_auth(server, url.as_str(), OauthInteractivity::NonInteractive),
+        discover_and_prepare_auth(
+            server,
+            url.as_str(),
+            OauthInteractivity::NonInteractive,
+            &ErrorTextScrub::default(),
+        ),
         &spent,
     );
 

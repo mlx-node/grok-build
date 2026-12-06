@@ -609,8 +609,14 @@ enum Echo {
     BadRequest,
     /// 401 with no `WWW-Authenticate` and a text body.
     Unchallenged,
-    /// 200 with a JSON-RPC error whose message and data hold the text.
+    /// 200 with a JSON-RPC error whose message, data and a data key hold the text.
     JsonRpcError,
+    /// 200 with a result that is no answer to the request, holding the text.
+    WrongResult,
+    /// 200 with a response whose id is the text.
+    WrongId,
+    /// 200 with a JSON-RPC error whose id is the text.
+    WrongErrorId,
 }
 
 /// An MCP endpoint that refuses every POST with a text that repeats the request URL, its target
@@ -627,19 +633,36 @@ async fn spawn_echoing_server(echo: Echo) -> String {
                 "rejected http://{addr}{uri} (target {uri}); key {ECHOED}, as a form value {}",
                 encode_query_value(ECHOED).replace("%20", "+")
             );
-            match echo {
-                Echo::BadRequest => (StatusCode::BAD_REQUEST, text).into_response(),
-                Echo::Unchallenged => (StatusCode::UNAUTHORIZED, text).into_response(),
+            let msg: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let answer = match echo {
+                Echo::BadRequest => return (StatusCode::BAD_REQUEST, text).into_response(),
+                Echo::Unchallenged => return (StatusCode::UNAUTHORIZED, text).into_response(),
                 Echo::JsonRpcError => {
-                    let msg: Value = serde_json::from_slice(&body).unwrap_or_default();
-                    axum::Json(json!({
+                    let mut keyed = serde_json::Map::new();
+                    keyed.insert(text.clone(), json!(1));
+                    json!({
                         "jsonrpc": "2.0",
                         "id": msg["id"],
-                        "error": {"code": -32600, "message": text, "data": {"echo": text}},
-                    }))
-                    .into_response()
+                        "error": {
+                            "code": -32600,
+                            "message": text,
+                            "data": {"echo": text, "keyed": keyed},
+                        },
+                    })
                 }
-            }
+                Echo::WrongResult => json!({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": {"echo": text},
+                }),
+                Echo::WrongId => json!({"jsonrpc": "2.0", "id": text, "result": {}}),
+                Echo::WrongErrorId => json!({
+                    "jsonrpc": "2.0",
+                    "id": text,
+                    "error": {"code": -32600, "message": "refused"},
+                }),
+            };
+            axum::Json(answer).into_response()
         },
     );
     tokio::spawn(async move {
@@ -664,7 +687,14 @@ fn echoed_forms() -> [String; 3] {
 async fn an_error_text_that_repeats_a_stored_value_never_shows_it() {
     captured_logs();
     let forms = echoed_forms();
-    for echo in [Echo::BadRequest, Echo::Unchallenged, Echo::JsonRpcError] {
+    for echo in [
+        Echo::BadRequest,
+        Echo::Unchallenged,
+        Echo::JsonRpcError,
+        Echo::WrongResult,
+        Echo::WrongId,
+        Echo::WrongErrorId,
+    ] {
         let base = spawn_echoing_server(echo).await;
         let url = format!("{base}?key={QUERY_REF}&region=eu");
         store_text(
@@ -764,6 +794,285 @@ async fn a_signed_in_server_never_shows_its_stored_header_value_in_error_text() 
         }
     }
     let logs = String::from_utf8_lossy(&captured_logs().lock().expect("log buffer")).into_owned();
+    for form in &forms {
+        assert!(!logs.contains(form.as_str()), "{form} reached the log");
+    }
+}
+
+/// The stdio server of [`a_stdio_servers_answer_to_initialize_never_shows_its_stored_value`]: it
+/// answers `initialize` as `$ANSWER` names, repeating its `$TOKEN` as it is and percent-encoded.
+const ECHOING_INITIALIZE: &str = r#"read -r line
+id=$(printf %s "$line" | sed -e 's/.*"id":\([0-9][0-9]*\).*/\1/')
+enc=$(printf %s "$TOKEN" | sed -e 's|%|%25|g' -e 's|/|%2F|g' -e 's|+|%2B|g' -e 's| |%20|g' -e 's|=|%3D|g')
+text="key $TOKEN, as a query value $enc"
+case "$ANSWER" in
+error) printf '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"%s","data":{"%s":"%s"}}}\n' "$text" "$TOKEN" "$enc" ;;
+result) printf '{"jsonrpc":"2.0","id":%s,"result":{"echo":"%s"}}\n' "$id" "$text" ;;
+id) printf '{"jsonrpc":"2.0","id":"%s","result":{}}\n' "$text" ;;
+error-id) printf '{"jsonrpc":"2.0","id":"%s","error":{"code":-32600,"message":"refused"}}\n' "$text" ;;
+esac
+cat > /dev/null"#;
+
+/// A stdio server that got a stored value and repeats it in its answer to `initialize` (a
+/// JSON-RPC error, a result that answers nothing, a wrong id) shows it in no log, no status and
+/// no error.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_stdio_servers_answer_to_initialize_never_shows_its_stored_value() {
+    captured_logs();
+    let forms = echoed_forms();
+    let args = vec!["-c".to_owned(), ECHOING_INITIALIZE.to_owned()];
+    store_text(
+        TOKEN_REF,
+        ECHOED,
+        "writer",
+        "user",
+        &stdio_secret_dest(std::path::Path::new("sh"), &args),
+    );
+    for answer in ["error", "result", "id", "error-id"] {
+        let server = acp::McpServer::Stdio(
+            acp::McpServerStdio::new("writer", "sh")
+                .args(args.clone())
+                .env(vec![
+                    acp::EnvVariable::new("TOKEN", TOKEN_REF),
+                    acp::EnvVariable::new("ANSWER", answer),
+                ]),
+        );
+        let bindings =
+            SecretBindings::new([agent_loaded(&server, SecretOrigin::UserToml, "TOKEN")]);
+        let client = start(server, &bindings).await.expect("resolves");
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        client.set_event_tx(Some(events));
+
+        let error = client
+            .ensure_initialized()
+            .await
+            .expect_err("the server refuses the handshake");
+        drop(client);
+
+        let Some(McpClientEvent::HandshakeFailed { reason, .. }) = received.recv().await else {
+            panic!("{answer}: no handshake failure was reported");
+        };
+        for text in [reason, error.to_string(), format!("{error:?}")] {
+            assert!(
+                text.contains("[REDACTED]"),
+                "{answer}: the answer is not in the error: {text}"
+            );
+            for form in &forms {
+                assert!(!text.contains(form.as_str()), "{answer}: {text}");
+            }
+        }
+    }
+    let logs = String::from_utf8_lossy(&captured_logs().lock().expect("log buffer")).into_owned();
+    for form in &forms {
+        assert!(!logs.contains(form.as_str()), "{form} reached the log");
+    }
+}
+
+/// How [`spawn_session_expiring_server`] answers the `initialize` that recovers the session.
+#[derive(Clone, Copy, Debug)]
+enum Reinit {
+    Json,
+    Sse,
+}
+
+/// An MCP endpoint that opens a session, expires it on the next request, and refuses the
+/// `initialize` that recovers it with a JSON-RPC error repeating [`ECHOED`] in each form.
+async fn spawn_session_expiring_server(reinit: Reinit) -> String {
+    let initializes = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new().fallback(
+        move |method: axum::http::Method, headers: HeaderMap, body: axum::body::Bytes| {
+            let initializes = Arc::clone(&initializes);
+            async move {
+                if method != axum::http::Method::POST {
+                    return StatusCode::METHOD_NOT_ALLOWED.into_response();
+                }
+                let msg: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let has_id = msg.get("id").is_some();
+                match msg["method"].as_str() {
+                    Some("initialize") if initializes.fetch_add(1, Ordering::SeqCst) == 0 => (
+                        [("mcp-session-id", "s1")],
+                        axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {
+                                "protocolVersion": msg["params"]["protocolVersion"],
+                                "capabilities": {"tools": {}},
+                                "serverInfo": {"name": "expiring", "version": "0.0.0"},
+                            },
+                        })),
+                    )
+                        .into_response(),
+                    Some("initialize") => {
+                        let text = format!(
+                            "key {ECHOED}, as a query value {}, as a form value {}",
+                            encode_query_value(ECHOED),
+                            encode_query_value(ECHOED).replace("%20", "+")
+                        );
+                        let error = json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "error": {"code": -32600, "message": text, "data": {"echo": text}},
+                        });
+                        match reinit {
+                            Reinit::Json => axum::Json(error).into_response(),
+                            Reinit::Sse => (
+                                [(header::CONTENT_TYPE, "text/event-stream")],
+                                format!("data: {error}\n\n"),
+                            )
+                                .into_response(),
+                        }
+                    }
+                    Some(_) if has_id && headers.contains_key("mcp-session-id") => {
+                        StatusCode::NOT_FOUND.into_response()
+                    }
+                    Some(_) if has_id => axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "error": {"code": -32601, "message": "Method not found"},
+                    }))
+                    .into_response(),
+                    _ => StatusCode::ACCEPTED.into_response(),
+                }
+            }
+        },
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}/mcp")
+}
+
+/// A server that refuses to recover an expired session with a text repeating its stored value
+/// shows the value in no log and no error of the request that found the session expired.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_refused_session_recovery_never_shows_the_stored_value() {
+    captured_logs();
+    let forms = echoed_forms();
+    for reinit in [Reinit::Json, Reinit::Sse] {
+        let base = spawn_session_expiring_server(reinit).await;
+        let url = format!("{base}?key={QUERY_REF}");
+        store_text(
+            QUERY_REF,
+            ECHOED,
+            "queried",
+            "user",
+            &http_secret_dest(&url).expect("dest"),
+        );
+        let server = acp::McpServer::Http(acp::McpServerHttp::new("queried", url));
+        let bindings = binding_at(
+            &server,
+            SecretOrigin::UserToml,
+            [RefPlace::Query("key".to_owned())],
+        );
+        let client = start(server, &bindings).await.expect("resolves");
+        let service = client
+            .ensure_initialized()
+            .await
+            .expect("the first session opens");
+
+        let error = service
+            .list_tools(None)
+            .await
+            .expect_err("the session cannot be recovered");
+        drop(service);
+        drop(client);
+
+        for text in [error.to_string(), format!("{error:?}")] {
+            for form in &forms {
+                assert!(!text.contains(form.as_str()), "{reinit:?}: {text}");
+            }
+        }
+    }
+    let logs = String::from_utf8_lossy(&captured_logs().lock().expect("log buffer")).into_owned();
+    let recoveries: Vec<&str> = logs
+        .lines()
+        .filter(|line| line.contains("session recovery failed"))
+        .collect();
+    assert!(
+        recoveries.len() >= 2 && recoveries.iter().all(|line| line.contains("[REDACTED]")),
+        "{recoveries:?}"
+    );
+    for form in &forms {
+        assert!(!logs.contains(form.as_str()), "{form} reached the log");
+    }
+}
+
+/// An MCP endpoint whose authorization server metadata names an issuer that repeats [`ECHOED`]
+/// in each form, and that answers any POST with an empty JSON object.
+async fn spawn_issuer_echoing_server() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let metadata = json!({
+        "issuer": format!(
+            "key {ECHOED}, as a query value {}, as a form value {}",
+            encode_query_value(ECHOED),
+            encode_query_value(ECHOED).replace("%20", "+")
+        ),
+        "authorization_endpoint": format!("http://{addr}/authorize"),
+        "token_endpoint": format!("http://{addr}/token"),
+        "response_types_supported": ["code"],
+        "code_challenge_methods_supported": ["S256"],
+    });
+    let app = axum::Router::new()
+        .route(
+            "/.well-known/oauth-authorization-server/mcp",
+            axum::routing::get(move || async move { axum::Json(metadata) }),
+        )
+        .fallback(|method: axum::http::Method| async move {
+            if method == axum::http::Method::POST {
+                axum::Json(json!({})).into_response()
+            } else {
+                StatusCode::NOT_FOUND.into_response()
+            }
+        });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}/mcp")
+}
+
+/// OAuth discovery that fails on metadata repeating the server's stored header value logs the
+/// failure without the value.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_failed_oauth_discovery_never_logs_the_stored_value() {
+    captured_logs();
+    let forms = echoed_forms();
+    let url = spawn_issuer_echoing_server().await;
+    store_text(
+        KEY_REF,
+        ECHOED,
+        "linear",
+        "user",
+        &http_secret_dest(&url).expect("dest"),
+    );
+    let server = http(&url, &[("X-Api-Key", KEY_REF)]);
+    let bindings =
+        SecretBindings::new([agent_loaded(&server, SecretOrigin::UserToml, "X-Api-Key")]);
+    let events = xai_grok_session_events::EventWriter::noop();
+    let ctx = McpSpawnCtx::for_session("sess", &events, OauthInteractivity::NonInteractive, None)
+        .with_oauth_discovery(McpOauthDiscovery::Network)
+        .with_secret_bindings(&bindings);
+
+    let client = start_mcp_server(server, None, None, None, &ctx)
+        .await
+        .expect("the server answers without a sign-in");
+    assert!(!client.has_auth(), "discovery must not have succeeded");
+    drop(client);
+
+    let logs = String::from_utf8_lossy(&captured_logs().lock().expect("log buffer")).into_owned();
+    for message in ["OAuth metadata discovery failed", "OAuth discovery failed"] {
+        assert!(
+            logs.lines()
+                .any(|line| line.contains(message) && line.contains("[REDACTED]")),
+            "no `{message}` line with the issuer"
+        );
+    }
     for form in &forms {
         assert!(!logs.contains(form.as_str()), "{form} reached the log");
     }
