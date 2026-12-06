@@ -1335,7 +1335,9 @@ pub async fn run_single_turn(
             reap_pending_background_tasks(&pending_bg, &session_id, &acp_tx).await;
         }
     }
-    if terminated_by_signal.is_none() && !connection_closed {
+    if terminated_by_signal.is_some() {
+        credential_notices::print_store_notices().await;
+    } else if !connection_closed {
         credential_notices::print_credential_notices(&acp_tx, &session_id).await;
     }
     flush_unified_log_at_exit(

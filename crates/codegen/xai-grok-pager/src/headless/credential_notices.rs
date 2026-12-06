@@ -1,11 +1,13 @@
 //! The credential notices of a `-p` run: what the terminal UI shows in the session (sign-ins
 //! reset, a plaintext copy left behind, servers the credential store kept from starting, values
-//! written as text), each once on stderr. Stdout is the run's machine output.
+//! written as text), each once on stderr. Stdout is the run's machine output. A run a signal ends
+//! prints only the notices of its own credential store.
 
 use std::io::Write;
 use std::time::Duration;
 
 use xai_acp_lib::{AcpAgentTx, acp};
+use xai_grok_secrets::StoreNotice;
 
 use crate::app::credential_notices::fetch_credential_notices;
 use crate::best_effort_stderr::write_line;
@@ -35,6 +37,40 @@ pub(crate) async fn write_credential_notices_until(
     };
     for notice in notices {
         write_line(out, &notice.text);
+    }
+}
+
+/// Print the notices of this process's own credential store on stderr, without asking the agent:
+/// for a run a signal ends. A plaintext copy of secrets that a store move left behind is told
+/// nowhere else, and the next run cannot find it again; servers that did not start and values
+/// written as text show again on the next run.
+pub(crate) async fn print_store_notices() {
+    let deadline = tokio::time::Instant::now() + CREDENTIAL_NOTICES_TIMEOUT;
+    write_store_notices_until(
+        xai_grok_mcp::credentials::take_store_notices,
+        deadline,
+        &mut std::io::stderr(),
+    )
+    .await;
+}
+
+/// `take` runs off the async runtime: it waits while another thread opens the store, which can
+/// take as long as a keychain prompt.
+pub(crate) async fn write_store_notices_until(
+    take: impl FnOnce() -> Vec<StoreNotice> + Send + 'static,
+    deadline: tokio::time::Instant,
+    out: &mut impl Write,
+) {
+    let Ok(Ok(notices)) =
+        tokio::time::timeout_at(deadline, tokio::task::spawn_blocking(take)).await
+    else {
+        tracing::warn!(
+            "headless: the credential store stayed busy past the deadline; no store notices"
+        );
+        return;
+    };
+    for notice in notices {
+        write_line(out, &notice.to_string());
     }
 }
 

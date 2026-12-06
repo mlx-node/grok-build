@@ -5,7 +5,7 @@ use parking_lot::Mutex;
 use xai_acp_lib::AcpAgentMessage;
 use xai_acp_lib::acp;
 
-use super::write_credential_notices_until;
+use super::{write_credential_notices_until, write_store_notices_until};
 
 const COPY: &str =
     "A plaintext copy of your MCP sign-ins remains at /elsewhere/old.json; delete it.";
@@ -135,4 +135,51 @@ async fn a_failed_or_unanswered_status_prints_nothing_and_never_holds_the_exit()
         "{:?}",
         started.elapsed()
     );
+}
+
+/// A run a signal ends prints the notices of its own credential store, one per line.
+#[tokio::test]
+async fn each_store_notice_is_one_line() {
+    let mut out = Vec::new();
+    write_store_notices_until(
+        || {
+            vec![
+                xai_grok_secrets::StoreNotice::LegacyReset,
+                xai_grok_secrets::StoreNotice::KeyReset,
+            ]
+        },
+        deadline(Duration::from_secs(5)),
+        &mut out,
+    )
+    .await;
+    assert_eq!(
+        format!(
+            "{}\n{}\n",
+            xai_grok_secrets::LEGACY_RESET_NOTICE,
+            xai_grok_secrets::KEY_RESET_NOTICE
+        ),
+        String::from_utf8(out).unwrap()
+    );
+}
+
+/// A store that another thread keeps busy (opening it behind a keychain prompt) costs the exit at
+/// most the bound.
+#[tokio::test]
+async fn a_busy_store_never_holds_the_exit_past_its_bound() {
+    let (_release, busy) = std::sync::mpsc::channel::<()>();
+    let mut out = Vec::new();
+    let printed = tokio::time::timeout(
+        Duration::from_secs(5),
+        write_store_notices_until(
+            move || {
+                let _ = busy.recv();
+                vec![xai_grok_secrets::StoreNotice::LegacyReset]
+            },
+            deadline(Duration::from_millis(50)),
+            &mut out,
+        ),
+    )
+    .await;
+    assert!(printed.is_ok(), "the exit waited for the busy store");
+    assert!(out.is_empty());
 }

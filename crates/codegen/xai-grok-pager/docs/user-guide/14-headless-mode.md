@@ -382,7 +382,7 @@ mlx-agent -p "Generate a README" > README.md
 mlx-agent -p "List files" --output-format json | jq -r '.text'
 ```
 
-Credential store notices go to stderr, never stdout, as the run ends, each once: MCP sign-ins reset, a plaintext copy of sign-ins left behind, MCP servers the credential store kept from starting, and secret values still written as text (the same notices the terminal UI shows; see [MCP Servers](07-mcp-servers.md#secrets-and-the-credential-store)).
+Credential store notices go to stderr, never stdout, as the run ends, each once: MCP sign-ins reset, a plaintext copy of sign-ins left behind, MCP servers the credential store kept from starting, and secret values still written as text (the same notices the terminal UI shows; see [MCP Servers](07-mcp-servers.md#secrets-and-the-credential-store)). A run that a signal ends prints fewer of them; see [Interrupted Headless Runs](#interrupted-headless-runs).
 
 ### Standard Input
 
@@ -660,6 +660,7 @@ On SIGINT/SIGTERM:
 - Session state saved up to the last completed tool call
 - File modifications by tools are **not rolled back**
 - Exit code is **130** for SIGINT (`128 + 2`) and **143** for SIGTERM (`128 + 15`); CI pipelines can distinguish these from a normal error (exit code `1`)
+- What the credential store did in this run is still printed on stderr before the exit (MCP sign-ins reset, a plaintext copy of secrets left behind), waiting at most 1 second for the store; the next run could not report it again. MCP servers the credential store kept from starting and secret values written as text are not printed; the next run shows them. A second signal exits at once, without these notices
 - Resume: `mlx-agent -p "continue" --resume "<id>"` or `mlx-agent -p "continue" --continue`
 
 See [Session Management in Headless Mode](#session-management-in-headless-mode) for details on named sessions and the `-s`/`-r`/`-c` flags.
