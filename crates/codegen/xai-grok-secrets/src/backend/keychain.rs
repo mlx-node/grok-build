@@ -234,7 +234,7 @@ impl KeychainBackend {
     /// for here; a refresh takes it before the store lock).
     fn move_plaintext_in(&self, mut document: Credentials, lock: &StoreLock) -> Result<Moved> {
         let copy = other_copy(&self.plaintext)?;
-        let Some(plaintext) = read_plaintext(&self.plaintext)? else {
+        let Some(plaintext) = read_plaintext(&self.home, &self.plaintext)? else {
             return Ok(Moved::Done(document));
         };
         let mut saves = Vec::new();

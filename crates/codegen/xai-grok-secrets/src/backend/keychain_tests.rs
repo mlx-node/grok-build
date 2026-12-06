@@ -954,10 +954,13 @@ fn plaintext_elsewhere(dir: &Path) -> std::path::PathBuf {
 #[cfg(unix)]
 #[test]
 fn a_symlinked_plaintext_store_moves_and_names_the_copy_it_leaves() {
+    use std::os::unix::fs::PermissionsExt;
+
     let home = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     let keys = FakeKeyStore::new();
     let target = plaintext_elsewhere(outside.path());
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
     std::os::unix::fs::symlink(&target, home.path().join(PLAINTEXT_FILE)).unwrap();
 
     let (doc, warnings) = warnings_of(|| process(home.path(), &keys).load().unwrap());
@@ -972,6 +975,11 @@ fn a_symlinked_plaintext_store_moves_and_names_the_copy_it_leaves() {
     assert!(
         std::fs::read_to_string(&target).unwrap().contains(SECRET),
         "the file the link pointed at is never deleted"
+    );
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o644,
+        "nor changed: it is outside the agent home"
     );
     let target = dunce::canonicalize(&target).unwrap();
     assert!(

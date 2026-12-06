@@ -1,4 +1,5 @@
-use std::io::ErrorKind;
+use std::fs::{File, Metadata};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
@@ -53,7 +54,7 @@ impl Backend for FileBackend {
     }
 
     fn read(&self) -> Result<Credentials> {
-        let document = read_plaintext(&self.path);
+        let document = read_plaintext(&self.home, &self.path);
         // Checked after the read: a keychain process seals `credentials.enc` before it deletes
         // this file, so a document read while no encrypted store exists is still the current one,
         // and a file that is gone (or still there) beside it is the retired copy.
@@ -82,14 +83,22 @@ impl Backend for FileBackend {
     }
 }
 
-/// The plaintext document at `path`, `None` when there is none.
-pub(crate) fn read_plaintext(path: &Path) -> Result<Option<Credentials>> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => Zeroizing::new(bytes),
+/// The plaintext document at `path` in the agent home `home` (canonical), `None` when there is
+/// none.
+pub(crate) fn read_plaintext(home: &Path, path: &Path) -> Result<Option<Credentials>> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(SecretsError::io(path, e)),
     };
-    tighten_to_owner_only(path);
+    let metadata = file.metadata().map_err(|e| SecretsError::io(path, e))?;
+    // Sized up front like `std::fs::read`: a buffer that grows leaves unzeroed copies behind.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(
+        usize::try_from(metadata.len()).unwrap_or_default(),
+    ));
+    file.read_to_end(&mut bytes)
+        .map_err(|e| SecretsError::io(path, e))?;
+    tighten_to_owner_only(home, path, &file, &metadata);
     Credentials::from_json(&bytes)
         .map(Some)
         .map_err(|detail| SecretsError::Corrupt {
@@ -98,23 +107,32 @@ pub(crate) fn read_plaintext(path: &Path) -> Result<Option<Credentials>> {
         })
 }
 
-/// A hand-copied file can arrive with group or world bits; reading it must not keep them.
-fn tighten_to_owner_only(path: &Path) {
+/// A hand-copied file can arrive with group or world bits; reading it must not keep them. Only the
+/// home's own file is changed, by the rule a write follows ([`Links::FollowInsideHome`]): the file
+/// at the name (hard links included) or the target of a link inside the home. A link's target
+/// outside the home keeps its permissions. The file changed is the one `file` holds open, and only
+/// while the name still leads to it.
+fn tighten_to_owner_only(home: &Path, path: &Path, file: &File, metadata: &Metadata) {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let Ok(metadata) = std::fs::metadata(path) else {
-            return;
-        };
-        if metadata.permissions().mode() & 0o077 == 0 {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if metadata.mode() & 0o077 == 0 {
             return;
         }
-        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        let own = dunce::canonicalize(path)
+            .ok()
+            .filter(|target| target.starts_with(home))
+            .and_then(|target| std::fs::metadata(target).ok())
+            .is_some_and(|named| named.dev() == metadata.dev() && named.ino() == metadata.ino());
+        if !own {
+            return;
+        }
+        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
             tracing::warn!(path = %path.display(), error = %e, "credentials: failed to make the file owner-only");
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
+        let _ = (home, path, file, metadata);
     }
 }

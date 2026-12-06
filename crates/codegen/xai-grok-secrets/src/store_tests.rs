@@ -518,3 +518,67 @@ fn a_file_store_write_syncs_its_directory_and_survives_a_refused_sync() {
     );
     assert_eq!(store.load().unwrap().values["a"].value.as_str(), "secret-a");
 }
+
+/// Reading the file store makes `credentials.json` owner-only when it has group or world bits, as
+/// every write leaves it: the name itself, a hard link (one file under several names), or a link
+/// to a file inside the agent home. A link to a file outside the home is read and that file keeps
+/// its permissions, as a write leaves it too: it may be another home's store or a file the user
+/// shares.
+#[cfg(unix)]
+#[test]
+fn a_read_makes_the_store_owner_only_but_never_a_linked_file_outside_the_home() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::model::Credentials;
+
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let shared = |path: &Path| {
+        let mut doc = Credentials::default();
+        doc.values.insert("a".to_owned(), value("secret-a"));
+        std::fs::write(path, &*doc.to_json().unwrap()).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    };
+    let read = |home: &Path| {
+        let doc = file_store(home).load().unwrap();
+        assert_eq!(doc.values["a"].value.as_str(), "secret-a");
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("shared.json");
+    shared(&target);
+    std::os::unix::fs::symlink(&target, home.path().join(PLAINTEXT_FILE)).unwrap();
+    read(home.path());
+    assert_eq!(
+        mode(&target),
+        0o644,
+        "the file outside the home is untouched"
+    );
+
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join(PLAINTEXT_FILE);
+    shared(&file);
+    read(home.path());
+    assert_eq!(mode(&file), 0o600);
+
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let other_name = outside.path().join("other-name.json");
+    shared(&other_name);
+    std::fs::hard_link(&other_name, home.path().join(PLAINTEXT_FILE)).unwrap();
+    read(home.path());
+    assert_eq!(
+        mode(&other_name),
+        0o600,
+        "a hard link is the home's own file"
+    );
+
+    let home = tempfile::tempdir().unwrap();
+    let managed = home.path().join("managed");
+    std::fs::create_dir(&managed).unwrap();
+    let target = managed.join(PLAINTEXT_FILE);
+    shared(&target);
+    std::os::unix::fs::symlink(&target, home.path().join(PLAINTEXT_FILE)).unwrap();
+    read(home.path());
+    assert_eq!(mode(&target), 0o600, "a link to a file inside the home");
+}
