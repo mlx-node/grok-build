@@ -337,31 +337,44 @@ fn a_linked_legacy_oauth_file_names_the_copy_its_delete_leaves() {
         )
     );
     assert_eq!(store.take_notices(), vec![], "reported once");
+}
 
-    let other_home = tempfile::tempdir().unwrap();
-    let other_name = other_home.path().join("old-copy.json");
+/// Deleting the name of a hard-linked legacy file leaves its tokens under the file's other names:
+/// the warning and a notice for the user say so.
+#[test]
+fn a_hard_linked_legacy_oauth_file_names_the_names_its_delete_leaves() {
+    use crate::notice::{PlaintextCopy, PlaintextHeld};
+    use crate::test_logs::warnings_of;
+
+    const TOKEN: &str = "legacy-refresh-token-SENTINEL";
+    let home = tempfile::tempdir().unwrap();
+    let other_name = home.path().join("old-copy.json");
     std::fs::write(&other_name, TOKEN).unwrap();
-    std::fs::hard_link(&other_name, other_home.path().join(LEGACY_OAUTH_FILE)).unwrap();
-    let (store, warnings) = warnings_of(|| file_store(other_home.path()));
-    assert!(!other_home.path().join(LEGACY_OAUTH_FILE).exists());
+    std::fs::hard_link(&other_name, home.path().join(LEGACY_OAUTH_FILE)).unwrap();
+    let (store, warnings) = warnings_of(|| file_store(home.path()));
+    assert!(!home.path().join(LEGACY_OAUTH_FILE).exists());
     assert!(other_name.exists());
     assert!(
         warnings.contains("other_names=1"),
         "the other name is reported: {warnings}"
     );
-    let removed = dunce::canonicalize(other_home.path())
+    let removed = dunce::canonicalize(home.path())
         .unwrap()
         .join(LEGACY_OAUTH_FILE);
+    assert!(!warnings.contains(TOKEN), "{warnings}");
     let notices = store.take_notices();
     assert_eq!(
-        notices[1..],
-        [StoreNotice::PlaintextCopyLeft {
-            held: PlaintextHeld::SignIns,
-            copy: PlaintextCopy::OtherNames {
-                of: removed.clone(),
-                names: 1,
+        notices,
+        vec![
+            StoreNotice::LegacyReset,
+            StoreNotice::PlaintextCopyLeft {
+                held: PlaintextHeld::SignIns,
+                copy: PlaintextCopy::OtherNames {
+                    of: removed.clone(),
+                    names: 1,
+                },
             },
-        }]
+        ]
     );
     assert_eq!(
         notices[1].to_string(),

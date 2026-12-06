@@ -274,7 +274,6 @@ impl KeychainBackend {
                  link; the file it pointed at still holds the sign-ins and values in plaintext: \
                  delete it"
             ),
-            #[cfg(unix)]
             Some(OtherCopy::OtherNames(other_names)) => tracing::warn!(
                 from = %self.plaintext.display(),
                 other_names,

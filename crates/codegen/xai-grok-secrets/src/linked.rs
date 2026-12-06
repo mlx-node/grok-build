@@ -12,7 +12,6 @@ pub(crate) enum OtherCopy {
     /// The name is a symbolic link to this file.
     LinkTarget(PathBuf),
     /// The name is a hard link; this many other names hold the same file.
-    #[cfg(unix)]
     OtherNames(u64),
 }
 
@@ -31,13 +30,70 @@ pub(crate) fn other_copy(path: &Path) -> Result<Option<OtherCopy>> {
         return Ok(Some(OtherCopy::LinkTarget(target)));
     }
     #[cfg(unix)]
-    {
+    let names = {
         use std::os::unix::fs::MetadataExt;
-        if metadata.nlink() > 1 {
-            return Ok(Some(OtherCopy::OtherNames(metadata.nlink() - 1)));
-        }
+        Some(metadata.nlink())
+    };
+    #[cfg(windows)]
+    let names = windows_link_count(path);
+    Ok(names
+        .filter(|&names| names > 1)
+        .map(|names| OtherCopy::OtherNames(names - 1)))
+}
+
+/// How many names the file at `path` has, read from the file itself (std's `number_of_links` is
+/// not stable). `None` when Windows does not say: the store still opens, with no notice.
+#[cfg(windows)]
+fn windows_link_count(path: &Path) -> Option<u64> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    // FILETIME is two DWORDs: a `u64` would add padding and shift every field after it.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
     }
-    Ok(None)
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    const _: () = assert!(std::mem::size_of::<ByHandleFileInformation>() == 52);
+
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            handle: *mut core::ffi::c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    // The name's own entry, never what a reparse point leads to, and no read access needed.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let mut info = ByHandleFileInformation::default();
+    // SAFETY: `file` stays open across the call; `info` is a writable BY_HANDLE_FILE_INFORMATION.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) };
+    (ok != 0).then_some(u64::from(info.number_of_links))
 }
 
 /// How [`write_store_file`] treats a link at the name it writes.

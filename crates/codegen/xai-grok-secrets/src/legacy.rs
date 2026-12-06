@@ -38,7 +38,6 @@ pub(crate) fn remove_legacy_oauth_file(home: &Path) -> Result<Vec<StoreNotice>> 
                     "{LEGACY_RESET_NOTICE} The removed name was a link; the file it pointed at \
                      still holds the old sign-ins in plaintext: delete it"
                 ),
-                #[cfg(unix)]
                 Some(OtherCopy::OtherNames(other_names)) => tracing::warn!(
                     path = %path.display(),
                     other_names,

@@ -45,14 +45,9 @@ pub enum PlaintextCopy {
 
 impl PlaintextCopy {
     /// The copy that removing `path` left, as [`crate::linked::other_copy`] found it.
-    pub(crate) fn of_removed(
-        // Only hard links name it, and only unix counts them.
-        #[cfg_attr(not(unix), allow(unused_variables))] path: &Path,
-        copy: OtherCopy,
-    ) -> Self {
+    pub(crate) fn of_removed(path: &Path, copy: OtherCopy) -> Self {
         match copy {
             OtherCopy::LinkTarget(target) => Self::At(target),
-            #[cfg(unix)]
             OtherCopy::OtherNames(names) => Self::OtherNames {
                 of: path.to_path_buf(),
                 names,

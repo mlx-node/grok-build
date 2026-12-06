@@ -941,7 +941,6 @@ fn a_keychain_removal_waits_for_a_file_process_refresh_and_removes_what_it_saved
     assert!(!doc.oauth.contains_key(REFRESHED), "{:?}", doc.oauth.keys());
 }
 
-#[cfg(unix)]
 fn plaintext_elsewhere(dir: &Path) -> std::path::PathBuf {
     let path = dir.join("creds.json");
     let mut doc = Credentials::default();
@@ -1033,7 +1032,6 @@ fn a_moved_in_linked_plaintext_store_tells_the_user_where_its_copy_stays() {
     assert!(std::fs::read_to_string(&target).unwrap().contains(SECRET));
 }
 
-#[cfg(unix)]
 #[test]
 fn a_hard_linked_plaintext_store_moves_and_warns_of_its_other_name() {
     let home = tempfile::tempdir().unwrap();
@@ -1052,7 +1050,6 @@ fn a_hard_linked_plaintext_store_moves_and_warns_of_its_other_name() {
     assert!(!warnings.contains(SECRET), "{warnings}");
 }
 
-#[cfg(unix)]
 #[test]
 fn a_moved_in_hard_linked_plaintext_store_tells_the_user_of_its_other_name() {
     use crate::notice::{PlaintextCopy, PlaintextHeld};
