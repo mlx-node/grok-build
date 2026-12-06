@@ -278,11 +278,14 @@ jobs:
           cat > "$SCRATCH/session.sh" <<'SESSION'
           set -euo pipefail
           fail() { echo "::error::$*"; exit 1; }
+          # Prints nothing when the search itself fails, which matches no count.
           items() {
-            gdbus call --session --dest org.freedesktop.secrets \
+            local found
+            found="$(gdbus call --session --dest org.freedesktop.secrets \
               --object-path /org/freedesktop/secrets \
-              --method org.freedesktop.Secret.Service.SearchItems "{'service': 'mlx-agent'}" \
-              | tr ',' '\n' | grep -cF /org/freedesktop/secrets/collection/ || true
+              --method org.freedesktop.Secret.Service.SearchItems "{'service': 'mlx-agent'}")" \
+              || { echo "::error::the Secret Service search failed" >&2; return 1; }
+            tr ',' '\n' <<<"$found" | grep -cF /org/freedesktop/secrets/collection/ || true
           }
           printf %s ci-throwaway-password \
             | gnome-keyring-daemon --unlock --components=secrets >/dev/null
@@ -303,7 +306,10 @@ jobs:
           [ ! -e "$AGENT_HOME/credentials.json" ] || fail "mcp add used the file store"
           ! grep -rqF ci-sentinel-value "$AGENT_HOME" || fail "the value is on disk as text"
           [ "$(items)" = 1 ] || fail "expected one key item, found $(items)"
-          GROK_HOME="$AGENT_HOME" "$BIN" secrets reset --yes </dev/null
+          RESET="$(GROK_HOME="$AGENT_HOME" "$BIN" secrets reset --yes </dev/null)"
+          echo "$RESET"
+          grep -qF 'Deleted the keychain key item (service "mlx-agent", account "credentials-key:v1:' \
+            <<<"$RESET" || fail "reset did not report the key item deleted"
           [ ! -e "$AGENT_HOME/credentials.enc" ] || fail "reset left credentials.enc"
           [ "$(items)" = 0 ] || fail "reset left the key item"
           SESSION
