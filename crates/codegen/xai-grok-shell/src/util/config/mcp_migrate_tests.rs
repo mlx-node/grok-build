@@ -564,6 +564,42 @@ async fn a_ref_bound_elsewhere_stops_the_run_before_anything_is_written() {
     assert_eq!(stored_before, std::fs::read(home.store_file()).unwrap());
 }
 
+/// One ref written at two places of a server gets one new ref, written at both, and its value is
+/// copied once.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_ref_written_twice_gets_one_new_ref_and_one_copy() {
+    let home = Home::new();
+    home.write(&format!(
+        "[mcp_servers.pg]\ncommand = \"npx\"\nargs = [\"{DSN}\"]\nenv = {{ TOKEN = \"{TOKEN}\" }}\n"
+    ));
+    migrate_mcp_secrets_at(&home.config(), &[]).await.unwrap();
+    let old_token = value_of(&home.text(), "pg", "env", "TOKEN");
+    home.write(&format!(
+        "[mcp_servers.pg]\ncommand = \"npx\"\nargs = [\"{DSN}\"]\n\
+         env = {{ TOKEN = \"{old_token}\", GH_TOKEN = \"{old_token}\" }}\n"
+    ));
+
+    migrate_mcp_secrets_at(&home.config(), &[selected("pg", RefPlace::Arg(1))])
+        .await
+        .unwrap();
+
+    let after = home.text();
+    let new_token = SecretRef::parse(&value_of(&after, "pg", "env", "TOKEN")).unwrap();
+    assert_ne!(old_token, new_token.to_string());
+    assert_eq!(
+        new_token.to_string(),
+        value_of(&after, "pg", "env", "GH_TOKEN")
+    );
+    let store = home.store();
+    assert!(is_bound(&store, &new_token, "pg", &dest_of(&after, "pg")));
+    assert_eq!(
+        2,
+        store.values.len(),
+        "the token's one copy and the moved argument"
+    );
+}
+
 /// A query value is stored as the server gets it, decoded, and the rest of the URL keeps its bytes.
 #[tokio::test]
 #[serial_test::serial]
@@ -890,4 +926,35 @@ fn a_crash_before_the_config_write_leaves_the_old_file_working_and_a_retry_moves
         assert!(is_bound(&store, secret_ref, "pg", &new_dest));
     }
     assert!(!store.values.contains_key(&token_ref.id()));
+}
+
+/// After the file is written, an old ref's value is removed only while it is still bound to the
+/// old destination: a value bound elsewhere by then stays.
+#[test]
+#[serial_test::serial]
+fn a_value_bound_elsewhere_by_the_config_write_is_not_removed() {
+    let home = Home::new();
+    let (before, token_ref) = pg_with_a_stored_token(&home);
+
+    migrate_text(
+        &home.config(),
+        &before,
+        &[selected("pg", RefPlace::Arg(1))],
+        &open_store,
+        |text| {
+            open_store()
+                .unwrap()
+                .update(|credentials| {
+                    if let Some(stored) = credentials.values.get_mut(&token_ref.id()) {
+                        "cmd:elsewhere".clone_into(&mut stored.dest);
+                    }
+                    Ok::<_, SecretsError>(())
+                })
+                .unwrap();
+            std::fs::write(home.config(), text)
+        },
+    )
+    .unwrap();
+
+    assert!(is_bound(&home.store(), &token_ref, "pg", "cmd:elsewhere"));
 }
