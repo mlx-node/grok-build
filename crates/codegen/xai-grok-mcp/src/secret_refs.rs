@@ -3,10 +3,12 @@
 //! surfaces only ever hold refs.
 //!
 //! ```text
-//! server ──no ref──────────────────────────────────────────────► unchanged (store never read)
+//! server ──no ref, none written in the agent's config──────────► unchanged (store never read)
 //!   │ refs
 //! agent's own definition, equal in every field? ──no──► needs_secret
 //!   │ yes: its origin + the places that hold a ref before ${VAR} expansion
+//! each of those places still holds a ref? ──no──► needs_secret (a variable put a `#` or `?`
+//!   │ yes                                          into the URL)
 //! origin is user / project / plugin? ──no──► needs_secret
 //!   │ yes: dest computed with the ref text in place; stdio: the origin's folder
 //! store read ──error──► credentials_locked / _moved / _reset / _store_changed / _error
@@ -98,11 +100,13 @@ struct StoreRead {
 
 /// `None` when nothing in `server` is a ref to resolve: no ref-shaped value at all, or only ones
 /// the agent's config did not write as refs (they came from `${VAR}` expansion and stay literal).
+/// A place the config wrote as a ref that holds none after expansion refuses the server.
 fn plan(
     server: &acp::McpServer,
     binding: Option<&SecretBinding>,
 ) -> Result<Option<Plan>, McpError> {
-    if !has_secret_refs(server) {
+    let written = binding.is_some_and(|binding| !binding.ref_places.is_empty());
+    if !written && !has_secret_refs(server) {
         return Ok(None);
     }
     let Some(binding) = binding else {
@@ -118,6 +122,24 @@ fn plan(
         .filter(|(place, _)| binding.ref_places.contains(place))
         .filter_map(|(place, value)| Some((place, SecretRef::parse(value)?)))
         .collect();
+    let lost: Vec<String> = binding
+        .ref_places
+        .iter()
+        .filter(|place| !refs.iter().any(|(at, _)| at == *place))
+        .map(RefPlace::label)
+        .collect();
+    if !lost.is_empty() {
+        return Err(needs_secret(
+            server,
+            format!(
+                "{} {} written as a secret ref, but the definition holds no ref there once \
+                 ${{VAR}} is expanded (a variable that puts '#' or '?' into the URL moves its \
+                 query); it is not started without the value",
+                lost.join(", "),
+                if lost.len() == 1 { "is" } else { "are" }
+            ),
+        ));
+    }
     if refs.is_empty() {
         return Ok(None);
     }

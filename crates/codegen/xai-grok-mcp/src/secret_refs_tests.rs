@@ -8,7 +8,7 @@ use xai_grok_config::mcp_servers::{
 use xai_grok_secrets::StoredValue;
 use zeroize::Zeroizing;
 
-use super::{NEEDS_SECRET, StoreRead, apply, plan};
+use super::{NEEDS_SECRET, Plan, StoreRead, apply, plan};
 use crate::servers::McpError;
 
 const SENTINEL: &str = "sk-sentinel-7f3a91c2";
@@ -551,6 +551,49 @@ fn a_query_parameter_written_twice_gets_each_its_own_value() {
     .expect("resolves");
 
     assert_eq!(format!("{URL}?key=first&key=second"), url_of(&resolved));
+}
+
+/// The detail of a `needs_secret` refusal, after checking it is one.
+fn needs_secret_detail(result: Result<Option<Plan>, McpError>) -> String {
+    match result {
+        Err(McpError::Credentials {
+            failure, detail, ..
+        }) if failure.status == NEEDS_SECRET => detail,
+        Err(error) => panic!("expected needs_secret, got {error}"),
+        Ok(plan) => panic!("expected needs_secret, got {plan:?}"),
+    }
+}
+
+/// A `${VAR}` whose value holds a `#` ends the query before a written query ref: the server is
+/// refused, never contacted without the value.
+#[test]
+fn a_query_ref_cut_off_by_a_fragment_after_expansion_is_refused() {
+    let binding = at_places(SecretOrigin::UserToml, [RefPlace::Query("key".to_owned())]);
+    let server = http(&format!("{URL}?region=eu#1&key={QUERY_REF}"), &[]);
+
+    let detail = needs_secret_detail(plan(&server, Some(&binding)));
+
+    assert!(detail.contains("URL query parameter key"), "{detail}");
+}
+
+/// A `${VAR}` in the path whose value holds a `?` moves where the query starts: the written ref
+/// is no longer the value of its parameter, so the server is refused.
+#[test]
+fn a_query_ref_moved_by_a_question_mark_in_the_path_is_refused() {
+    let binding = at_places(SecretOrigin::UserToml, [RefPlace::Query("key".to_owned())]);
+    for path in ["a?x", "a?x=1"] {
+        let server = http(
+            &format!("https://mcp.linear.example/{path}/mcp?key={QUERY_REF}"),
+            &[],
+        );
+
+        let detail = needs_secret_detail(plan(&server, Some(&binding)));
+
+        assert!(
+            detail.contains("URL query parameter key"),
+            "{path}: {detail}"
+        );
+    }
 }
 
 #[test]
