@@ -25,7 +25,8 @@ async fn midturn_plan_toggle_activates_and_buffers_reminder() {
 
             actor
                 .handle_session_mode(acp::SessionModeId::new("plan"))
-                .await;
+                .await
+                .expect("mode switch");
 
             {
                 let tracker = actor.plan_mode.lock();
@@ -88,7 +89,8 @@ async fn idle_plan_toggle_stays_pending_without_buffered_reminder() {
 
             actor
                 .handle_session_mode(acp::SessionModeId::new("plan"))
-                .await;
+                .await
+                .expect("mode switch");
 
             {
                 let tracker = actor.plan_mode.lock();
@@ -117,12 +119,14 @@ async fn midturn_toggle_off_withdraws_undelivered_reminder() {
 
             actor
                 .handle_session_mode(acp::SessionModeId::new("plan"))
-                .await;
+                .await
+                .expect("mode switch");
             assert!(actor.plan_mode.lock().has_pending_activation());
 
             actor
                 .handle_session_mode(acp::SessionModeId::new("default"))
-                .await;
+                .await
+                .expect("mode switch");
             {
                 let tracker = actor.plan_mode.lock();
                 assert_eq!(
@@ -157,14 +161,16 @@ async fn midturn_reentry_after_delivery_buffers_no_duplicate_reminder() {
             // Enter plan mode mid-turn and deliver the reminder (drain point).
             actor
                 .handle_session_mode(acp::SessionModeId::new("plan"))
-                .await;
+                .await
+                .expect("mode switch");
             actor.flush_pending_skill_reminders().await;
             assert_eq!(actor.chat_state_handle.get_conversation_len().await, 1);
 
             // Toggle off mid-turn: the model saw plan mode, so the exit defers
             actor
                 .handle_session_mode(acp::SessionModeId::new("default"))
-                .await;
+                .await
+                .expect("mode switch");
             assert_eq!(
                 actor.plan_mode.lock().state(),
                 crate::session::plan_mode::PlanModeState::ExitPending
@@ -173,7 +179,8 @@ async fn midturn_reentry_after_delivery_buffers_no_duplicate_reminder() {
             // Back on before the turn ends: straight to Active, no new buffer.
             actor
                 .handle_session_mode(acp::SessionModeId::new("plan"))
-                .await;
+                .await
+                .expect("mode switch");
             {
                 let tracker = actor.plan_mode.lock();
                 assert_eq!(
@@ -186,6 +193,41 @@ async fn midturn_reentry_after_delivery_buffers_no_duplicate_reminder() {
                 );
             }
             assert_eq!(actor.chat_state_handle.get_conversation_len().await, 1);
+        })
+        .await;
+}
+
+/// A retired browser mode id resolves to no agent, so it must be refused before it leaves active Plan mode or changes the prompt mode.
+#[tokio::test]
+async fn retired_browser_session_mode_does_not_exit_plan_mode() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            for retired in ["browser_use", "browser-use"] {
+                let (actor, _gateway_rx) = build_actor().await;
+                actor
+                    .handle_session_mode(acp::SessionModeId::new("plan"))
+                    .await
+                    .expect("mode switch");
+                actor.plan_mode.lock().activate();
+
+                let refused = actor
+                    .handle_session_mode(acp::SessionModeId::new(retired))
+                    .await
+                    .expect_err("a retired mode id is refused");
+
+                assert_eq!(refused.code, acp::ErrorCode::InvalidParams, "{retired}");
+                assert_eq!(
+                    actor.plan_mode.lock().state(),
+                    crate::session::plan_mode::PlanModeState::Active,
+                    "{retired} must not exit Plan mode"
+                );
+                assert_eq!(
+                    *actor.current_prompt_mode.lock(),
+                    PromptMode::Plan,
+                    "{retired} must not change the prompt mode"
+                );
+            }
         })
         .await;
 }

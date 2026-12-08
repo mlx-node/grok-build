@@ -1056,11 +1056,9 @@ impl acp::Agent for MvpAgent {
                     responds_to: tx,
                 });
         }
-        let _ = rx
-            .await
-            .map_err(|_| {
-                acp::Error::internal_error().data("response to set session failed")
-            })?;
+        rx.await.map_err(|_| {
+            acp::Error::internal_error().data("response to set session failed")
+        })??;
         Ok(acp::SetSessionModeResponse::new())
     }
     async fn set_session_model(

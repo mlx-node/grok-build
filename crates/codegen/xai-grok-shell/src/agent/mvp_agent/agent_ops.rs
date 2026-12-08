@@ -2337,7 +2337,7 @@ impl MvpAgent {
         "[toolset] file_toolset = \"hashline\" is not supported in mlx-agent. \
          Remove it or set file_toolset = \"standard\" in config.toml \
          (and update any hooks matching hashline_* tool names).";
-    fn retired_builtin_agent_error(name: &str) -> String {
+    pub(crate) fn retired_builtin_agent_error(name: &str) -> String {
         format!(
             "Built-in agent profile '{}' is not available in mlx-agent. \
              Choose 'grok-build-plan' or 'grok-build' (or define a custom agent).",

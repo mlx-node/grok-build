@@ -681,8 +681,8 @@ pub(super) async fn run_session(
                                 .await;
                         }
                         SessionCommand::SessionMode { session_mode, responds_to } => {
-                            session.handle_session_mode(session_mode).await;
-                            let _ = responds_to.send(());
+                            let outcome = session.handle_session_mode(session_mode).await;
+                            let _ = responds_to.send(outcome);
                         }
                         SessionCommand::SetSessionModel { switch, responds_to } => {
                             let updated_model_id = session.handle_set_session_model(switch).await;

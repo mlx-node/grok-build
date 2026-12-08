@@ -465,7 +465,7 @@ pub enum SessionCommand {
     },
     SessionMode {
         session_mode: acp::SessionModeId,
-        responds_to: oneshot::Sender<()>,
+        responds_to: oneshot::Sender<Result<(), acp::Error>>,
     },
     SetSessionModel {
         switch: SessionModelSwitch,
