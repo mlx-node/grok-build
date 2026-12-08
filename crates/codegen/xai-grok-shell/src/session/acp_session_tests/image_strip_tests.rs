@@ -944,6 +944,9 @@ fn select_model_images(actor: &SessionActor, supports_images: Option<bool>) {
         .replace(Some(acp::ModelId::new(id)));
 }
 
+/// Catalog image support, strip reason, stripped URLs, expected verdict.
+type DeferCase<'a> = (Option<bool>, StripReason, &'a [Arc<str>], bool);
+
 /// Text-only verdicts name the model, so every stripped image is to blame; vision or unknown keeps the URL rule.
 #[tokio::test(flavor = "current_thread")]
 async fn should_defer_image_strip_table() {
@@ -959,7 +962,7 @@ async fn should_defer_image_strip_table() {
                 Arc::from("data:image/png;base64,AAAA"),
                 Arc::from("data:image/png;base64,BBBB"),
             ];
-            let cases: [(Option<bool>, StripReason, &[Arc<str>], bool); 18] = [
+            let cases: [DeferCase<'_>; 18] = [
                 (Some(false), StripReason::PayloadHeuristic, &[], false),
                 (Some(false), StripReason::PayloadHeuristic, &one, true),
                 (Some(false), StripReason::PayloadHeuristic, &two, true),

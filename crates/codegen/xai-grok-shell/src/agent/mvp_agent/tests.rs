@@ -631,7 +631,8 @@ fn resolve_agent_definition_retired_builtin_fails_closed_unless_custom_file_exis
 
 /// ACP `_meta.agentProfile` naming a retired built-in (`RETIRED_BUILTIN_AGENT_NAMES`) must fail
 /// closed at session spawn with `InvalidParams` instead of silently falling back to
-/// `grok-build-plan`, must ignore untrusted project `.mlx-agent/agents/` files, and must resolve a user-home `$GROK_HOME/agents/<name>.md` custom override.
+/// `grok-build-plan`, must ignore untrusted project `.mlx-agent/agents/` files, and must resolve
+/// a user-home `$GROK_HOME/agents/<name>.md` custom override.
 #[test]
 #[serial_test::serial]
 fn acp_meta_agent_profile_retired_builtin_fails_closed_unless_custom_file_exists() {

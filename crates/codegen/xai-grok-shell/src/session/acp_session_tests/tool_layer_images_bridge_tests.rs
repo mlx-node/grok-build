@@ -530,14 +530,10 @@ async fn handle_bridge_tool_success_text_only_model_read_file_png_note() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
-            let (gateway_tx, _) = tokio::sync::mpsc::unbounded_channel::<
-                xai_acp_lib::AcpClientMessage,
-            >();
-            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<
-                PersistenceMsg,
-            >();
-            let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx)
-                .await;
+            let (gateway_tx, _) =
+                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
             select_text_only_model(&actor);
             let result = ToolRunResult {
                 output: ToolOutput::ReadFile(ReadFileOutput::ImageContent(ImageContent {
