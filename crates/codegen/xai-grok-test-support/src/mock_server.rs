@@ -60,6 +60,7 @@ pub struct MockModelEntry {
     owned_by: Option<String>,
     supports_images: Option<bool>,
     base_url: Option<String>,
+    api_base_url: Option<String>,
 }
 
 impl MockModelEntry {
@@ -76,6 +77,7 @@ impl MockModelEntry {
             owned_by: None,
             supports_images: None,
             base_url: None,
+            api_base_url: None,
         }
     }
 
@@ -131,6 +133,11 @@ impl MockModelEntry {
         self
     }
 
+    pub fn with_api_base_url(mut self, api_base_url: impl Into<String>) -> Self {
+        self.api_base_url = Some(api_base_url.into());
+        self
+    }
+
     fn to_json(&self) -> Value {
         let mut obj = json!({
             "id": self.id,
@@ -166,6 +173,9 @@ impl MockModelEntry {
             }
             if let Some(base_url) = &self.base_url {
                 map.insert("baseUrl".into(), json!(base_url));
+            }
+            if let Some(api_base_url) = &self.api_base_url {
+                map.insert("apiBaseUrl".into(), json!(api_base_url));
             }
         }
         obj

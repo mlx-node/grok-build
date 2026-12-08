@@ -642,6 +642,7 @@ impl ModelsManager {
 
     /// Whether every catalog row that sends `model` (a wire name) to `base_url` says it takes no images.
     /// No such row, or a silent one, keeps images flowing.
+    /// The flag speaks only for the row's `base_url`; its `api_base_url` is another endpoint the list says nothing of.
     pub(crate) fn route_takes_no_images(&self, model: &str, base_url: &str) -> bool {
         let base_url = base_url.trim_end_matches('/');
         let cat = self.inner.catalog.read();
@@ -649,11 +650,7 @@ impl ModelsManager {
             .models
             .values()
             .filter(|e| {
-                e.info().has_model_id(model)
-                    && (e.info().base_url.trim_end_matches('/') == base_url
-                        || e.api_base_url
-                            .as_deref()
-                            .is_some_and(|u| u.trim_end_matches('/') == base_url))
+                e.info().has_model_id(model) && e.info().base_url.trim_end_matches('/') == base_url
             })
             .peekable();
         rows.peek().is_some() && rows.all(|e| e.info().supports_images == Some(false))

@@ -605,6 +605,21 @@ async fn fetch_catalog(
 
 const LISTED: &str = "listed-text-only";
 
+/// Loads the catalog `/models` on `lister` gives, for requests to `models_base`, into the session.
+async fn load_listing(
+    actor: &SessionActor,
+    lister: &MockInferenceServer,
+    models_base: &MockInferenceServer,
+) {
+    for row in fetch_catalog(format!("{}/models", lister.url()), models_base.url()).await {
+        let key = row.id.clone().unwrap_or_else(|| row.model.clone());
+        actor.models_manager.insert_test_entry(
+            key,
+            crate::agent::config::ModelEntry::from_config_entry(&row),
+        );
+    }
+}
+
 /// Loads the catalog `/models` on `lister` gives into the session, then sends one `LISTED` turn to `inference`.
 async fn send_after_listing(
     actor: &Arc<SessionActor>,
@@ -612,13 +627,7 @@ async fn send_after_listing(
     lister: &MockInferenceServer,
     req_id: &str,
 ) {
-    for row in fetch_catalog(format!("{}/models", lister.url()), inference.url()).await {
-        let key = row.id.clone().unwrap_or_else(|| row.model.clone());
-        actor.models_manager.insert_test_entry(
-            key,
-            crate::agent::config::ModelEntry::from_config_entry(&row),
-        );
-    }
+    load_listing(actor, lister, inference).await;
     switch_to(actor, inference, LISTED).await;
     send(actor, build(actor, req_id).await).await;
 }
@@ -651,6 +660,45 @@ async fn a_flag_listed_by_another_endpoint_leaves_images_in() {
             assert_images(&bodies[0], "a list from another endpoint");
             assert_no_image(&bodies[1], "the endpoint's own list");
             assert_no_image(&bodies[2], "a row bound to the endpoint by its baseUrl");
+        })
+        .await;
+}
+
+/// A row's `apiBaseUrl` is another route than the endpoint that listed its flag, so requests sent there keep their images.
+#[tokio::test(flavor = "current_thread")]
+async fn a_flag_does_not_follow_the_rows_api_base_url() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let alternate = MockInferenceServer::start()
+                .await
+                .expect("alternate server");
+            let listing = MockInferenceServer::start_with_models(vec![
+                xai_grok_test_support::MockModelEntry::new(LISTED)
+                    .with_supports_images(false)
+                    .with_api_base_url(alternate.url()),
+            ])
+            .await
+            .expect("listing server");
+            let (actor, _) = actor_on(&listing).await;
+            seed_history(&actor, &[USER_IMAGE]);
+            load_listing(&actor, &listing, &listing).await;
+
+            switch_to(&actor, &alternate, LISTED).await;
+            send(&actor, build(&actor, "req-api-base-url").await).await;
+            switch_to(&actor, &listing, LISTED).await;
+            send(&actor, build(&actor, "req-listing-endpoint").await).await;
+
+            let alternate_bodies = turn_bodies(&alternate);
+            assert_eq!(
+                alternate_bodies.len(),
+                1,
+                "one request: {alternate_bodies:?}"
+            );
+            assert_images(&alternate_bodies[0], "the row's apiBaseUrl");
+            let listing_bodies = turn_bodies(&listing);
+            assert_eq!(listing_bodies.len(), 1, "one request: {listing_bodies:?}");
+            assert_no_image(&listing_bodies[0], "the endpoint that listed the flag");
         })
         .await;
 }
