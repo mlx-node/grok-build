@@ -338,6 +338,49 @@ async fn unknown_image_support_sends_images_unchanged() {
         .await;
 }
 
+/// A routing query can pick another backend behind the same base URL and model, and no catalog row speaks for it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_query_routed_request_sends_images_whatever_the_row_says() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let server = MockInferenceServer::start()
+                .await
+                .expect("mock inference server");
+            let (actor, _) = actor_on(&server).await;
+            switch_to(&actor, &server, TEXT_ONLY).await;
+            let mut cfg = actor
+                .chat_state_handle
+                .get_sampling_config()
+                .await
+                .expect("test actor has sampling config");
+            cfg.query_params = [("route".to_owned(), "vision".to_owned())]
+                .into_iter()
+                .collect();
+            actor.chat_state_handle.update_sampling_config(cfg);
+            seed_history(&actor, &[USER_IMAGE]);
+
+            send(&actor, build(&actor, "req-query-routed").await).await;
+
+            let turns: Vec<_> = server
+                .requests()
+                .into_iter()
+                .filter(|r| r.path == "/v1/responses")
+                .collect();
+            assert_eq!(turns.len(), 1, "one request: {turns:?}");
+            assert_eq!(turns[0].query.as_deref(), Some("route=vision"));
+            assert_images(
+                &turns[0]
+                    .body
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_default(),
+                "a query-routed request to a model listed text-only",
+            );
+        })
+        .await;
+}
+
 /// The server would reject the distinct images with an uncoded 400, which a strip cannot pin on one of them.
 /// A text-only route never sends them, so there is nothing to strip and no retry.
 #[tokio::test(flavor = "current_thread")]

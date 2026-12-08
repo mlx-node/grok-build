@@ -447,6 +447,8 @@ pub struct SamplingClient {
     extra_body_effort_gate: Option<crate::config::SharedExtraBodyEffortGate>,
     /// See `SamplerConfig::image_gate`.
     image_gate: Option<crate::config::SharedImageGate>,
+    /// Requests carry routing query params. The model listing is read without them, so no row speaks for this route.
+    routes_by_query: bool,
     /// Endpoint URL builder, resolved once from `base_url` and `query_params`.
     endpoint: EndpointTemplate,
     first_use_noted: Arc<AtomicBool>,
@@ -777,6 +779,7 @@ impl SamplingClient {
         };
 
         let endpoint = EndpointTemplate::new(&config.base_url, &config.query_params);
+        let routes_by_query = !config.query_params.is_empty();
 
         Ok(Self {
             http,
@@ -787,6 +790,7 @@ impl SamplingClient {
             header_injector: config.header_injector,
             extra_body_effort_gate: config.extra_body_effort_gate,
             image_gate: config.image_gate,
+            routes_by_query,
             endpoint,
             first_use_noted: Arc::new(AtomicBool::new(false)),
         })
@@ -801,13 +805,14 @@ impl SamplingClient {
     }
 
     /// Puts [`IMAGE_OMITTED_NO_VISION`] in place of each image in `items` when the image gate says `model` at this
-    /// client's base URL takes no images.
+    /// client's base URL takes no images, and no routing query picks another route.
     /// The conversation methods call it on their own copy; a caller that builds the wire request itself calls it first.
     pub fn omit_images_if_text_only(&self, model: &str, items: &mut [ConversationItem]) {
-        if self
-            .image_gate
-            .as_ref()
-            .is_some_and(|gate| gate.takes_no_images(model, &self.base_url))
+        if !self.routes_by_query
+            && self
+                .image_gate
+                .as_ref()
+                .is_some_and(|gate| gate.takes_no_images(model, &self.base_url))
         {
             omit_images(items);
         }
