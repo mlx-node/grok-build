@@ -84,6 +84,25 @@ async fn wait_for_conversation(
     }
 }
 
+/// A session store that keeps every strip backup it is asked for.
+fn backing_up_persistence() -> tokio::sync::mpsc::UnboundedSender<PersistenceMsg> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+    tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                PersistenceMsg::BackupChatHistoryBeforeStripAndAck { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                }
+                PersistenceMsg::FlushAndAck { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                }
+                _ => {}
+            }
+        }
+    });
+    tx
+}
+
 fn own_request(actor: &SessionActor, request_id: &RequestId) {
     let (tx, _rx) = tokio::sync::oneshot::channel();
     actor.turn_stream_drained.lock().insert(
@@ -147,7 +166,7 @@ async fn heuristic_images_stripped_does_not_rewrite_history() {
         .run_until(async {
             let (gateway_tx, mut gateway_rx) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let persistence_tx = backing_up_persistence();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
@@ -187,7 +206,7 @@ async fn server_rejected_strip_persists_only_after_completed() {
         .run_until(async {
             let (gateway_tx, mut gateway_rx) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let persistence_tx = backing_up_persistence();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
@@ -246,7 +265,7 @@ async fn timed_out_strip_survives_new_turn_until_late_completed() {
         .run_until(async {
             let (gateway_tx, _) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let persistence_tx = backing_up_persistence();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
@@ -340,7 +359,7 @@ async fn rewind_cancels_detached_image_strip_before_it_runs() {
         .run_until(async {
             let (gateway_tx, mut gateway_rx) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let persistence_tx = backing_up_persistence();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
@@ -453,7 +472,7 @@ async fn rejected_rewind_preserves_queued_image_strip() {
         .run_until(async {
             let (gateway_tx, _) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let persistence_tx = backing_up_persistence();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
@@ -520,7 +539,7 @@ async fn failed_compaction_replay_preserves_queued_image_strip() {
         .run_until(async {
             let (gateway_tx, _) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let persistence_tx = backing_up_persistence();
             let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
             let unique = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -628,7 +647,7 @@ async fn pending_strip_bound_preserves_detached_and_new_url_entries() {
         .run_until(async {
             let (gateway_tx, _) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let persistence_tx = backing_up_persistence();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
@@ -707,7 +726,7 @@ async fn timed_out_strip_survives_when_images_stripped_is_still_queued() {
         .run_until(async {
             let (gateway_tx, _) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let persistence_tx = backing_up_persistence();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
@@ -782,7 +801,7 @@ async fn non_applied_strip_outcome_still_notifies_the_user() {
         .run_until(async {
             let (gateway_tx, mut gateway_rx) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let persistence_tx = backing_up_persistence();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             // Nothing seeded: the buffered URL matches no stored image, so the apply resolves as `NoMatch` rather than `Applied`
@@ -819,7 +838,7 @@ async fn server_rejected_strip_persists_when_retry_fails() {
         .run_until(async {
             let (gateway_tx, mut gateway_rx) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let persistence_tx = backing_up_persistence();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
@@ -870,7 +889,7 @@ async fn multi_image_blame_is_judged_on_unique_urls() {
         .run_until(async {
             let (gateway_tx, _) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let persistence_tx = backing_up_persistence();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             let second_uri = "data:image/png;base64,c2Vjb25kLWltYWdl";
@@ -950,7 +969,7 @@ async fn should_defer_image_strip_table() {
         .run_until(async {
             let (gateway_tx, _) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let persistence_tx = backing_up_persistence();
             let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
             let one: Vec<Arc<str>> = vec![Arc::from("data:image/png;base64,AAAA")];
             let two: Vec<Arc<str>> = vec![
@@ -1001,7 +1020,7 @@ async fn assert_text_only_heuristic_strip_persists(urls: &[&str]) {
         .run_until(async {
             let (gateway_tx, mut gateway_rx) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let persistence_tx = backing_up_persistence();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             select_model_images(&actor, Some(false)).await;
@@ -1073,7 +1092,7 @@ async fn model_switch_mid_request_to_text_only_keeps_strip_request_local() {
         .run_until(async {
             let (gateway_tx, mut gateway_rx) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let persistence_tx = backing_up_persistence();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
@@ -1121,7 +1140,7 @@ async fn model_switch_mid_request_to_vision_still_persists_text_only_strip() {
         .run_until(async {
             let (gateway_tx, mut gateway_rx) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let persistence_tx = backing_up_persistence();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
@@ -1172,7 +1191,7 @@ async fn model_switch_after_drain_timeout_keeps_text_only_strip_admitted() {
         .run_until(async {
             let (gateway_tx, _) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let persistence_tx = backing_up_persistence();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
@@ -1250,15 +1269,7 @@ async fn actor_on_mock_server(
     );
     let (gateway_tx, gateway_rx) = tokio::sync::mpsc::unbounded_channel();
     let seen = collect_gateway(gateway_rx);
-    let (persistence_tx, mut persistence_rx) =
-        tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
-    tokio::task::spawn_local(async move {
-        while let Some(msg) = persistence_rx.recv().await {
-            if let PersistenceMsg::FlushAndAck { respond_to } = msg {
-                let _ = respond_to.send(Ok(()));
-            }
-        }
-    });
+    let persistence_tx = backing_up_persistence();
     let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
     actor.sampler_handle = sampler;
     actor.max_retries = 5;
@@ -1371,6 +1382,93 @@ async fn switch_after_request_build_judges_the_strip_by_the_model_sent() {
             assert!(
                 notes.contains("left out of the retry"),
                 "the user hears the request-local note, sent: {notes}"
+            );
+        })
+        .await;
+}
+
+/// A strip whose backup cannot be written must leave the live history alone, so a later ordinary rewrite cannot
+/// save the loss without a backup.
+#[tokio::test(flavor = "current_thread")]
+async fn failed_strip_backup_keeps_images_in_live_and_rewritten_history() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, mut gateway_rx) =
+                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+            let (persistence_tx, mut persistence_rx) =
+                tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let rewrites = Arc::new(parking_lot::Mutex::new(Vec::<Vec<ConversationItem>>::new()));
+            let sink = Arc::clone(&rewrites);
+            // Every ack this store owes for a strip is a failure: the backup cannot be written
+            tokio::task::spawn_local(async move {
+                while let Some(msg) = persistence_rx.recv().await {
+                    match msg {
+                        PersistenceMsg::BackupChatHistoryBeforeStripAndAck { respond_to }
+                        | PersistenceMsg::ReplaceChatHistoryForStripAndAck { respond_to, .. } => {
+                            let _ = respond_to.send(Err(std::io::Error::other("backup failed")));
+                        }
+                        PersistenceMsg::ReplaceChatHistory(items) => sink.lock().push(items),
+                        PersistenceMsg::FlushAndAck { respond_to } => {
+                            let _ = respond_to.send(Ok(()));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let (actor, _events) = create_test_actor_with_chat_persistence(
+                0,
+                256_000,
+                85,
+                gateway_tx,
+                persistence_tx.clone(),
+                Box::new(
+                    crate::session::chat_persistence::ChannelChatPersistence::new(persistence_tx),
+                ),
+            )
+            .await;
+            let actor = Arc::new(actor);
+            seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
+            seed_image(&actor, SECOND_IMAGE_URI).await;
+            select_model_images(&actor, Some(false)).await;
+            let rid = RequestId::from("req-backup-fails");
+            submit_request(&actor, &rid).await;
+            actor
+                .handle_sampling_event(images_stripped(
+                    &rid,
+                    &[PERSIST_GATE_IMAGE_URI, SECOND_IMAGE_URI],
+                    StripReason::PayloadHeuristic,
+                ))
+                .await;
+            actor.handle_sampling_event(completed_event(&rid)).await;
+
+            let conv = actor.chat_state_handle.get_conversation().await;
+            assert!(
+                conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI)
+                    && conversation_has_image(&conv, SECOND_IMAGE_URI),
+                "a strip that could not be backed up must leave the live history alone: {conv:?}"
+            );
+            let sent = drain_gateway_debug(&mut gateway_rx);
+            assert!(
+                sent.contains("left out of this request"),
+                "the user hears the images were only left out of this request, sent: {sent}"
+            );
+
+            actor.chat_state_handle.replace_conversation(conv);
+            let rewritten = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if let Some(items) = rewrites.lock().last().cloned() {
+                        return items;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the rewrite reaches the store");
+            assert!(
+                conversation_has_image(&rewritten, PERSIST_GATE_IMAGE_URI)
+                    && conversation_has_image(&rewritten, SECOND_IMAGE_URI),
+                "a later rewrite must save the images: {rewritten:?}"
             );
         })
         .await;

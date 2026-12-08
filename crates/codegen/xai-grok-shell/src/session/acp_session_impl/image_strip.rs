@@ -7,7 +7,8 @@
 //! - The rewrite waits for that request to terminal (`Completed` or `Failed`). The write is awaited
 //!   before the drain barrier releases so the next prompt cannot reread the image. Heuristic strips stay request-local
 //!   unless the model takes no images.
-//! - The write is gated on a backup and acknowledged from disk ([`StripOutcome`]); only `Applied` claims the stored conversation changed.
+//! - The backup is asked first and the live history is stripped only once it exists; the write is acknowledged
+//!   from disk ([`StripOutcome`]); only `Applied` claims the stored conversation changed.
 //! - Scope: `chat_history.jsonl` only.
 //!   A rebuild replaying `updates.jsonl` (e.g. a remote pull) restores the image and pays one more strip cycle.
 
@@ -16,6 +17,7 @@ use xai_grok_sampler::{RequestId, StripReason};
 
 use crate::extensions::notification::SessionUpdate as XaiSessionUpdate;
 use crate::session::acp_session::{PendingImageStrip, SessionActor, StreamOwnership};
+use crate::session::persistence::PersistenceMsg;
 
 const MAX_PENDING_IMAGE_STRIPS: usize = 16;
 
@@ -243,7 +245,15 @@ impl SessionActor {
             strip.applying = true;
             (std::mem::take(&mut strip.urls), strip.text_only)
         };
-        let outcome = self.chat_state_handle.strip_conversation_images(urls).await;
+        // Chat-state strips its live history before it writes; without a backup first, a failed backup would
+        // leave that history stripped for later requests and for the next ordinary rewrite to save
+        let outcome = match self.backup_chat_history_before_strip().await {
+            Ok(()) => Some(self.chat_state_handle.strip_conversation_images(urls).await),
+            Err(error) => {
+                tracing::warn!(?error, "image strip skipped: history backup failed");
+                None
+            }
+        };
         let still_owned = self
             .pending_image_strip
             .lock()
@@ -253,10 +263,11 @@ impl SessionActor {
             return;
         }
         let (outcome_label, persisted) = match outcome {
-            StripOutcome::Applied { stripped } => ("applied", stripped),
-            StripOutcome::NoMatch => ("no_match", 0),
-            StripOutcome::WriteFailed { .. } => ("write_failed", 0),
-            StripOutcome::ActorUnavailable => ("actor_unavailable", 0),
+            Some(StripOutcome::Applied { stripped }) => ("applied", stripped),
+            Some(StripOutcome::NoMatch) => ("no_match", 0),
+            Some(StripOutcome::WriteFailed { .. }) => ("write_failed", 0),
+            Some(StripOutcome::ActorUnavailable) => ("actor_unavailable", 0),
+            None => ("backup_failed", 0),
         };
         xai_grok_telemetry::unified_log::warn(
             "shell.turn.images_strip_persisted",
@@ -270,21 +281,24 @@ impl SessionActor {
         // Every outcome answered without the user's image, so every outcome says so
         // Only `Applied` may also claim the stored conversation changed (a failed or missed write leaves the image on disk)
         let notes = match outcome {
-            StripOutcome::Applied { stripped } if text_only => {
+            Some(StripOutcome::Applied { stripped }) if text_only => {
                 vec![format!(
                     "The current model does not take images, so {stripped} image(s) were \
                      removed from the conversation. Re-attach them after switching to a model \
                      that takes images."
                 )]
             }
-            StripOutcome::Applied { .. } => vec![
+            Some(StripOutcome::Applied { .. }) => vec![
                 "The server could not process an image, so it was removed from \
                  the conversation. Re-attach it if it is still needed."
                     .to_string(),
             ],
-            StripOutcome::NoMatch
-            | StripOutcome::WriteFailed { .. }
-            | StripOutcome::ActorUnavailable => vec![
+            Some(
+                StripOutcome::NoMatch
+                | StripOutcome::WriteFailed { .. }
+                | StripOutcome::ActorUnavailable,
+            )
+            | None => vec![
                 "The server could not process an image, so it was left out of \
                  this request."
                     .to_string(),
@@ -292,5 +306,16 @@ impl SessionActor {
         };
         self.send_xai_notification(XaiSessionUpdate::ImageDropped { notes })
             .await;
+    }
+
+    /// Ask the session store for the pre-strip backup; a closed store or a lost ack is a failed backup.
+    async fn backup_chat_history_before_strip(&self) -> std::io::Result<()> {
+        let (respond_to, ack) = tokio::sync::oneshot::channel();
+        self.notifications
+            .persistence_tx
+            .send(PersistenceMsg::BackupChatHistoryBeforeStripAndAck { respond_to })
+            .map_err(|_| std::io::Error::other("session persistence actor unavailable"))?;
+        ack.await
+            .map_err(|_| std::io::Error::other("strip backup acknowledgement dropped"))?
     }
 }
