@@ -3263,6 +3263,11 @@ impl ConfigModelOverride {
         endpoints: &EndpointsConfig,
     ) -> ModelEntry {
         let mut entry = base.unwrap_or_else(|| ModelEntry::fallback(key, endpoints));
+        let (old_model, old_base_url, old_api_base_url) = (
+            entry.info.model.clone(),
+            entry.info.base_url.clone(),
+            entry.api_base_url.clone(),
+        );
         if let Some(ref v) = self.model {
             entry.info.model = v.clone();
         }
@@ -3393,6 +3398,13 @@ impl ConfigModelOverride {
         }
         if self.api_base_url.is_some() {
             entry.api_base_url.clone_from(&self.api_base_url);
+        }
+        // The fetched image flag describes one model at one endpoint; another route is unknown
+        if entry.info.model != old_model
+            || entry.info.base_url != old_base_url
+            || entry.api_base_url != old_api_base_url
+        {
+            entry.info.supports_images = None;
         }
         if self.supported_in_api.is_none()
             && (self.api_key.is_some() || self.env_key.is_some() || self.auth_provider.is_some())

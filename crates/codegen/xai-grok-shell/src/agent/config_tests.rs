@@ -1987,6 +1987,60 @@ fn config_override_applies_show_model_fingerprint() {
         "Some(false) override should disable show_model_fingerprint over a true base"
     );
 }
+/// The fetched image flag describes one model at one endpoint: an override that routes elsewhere must not inherit it.
+#[test]
+fn route_override_does_not_inherit_the_fetched_image_flag() {
+    let endpoints = EndpointsConfig::default();
+    let mut base = test_model_entry("text-model", "https://test.api/v1", None, None, None);
+    base.info.supports_images = Some(false);
+    let flag = |over: ConfigModelOverride| {
+        over.apply("text-model", Some(base.clone()), &endpoints)
+            .info
+            .supports_images
+    };
+    assert_eq!(
+        Some(false),
+        flag(ConfigModelOverride {
+            name: Some("Shown name".to_owned()),
+            context_window: Some(100_000),
+            ..Default::default()
+        }),
+        "a display or limit override keeps the flag"
+    );
+    assert_eq!(
+        Some(false),
+        flag(ConfigModelOverride {
+            model: Some("text-model".to_owned()),
+            base_url: Some("https://test.api/v1".to_owned()),
+            ..Default::default()
+        }),
+        "restating the same route keeps the flag"
+    );
+    assert_eq!(
+        None,
+        flag(ConfigModelOverride {
+            model: Some("other-model".to_owned()),
+            ..Default::default()
+        }),
+        "another wire model is unknown"
+    );
+    assert_eq!(
+        None,
+        flag(ConfigModelOverride {
+            base_url: Some("https://other.api/v1".to_owned()),
+            ..Default::default()
+        }),
+        "another endpoint is unknown"
+    );
+    assert_eq!(
+        None,
+        flag(ConfigModelOverride {
+            api_base_url: Some("https://other.api/v1".to_owned()),
+            ..Default::default()
+        }),
+        "another API-key endpoint is unknown"
+    );
+}
 #[test]
 fn user_override_parses_compaction_at_tokens_from_toml() {
     use xai_grok_sampling_types::CompactionAtTokens;
