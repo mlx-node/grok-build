@@ -22,7 +22,9 @@ use xai_grok_sampling_types::{
 use crate::actor::request_metadata::{
     CompletionState, SamplingResultWithMetrics, merge_signal_labels,
 };
-use crate::client::{ApiBackend, SamplingClient};
+use crate::client::{
+    ApiBackend, SamplingClient, code_interpreter_image_urls, replace_code_interpreter_images,
+};
 use crate::config::{RetryPolicy, SamplerConfig};
 use crate::doom_loop_recovery::{FailedResponseCapture, append_recovery_context};
 use crate::events::{SamplingErrorInfo, SamplingErrorKind, SamplingEvent, StripReason};
@@ -950,9 +952,12 @@ fn image_urls(items: &[ConversationItem]) -> Vec<Arc<str>> {
         let parts = match item {
             ConversationItem::User(user) => user.content.as_slice(),
             ConversationItem::ToolResult(result) => result.images.as_slice(),
+            ConversationItem::BackendToolCall(call) => {
+                urls.extend(code_interpreter_image_urls(call));
+                continue;
+            }
             ConversationItem::System(_)
             | ConversationItem::Assistant(_)
-            | ConversationItem::BackendToolCall(_)
             | ConversationItem::Reasoning(_) => continue,
         };
         urls.extend(parts.iter().filter_map(|part| match part {
@@ -970,6 +975,15 @@ fn strip_sent_images(request: &mut ConversationRequest, sent_images: &[Arc<str>]
         return Vec::new();
     }
     xai_grok_sampling_types::strip_images_by_url(&mut request.items, sent_images);
+    for item in &mut request.items {
+        if let ConversationItem::BackendToolCall(call) = item {
+            replace_code_interpreter_images(
+                call,
+                xai_grok_sampling_types::IMAGE_STRIP_PLACEHOLDER,
+                |url| sent_images.iter().any(|sent| sent.as_ref() == url),
+            );
+        }
+    }
     sent_images.to_vec()
 }
 

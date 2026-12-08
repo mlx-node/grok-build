@@ -28,11 +28,12 @@ use xai_grok_sampling_types::error::{
     parse_error_code, try_parse_stream_error, user_facing_api_error_message,
 };
 use xai_grok_sampling_types::{
-    ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ContentPart,
-    ConversationItem, ConversationRequest, ConversationResponse, CreateResponseWrapper,
-    DEFAULT_EXACT_REPETITION_MIN_TOKENS, DOOM_LOOP_CHECK_HEADER, EXACT_REPETITION_CHECK_HEADER,
-    MessagesRequestWrapper, ResponseModelMetadata, Result, SamplingError, SentCredential,
-    build_messages_request, is_check_event, messages, rs,
+    BackendToolCallItem, BackendToolKind, ChatCompletionChunk, ChatCompletionRequest,
+    ChatCompletionResponse, ContentPart, ConversationItem, ConversationRequest,
+    ConversationResponse, CreateResponseWrapper, DEFAULT_EXACT_REPETITION_MIN_TOKENS,
+    DOOM_LOOP_CHECK_HEADER, EXACT_REPETITION_CHECK_HEADER, MessagesRequestWrapper,
+    ResponseModelMetadata, Result, SamplingError, SentCredential, build_messages_request,
+    is_check_event, messages, rs,
 };
 
 use crate::config::{AuthScheme, OriginClientInfo, RequestCompression, SamplerConfig};
@@ -53,6 +54,7 @@ pub const IMAGE_OMITTED_NO_VISION: &str =
 
 /// Puts [`IMAGE_OMITTED_NO_VISION`] in place of every image in `items`.
 /// A tool result gets the note in its text: the wire formats read only images from its image list.
+/// A hosted code-interpreter call gets it as a `logs` output.
 fn omit_images(items: &mut [ConversationItem]) {
     for item in items {
         match item {
@@ -80,11 +82,48 @@ fn omit_images(items: &mut [ConversationItem]) {
                     result.content = Arc::from(content);
                 }
             }
+            ConversationItem::BackendToolCall(call) => {
+                replace_code_interpreter_images(call, IMAGE_OMITTED_NO_VISION, |_| true);
+            }
             // A new image-bearing variant must choose here, not keep its images
             ConversationItem::System(_)
             | ConversationItem::Assistant(_)
-            | ConversationItem::BackendToolCall(_)
             | ConversationItem::Reasoning(_) => {}
+        }
+    }
+}
+
+/// The image URLs of a hosted code-interpreter call; the Responses wire format replays its outputs as saved.
+pub(crate) fn code_interpreter_image_urls(call: &BackendToolCallItem) -> Vec<Arc<str>> {
+    let outputs = match &call.kind {
+        BackendToolKind::CodeInterpreter(ci) => ci.outputs.iter().flatten(),
+        BackendToolKind::WebSearch(_) | BackendToolKind::XSearch(_) => return Vec::new(),
+    };
+    outputs
+        .filter_map(|output| match output {
+            rs::CodeInterpreterToolCallOutput::Image(image) => Some(Arc::from(image.url.as_str())),
+            rs::CodeInterpreterToolCallOutput::Logs(_) => None,
+        })
+        .collect()
+}
+
+/// Puts a `logs` output holding `note` in place of each code-interpreter image output whose URL `pick` takes.
+pub(crate) fn replace_code_interpreter_images(
+    call: &mut BackendToolCallItem,
+    note: &str,
+    mut pick: impl FnMut(&str) -> bool,
+) {
+    let outputs = match &mut call.kind {
+        BackendToolKind::CodeInterpreter(ci) => ci.outputs.iter_mut().flatten(),
+        BackendToolKind::WebSearch(_) | BackendToolKind::XSearch(_) => return,
+    };
+    for output in outputs {
+        if let rs::CodeInterpreterToolCallOutput::Image(image) = output
+            && pick(&image.url)
+        {
+            *output = rs::CodeInterpreterToolCallOutput::Logs(rs::CodeInterpreterOutputLogs {
+                logs: note.to_owned(),
+            });
         }
     }
 }

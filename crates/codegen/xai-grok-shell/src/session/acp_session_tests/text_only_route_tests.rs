@@ -511,6 +511,120 @@ async fn a_vision_route_refusal_strips_the_image_it_sent() {
     }
 }
 
+const CODE_IMAGE: &str = "data:image/png;base64,CODEIMAGEMARK";
+const CODE_LOGS: &str = "CODELOGSMARK";
+
+/// A hosted code-interpreter call whose outputs are [`CODE_LOGS`] and [`CODE_IMAGE`], replayed as a Responses item.
+fn seed_code_interpreter_history(actor: &SessionActor) {
+    use xai_grok_sampling_types::rs;
+    actor.chat_state_handle.replace_conversation(vec![
+        ConversationItem::system("you are a coding agent"),
+        ConversationItem::user("plot it"),
+        ConversationItem::BackendToolCall(xai_grok_sampling_types::BackendToolCallItem {
+            kind: xai_grok_sampling_types::BackendToolKind::CodeInterpreter(
+                rs::CodeInterpreterToolCall {
+                    code: Some("plot()".to_owned()),
+                    container_id: "cntr_1".to_owned(),
+                    id: "ci_1".to_owned(),
+                    outputs: Some(vec![
+                        rs::CodeInterpreterToolCallOutput::Logs(rs::CodeInterpreterOutputLogs {
+                            logs: CODE_LOGS.to_owned(),
+                        }),
+                        rs::CodeInterpreterToolCallOutput::Image(rs::CodeInterpreterOutputImage {
+                            url: CODE_IMAGE.to_owned(),
+                        }),
+                    ]),
+                    status: rs::CodeInterpreterToolCallStatus::Completed,
+                },
+            ),
+        }),
+        ConversationItem::assistant("here is the plot"),
+        ConversationItem::user("and now?"),
+    ]);
+}
+
+/// The saved code-interpreter call's outputs, as JSON.
+async fn history_code_interpreter_outputs(actor: &SessionActor) -> String {
+    let conv = actor.chat_state_handle.get_conversation().await;
+    conv.iter()
+        .find_map(|item| match item {
+            ConversationItem::BackendToolCall(call) => match &call.kind {
+                xai_grok_sampling_types::BackendToolKind::CodeInterpreter(ci) => {
+                    Some(serde_json::to_string(&ci.outputs).unwrap())
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("history keeps the code-interpreter call")
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_text_only_route_sends_no_code_interpreter_image() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let server = MockInferenceServer::start()
+                .await
+                .expect("mock inference server");
+            let (actor, _) = actor_on(&server).await;
+            switch_to(&actor, &server, TEXT_ONLY).await;
+            seed_code_interpreter_history(&actor);
+
+            send(&actor, build(&actor, "req-code-text-only").await).await;
+
+            let bodies = turn_bodies(&server);
+            assert_eq!(bodies.len(), 1, "one request: {bodies:?}");
+            assert!(
+                bodies[0].contains("code_interpreter_call") && bodies[0].contains(CODE_LOGS),
+                "the call and its logs are replayed: {}",
+                bodies[0]
+            );
+            assert_no_image(&bodies[0], "text-only route");
+            let outputs = history_code_interpreter_outputs(&actor).await;
+            assert!(
+                outputs.contains(CODE_IMAGE) && outputs.contains(CODE_LOGS),
+                "saved history keeps the image and the logs: {outputs}"
+            );
+            assert!(!outputs.contains(IMAGE_OMITTED_NO_VISION), "{outputs}");
+        })
+        .await;
+}
+
+/// A code-interpreter image a vision route sent is one the strip retry knows.
+#[tokio::test(flavor = "current_thread")]
+async fn a_vision_route_sends_a_code_interpreter_image_and_strips_it_on_refusal() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let server = MockInferenceServer::start()
+                .await
+                .expect("mock inference server");
+            server.enqueue_response("/v1/responses", invalid_image());
+            let (actor, _) = actor_on(&server).await;
+            switch_to(&actor, &server, VISION).await;
+            seed_code_interpreter_history(&actor);
+
+            try_send(&actor, build(&actor, "req-code-vision").await).await;
+
+            let bodies = turn_bodies(&server);
+            assert_eq!(bodies.len(), 2, "a strip retry: {bodies:?}");
+            assert!(
+                bodies[0].contains(CODE_IMAGE) && !bodies[0].contains(IMAGE_OMITTED_NO_VISION),
+                "the first attempt sends the image: {}",
+                bodies[0]
+            );
+            assert!(
+                !bodies[1].contains("data:image/")
+                    && bodies[1].contains("[image removed")
+                    && bodies[1].contains(CODE_LOGS),
+                "the retry carries the strip placeholder and the logs: {}",
+                bodies[1]
+            );
+        })
+        .await;
+}
+
 /// The request keeps the model it was built for, so the verdict follows that model, not the one selected when
 /// the request leaves.
 #[tokio::test(flavor = "current_thread")]
