@@ -1,0 +1,145 @@
+//! A session saved with `<human_rules>` keeps them through a cold resume and a later model switch,
+//! also when the prompt it was saved with is no longer the one the agent renders today.
+
+mod acp_harness;
+
+use acp_harness::{
+    AutoApproveClient, RPC_TIMEOUT, connect_and_auth, new_session, prompt_turn,
+    run_agent_test_with_models,
+};
+use xai_acp_lib::acp::{self as acp, Agent as _};
+use xai_grok_shell::sampling::ConversationItem;
+use xai_grok_shell::session::info::Info;
+use xai_grok_shell::session::storage::{JsonlStorageAdapter, StorageAdapter};
+use xai_grok_test_support::MockModelEntry;
+
+const RULES: &str = "Name every file you change. RULES-SENTINEL-5e2a";
+
+/// The block the plan template appended to its prompt until it was removed.
+const LEGACY_BROWSER_BLOCK: &str = "\n\n<browser_verification>\n\
+When your work changes anything a user sees or interacts with in a web app (UI components, layout, styling, routing, or the state and data that pages render), you MUST verify your work in the browser before finishing, whenever browser tools are available.\n\
+\n\
+Verifying means more than confirming that the changed screen renders:\n\
+1. Exercise the feature you changed end to end, interacting with it the way a user would.\n\
+2. Visit every page and route that shares the state, data, or components you touched, and confirm the application still behaves consistently everywhere.\n\
+3. Actively hunt for regressions in existing behavior; do not stop at the happy path.\n\
+4. When layout or styling changed, check both desktop and mobile viewport sizes.\n\
+\n\
+If verification reveals a problem, fix it and verify again before ending your turn.\n\
+</browser_verification>";
+
+/// The session's `system_prompt.txt`, once it exists; the sessions dir name encodes the cwd, so we scan for it.
+async fn saved_system_prompt(session_id: &str) -> String {
+    let sessions = std::path::PathBuf::from(std::env::var("GROK_HOME").expect("GROK_HOME set"))
+        .join("sessions");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let found = std::fs::read_dir(&sessions).ok().and_then(|dirs| {
+            dirs.filter_map(|e| Some(e.ok()?.path().join(session_id).join("system_prompt.txt")))
+                .find(|p| p.exists())
+        });
+        if let Some(path) = found {
+            return std::fs::read_to_string(path).expect("read system_prompt.txt");
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{session_id}: system_prompt.txt never written"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+async fn seed_session(cwd: &std::path::Path, id: &str, head: &str) -> Info {
+    let info = Info {
+        id: acp::SessionId::new(id),
+        cwd: cwd.to_string_lossy().into_owned(),
+    };
+    let storage = JsonlStorageAdapter::new();
+    storage
+        .init_session(&info, acp::ModelId::new("test-model"))
+        .await
+        .expect("init session");
+    for item in [
+        ConversationItem::system(head.to_owned()),
+        ConversationItem::user("hello"),
+        ConversationItem::assistant("Hi."),
+    ] {
+        storage
+            .append_chat_message(&info, &item)
+            .await
+            .expect("append message");
+    }
+    info
+}
+
+/// The last request body that sent the turn's `marker` to the model.
+fn turn_body(server: &xai_grok_test_support::MockInferenceServer, marker: &str) -> String {
+    server
+        .requests()
+        .into_iter()
+        .filter(|r| r.path == "/v1/chat/completions" || r.path == "/v1/responses")
+        .filter_map(|r| r.body.map(|b| b.to_string()))
+        .rfind(|body| body.contains(marker))
+        .unwrap_or_else(|| panic!("no request carried {marker}"))
+}
+
+#[test]
+fn rules_saved_under_the_pre_change_template_survive_resume_and_a_model_switch() {
+    run_agent_test_with_models(
+        vec![
+            MockModelEntry::new("test-model"),
+            MockModelEntry::new("other-model"),
+        ],
+        |cwd, server| async move {
+            let (conn, _init) = connect_and_auth(AutoApproveClient, "test-client").await;
+            let fresh = new_session(&conn, &cwd).await;
+            let base = saved_system_prompt(&fresh.0).await;
+
+            for (id, saved_base) in [
+                ("current-template-session", base.clone()),
+                ("legacy-template-session", format!("{base}{LEGACY_BROWSER_BLOCK}")),
+            ] {
+                let head = format!("{saved_base}\n\n<human_rules>\n{RULES}\n</human_rules>");
+                let info = seed_session(&cwd, id, &head).await;
+                tokio::time::timeout(
+                    RPC_TIMEOUT,
+                    conn.load_session(acp::LoadSessionRequest::new(
+                        info.id.clone(),
+                        cwd.to_path_buf(),
+                    )),
+                )
+                .await
+                .expect("session/load timed out")
+                .expect("session/load failed");
+                assert_eq!(
+                    saved_system_prompt(id).await,
+                    head,
+                    "{id}: resume keeps the saved head byte for byte"
+                );
+
+                tokio::time::timeout(
+                    RPC_TIMEOUT,
+                    conn.set_session_model(acp::SetSessionModelRequest::new(
+                        info.id.clone(),
+                        acp::ModelId::new("other-model"),
+                    )),
+                )
+                .await
+                .expect("session/set_model timed out")
+                .expect("session/set_model failed");
+
+                let marker = format!("after the switch in {id}");
+                prompt_turn(&conn, &info.id, &marker).await;
+                let body = turn_body(&server, &marker);
+                assert!(
+                    body.contains("other-model"),
+                    "{id}: the turn goes to the new model"
+                );
+                assert!(
+                    body.contains(RULES),
+                    "{id}: the saved rules reach the model after the switch"
+                );
+            }
+        },
+    );
+}

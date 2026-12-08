@@ -285,6 +285,10 @@ required-features = ["test-support"]
 name = "stored_api_key"
 required-features = ["test-support"]
 
+[[test]]
+name = "resumed_human_rules"
+required-features = ["test-support"]
+
 [lints]
 workspace = true
 

@@ -933,16 +933,11 @@ pub(crate) async fn spawn_session_actor(
         if startup_hints.preserve_inherited_system {
             return None;
         }
+        // Read without matching today's base: the head may have been saved under an older template
         match conversation.first() {
             Some(ConversationItem::System(sys)) => {
-                crate::agent::mvp_agent::system_prompt::extract_verified_human_rules(
-                    &sys.content,
-                    &[
-                        base_system_prompt.as_str(),
-                        xai_grok_agent::prompt::template::COMPACT_SYSTEM_PROMPT,
-                    ],
-                )
-                .map(std::sync::Arc::<str>::from)
+                crate::agent::mvp_agent::system_prompt::extract_human_rules(&sys.content)
+                    .map(std::sync::Arc::<str>::from)
             }
             _ => None,
         }
