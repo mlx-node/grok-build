@@ -293,6 +293,10 @@ required-features = ["test-support"]
 name = "supports_images_cache_upgrade"
 required-features = ["test-support"]
 
+[[test]]
+name = "mcp_tool_call_id_meta"
+required-features = ["test-support"]
+
 [lints]
 workspace = true
 

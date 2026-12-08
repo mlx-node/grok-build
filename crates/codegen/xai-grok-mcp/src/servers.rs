@@ -1698,6 +1698,9 @@ impl McpTool {
     }
 }
 
+/// The `tools/call` `_meta` key naming the ACP tool call the call runs for, so a client can bind a grant to that exact call.
+pub const TOOL_CALL_ID_META_KEY: &str = "x.ai/toolCallId";
+
 /// MCP tool wrapper for runtime dispatch.
 ///
 /// MCP tools are already untyped (JSON in, JSON out), so they implement `xai_tool_runtime::Tool` directly instead of going through typed wrappers.
@@ -1751,7 +1754,7 @@ impl xai_tool_runtime::Tool for McpErasedTool {
 
     async fn run(
         &self,
-        _ctx: xai_tool_runtime::ToolCallContext,
+        ctx: xai_tool_runtime::ToolCallContext,
         raw: serde_json::Value,
     ) -> Result<ToolOutput, xai_tool_runtime::ToolError> {
         let call_span = xai_grok_telemetry::region::Region::from_span(tracing::info_span!(
@@ -1794,6 +1797,7 @@ impl xai_tool_runtime::Tool for McpErasedTool {
             .try_call_tool(
                 &client,
                 &raw,
+                ctx.call_id.as_str(),
                 &mut reconnect_attempted,
                 &mut is_timeout,
                 ew,
@@ -1816,6 +1820,7 @@ impl xai_tool_runtime::Tool for McpErasedTool {
                     self.try_call_tool(
                         &client,
                         &raw,
+                        ctx.call_id.as_str(),
                         &mut reconnect_attempted,
                         &mut is_timeout,
                         ew,
@@ -1930,10 +1935,12 @@ impl McpErasedTool {
     /// Dispatch one `tools/call`, driving SEP-2322 multi round-trip requests (protocol 2026-07-28).
     /// The user-facing input gathering between rounds is deliberately not on the clock
     /// rounds that carry `inputRequests` are interactive re-prompts, capped by count ([`rmcp::model::DEFAULT_MRTR_MAX_ROUNDS`]); rounds carrying only `requestState` mean an out-of-band interaction (URL elicitation) is still pending server-side, so they are polled with capped backoff and bounded by [`MRTR_PENDING_STATE_TIMEOUT`] instead — a browser flow takes minutes, not rounds.
+    #[allow(clippy::too_many_arguments)]
     async fn try_call_tool(
         &self,
         client: &Arc<McpClient>,
         raw: &serde_json::Value,
+        tool_call_id: &str,
         reconnect_attempted: &mut bool,
         is_timeout: &mut bool,
         ew: &xai_grok_session_events::EventWriter,
@@ -1943,6 +1950,9 @@ impl McpErasedTool {
         let timeout_duration = std::time::Duration::from_secs(tool_timeout);
         let mut params = CallToolRequestParams::new(self.tool.name.clone());
         params.arguments = raw.as_object().cloned();
+        let mut meta = rmcp::model::RequestMetaObject::new();
+        meta.insert(TOOL_CALL_ID_META_KEY.to_owned(), tool_call_id.into());
+        params.meta = Some(meta);
 
         let call = client.request_tracker.begin_request();
         let mut input_rounds = 0usize;
