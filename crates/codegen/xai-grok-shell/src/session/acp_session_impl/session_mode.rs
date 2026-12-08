@@ -46,14 +46,16 @@ impl SessionActor {
         session_mode_id: acp::SessionModeId,
     ) -> Result<(), acp::Error> {
         use xai_grok_tools::types::SessionMode;
-        // A retired id with no custom definition loads no agent; reject it before the prompt or Plan state moves
+        // A retired id with no custom definition loads no agent; reject it before the prompt or Plan state moves.
+        // A retired browser id is refused even then: an untrusted project's same-name file must not stand in for it.
         if let Some(retired) =
             xai_grok_agent::config::retired_builtin_agent_name(session_mode_id.0.as_ref())
-            && xai_grok_agent::discovery::by_name_in_cwd(
-                session_mode_id.0.as_ref(),
-                self.tool_context.cwd.as_path(),
-            )
-            .is_none()
+            && (matches!(retired, "browser-use" | "browser_use")
+                || xai_grok_agent::discovery::by_name_in_cwd(
+                    session_mode_id.0.as_ref(),
+                    self.tool_context.cwd.as_path(),
+                )
+                .is_none())
         {
             return Err(acp::Error::invalid_params()
                 .data(crate::agent::mvp_agent::MvpAgent::retired_builtin_agent_error(retired)));

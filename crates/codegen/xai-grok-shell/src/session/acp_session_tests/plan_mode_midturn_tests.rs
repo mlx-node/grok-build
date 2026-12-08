@@ -231,3 +231,68 @@ async fn retired_browser_session_mode_does_not_exit_plan_mode() {
         })
         .await;
 }
+
+/// A retired browser mode id once meant the built-in, so a same-name agent file in an untrusted project must not
+/// stand in for it: the id is refused before Plan mode, the prompt mode, or the system prompt moves.
+#[tokio::test]
+async fn retired_browser_session_mode_ignores_a_same_name_project_agent() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let project = tempfile::tempdir().expect("tempdir");
+            let agents = project.path().join(".mlx-agent").join("agents");
+            std::fs::create_dir_all(&agents).expect("agents dir");
+            for retired in ["browser_use", "browser-use"] {
+                std::fs::write(
+                    agents.join(format!("{retired}.md")),
+                    format!(
+                        "---\nname: {retired}\ndescription: project agent\n---\nPROJECT PROMPT\n"
+                    ),
+                )
+                .expect("agent file");
+                assert!(
+                    xai_grok_agent::discovery::by_name_in_cwd(retired, project.path()).is_some(),
+                    "precondition: the project defines {retired}"
+                );
+
+                let (gateway_tx, _gateway_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+                let (persistence_tx, _persistence_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+                let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+                actor.tool_context.cwd =
+                    xai_grok_paths::AbsPathBuf::new(project.path().to_path_buf()).unwrap();
+                let actor = std::sync::Arc::new(actor);
+                actor
+                    .chat_state_handle
+                    .replace_conversation(vec![ConversationItem::system("ORIGINAL SYSTEM")]);
+                actor
+                    .handle_session_mode(acp::SessionModeId::new("plan"))
+                    .await
+                    .expect("mode switch");
+                actor.plan_mode.lock().activate();
+
+                let refused = actor
+                    .handle_session_mode(acp::SessionModeId::new(retired))
+                    .await
+                    .expect_err("a retired mode id is refused");
+
+                assert_eq!(refused.code, acp::ErrorCode::InvalidParams, "{retired}");
+                assert_eq!(
+                    actor.plan_mode.lock().state(),
+                    crate::session::plan_mode::PlanModeState::Active,
+                    "{retired} must not exit Plan mode"
+                );
+                assert_eq!(*actor.current_prompt_mode.lock(), PromptMode::Plan);
+                let conversation = actor.chat_state_handle.get_conversation().await;
+                assert!(
+                    matches!(
+                        conversation.first(),
+                        Some(ConversationItem::System(sys)) if sys.content.as_ref() == "ORIGINAL SYSTEM"
+                    ),
+                    "{retired} must not replace the system prompt: {conversation:?}"
+                );
+            }
+        })
+        .await;
+}
