@@ -668,6 +668,67 @@ async fn a_vision_route_sends_a_code_interpreter_image_and_strips_it_on_refusal(
         .await;
 }
 
+/// Chat Completions and Messages send a hosted call as a text summary, so its image never counts as sent there.
+#[tokio::test(flavor = "current_thread")]
+async fn a_code_interpreter_image_counts_as_sent_only_on_the_responses_wire() {
+    use xai_grok_sampling_types::ApiBackend;
+    for (backend, path, requests) in [
+        (ApiBackend::ChatCompletions, "/v1/chat/completions", 1),
+        (ApiBackend::Messages, "/v1/messages", 1),
+        (ApiBackend::Responses, "/v1/responses", 2),
+    ] {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let server = MockInferenceServer::start()
+                    .await
+                    .expect("mock inference server");
+                server.enqueue_response(path, too_large());
+                let (actor, seen) = actor_on(&server).await;
+                switch_to(&actor, &server, VISION).await;
+                let mut cfg = actor
+                    .chat_state_handle
+                    .get_sampling_config()
+                    .await
+                    .expect("test actor has sampling config");
+                cfg.api_backend = backend.clone();
+                actor.chat_state_handle.update_sampling_config(cfg);
+                seed_code_interpreter_history(&actor);
+
+                try_send(&actor, build(&actor, "req-code-413").await).await;
+
+                let bodies = bodies_at(&server, path);
+                assert_eq!(bodies.len(), requests, "{backend:?}: {bodies:?}");
+                let notes = seen.lock().clone();
+                if requests == 1 {
+                    assert!(
+                        !bodies[0].contains(CODE_IMAGE),
+                        "{backend:?}: the call goes as text: {}",
+                        bodies[0]
+                    );
+                    assert!(
+                        !notes.contains("left out of"),
+                        "{backend:?}: no strip note reaches the user: {notes}"
+                    );
+                } else {
+                    assert!(bodies[0].contains(CODE_IMAGE), "{}", bodies[0]);
+                    assert!(
+                        !bodies[1].contains(CODE_IMAGE) && bodies[1].contains("[image removed"),
+                        "{backend:?}: the retry carries the strip placeholder: {}",
+                        bodies[1]
+                    );
+                }
+                assert!(
+                    history_code_interpreter_outputs(&actor)
+                        .await
+                        .contains(CODE_IMAGE),
+                    "{backend:?}: saved history keeps the image"
+                );
+            })
+            .await;
+    }
+}
+
 /// The request keeps the model it was built for, so the verdict follows that model, not the one selected when
 /// the request leaves.
 #[tokio::test(flavor = "current_thread")]

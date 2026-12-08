@@ -149,7 +149,10 @@ pub(crate) async fn run_request_task(
         // The image verdict is made once, on this copy: a strip after a failure touches only the images it sent
         let mut attempt = request.clone();
         let prepared = client.apply_conversation_defaults(&mut attempt);
-        let sent_images = image_urls(&attempt.items);
+        let sent_images = image_urls(
+            &attempt.items,
+            matches!(client.api_backend(), ApiBackend::Responses),
+        );
         let outcome = match prepared {
             Ok(()) => {
                 run_one_attempt(
@@ -946,14 +949,17 @@ fn emit_retrying(
 }
 
 /// The image URLs in `items`, in the order a strip meets them.
-fn image_urls(items: &[ConversationItem]) -> Vec<Arc<str>> {
+/// Only the Responses wire replays a hosted call's outputs; the others send the call as a text summary.
+fn image_urls(items: &[ConversationItem], sends_hosted_outputs: bool) -> Vec<Arc<str>> {
     let mut urls = Vec::new();
     for item in items {
         let parts = match item {
             ConversationItem::User(user) => user.content.as_slice(),
             ConversationItem::ToolResult(result) => result.images.as_slice(),
             ConversationItem::BackendToolCall(call) => {
-                urls.extend(code_interpreter_image_urls(call));
+                if sends_hosted_outputs {
+                    urls.extend(code_interpreter_image_urls(call));
+                }
                 continue;
             }
             ConversationItem::System(_)
