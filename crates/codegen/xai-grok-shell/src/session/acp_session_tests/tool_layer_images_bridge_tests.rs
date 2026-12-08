@@ -407,11 +407,17 @@ fn noisy_png_b64() -> String {
     assert!(b64.len() > 1024, "payload must pass the extraction floor");
     b64
 }
-/// Points the actor at a catalog row that says the model takes no images.
-fn select_text_only_model(actor: &SessionActor) {
+/// Points the session's sampling config at a catalog row that says the model takes no images.
+async fn select_text_only_model(actor: &SessionActor) {
+    let mut cfg = actor
+        .chat_state_handle
+        .get_sampling_config()
+        .await
+        .expect("test actor has sampling config");
     let entry = crate::agent::config::ModelEntry::from_config_entry(
         &crate::agent::config::ModelEntryConfig {
             model: "text-only-model".into(),
+            base_url: cfg.base_url.clone(),
             context_window: std::num::NonZeroU64::new(200_000).unwrap(),
             supports_images: Some(false),
             ..Default::default()
@@ -423,7 +429,9 @@ fn select_text_only_model(actor: &SessionActor) {
     actor
         .selected_model_key
         .replace(Some(acp::ModelId::new("text-only-model")));
-    assert!(actor.current_model_is_text_only());
+    cfg.model = "text-only-model".to_string();
+    actor.chat_state_handle.update_sampling_config(cfg);
+    assert!(actor.next_route_is_text_only().await);
 }
 fn tool_result_has_image(conv: &[ConversationItem]) -> bool {
     conv.iter().any(|item| match item {
@@ -441,7 +449,7 @@ async fn handle_bridge_tool_success_text_only_model_omits_mcp_image() {
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
             let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
-            select_text_only_model(&actor);
+            select_text_only_model(&actor).await;
             let payload = vision_ok_png_b64();
             let parsed_args = serde_json::json!({});
             let followups = actor
@@ -487,7 +495,7 @@ async fn handle_bridge_tool_success_text_only_model_strips_inline_base64() {
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
             let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
-            select_text_only_model(&actor);
+            select_text_only_model(&actor).await;
             let payload = noisy_png_b64();
             let marker = format!("shot: data:image/png;base64,{payload} end");
             let parsed_args = serde_json::json!({});
@@ -534,7 +542,7 @@ async fn handle_bridge_tool_success_text_only_model_read_file_png_note() {
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
             let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
-            select_text_only_model(&actor);
+            select_text_only_model(&actor).await;
             let result = ToolRunResult {
                 output: ToolOutput::ReadFile(ReadFileOutput::ImageContent(ImageContent {
                     data: vision_ok_png_b64(),

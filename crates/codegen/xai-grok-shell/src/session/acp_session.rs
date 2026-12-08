@@ -1123,9 +1123,9 @@ pub(crate) struct SessionActor {
     /// Map presence owns the stream; a timeout clears the waiter without invalidating FIFO events already queued, and turn/cancel boundaries revoke abandoned ownership.
     pub(crate) turn_stream_drained:
         parking_lot::Mutex<std::collections::HashMap<xai_grok_sampler::RequestId, StreamOwnership>>,
-    /// Whether the catalog says the model of the config last pushed to the sampler takes no images.
-    /// Set with that push, so a request submitted after it can carry the verdict of the model it is really sent to.
-    pub(crate) sampler_model_text_only: std::cell::Cell<bool>,
+    /// Model and base URL of the config last pushed to the sampler.
+    /// The sampler sends a request to its own model on this base URL, or to this model when the request names none.
+    pub(crate) sampler_route: std::cell::RefCell<(String, String)>,
     /// Bounded record of sampler request ids revoked by `cancel_active_sampling_requests`.
     /// Lets late `BackendToolCallCompleted` events for a cancelled request be dropped without breaking unowned non-cancelled completions.
     pub(crate) cancelled_sampling_requests: parking_lot::Mutex<CancelledSamplingRequests>,

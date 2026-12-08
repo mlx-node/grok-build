@@ -45,14 +45,24 @@ impl DrainedToolSuccess {
 }
 
 impl SessionActor {
-    /// True only when the catalog says the session's current model takes no images.
-    /// An unknown model or a silent catalog row keeps images flowing.
-    pub(super) fn current_model_is_text_only(&self) -> bool {
-        self.selected_model_key
-            .borrow()
-            .as_ref()
-            .and_then(|key| self.models_manager.model_supports_images(key.0.as_ref()))
-            == Some(false)
+    /// Whether the catalog says a request goes to a model that takes no images.
+    /// The sampler keeps a request's own model and sends it to the last pushed base URL, so a model switch after the
+    /// request was built does not change where it goes.
+    pub(super) fn sent_route_is_text_only(&self, request_model: Option<&str>) -> bool {
+        let route = self.sampler_route.borrow();
+        let model = request_model.unwrap_or(route.0.as_str());
+        self.models_manager.route_takes_no_images(model, &route.1)
+    }
+
+    /// The same verdict for the next request, which is built from the session's sampling config.
+    pub(super) async fn next_route_is_text_only(&self) -> bool {
+        self.chat_state_handle
+            .get_sampling_config()
+            .await
+            .is_some_and(|cfg| {
+                self.models_manager
+                    .route_takes_no_images(&cfg.model, &cfg.base_url)
+            })
     }
 }
 

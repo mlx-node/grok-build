@@ -269,7 +269,7 @@ async fn persist_ack_waits_for_disk_flush_before_success() {
                 stream_apply_span: parking_lot::Mutex::new(None),
                 current_turn_span_id: parking_lot::Mutex::new(None),
                 turn_stream_drained: parking_lot::Mutex::new(std::collections::HashMap::new()),
-                sampler_model_text_only: std::cell::Cell::new(false),
+                sampler_route: Default::default(),
                 cancelled_sampling_requests: Default::default(),
                 pending_image_strip: parking_lot::Mutex::new(std::collections::HashMap::new()),
                 image_strip_rewrite_barrier: ImageStripRewriteBarrier::new(),
@@ -656,7 +656,7 @@ async fn cancel_running_task_teardown_clears_running_and_pending_work() {
                 turn_stream_drained: parking_lot::Mutex::new(
                     std::collections::HashMap::new(),
                 ),
-                sampler_model_text_only: std::cell::Cell::new(false),
+                sampler_route: Default::default(),
                 cancelled_sampling_requests: Default::default(),
                 pending_image_strip: parking_lot::Mutex::new(
                     std::collections::HashMap::new(),
@@ -2165,7 +2165,7 @@ async fn cancel_propagates_to_sampler_handle_so_no_further_emission() {
                 turn_stream_drained: parking_lot::Mutex::new(
                     std::collections::HashMap::new(),
                 ),
-                sampler_model_text_only: std::cell::Cell::new(false),
+                sampler_route: Default::default(),
                 cancelled_sampling_requests: Default::default(),
                 pending_image_strip: parking_lot::Mutex::new(
                     std::collections::HashMap::new(),

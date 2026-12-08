@@ -2787,7 +2787,7 @@ impl SessionActor {
         use xai_grok_tools::util::base64_images::{
             IMAGE_CONTENT_PLACEHOLDER, IMAGE_OMITTED_NO_VISION,
         };
-        let text_only = self.current_model_is_text_only();
+        let text_only = self.next_route_is_text_only().await;
         let mut prompt_text = prompt_text;
         let mut inline_images: Vec<ContentPart> = Vec::new();
         let extraction = if !self.is_cursor_harness()

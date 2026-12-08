@@ -424,24 +424,39 @@ fn model_show_model_fingerprint_reads_catalog_flag() {
     assert!(mgr.model_show_model_fingerprint("enterprise-key"));
 }
 #[test]
-fn model_supports_images_reads_catalog_flag() {
+fn route_takes_no_images_reads_rows_for_the_wire_model_and_base_url() {
     let mgr = test_manager();
-    let mut text_only = make_model_entry("text-slug");
-    text_only.info.supports_images = Some(false);
-    mgr.insert_test_entry("text-key", text_only);
-    let mut vision = make_model_entry("vision-model");
-    vision.info.supports_images = Some(true);
-    mgr.insert_test_entry("vision-model", vision);
-    mgr.insert_test_entry("silent-model", make_model_entry("silent-model"));
-    assert_eq!(mgr.model_supports_images("text-key"), Some(false));
-    assert_eq!(
-        mgr.model_supports_images("text-slug"),
-        Some(false),
-        "slug lookup must resolve to the catalog key and read the flag",
+    let row = |model: &str, base_url: &str, supports_images: Option<bool>| {
+        let mut entry = make_model_entry(model);
+        entry.info.base_url = base_url.to_string();
+        entry.info.supports_images = supports_images;
+        entry
+    };
+    mgr.insert_test_entry("text-key", row("text-slug", "http://a/v1", Some(false)));
+    mgr.insert_test_entry(
+        "vision-model",
+        row("vision-model", "http://a/v1", Some(true)),
     );
-    assert_eq!(mgr.model_supports_images("vision-model"), Some(true));
-    assert_eq!(mgr.model_supports_images("silent-model"), None);
-    assert_eq!(mgr.model_supports_images("missing-model"), None);
+    mgr.insert_test_entry("silent-model", row("silent-model", "http://a/v1", None));
+    mgr.insert_test_entry("shared-a", row("shared", "http://a/v1", Some(false)));
+    mgr.insert_test_entry("shared-b", row("shared", "http://b/v1", Some(true)));
+    assert!(
+        mgr.route_takes_no_images("text-slug", "http://a/v1/"),
+        "the wire name on its own base URL reads the row's flag"
+    );
+    assert!(
+        !mgr.route_takes_no_images("text-key", "http://a/v1"),
+        "a catalog key is not a wire name"
+    );
+    assert!(!mgr.route_takes_no_images("vision-model", "http://a/v1"));
+    assert!(!mgr.route_takes_no_images("silent-model", "http://a/v1"));
+    assert!(!mgr.route_takes_no_images("missing-model", "http://a/v1"));
+    assert!(
+        !mgr.route_takes_no_images("text-slug", "http://b/v1"),
+        "another endpoint is another route"
+    );
+    assert!(mgr.route_takes_no_images("shared", "http://a/v1"));
+    assert!(!mgr.route_takes_no_images("shared", "http://b/v1"));
 }
 #[test]
 fn reasoning_effort_helpers_resolve_wire_name_to_catalog_key() {

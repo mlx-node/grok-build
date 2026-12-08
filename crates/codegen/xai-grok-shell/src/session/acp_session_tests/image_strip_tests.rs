@@ -89,7 +89,7 @@ fn own_request(actor: &SessionActor, request_id: &RequestId) {
     actor.turn_stream_drained.lock().insert(
         request_id.clone(),
         crate::session::acp_session::StreamOwnership {
-            text_only: actor.sampler_model_text_only.get(),
+            text_only: actor.sent_route_is_text_only(None),
             ..crate::session::acp_session::StreamOwnership::with_waiter(Some(tx))
         },
     );
@@ -924,29 +924,19 @@ async fn multi_image_blame_is_judged_on_unique_urls() {
         .await;
 }
 
-/// Points the actor at a catalog row with this image support; `None` leaves the session with no catalog row.
-fn select_model_images(actor: &SessionActor, supports_images: Option<bool>) {
-    let Some(supports) = supports_images else {
-        actor.selected_model_key.replace(None);
-        return;
+const TEST_BASE_URL: &str = "http://localhost";
+
+/// Switches the actor to a catalog row with this image support; `None` switches to a model with no catalog row.
+async fn select_model_images(actor: &SessionActor, supports_images: Option<bool>) {
+    let id = match supports_images {
+        Some(true) => "vision-model",
+        Some(false) => "text-only-model",
+        None => "uncatalogued-model",
     };
-    let id = if supports {
-        "vision-model"
-    } else {
-        "text-only-model"
-    };
-    let entry = crate::agent::config::ModelEntry::from_config_entry(
-        &crate::agent::config::ModelEntryConfig {
-            model: id.into(),
-            context_window: std::num::NonZeroU64::new(200_000).unwrap(),
-            supports_images: Some(supports),
-            ..Default::default()
-        },
-    );
-    actor.models_manager.insert_test_entry(id, entry);
-    actor
-        .selected_model_key
-        .replace(Some(acp::ModelId::new(id)));
+    if let Some(supports) = supports_images {
+        add_catalog_row(actor, id, supports, TEST_BASE_URL);
+    }
+    switch_route(actor, id, TEST_BASE_URL).await;
 }
 
 /// Catalog image support, strip reason, stripped URLs, expected verdict.
@@ -988,11 +978,11 @@ async fn should_defer_image_strip_table() {
                 (Some(true), StripReason::ServerRejected, &two, false),
             ];
             for (supports_images, reason, urls, expected) in cases {
-                select_model_images(&actor, supports_images);
+                select_model_images(&actor, supports_images).await;
                 actor.prepare_sampler_for_turn().await;
                 assert_eq!(
                     SessionActor::should_defer_image_strip(
-                        actor.sampler_model_text_only.get(),
+                        actor.sent_route_is_text_only(None),
                         urls,
                         &reason
                     ),
@@ -1014,7 +1004,7 @@ async fn assert_text_only_heuristic_strip_persists(urls: &[&str]) {
             let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
-            select_model_images(&actor, Some(false));
+            select_model_images(&actor, Some(false)).await;
             for url in urls {
                 seed_image(&actor, url).await;
             }
@@ -1088,10 +1078,10 @@ async fn model_switch_mid_request_to_text_only_keeps_strip_request_local() {
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
             seed_image(&actor, SECOND_IMAGE_URI).await;
-            select_model_images(&actor, Some(true));
+            select_model_images(&actor, Some(true)).await;
             let rid = RequestId::from("req-vision-then-switch");
             submit_request(&actor, &rid).await;
-            select_model_images(&actor, Some(false));
+            select_model_images(&actor, Some(false)).await;
 
             actor
                 .handle_sampling_event(images_stripped(
@@ -1136,10 +1126,10 @@ async fn model_switch_mid_request_to_vision_still_persists_text_only_strip() {
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
             seed_image(&actor, SECOND_IMAGE_URI).await;
-            select_model_images(&actor, Some(false));
+            select_model_images(&actor, Some(false)).await;
             let rid = RequestId::from("req-text-only-then-switch");
             submit_request(&actor, &rid).await;
-            select_model_images(&actor, Some(true));
+            select_model_images(&actor, Some(true)).await;
 
             actor
                 .handle_sampling_event(images_stripped(
@@ -1187,13 +1177,13 @@ async fn model_switch_after_drain_timeout_keeps_text_only_strip_admitted() {
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
             seed_image(&actor, SECOND_IMAGE_URI).await;
-            select_model_images(&actor, Some(false));
+            select_model_images(&actor, Some(false)).await;
             let rid = RequestId::from("req-text-only-timed-out");
             submit_request(&actor, &rid).await;
             actor.mark_stream_drain_timed_out(&rid);
             actor.retain_timed_out_image_strips_for_new_turn();
             actor.turn_stream_drained.lock().clear();
-            select_model_images(&actor, Some(true));
+            select_model_images(&actor, Some(true)).await;
 
             actor
                 .handle_sampling_event(images_stripped(
@@ -1215,6 +1205,173 @@ async fn model_switch_after_drain_timeout_keeps_text_only_strip_admitted() {
                 "the placeholder must admit the late text-only strip: {conv:?}"
             );
             assert!(actor.pending_image_strip.lock().is_empty());
+        })
+        .await;
+}
+
+/// Every gateway message as debug text; the ones that wait for an ack are answered so a real turn never blocks.
+fn collect_gateway(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<xai_acp_lib::AcpClientMessage>,
+) -> Arc<parking_lot::Mutex<String>> {
+    let seen = Arc::new(parking_lot::Mutex::new(String::new()));
+    let sink = Arc::clone(&seen);
+    tokio::task::spawn_local(async move {
+        while let Some(msg) = rx.recv().await {
+            sink.lock().push_str(&format!("{msg:?}\n"));
+            if let xai_acp_lib::AcpClientMessage::SessionNotification(args) = msg {
+                let _ = args.response_tx.send(Ok(()));
+            }
+        }
+    });
+    seen
+}
+
+/// A session whose sampler talks to `server`, with the production event drainer.
+async fn actor_on_mock_server(
+    server: &xai_grok_test_support::MockInferenceServer,
+) -> (Arc<SessionActor>, Arc<parking_lot::Mutex<String>>) {
+    let (event_tx, mut event_rx) =
+        tokio::sync::mpsc::unbounded_channel::<xai_grok_sampler::SamplingEvent>();
+    let sampler = xai_grok_sampler::SamplerActor::spawn(
+        xai_grok_sampler::SamplerConfig {
+            base_url: server.url(),
+            model: "test".to_string(),
+            api_backend: xai_grok_sampler::ApiBackend::Responses,
+            context_window: 256_000,
+            max_retries: Some(5),
+            idle_timeout_secs: Some(30),
+            ..Default::default()
+        },
+        xai_grok_sampler::RetryPolicy {
+            max_retries: 5,
+            ..Default::default()
+        },
+        event_tx,
+    );
+    let (gateway_tx, gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+    let seen = collect_gateway(gateway_rx);
+    let (persistence_tx, mut persistence_rx) =
+        tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+    tokio::task::spawn_local(async move {
+        while let Some(msg) = persistence_rx.recv().await {
+            if let PersistenceMsg::FlushAndAck { respond_to } = msg {
+                let _ = respond_to.send(Ok(()));
+            }
+        }
+    });
+    let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+    actor.sampler_handle = sampler;
+    actor.max_retries = 5;
+    let actor = Arc::new(actor);
+    let drainer = Arc::clone(&actor);
+    tokio::task::spawn_local(async move {
+        while let Some(event) = event_rx.recv().await {
+            drainer.handle_sampling_event(event).await;
+        }
+    });
+    (actor, seen)
+}
+
+fn add_catalog_row(actor: &SessionActor, id: &str, supports_images: bool, base_url: &str) {
+    let entry = crate::agent::config::ModelEntry::from_config_entry(
+        &crate::agent::config::ModelEntryConfig {
+            model: id.into(),
+            base_url: base_url.into(),
+            context_window: std::num::NonZeroU64::new(200_000).unwrap(),
+            supports_images: Some(supports_images),
+            ..Default::default()
+        },
+    );
+    actor.models_manager.insert_test_entry(id, entry);
+}
+
+/// What a model switch changes for routing: the selected catalog key and the session's sampling config.
+async fn switch_route(actor: &SessionActor, id: &str, base_url: &str) {
+    actor
+        .selected_model_key
+        .replace(Some(acp::ModelId::new(id)));
+    let mut cfg = actor
+        .chat_state_handle
+        .get_sampling_config()
+        .await
+        .expect("test actor has sampling config");
+    cfg.model = id.to_string();
+    cfg.base_url = base_url.to_string();
+    cfg.api_backend = xai_grok_sampling_types::ApiBackend::Responses;
+    actor.chat_state_handle.update_sampling_config(cfg);
+}
+
+/// The request keeps the model it was built with; a switch to a text-only model before the config push must not
+/// make the vision request's 413 strip a history rewrite.
+#[tokio::test(flavor = "current_thread")]
+async fn switch_after_request_build_judges_the_strip_by_the_model_sent() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock inference server");
+            server.enqueue_response(
+                "/v1/responses",
+                xai_grok_test_support::ScriptedResponse::text(413, "request entity too large"),
+            );
+            let (actor, seen) = actor_on_mock_server(&server).await;
+            add_catalog_row(&actor, "vision-model", true, &server.url());
+            add_catalog_row(&actor, "text-only-model", false, &server.url());
+            switch_route(&actor, "vision-model", &server.url()).await;
+            seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
+            let request = actor
+                .chat_state_handle
+                .build_request(
+                    Vec::new(),
+                    None,
+                    actor.session_id_string(),
+                    "req-built-for-vision".to_string(),
+                )
+                .await
+                .expect("chat state actor should be alive");
+            switch_route(&actor, "text-only-model", &server.url()).await;
+
+            let mut budget = actor.rate_limit_wait_budget(None);
+            actor
+                .run_turn_via_sampler(
+                    request,
+                    &mut budget,
+                    transient_state(0, false),
+                    false,
+                    TurnParkState::Fresh,
+                )
+                .await
+                .expect("the stripped retry succeeds");
+
+            let sent: Vec<String> = server
+                .requests()
+                .into_iter()
+                .filter(|r| r.path == "/v1/responses")
+                .map(|r| {
+                    r.body
+                        .as_ref()
+                        .and_then(|b| b.get("model"))
+                        .and_then(|m| m.as_str())
+                        .unwrap_or_default()
+                        .to_string()
+                })
+                .collect();
+            assert_eq!(
+                sent.first().map(String::as_str),
+                Some("vision-model"),
+                "the request goes to the model it was built for: {sent:?}"
+            );
+            let conv = actor.chat_state_handle.get_conversation().await;
+            assert!(
+                conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI),
+                "a strip of a request sent to a vision model stays request-local: {conv:?}"
+            );
+            let notes = seen.lock().clone();
+            assert!(
+                notes.contains("left out of the retry"),
+                "the user hears the request-local note, sent: {notes}"
+            );
         })
         .await;
 }

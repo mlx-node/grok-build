@@ -640,10 +640,23 @@ impl ModelsManager {
             .unwrap_or(false)
     }
 
-    /// What the catalog says about image input for this model; `None` when the row is missing or silent.
-    pub(crate) fn model_supports_images(&self, model_id: &str) -> Option<bool> {
-        self.with_catalog_entry(model_id, |e| e.info().supports_images)
-            .flatten()
+    /// Whether every catalog row that sends `model` (a wire name) to `base_url` says it takes no images.
+    /// No such row, or a silent one, keeps images flowing.
+    pub(crate) fn route_takes_no_images(&self, model: &str, base_url: &str) -> bool {
+        let base_url = base_url.trim_end_matches('/');
+        let cat = self.inner.catalog.read();
+        let mut rows = cat
+            .models
+            .values()
+            .filter(|e| {
+                e.info().has_model_id(model)
+                    && (e.info().base_url.trim_end_matches('/') == base_url
+                        || e.api_base_url
+                            .as_deref()
+                            .is_some_and(|u| u.trim_end_matches('/') == base_url))
+            })
+            .peekable();
+        rows.peek().is_some() && rows.all(|e| e.info().supports_images == Some(false))
     }
 
     pub(crate) fn prompt_suggest_model_pin(&self) -> crate::config::PromptSuggestModelPin {
