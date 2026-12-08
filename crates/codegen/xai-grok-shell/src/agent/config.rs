@@ -4529,6 +4529,7 @@ pub(crate) fn sampling_config_for_model(
         compaction_at_tokens: info.compaction_at_tokens,
         doom_loop_recovery: None,
         extra_body_effort_gate: None,
+        image_gate: None,
         header_injector: None,
     }
 }

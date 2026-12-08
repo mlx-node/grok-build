@@ -117,6 +117,11 @@ pub struct SamplerConfig {
     #[serde(skip)]
     pub extra_body_effort_gate: Option<SharedExtraBodyEffortGate>,
 
+    /// mlx-node fork: asked as each request leaves, with its model and this `base_url`.
+    /// `None` sends images as they are.
+    #[serde(skip)]
+    pub image_gate: Option<SharedImageGate>,
+
     /// Per-request header injector (e.g. OTel traceparent). Called in `post()`.
     #[serde(skip)]
     pub header_injector: Option<SharedHeaderInjector>,
@@ -161,6 +166,7 @@ impl Default for SamplerConfig {
             compaction_at_tokens: None,
             doom_loop_recovery: None,
             extra_body_effort_gate: None,
+            image_gate: None,
             header_injector: None,
         }
     }
@@ -208,6 +214,13 @@ pub trait ExtraBodyEffortGate: Send + Sync + std::fmt::Debug {
 }
 
 pub type SharedExtraBodyEffortGate = std::sync::Arc<dyn ExtraBodyEffortGate>;
+
+/// mlx-node fork: whether the model listing says `model` at `base_url` takes no images.
+pub trait ImageGate: Send + Sync + std::fmt::Debug {
+    fn takes_no_images(&self, model: &str, base_url: &str) -> bool;
+}
+
+pub type SharedImageGate = std::sync::Arc<dyn ImageGate>;
 
 /// Retry knobs for the sampler's internal transport-error retry loop.
 #[derive(Debug, Clone, Serialize, Deserialize)]

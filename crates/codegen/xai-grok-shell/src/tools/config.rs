@@ -195,6 +195,7 @@ impl ShellToolsetConfig {
             compaction_at_tokens: None,
             doom_loop_recovery: None,
             extra_body_effort_gate: None,
+            image_gate: None,
             header_injector: None,
         };
         let mut toolset = base.unwrap_or_else(|| Self {

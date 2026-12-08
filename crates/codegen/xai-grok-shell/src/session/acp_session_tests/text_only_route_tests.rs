@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use super::support::*;
 use super::*;
+use xai_grok_sampler::IMAGE_OMITTED_NO_VISION;
 use xai_grok_sampling_types::conversation::{AssistantItem, ToolCall};
 use xai_grok_sampling_types::{ContentPart, ConversationItem};
 use xai_grok_test_support::{
@@ -34,10 +35,33 @@ fn collect_gateway(
     seen
 }
 
+/// A catalog row for model `id` on the server's base URL.
+fn catalog_row(
+    server: &MockInferenceServer,
+    id: &str,
+    supports_images: Option<bool>,
+) -> crate::agent::config::ModelEntry {
+    crate::agent::config::ModelEntry::from_config_entry(&crate::agent::config::ModelEntryConfig {
+        model: id.into(),
+        base_url: server.url(),
+        context_window: std::num::NonZeroU64::new(200_000).unwrap(),
+        supports_images,
+        ..Default::default()
+    })
+}
+
 /// A session whose sampler talks to `server` through the production event drainer, with one catalog row per
 /// image verdict on the server's base URL.
 async fn actor_on(
     server: &MockInferenceServer,
+) -> (Arc<SessionActor>, Arc<parking_lot::Mutex<String>>) {
+    actor_gated_on(server, None).await
+}
+
+/// [`actor_on`] whose turn requests wait for a permit from `sampling_gate`, as a subagent's do.
+async fn actor_gated_on(
+    server: &MockInferenceServer,
+    sampling_gate: Option<Arc<tokio::sync::Semaphore>>,
 ) -> (Arc<SessionActor>, Arc<parking_lot::Mutex<String>>) {
     let (event_tx, mut event_rx) =
         tokio::sync::mpsc::unbounded_channel::<xai_grok_sampler::SamplingEvent>();
@@ -58,21 +82,15 @@ async fn actor_on(
     let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
     let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
     actor.sampler_handle = sampler;
+    actor.sampling_gate = sampling_gate;
     for (id, supports_images) in [
         (TEXT_ONLY, Some(false)),
         (VISION, Some(true)),
         (SILENT, None),
     ] {
-        let entry = crate::agent::config::ModelEntry::from_config_entry(
-            &crate::agent::config::ModelEntryConfig {
-                model: id.into(),
-                base_url: server.url(),
-                context_window: std::num::NonZeroU64::new(200_000).unwrap(),
-                supports_images,
-                ..Default::default()
-            },
-        );
-        actor.models_manager.insert_test_entry(id, entry);
+        actor
+            .models_manager
+            .insert_test_entry(id, catalog_row(server, id, supports_images));
     }
     let actor = Arc::new(actor);
     let drainer = Arc::clone(&actor);
@@ -162,10 +180,15 @@ async fn send(actor: &Arc<SessionActor>, request: ConversationRequest) {
 
 /// The body of every turn request the server got, in order.
 fn turn_bodies(server: &MockInferenceServer) -> Vec<String> {
+    bodies_at(server, "/v1/responses")
+}
+
+/// The body of every request the server got on `path`, in order.
+fn bodies_at(server: &MockInferenceServer, path: &str) -> Vec<String> {
     server
         .requests()
         .into_iter()
-        .filter(|r| r.path == "/v1/responses")
+        .filter(|r| r.path == path)
         .map(|r| r.body.map(|b| b.to_string()).unwrap_or_default())
         .collect()
 }
@@ -408,6 +431,149 @@ async fn a_switch_after_the_build_judges_images_by_the_model_sent() {
                 bodies[1]
             );
             assert_no_image(&bodies[1], "built for the text-only model");
+        })
+        .await;
+}
+
+/// Compaction sends the history through a client of its own, on either wire format; that copy carries no image
+/// to a text-only route either. The summary is refused so the history stays, and it still holds every image.
+#[tokio::test(flavor = "current_thread")]
+async fn compaction_on_a_text_only_route_sends_no_image() {
+    for (backend, path) in [
+        (
+            xai_grok_sampling_types::ApiBackend::Responses,
+            "/v1/responses",
+        ),
+        (
+            xai_grok_sampling_types::ApiBackend::ChatCompletions,
+            "/v1/chat/completions",
+        ),
+    ] {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let server = MockInferenceServer::start()
+                    .await
+                    .expect("mock inference server");
+                server.enqueue_response(
+                    path,
+                    ScriptedResponse::json(400, serde_json::json!({"error": "summary refused"})),
+                );
+                let (actor, _) = actor_on(&server).await;
+                switch_to(&actor, &server, TEXT_ONLY).await;
+                let mut cfg = actor
+                    .chat_state_handle
+                    .get_sampling_config()
+                    .await
+                    .expect("test actor has sampling config");
+                cfg.api_backend = backend.clone();
+                actor.chat_state_handle.update_sampling_config(cfg);
+                seed_history(&actor, &[USER_IMAGE]);
+
+                let _ = actor
+                    .run_compact_only(
+                        super::compaction::AutoCompactTriggerInfo {
+                            tokens_used: 180_000,
+                            context_window: 200_000,
+                            percentage: 90,
+                            reason_override: None,
+                        },
+                        false,
+                    )
+                    .await;
+
+                let bodies = bodies_at(&server, path);
+                assert!(!bodies.is_empty(), "{backend:?}: compaction sent a request");
+                for body in &bodies {
+                    assert_no_image(body, &format!("{backend:?} compaction"));
+                }
+                assert_eq!(history_images(&actor).await, [USER_IMAGE, TOOL_IMAGE]);
+            })
+            .await;
+    }
+}
+
+/// The verdict is taken when the request leaves, after the wait for a sampling permit: a catalog change during
+/// the wait decides, in both directions.
+#[tokio::test(flavor = "current_thread")]
+async fn a_catalog_change_while_the_request_waits_for_a_permit_decides() {
+    const FLIPPING: &str = "flipping-model";
+    for (at_build, at_send) in [(Some(false), Some(true)), (Some(true), Some(false))] {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let server = MockInferenceServer::start()
+                    .await
+                    .expect("mock inference server");
+                let gate = Arc::new(tokio::sync::Semaphore::new(1));
+                let (actor, _) = actor_gated_on(&server, Some(Arc::clone(&gate))).await;
+                actor
+                    .models_manager
+                    .insert_test_entry(FLIPPING, catalog_row(&server, FLIPPING, at_build));
+                switch_to(&actor, &server, FLIPPING).await;
+                seed_history(&actor, &[USER_IMAGE]);
+                let request = build(&actor, "req-waits-for-permit").await;
+
+                let held = Arc::clone(&gate).acquire_owned().await.expect("permit");
+                let sender = Arc::clone(&actor);
+                let sent = tokio::task::spawn_local(async move { send(&sender, request).await });
+                for _ in 0..1_000 {
+                    if !actor.turn_stream_drained.lock().is_empty() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert!(
+                    !actor.turn_stream_drained.lock().is_empty(),
+                    "the request reached the permit wait"
+                );
+                tokio::task::yield_now().await;
+                assert!(
+                    turn_bodies(&server).is_empty(),
+                    "nothing left before the permit"
+                );
+                actor
+                    .models_manager
+                    .insert_test_entry(FLIPPING, catalog_row(&server, FLIPPING, at_send));
+                drop(held);
+                sent.await.expect("send task");
+
+                let bodies = turn_bodies(&server);
+                assert_eq!(bodies.len(), 1, "one request: {bodies:?}");
+                if at_send == Some(false) {
+                    assert_no_image(&bodies[0], "text-only when it left");
+                } else {
+                    assert_images(&bodies[0], "vision when it left");
+                }
+            })
+            .await;
+    }
+}
+
+/// A side call replays the history through its own client; on a text-only route it sends no image.
+#[tokio::test(flavor = "current_thread")]
+async fn a_side_call_on_a_text_only_route_sends_no_image() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let server = MockInferenceServer::start()
+                .await
+                .expect("mock inference server");
+            server.set_response("an answer");
+            let (actor, _) = actor_on(&server).await;
+            *actor.agent.borrow_mut() = test_agent_with_goal_tool().await;
+            switch_to(&actor, &server, TEXT_ONLY).await;
+            seed_history(&actor, &[USER_IMAGE]);
+
+            actor
+                .handle_side_question("what is in the picture?", Vec::new())
+                .await
+                .expect("the side question succeeds");
+
+            let bodies = turn_bodies(&server);
+            assert_eq!(bodies.len(), 1, "one side call: {bodies:?}");
+            assert_no_image(&bodies[0], "side call");
+            assert_eq!(history_images(&actor).await, [USER_IMAGE, TOOL_IMAGE]);
         })
         .await;
 }

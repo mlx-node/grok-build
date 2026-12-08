@@ -774,6 +774,7 @@ async fn read_parent_sampling_config(
                     .model_compaction_at_tokens(catalog_model_id.0.as_ref()),
                 doom_loop_recovery: ctx.sampling_config.doom_loop_recovery,
                 extra_body_effort_gate: Some(ctx.models_manager.extra_body_effort_gate()),
+                image_gate: None,
                 header_injector: ctx.sampling_config.header_injector.clone(),
             };
             let model_id = ctx.model_id.clone();

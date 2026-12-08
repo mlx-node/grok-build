@@ -182,48 +182,6 @@ fn error_after_stream_drain(
     }
 }
 
-/// Stands in for each image left out of a request to a model that takes no images.
-pub(crate) const IMAGE_OMITTED_NO_VISION: &str =
-    "[image omitted: the current model does not take images; its contents are unavailable]";
-
-/// Puts [`IMAGE_OMITTED_NO_VISION`] in place of every image in `items`.
-/// A tool result gets the note in its text: the wire formats read only images from its image list.
-fn omit_images(items: &mut [ConversationItem]) {
-    for item in items {
-        match item {
-            ConversationItem::User(user) => {
-                for part in &mut user.content {
-                    if matches!(part, ContentPart::Image { .. }) {
-                        *part = ContentPart::Text {
-                            text: Arc::<str>::from(IMAGE_OMITTED_NO_VISION),
-                        };
-                    }
-                }
-            }
-            ConversationItem::ToolResult(result) => {
-                let before = result.images.len();
-                result
-                    .images
-                    .retain(|part| !matches!(part, ContentPart::Image { .. }));
-                let omitted = before - result.images.len();
-                if omitted > 0 {
-                    let mut content = result.content.to_string();
-                    for _ in 0..omitted {
-                        content.push('\n');
-                        content.push_str(IMAGE_OMITTED_NO_VISION);
-                    }
-                    result.content = Arc::from(content);
-                }
-            }
-            // A new image-bearing variant must choose here, not keep its images
-            ConversationItem::System(_)
-            | ConversationItem::Assistant(_)
-            | ConversationItem::BackendToolCall(_)
-            | ConversationItem::Reasoning(_) => {}
-        }
-    }
-}
-
 fn revoked_sampling_info() -> xai_grok_sampler::SamplingErrorInfo {
     xai_grok_sampler::SamplingErrorInfo {
         kind: xai_grok_sampler::SamplingErrorKind::Api,
@@ -664,6 +622,7 @@ impl SessionActor {
             // The sampler sends the opt-in header itself when this is set.
             doom_loop_recovery: self.doom_loop_recovery,
             extra_body_effort_gate: Some(self.models_manager.extra_body_effort_gate()),
+            image_gate: Some(self.models_manager.image_gate()),
             header_injector: Some(std::sync::Arc::new(TraceContextInjector)),
         }
     }
@@ -908,10 +867,6 @@ impl SessionActor {
         }
         // Carry over the session's per-chunk idle timeout via `SamplerConfig.idle_timeout_secs`
         sampler_config.idle_timeout_secs = Some(self.inference_idle_timeout.as_secs());
-        self.sampler_route.replace((
-            sampler_config.model.clone(),
-            sampler_config.base_url.clone(),
-        ));
         self.sampler_handle.update_config(sampler_config);
     }
 
@@ -1365,15 +1320,6 @@ impl SessionActor {
         outcome
     }
 
-    /// Whether the catalog says the model and base URL a request is sent to take no images.
-    /// The sampler keeps a request's own model and sends it to the last pushed base URL, so a model switch after
-    /// the request was built does not change where it goes.
-    fn sent_route_is_text_only(&self, request_model: Option<&str>) -> bool {
-        let route = self.sampler_route.borrow();
-        let model = request_model.unwrap_or(route.0.as_str());
-        self.models_manager.route_takes_no_images(model, &route.1)
-    }
-
     /// Drive one turn through the sampler, pacing a subagent's 429s via `budget`.
     /// `Parked` resubmits skip the per-turn prepare and its provider mint; a parked turn re-mints only in the 401 arm.
     pub(crate) async fn run_turn_via_sampler(
@@ -1443,9 +1389,6 @@ impl SessionActor {
         self: &Arc<Self>,
         mut request: ConversationRequest,
     ) -> Result<SamplerTurnOutcome, xai_grok_sampler::SamplingErrorInfo> {
-        if self.sent_route_is_text_only(request.model.as_deref()) {
-            omit_images(&mut request.items);
-        }
         let request_id = xai_grok_sampler::RequestId::random();
         self.turn_phases.record_sampling_request();
         let _sampling_phase = self.turn_phases.begin_sampling();

@@ -28,11 +28,11 @@ use xai_grok_sampling_types::error::{
     parse_error_code, try_parse_stream_error, user_facing_api_error_message,
 };
 use xai_grok_sampling_types::{
-    ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ConversationRequest,
-    ConversationResponse, CreateResponseWrapper, DEFAULT_EXACT_REPETITION_MIN_TOKENS,
-    DOOM_LOOP_CHECK_HEADER, EXACT_REPETITION_CHECK_HEADER, MessagesRequestWrapper,
-    ResponseModelMetadata, Result, SamplingError, SentCredential, build_messages_request,
-    is_check_event, messages, rs,
+    ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ContentPart,
+    ConversationItem, ConversationRequest, ConversationResponse, CreateResponseWrapper,
+    DEFAULT_EXACT_REPETITION_MIN_TOKENS, DOOM_LOOP_CHECK_HEADER, EXACT_REPETITION_CHECK_HEADER,
+    MessagesRequestWrapper, ResponseModelMetadata, Result, SamplingError, SentCredential,
+    build_messages_request, is_check_event, messages, rs,
 };
 
 use crate::config::{AuthScheme, OriginClientInfo, RequestCompression, SamplerConfig};
@@ -46,6 +46,48 @@ pub use xai_grok_sampling_types::ApiBackend;
 
 /// Process-level fallback for the `x-grok-client-identifier` header.
 const DEFAULT_CLIENT_IDENTIFIER: &str = "grok-shell";
+
+/// Stands in for each image left out of a request to a model that takes no images.
+pub const IMAGE_OMITTED_NO_VISION: &str =
+    "[image omitted: the current model does not take images; its contents are unavailable]";
+
+/// Puts [`IMAGE_OMITTED_NO_VISION`] in place of every image in `items`.
+/// A tool result gets the note in its text: the wire formats read only images from its image list.
+fn omit_images(items: &mut [ConversationItem]) {
+    for item in items {
+        match item {
+            ConversationItem::User(user) => {
+                for part in &mut user.content {
+                    if matches!(part, ContentPart::Image { .. }) {
+                        *part = ContentPart::Text {
+                            text: Arc::<str>::from(IMAGE_OMITTED_NO_VISION),
+                        };
+                    }
+                }
+            }
+            ConversationItem::ToolResult(result) => {
+                let before = result.images.len();
+                result
+                    .images
+                    .retain(|part| !matches!(part, ContentPart::Image { .. }));
+                let omitted = before - result.images.len();
+                if omitted > 0 {
+                    let mut content = result.content.to_string();
+                    for _ in 0..omitted {
+                        content.push('\n');
+                        content.push_str(IMAGE_OMITTED_NO_VISION);
+                    }
+                    result.content = Arc::from(content);
+                }
+            }
+            // A new image-bearing variant must choose here, not keep its images
+            ConversationItem::System(_)
+            | ConversationItem::Assistant(_)
+            | ConversationItem::BackendToolCall(_)
+            | ConversationItem::Reasoning(_) => {}
+        }
+    }
+}
 
 /// Product identifier baked into User-Agent strings.
 const AGENT_PRODUCT: &str = "grok-shell";
@@ -364,6 +406,8 @@ pub struct SamplingClient {
     header_injector: Option<crate::config::SharedHeaderInjector>,
     /// See `SamplerConfig::extra_body_effort_gate`.
     extra_body_effort_gate: Option<crate::config::SharedExtraBodyEffortGate>,
+    /// See `SamplerConfig::image_gate`.
+    image_gate: Option<crate::config::SharedImageGate>,
     /// Endpoint URL builder, resolved once from `base_url` and `query_params`.
     endpoint: EndpointTemplate,
     first_use_noted: Arc<AtomicBool>,
@@ -703,6 +747,7 @@ impl SamplingClient {
             bearer_resolver: config.bearer_resolver,
             header_injector: config.header_injector,
             extra_body_effort_gate: config.extra_body_effort_gate,
+            image_gate: config.image_gate,
             endpoint,
             first_use_noted: Arc::new(AtomicBool::new(false)),
         })
@@ -714,6 +759,19 @@ impl SamplingClient {
             && self.extra_body_effort_gate.as_ref().is_some_and(|gate| {
                 gate.reads_extra_body_effort(request.model.as_deref().unwrap_or(""), &self.base_url)
             })
+    }
+
+    /// Puts [`IMAGE_OMITTED_NO_VISION`] in place of each image in `items` when the image gate says `model` at this
+    /// client's base URL takes no images.
+    /// The conversation methods call it on their own copy; a caller that builds the wire request itself calls it first.
+    pub fn omit_images_if_text_only(&self, model: &str, items: &mut [ConversationItem]) {
+        if self
+            .image_gate
+            .as_ref()
+            .is_some_and(|gate| gate.takes_no_images(model, &self.base_url))
+        {
+            omit_images(items);
+        }
     }
 
     pub fn api_backend(&self) -> ApiBackend {
@@ -1964,6 +2022,10 @@ impl SamplingClient {
         if request.model.is_none() {
             request.model = Some(self.defaults.model.clone());
         }
+        self.omit_images_if_text_only(
+            request.model.as_deref().unwrap_or_default(),
+            &mut request.items,
+        );
 
         if request.temperature.is_none() {
             request.temperature = self.defaults.temperature;

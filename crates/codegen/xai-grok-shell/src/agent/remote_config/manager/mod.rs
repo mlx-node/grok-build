@@ -659,6 +659,11 @@ impl ModelsManager {
         rows.peek().is_some() && rows.all(|e| e.info().supports_images == Some(false))
     }
 
+    /// [`Self::route_takes_no_images`] against this catalog as it is when each request leaves.
+    pub(crate) fn image_gate(&self) -> xai_grok_sampler::SharedImageGate {
+        Arc::new(CatalogImageGate(self.clone()))
+    }
+
     pub(crate) fn prompt_suggest_model_pin(&self) -> crate::config::PromptSuggestModelPin {
         self.inner.cfg.read().prompt_suggest_model_pin.clone()
     }
@@ -1195,6 +1200,20 @@ impl std::fmt::Debug for CatalogExtraBodyEffortGate {
 impl xai_grok_sampler::ExtraBodyEffortGate for CatalogExtraBodyEffortGate {
     fn reads_extra_body_effort(&self, model: &str, base_url: &str) -> bool {
         self.0.reads_extra_body_effort(model, base_url)
+    }
+}
+
+struct CatalogImageGate(ModelsManager);
+
+impl std::fmt::Debug for CatalogImageGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CatalogImageGate")
+    }
+}
+
+impl xai_grok_sampler::ImageGate for CatalogImageGate {
+    fn takes_no_images(&self, model: &str, base_url: &str) -> bool {
+        self.0.route_takes_no_images(model, base_url)
     }
 }
 
