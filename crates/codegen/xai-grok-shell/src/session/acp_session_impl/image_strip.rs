@@ -1,9 +1,11 @@
 //! Shell policy for sampler image strips: which strips may rewrite stored history, when, and what the user is told.
 //!
-//! - Only `ServerRejected` with unambiguous blame (exactly one unique URL in the rejected request) may touch history.
-//!   The server's verdict names the request, not an image.
+//! - Only `ServerRejected` with unambiguous blame (exactly one unique URL in the rejected request), or any strip
+//!   while the catalog says the current model takes no images, may touch history.
+//!   The server's verdict names the request, not an image; a text-only model makes every image the cause.
 //! - The rewrite waits for that request to terminal (`Completed` or `Failed`). The write is awaited
-//!   before the drain barrier releases so the next prompt cannot reread the image. Heuristic strips stay request-local.
+//!   before the drain barrier releases so the next prompt cannot reread the image. Heuristic strips stay request-local
+//!   unless the model takes no images.
 //! - The write is gated on a backup and acknowledged from disk ([`StripOutcome`]); only `Applied` claims the stored conversation changed.
 //! - Scope: `chat_history.jsonl` only.
 //!   A rebuild replaying `updates.jsonl` (e.g. a remote pull) restores the image and pays one more strip cycle.
@@ -67,12 +69,16 @@ fn enforce_pending_image_strip_bound(
 
 impl SessionActor {
     pub(crate) fn should_defer_image_strip(
+        &self,
         stripped_urls: &[std::sync::Arc<str>],
         reason: &StripReason,
     ) -> bool {
         let Some(first) = stripped_urls.first() else {
             return false;
         };
+        if self.current_model_is_text_only() {
+            return true;
+        }
         reason == &StripReason::ServerRejected
             && stripped_urls
                 .iter()
@@ -163,8 +169,8 @@ impl SessionActor {
     ) {
         let stripped = stripped_urls.len();
         // Blame is judged on unique URLs: the same image attached twice is still one suspect
-        // Distinct images are ambiguous, so the strip stays request-local
-        let persist_deferred = Self::should_defer_image_strip(&stripped_urls, &reason);
+        // Distinct images are ambiguous, so the strip stays request-local, unless the model takes no images at all
+        let persist_deferred = self.should_defer_image_strip(&stripped_urls, &reason);
         let mut unique = stripped_urls;
         unique.sort();
         unique.dedup();
@@ -205,7 +211,8 @@ impl SessionActor {
         }
     }
 
-    /// Persist a buffered `ServerRejected` strip once the stripped retry terminals (`Completed` or `Failed`).
+    /// Persist a buffered strip (`ServerRejected`, or any strip on a text-only model) once the stripped retry terminals
+    /// (`Completed` or `Failed`).
     pub(crate) async fn apply_pending_image_strip(&self, request_id: &RequestId) {
         // Acquire rewrite ownership before claiming URLs
         // Rewind either clears queued work first, or waits until this proven strip finishes
@@ -251,6 +258,13 @@ impl SessionActor {
         // Every outcome answered without the user's image, so every outcome says so
         // Only `Applied` may also claim the stored conversation changed (a failed or missed write leaves the image on disk)
         let notes = match outcome {
+            StripOutcome::Applied { stripped } if self.current_model_is_text_only() => {
+                vec![format!(
+                    "The current model does not take images, so {stripped} image(s) were \
+                     removed from the conversation. Re-attach them after switching to a model \
+                     that takes images."
+                )]
+            }
             StripOutcome::Applied { .. } => vec![
                 "The server could not process an image, so it was removed from \
                  the conversation. Re-attach it if it is still needed."

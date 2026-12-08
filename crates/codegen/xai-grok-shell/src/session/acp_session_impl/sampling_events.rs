@@ -137,7 +137,7 @@ impl SessionActor {
                 stripped_urls,
                 reason,
                 ..
-            } => owns_pending_strip && Self::should_defer_image_strip(stripped_urls, reason),
+            } => owns_pending_strip && self.should_defer_image_strip(stripped_urls, reason),
             SamplingEvent::Completed { .. } | SamplingEvent::Failed { .. } => owns_pending_strip,
             _ => false,
         };

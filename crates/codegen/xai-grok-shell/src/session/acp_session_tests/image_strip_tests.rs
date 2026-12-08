@@ -918,3 +918,137 @@ async fn multi_image_blame_is_judged_on_unique_urls() {
         })
         .await;
 }
+
+/// Points the actor at a catalog row with this image support; `None` leaves the session with no catalog row.
+fn select_model_images(actor: &SessionActor, supports_images: Option<bool>) {
+    let Some(supports) = supports_images else {
+        actor.selected_model_key.replace(None);
+        return;
+    };
+    let id = if supports {
+        "vision-model"
+    } else {
+        "text-only-model"
+    };
+    let entry = crate::agent::config::ModelEntry::from_config_entry(
+        &crate::agent::config::ModelEntryConfig {
+            model: id.into(),
+            context_window: std::num::NonZeroU64::new(200_000).unwrap(),
+            supports_images: Some(supports),
+            ..Default::default()
+        },
+    );
+    actor.models_manager.insert_test_entry(id, entry);
+    actor
+        .selected_model_key
+        .replace(Some(acp::ModelId::new(id)));
+}
+
+/// Text-only verdicts name the model, so every stripped image is to blame; vision or unknown keeps the URL rule.
+#[tokio::test(flavor = "current_thread")]
+async fn should_defer_image_strip_table() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, _) =
+                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+            let one: Vec<Arc<str>> = vec![Arc::from("data:image/png;base64,AAAA")];
+            let two: Vec<Arc<str>> = vec![
+                Arc::from("data:image/png;base64,AAAA"),
+                Arc::from("data:image/png;base64,BBBB"),
+            ];
+            let cases: [(Option<bool>, StripReason, &[Arc<str>], bool); 18] = [
+                (Some(false), StripReason::PayloadHeuristic, &[], false),
+                (Some(false), StripReason::PayloadHeuristic, &one, true),
+                (Some(false), StripReason::PayloadHeuristic, &two, true),
+                (Some(false), StripReason::ServerRejected, &[], false),
+                (Some(false), StripReason::ServerRejected, &one, true),
+                (Some(false), StripReason::ServerRejected, &two, true),
+                (None, StripReason::PayloadHeuristic, &[], false),
+                (None, StripReason::PayloadHeuristic, &one, false),
+                (None, StripReason::PayloadHeuristic, &two, false),
+                (None, StripReason::ServerRejected, &[], false),
+                (None, StripReason::ServerRejected, &one, true),
+                (None, StripReason::ServerRejected, &two, false),
+                (Some(true), StripReason::PayloadHeuristic, &[], false),
+                (Some(true), StripReason::PayloadHeuristic, &one, false),
+                (Some(true), StripReason::PayloadHeuristic, &two, false),
+                (Some(true), StripReason::ServerRejected, &[], false),
+                (Some(true), StripReason::ServerRejected, &one, true),
+                (Some(true), StripReason::ServerRejected, &two, false),
+            ];
+            for (supports_images, reason, urls, expected) in cases {
+                select_model_images(&actor, supports_images);
+                assert_eq!(
+                    actor.should_defer_image_strip(urls, &reason),
+                    expected,
+                    "supports_images={supports_images:?} reason={reason:?} urls={}",
+                    urls.len()
+                );
+            }
+        })
+        .await;
+}
+
+async fn assert_text_only_heuristic_strip_persists(urls: &[&str]) {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, mut gateway_rx) =
+                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let actor =
+                Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
+            select_model_images(&actor, Some(false));
+            for url in urls {
+                seed_image(&actor, url).await;
+            }
+            let rid = RequestId::from("req-text-only");
+            own_request(&actor, &rid);
+            actor
+                .handle_sampling_event(images_stripped(&rid, urls, StripReason::PayloadHeuristic))
+                .await;
+            assert!(
+                !drain_gateway_debug(&mut gateway_rx).contains("left out of the retry"),
+                "a text-only strip is not request-local"
+            );
+            actor.handle_sampling_event(completed_event(&rid)).await;
+            let conv = actor.chat_state_handle.get_conversation().await;
+            for url in urls {
+                assert!(
+                    !conversation_has_image(&conv, url),
+                    "Completed must persist a text-only strip: {conv:?}"
+                );
+            }
+            let sent = drain_gateway_debug(&mut gateway_rx);
+            assert!(
+                sent.contains(&format!(
+                    "The current model does not take images, so {} image(s) were removed",
+                    urls.len()
+                )),
+                "the note must say why, sent: {sent}"
+            );
+            assert!(
+                sent.contains("switching to a model that takes images"),
+                "the note must say how to get them back, sent: {sent}"
+            );
+        })
+        .await;
+}
+
+/// The mlx-node engine's uncoded 400 reads as a heuristic strip; on a text-only model it must still leave history.
+#[tokio::test(flavor = "current_thread")]
+async fn text_only_model_persists_multi_image_heuristic_strip() {
+    assert_text_only_heuristic_strip_persists(&[
+        PERSIST_GATE_IMAGE_URI,
+        "data:image/png;base64,c2Vjb25kLWltYWdl",
+    ])
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn text_only_model_persists_single_image_heuristic_strip() {
+    assert_text_only_heuristic_strip_persists(&[PERSIST_GATE_IMAGE_URI]).await;
+}
