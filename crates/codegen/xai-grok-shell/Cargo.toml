@@ -289,6 +289,10 @@ required-features = ["test-support"]
 name = "resumed_human_rules"
 required-features = ["test-support"]
 
+[[test]]
+name = "supports_images_cache_upgrade"
+required-features = ["test-support"]
+
 [lints]
 workspace = true
 

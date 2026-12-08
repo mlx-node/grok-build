@@ -83,9 +83,9 @@ impl ModelFetchAuth {
     }
 }
 
-/// Rows this build caches carry the mlx-node `extra_body` capability; tag releases keep one compiled version, so without
-/// this mark a catalog cached before it loads as fresh rows that lack the capability.
-const MODELS_CACHE_ROWS: &str = "rows=discovery-base";
+/// Rows this build caches carry the mlx-node `extra_body` capability and `supportsImages`; tag releases keep one compiled
+/// version, so without this mark a catalog cached before them loads as fresh rows that lack them.
+const MODELS_CACHE_ROWS: &str = "rows=discovery-base,supports-images";
 
 pub(in crate::agent::remote_config) fn resolve_models_cache_scope(
     endpoints: &config::EndpointsConfig,
