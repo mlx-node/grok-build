@@ -96,6 +96,7 @@
         let ask = xai_grok_workspace::permission::HookAsk {
             hook_name: "guard".to_owned(),
             reason: Some("confirm this".to_owned()),
+            earlier_askers: Vec::new(),
         };
         let mut meta = serde_json::Map::new();
         meta.insert(

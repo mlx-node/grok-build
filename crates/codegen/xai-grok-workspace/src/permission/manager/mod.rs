@@ -5936,6 +5936,7 @@ mod tests {
             HookAsk {
                 hook_name: "guard".to_owned(),
                 reason: Some("confirm this".to_owned()),
+                earlier_askers: Vec::new(),
             }
         }
 

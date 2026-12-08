@@ -1169,8 +1169,16 @@ impl SessionActor {
                         )
                         .await?));
                 }
-                HookDecision::Ask { reason, hook_name } => {
-                    gate.hook_ask = Some(HookAsk { hook_name, reason });
+                HookDecision::Ask {
+                    reason,
+                    hook_name,
+                    earlier_askers,
+                } => {
+                    gate.hook_ask = Some(HookAsk {
+                        hook_name,
+                        reason,
+                        earlier_askers,
+                    });
                 }
                 HookDecision::Defer { hook_name } => {
                     tracing::warn!(

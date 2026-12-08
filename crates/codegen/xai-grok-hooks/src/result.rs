@@ -8,6 +8,8 @@ pub enum HookDecision {
     Ask {
         hook_name: String,
         reason: Option<String>,
+        /// The hooks that asked before `hook_name`, in order.
+        earlier_askers: Vec<String>,
     },
     Defer {
         hook_name: String,

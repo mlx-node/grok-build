@@ -6,7 +6,8 @@ use crate::permission::{
     bash_command_splitting::{BashCommandHighlights, primary_command_from_script},
     grants::{domain_from_url, web_fetch_deny_key_from_url},
     types::{
-        AccessKind, ClientType, HOOK_ASK_META_KEY, HookAsk, PermissionRequester, REQUESTER_META_KEY,
+        AccessKind, ClientType, HOOK_ASK_META_KEY, HOOK_ASKS_META_KEY, HookAsk,
+        PermissionRequester, REQUESTER_META_KEY,
     },
 };
 use xai_acp_lib::acp::{self as acp, Client as _};
@@ -555,8 +556,14 @@ impl AcpPrompter {
             .bash_selection_meta(access)
             .or_else(|| protected_edit.and_then(protected_edit_meta))
             .unwrap_or_default();
-        if let Some(value) = hook_ask.and_then(|ask| serde_json::to_value(ask).ok()) {
-            meta.insert(HOOK_ASK_META_KEY.to_owned(), value);
+        if let Some(ask) = hook_ask {
+            if let Ok(value) = serde_json::to_value(ask) {
+                meta.insert(HOOK_ASK_META_KEY.to_owned(), value);
+            }
+            meta.insert(
+                HOOK_ASKS_META_KEY.to_owned(),
+                serde_json::json!(ask.askers()),
+            );
         }
         if let Some(value) = requester.and_then(|who| serde_json::to_value(who).ok()) {
             meta.insert(REQUESTER_META_KEY.to_owned(), value);
@@ -1066,6 +1073,7 @@ mod tests {
         let ask = HookAsk {
             hook_name: "guard".to_owned(),
             reason: Some("confirm this".to_owned()),
+            earlier_askers: vec!["settings/confirm".to_owned()],
         };
         let access = AccessKind::Edit("a.rs".to_owned());
 
@@ -1081,6 +1089,7 @@ mod tests {
             serde_json::Value::Object(meta),
             serde_json::json!({
                 "hookAsk": { "hookName": "guard", "reason": "confirm this" },
+                "x.ai/hookAsks": ["settings/confirm", "guard"],
             })
         );
         let merged = prompter
@@ -1096,6 +1105,7 @@ mod tests {
             serde_json::json!({
                 "kind": "sensitive",
                 "hookAsk": { "hookName": "guard", "reason": "confirm this" },
+                "x.ai/hookAsks": ["settings/confirm", "guard"],
             }),
             "an ask and a protected edit must both survive the merge"
         );
@@ -1149,6 +1159,7 @@ mod tests {
         let ask = HookAsk {
             hook_name: "guard".to_owned(),
             reason: None,
+            earlier_askers: Vec::new(),
         };
         let access = AccessKind::Bash("ls".to_owned());
         let child = PermissionRequester {
@@ -1170,6 +1181,7 @@ mod tests {
             serde_json::Value::Object(meta),
             serde_json::json!({
                 "hookAsk": { "hookName": "guard" },
+                "x.ai/hookAsks": ["guard"],
                 "x.ai/requester": {
                     "sessionId": "sess-child",
                     "label": "researcher-0",

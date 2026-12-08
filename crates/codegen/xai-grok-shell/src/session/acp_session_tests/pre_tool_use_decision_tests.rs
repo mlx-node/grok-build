@@ -340,6 +340,16 @@ impl RecordingGateway {
             .cloned()
     }
 
+    fn hook_asks(&self) -> Option<serde_json::Value> {
+        self.captured
+            .lock()
+            .unwrap()
+            .meta
+            .as_ref()?
+            .get("x.ai/hookAsks")
+            .cloned()
+    }
+
     fn raw_input(&self) -> serde_json::Value {
         self.captured
             .lock()
@@ -384,6 +394,95 @@ async fn pre_tool_use_ask_hook_forces_prompt_under_yolo_and_runs_on_approve() {
                 })),
                 "the ask must also be carried in the request meta"
             );
+        })
+        .await;
+}
+
+/// The prompt a call of `call` gets with `settings` hooks plus `plugin` hooks, layered as a session builds them.
+async fn prompt_for(
+    settings: Vec<xai_grok_hooks::config::HookSpec>,
+    plugin: Vec<xai_grok_hooks::config::HookSpec>,
+    call: crate::sampling::types::ToolCallResponse,
+) -> RecordingGateway {
+    let (gateway_tx, gateway_rx) =
+        tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+    let actor = actor_with_hooks(read_and_edit_toolset(), settings, false, gateway_tx).await;
+    let base = actor.hook_registry.borrow().clone();
+    *actor.hook_registry.borrow_mut() =
+        xai_grok_agent::plugins::hooks_adapter::replace_plugin_hooks(base, plugin);
+    let gateway = RecordingGateway::spawn(gateway_rx, PromptAnswer::Select("allow-once"));
+    let result = prepare_call(&Arc::new(actor), call).await;
+    assert!(result.is_ok(), "{:?}", result.err());
+    assert_eq!(gateway.prompts(), 1);
+    gateway
+}
+
+fn plugin_spec(name: &str, script: &str) -> xai_grok_hooks::config::HookSpec {
+    xai_grok_hooks::config::HookSpec {
+        layer: xai_grok_hooks::config::HookProvenance::Plugin,
+        ..pre_tool_use_spec(
+            &format!(
+                "{}work-guard/{name}",
+                xai_grok_hooks::config::PLUGIN_HOOK_PREFIX
+            ),
+            None,
+            script,
+        )
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pre_tool_use_request_names_every_hook_that_asked_in_order() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let both = prompt_for(
+                vec![pre_tool_use_spec("settings/confirm", None, ASK_HOOK)],
+                vec![plugin_spec("browser", ASK_HOOK)],
+                search_replace_call("call_two_asks"),
+            )
+            .await;
+            assert_eq!(
+                both.hook_asks(),
+                Some(serde_json::json!([
+                    "settings/confirm",
+                    "plugin/work-guard/browser"
+                ]))
+            );
+            assert_eq!(
+                both.hook_ask(),
+                Some(serde_json::json!({
+                    "hookName": "plugin/work-guard/browser",
+                    "reason": "Confirm this run",
+                })),
+                "hookAsk keeps the last ask"
+            );
+            assert!(
+                both.title()
+                    .ends_with("hook 'plugin/work-guard/browser' asks: Confirm this run"),
+                "{}",
+                both.title()
+            );
+
+            let one = prompt_for(
+                vec![pre_tool_use_spec("settings/allow", None, ALLOW_HOOK)],
+                vec![plugin_spec("browser", ASK_HOOK)],
+                search_replace_call("call_one_ask"),
+            )
+            .await;
+            assert_eq!(
+                one.hook_asks(),
+                Some(serde_json::json!(["plugin/work-guard/browser"]))
+            );
+
+            let none = prompt_for(
+                vec![pre_tool_use_spec("settings/allow", None, ALLOW_HOOK)],
+                vec![],
+                search_replace_call("call_no_ask"),
+            )
+            .await;
+            assert_eq!(none.hook_asks(), None);
+            assert_eq!(none.hook_ask(), None);
         })
         .await;
 }
