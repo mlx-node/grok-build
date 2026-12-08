@@ -958,7 +958,8 @@ pub(crate) async fn spawn_session_actor(
             }
             _ => None,
         }
-    });
+    })
+    .or_else(|| startup_hints.load_rules.clone());
     let system_prompt = match effective_human_rules.as_deref() {
         Some(rules) => {
             crate::agent::mvp_agent::system_prompt::append_human_rules(&base_system_prompt, rules)

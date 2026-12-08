@@ -2,7 +2,7 @@
 //! also when the prompt it was saved with is no longer the one the agent renders today.
 //! A head the harness did not generate gives no rules, even when it ends in such a block:
 //! a client's own prompt, a plan-shaped head under a profile that never wrote the browser block,
-//! or a head the load itself sets from `systemPromptOverride`.
+//! or a head the load itself sets from `systemPromptOverride`. The load's own `rules` stand in then.
 
 mod acp_harness;
 
@@ -17,6 +17,7 @@ use xai_grok_shell::session::storage::{JsonlStorageAdapter, StorageAdapter};
 use xai_grok_test_support::MockModelEntry;
 
 const RULES: &str = "Name every file you change. RULES-SENTINEL-5e2a";
+const LOAD_RULES: &str = "Say which page you checked. LOAD-RULES-SENTINEL-71c4";
 
 /// The block the plan agents' template appended to their prompt until it was removed.
 const LEGACY_BROWSER_BLOCK: &str = "\n\n<browser_verification>\n\
@@ -174,48 +175,62 @@ fn rules_survive_resume_and_a_model_switch_only_from_a_generated_head() {
             };
             let legacy_plan_head = rules_head(&format!("{base}{LEGACY_BROWSER_BLOCK}"));
 
-            for (id, head, load_meta, generated) in [
+            for (id, head, load_meta, sent_rules) in [
                 (
                     "current-template-session",
                     rules_head(&base),
                     serde_json::json!({}),
-                    true,
+                    Some(RULES),
                 ),
                 (
                     "legacy-template-session",
                     legacy_plan_head.clone(),
                     serde_json::json!({}),
-                    true,
+                    Some(RULES),
                 ),
                 // A systemPromptOverride is kept verbatim, so it can end in a block the harness never wrote
                 (
                     "verbatim-override-session",
                     rules_head("A client's own prompt, sent as systemPromptOverride."),
                     serde_json::json!({}),
-                    false,
+                    None,
                 ),
                 // Only the plan agents' prompt ever ended in the browser block
                 (
                     "build-profile-legacy-block-session",
                     rules_head(&format!("{build_base}{LEGACY_BROWSER_BLOCK}")),
                     serde_json::json!({ "agentProfile": "grok-build" }),
-                    false,
+                    None,
                 ),
                 // The client sets this head on load; that it looks generated does not make it so
                 (
                     "cold-load-override-session",
                     legacy_plan_head.clone(),
                     serde_json::json!({ "systemPromptOverride": legacy_plan_head }),
-                    false,
+                    None,
+                ),
+                (
+                    "verbatim-override-with-load-rules-session",
+                    rules_head("A client's own prompt, sent as systemPromptOverride."),
+                    serde_json::json!({ "rules": LOAD_RULES }),
+                    Some(LOAD_RULES),
+                ),
+                (
+                    "current-template-with-load-rules-session",
+                    rules_head(&base),
+                    serde_json::json!({ "rules": LOAD_RULES }),
+                    Some(RULES),
                 ),
             ] {
                 let body =
                     body_after_resume_and_switch(&conn, &server, &cwd, id, &head, load_meta).await;
-                assert_eq!(
-                    body.contains(RULES),
-                    generated,
-                    "{id}: the saved rules reach the model after the switch only from a generated head"
-                );
+                for rules in [RULES, LOAD_RULES] {
+                    assert_eq!(
+                        body.contains(rules),
+                        sent_rules == Some(rules),
+                        "{id}: after the switch the model gets {sent_rules:?}, saved rules only from a generated head"
+                    );
+                }
             }
         },
     );

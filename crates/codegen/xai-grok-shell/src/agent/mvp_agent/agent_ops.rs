@@ -3286,13 +3286,7 @@ impl MvpAgent {
             && let Some(RequestedSystemPrompt::Rules(rules)) =
                 requested_system_prompt(session_meta, None)
         {
-            let persisted_rules = chat_history.first().and_then(|item| match item {
-                xai_grok_sampling_types::ConversationItem::System(sys) => {
-                    crate::agent::mvp_agent::system_prompt::extract_human_rules(&sys.content)
-                }
-                _ => None,
-            });
-            startup_hints.human_rules = Some(std::sync::Arc::from(persisted_rules.unwrap_or(rules)));
+            startup_hints.load_rules = Some(std::sync::Arc::from(rules));
         }
         let (init, session_thread) = {
             let _timer = crate::instrumentation_timer!("session.spawn_actor_call");
