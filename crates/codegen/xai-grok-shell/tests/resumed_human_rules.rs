@@ -1,6 +1,8 @@
 //! A session saved with `<human_rules>` keeps them through a cold resume and a later model switch,
 //! also when the prompt it was saved with is no longer the one the agent renders today.
-//! A head the harness did not generate gives no rules, even when it ends in such a block.
+//! A head the harness did not generate gives no rules, even when it ends in such a block:
+//! a client's own prompt, a plan-shaped head under a profile that never wrote the browser block,
+//! or a head the load itself sets from `systemPromptOverride`.
 
 mod acp_harness;
 
@@ -16,7 +18,7 @@ use xai_grok_test_support::MockModelEntry;
 
 const RULES: &str = "Name every file you change. RULES-SENTINEL-5e2a";
 
-/// The block the plan template appended to its prompt until it was removed.
+/// The block the plan agents' template appended to their prompt until it was removed.
 const LEGACY_BROWSER_BLOCK: &str = "\n\n<browser_verification>\n\
 When your work changes anything a user sees or interacts with in a web app (UI components, layout, styling, routing, or the state and data that pages render), you MUST verify your work in the browser before finishing, whenever browser tools are available.\n\
 \n\
@@ -84,21 +86,45 @@ fn turn_body(server: &xai_grok_test_support::MockInferenceServer, marker: &str) 
         .unwrap_or_else(|| panic!("no request carried {marker}"))
 }
 
-/// Loads the seeded session, checks resume kept `head`, switches the model, and returns the next turn's body.
+/// The prompt a fresh session of `profile` starts with.
+async fn fresh_base(
+    conn: &acp::ClientSideConnection,
+    cwd: &std::path::Path,
+    profile: &str,
+) -> String {
+    let id = tokio::time::timeout(
+        RPC_TIMEOUT,
+        conn.new_session(
+            acp::NewSessionRequest::new(cwd.to_path_buf()).meta(
+                serde_json::json!({ "modelId": "test-model", "agentProfile": profile })
+                    .as_object()
+                    .cloned(),
+            ),
+        ),
+    )
+    .await
+    .expect("session/new timed out")
+    .expect("session/new failed")
+    .session_id;
+    saved_system_prompt(&id.0).await
+}
+
+/// Loads the seeded session with `load_meta`, checks resume kept `head`, switches the model, and returns the next turn's body.
 async fn body_after_resume_and_switch(
     conn: &acp::ClientSideConnection,
     server: &xai_grok_test_support::MockInferenceServer,
     cwd: &std::path::Path,
     id: &str,
     head: &str,
+    load_meta: serde_json::Value,
 ) -> String {
     let info = seed_session(cwd, id, head).await;
     tokio::time::timeout(
         RPC_TIMEOUT,
-        conn.load_session(acp::LoadSessionRequest::new(
-            info.id.clone(),
-            cwd.to_path_buf(),
-        )),
+        conn.load_session(
+            acp::LoadSessionRequest::new(info.id.clone(), cwd.to_path_buf())
+                .meta(load_meta.as_object().cloned()),
+        ),
     )
     .await
     .expect("session/load timed out")
@@ -142,23 +168,49 @@ fn rules_survive_resume_and_a_model_switch_only_from_a_generated_head() {
             let (conn, _init) = connect_and_auth(AutoApproveClient, "test-client").await;
             let fresh = new_session(&conn, &cwd).await;
             let base = saved_system_prompt(&fresh.0).await;
+            let build_base = fresh_base(&conn, &cwd, "grok-build").await;
+            let rules_head = |saved_base: &str| {
+                format!("{saved_base}\n\n<human_rules>\n{RULES}\n</human_rules>")
+            };
+            let legacy_plan_head = rules_head(&format!("{base}{LEGACY_BROWSER_BLOCK}"));
 
-            for (id, saved_base, generated) in [
-                ("current-template-session", base.clone(), true),
+            for (id, head, load_meta, generated) in [
+                (
+                    "current-template-session",
+                    rules_head(&base),
+                    serde_json::json!({}),
+                    true,
+                ),
                 (
                     "legacy-template-session",
-                    format!("{base}{LEGACY_BROWSER_BLOCK}"),
+                    legacy_plan_head.clone(),
+                    serde_json::json!({}),
                     true,
                 ),
                 // A systemPromptOverride is kept verbatim, so it can end in a block the harness never wrote
                 (
                     "verbatim-override-session",
-                    "A client's own prompt, sent as systemPromptOverride.".to_owned(),
+                    rules_head("A client's own prompt, sent as systemPromptOverride."),
+                    serde_json::json!({}),
+                    false,
+                ),
+                // Only the plan agents' prompt ever ended in the browser block
+                (
+                    "build-profile-legacy-block-session",
+                    rules_head(&format!("{build_base}{LEGACY_BROWSER_BLOCK}")),
+                    serde_json::json!({ "agentProfile": "grok-build" }),
+                    false,
+                ),
+                // The client sets this head on load; that it looks generated does not make it so
+                (
+                    "cold-load-override-session",
+                    legacy_plan_head.clone(),
+                    serde_json::json!({ "systemPromptOverride": legacy_plan_head }),
                     false,
                 ),
             ] {
-                let head = format!("{saved_base}\n\n<human_rules>\n{RULES}\n</human_rules>");
-                let body = body_after_resume_and_switch(&conn, &server, &cwd, id, &head).await;
+                let body =
+                    body_after_resume_and_switch(&conn, &server, &cwd, id, &head, load_meta).await;
                 assert_eq!(
                     body.contains(RULES),
                     generated,

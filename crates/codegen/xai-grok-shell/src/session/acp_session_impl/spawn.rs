@@ -930,22 +930,29 @@ pub(crate) async fn spawn_session_actor(
     let prefix_build = spawn_step!("prefix_build");
     let base_system_prompt = agent.system_prompt().to_string();
     let effective_human_rules = startup_hints.human_rules.clone().or_else(|| {
-        if startup_hints.preserve_inherited_system {
+        if startup_hints.preserve_inherited_system || startup_hints.system_head_is_override {
             return None;
         }
         match conversation.first() {
             Some(ConversationItem::System(sys)) => {
-                let retired_plan_base = format!(
-                    "{base_system_prompt}{}",
-                    xai_grok_agent::prompt::template::RETIRED_PLAN_BROWSER_BLOCK
-                );
+                // Only the plan agents' primary prompt ended with the retired block
+                let prompt = agent.prompt_context();
+                let retired_plan_base = (prompt.agents_md_in_rules
+                    && prompt.audience == xai_grok_agent::prompt::context::PromptAudience::Primary)
+                    .then(|| {
+                        format!(
+                            "{base_system_prompt}{}",
+                            xai_grok_agent::prompt::template::RETIRED_PLAN_BROWSER_BLOCK
+                        )
+                    });
+                let mut generated_bases = vec![
+                    base_system_prompt.as_str(),
+                    xai_grok_agent::prompt::template::COMPACT_SYSTEM_PROMPT,
+                ];
+                generated_bases.extend(retired_plan_base.as_deref());
                 crate::agent::mvp_agent::system_prompt::extract_verified_human_rules(
                     &sys.content,
-                    &[
-                        base_system_prompt.as_str(),
-                        retired_plan_base.as_str(),
-                        xai_grok_agent::prompt::template::COMPACT_SYSTEM_PROMPT,
-                    ],
+                    &generated_bases,
                 )
                 .map(std::sync::Arc::<str>::from)
             }

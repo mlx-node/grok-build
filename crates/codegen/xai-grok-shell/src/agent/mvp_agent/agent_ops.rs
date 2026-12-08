@@ -3269,6 +3269,7 @@ impl MvpAgent {
                 &mut chat_history,
                 override_prompt,
             );
+            startup_hints.system_head_is_override = true;
             if changed {
                 tracing::info!(
                     session_id = %session_info.id.0,
