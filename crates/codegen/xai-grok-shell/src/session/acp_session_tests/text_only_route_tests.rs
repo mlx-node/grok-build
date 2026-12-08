@@ -577,3 +577,80 @@ async fn a_side_call_on_a_text_only_route_sends_no_image() {
         })
         .await;
 }
+
+/// The rows `/models` at `list_url` gives when requests go to `models_base_url`, fetched as at startup.
+async fn fetch_catalog(
+    list_url: String,
+    models_base_url: String,
+) -> Vec<crate::agent::config::ModelEntryConfig> {
+    use crate::remote::ModelSource as _;
+    let endpoints = crate::agent::config::EndpointsConfig::from_config_value(
+        &toml::from_str(&format!(
+            "[endpoints]\nmodels_list_url = \"{list_url}\"\nmodels_base_url = \"{models_base_url}\""
+        ))
+        .expect("endpoints toml"),
+    );
+    tokio::task::spawn_blocking(move || {
+        crate::remote::active_model_source(
+            &endpoints,
+            crate::agent::remote_config::ModelFetchAuth::CustomEndpoint,
+        )
+        .fetch(None)
+    })
+    .await
+    .expect("fetch task")
+    .expect("the list fetch succeeds")
+    .models
+}
+
+const LISTED: &str = "listed-text-only";
+
+/// Loads the catalog `/models` on `lister` gives into the session, then sends one `LISTED` turn to `inference`.
+async fn send_after_listing(
+    actor: &Arc<SessionActor>,
+    inference: &MockInferenceServer,
+    lister: &MockInferenceServer,
+    req_id: &str,
+) {
+    for row in fetch_catalog(format!("{}/models", lister.url()), inference.url()).await {
+        let key = row.id.clone().unwrap_or_else(|| row.model.clone());
+        actor.models_manager.insert_test_entry(
+            key,
+            crate::agent::config::ModelEntry::from_config_entry(&row),
+        );
+    }
+    switch_to(actor, inference, LISTED).await;
+    send(actor, build(actor, req_id).await).await;
+}
+
+/// A `supportsImages` flag speaks for the endpoint whose `/models` listed it, or for a `baseUrl` its row names.
+/// A list read from another endpoint says nothing else about the one requests go to, so images go there unchanged.
+#[tokio::test(flavor = "current_thread")]
+async fn a_flag_listed_by_another_endpoint_leaves_images_in() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let text_only =
+                || xai_grok_test_support::MockModelEntry::new(LISTED).with_supports_images(false);
+            let lister = MockInferenceServer::start_with_models(vec![text_only()])
+                .await
+                .expect("list server");
+            let inference = MockInferenceServer::start_with_models(vec![text_only()])
+                .await
+                .expect("inference server");
+            let (actor, _) = actor_on(&inference).await;
+            seed_history(&actor, &[USER_IMAGE]);
+
+            send_after_listing(&actor, &inference, &lister, "req-listed-elsewhere").await;
+            send_after_listing(&actor, &inference, &inference, "req-listed-here").await;
+            lister.set_models(vec![text_only().with_base_url(inference.url())]);
+            send_after_listing(&actor, &inference, &lister, "req-row-names-base").await;
+
+            let bodies = turn_bodies(&inference);
+            assert_eq!(bodies.len(), 3, "three requests: {bodies:?}");
+            assert_images(&bodies[0], "a list from another endpoint");
+            assert_no_image(&bodies[1], "the endpoint's own list");
+            assert_no_image(&bodies[2], "a row bound to the endpoint by its baseUrl");
+        })
+        .await;
+}

@@ -58,6 +58,8 @@ pub struct MockModelEntry {
     system_prompt_label: Option<String>,
     /// `owned_by` of the row; `test` when unset.
     owned_by: Option<String>,
+    supports_images: Option<bool>,
+    base_url: Option<String>,
 }
 
 impl MockModelEntry {
@@ -72,6 +74,8 @@ impl MockModelEntry {
             reasoning_efforts: Vec::new(),
             system_prompt_label: None,
             owned_by: None,
+            supports_images: None,
+            base_url: None,
         }
     }
 
@@ -117,6 +121,16 @@ impl MockModelEntry {
         self
     }
 
+    pub fn with_supports_images(mut self, supports: bool) -> Self {
+        self.supports_images = Some(supports);
+        self
+    }
+
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = Some(base_url.into());
+        self
+    }
+
     fn to_json(&self) -> Value {
         let mut obj = json!({
             "id": self.id,
@@ -146,6 +160,12 @@ impl MockModelEntry {
             }
             if let Some(label) = &self.system_prompt_label {
                 map.insert("systemPromptLabel".into(), json!(label));
+            }
+            if let Some(supports) = self.supports_images {
+                map.insert("supportsImages".into(), json!(supports));
+            }
+            if let Some(base_url) = &self.base_url {
+                map.insert("baseUrl".into(), json!(base_url));
             }
         }
         obj

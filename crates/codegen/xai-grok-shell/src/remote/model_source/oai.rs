@@ -1,7 +1,9 @@
 //! Reads the model list from an OpenAI-compatible `/v1/models`.
 use crate::agent::config::EndpointsConfig;
 use crate::agent::remote_config::{ModelFetchAuth, external_provider_auth};
-use crate::remote::client::{BackendError, FetchModelsResult, parse_remote_model_value};
+use crate::remote::client::{
+    BackendError, FetchModelsResult, parse_remote_model_value, row_base_url,
+};
 use crate::remote::model_source::ModelSource;
 use serde::Deserialize;
 use xai_grok_login::GrokAuth;
@@ -96,10 +98,16 @@ impl ModelSource for OaiModelSource {
             self.endpoint.url
         );
         let discovery_base_url = self.endpoint.base_url();
+        let lists_inference_base =
+            discovery_base_url.as_deref() == Some(self.inference_base_url.trim_end_matches('/'));
         let mut models = Vec::with_capacity(models_response.data.len());
         for (idx, value) in models_response.data.into_iter().enumerate() {
             match parse_remote_model_value(&value, &self.inference_base_url) {
                 Some(mut model) => {
+                    // The image flag speaks for the endpoint that listed it or a baseUrl the row names
+                    if !lists_inference_base && value.as_object().and_then(row_base_url).is_none() {
+                        model.supports_images = None;
+                    }
                     model.discovery_base_url.clone_from(&discovery_base_url);
                     models.push(model);
                 }
