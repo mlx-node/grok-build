@@ -394,7 +394,7 @@
             (Some(false), false, Some("plan"), Some(PlanModeTransition::EnteredByUser)),
             (Some(true), true, Some("plan"), Some(PlanModeTransition::Unchanged)),
             (Some(true), true, Some("default"), Some(PlanModeTransition::Exited)),
-            (None, true, Some("browser_use"), Some(PlanModeTransition::Exited)),
+            (None, true, Some("custom_mode"), Some(PlanModeTransition::Exited)),
             (Some(true), false, None, None),
         ];
         for (pending, was_active, mode_id, expected) in cases {

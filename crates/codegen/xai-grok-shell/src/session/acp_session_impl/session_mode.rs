@@ -98,13 +98,10 @@ impl SessionActor {
                 enabled = false,
             );
         }
-        let agent_def = match session_mode_id.0.as_ref() {
-            "browser_use" => Some(AgentDefinition::browser_use()),
-            name => {
-                let cwd = self.tool_context.cwd.as_path();
-                xai_grok_agent::discovery::by_name_in_cwd(name, cwd)
-            }
-        };
+        let agent_def = xai_grok_agent::discovery::by_name_in_cwd(
+            session_mode_id.0.as_ref(),
+            self.tool_context.cwd.as_path(),
+        );
         if let Some(ref def) = agent_def {
             tracing::info!(
                 session_id = %self.session_info.id.0,

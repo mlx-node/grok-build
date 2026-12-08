@@ -534,9 +534,9 @@ fn resolve_agent_definition_agent_profile_with_model_override() {
         None => unsafe { std::env::remove_var("GROK_AGENT") },
     }
 }
-/// Explicitly configured retired built-in agent names (`opencode`, `codex`, `grok-build-concise`,
-/// `grok_build_concise`) must fail closed instead of silently falling back to `grok-build-plan`,
-/// while a custom agent file of the same name on disk still resolves.
+/// Explicitly configured retired built-in agent names (`RETIRED_BUILTIN_AGENT_NAMES`) must fail
+/// closed instead of silently falling back to `grok-build-plan`, while a custom agent file of the
+/// same name on disk still resolves.
 #[test]
 #[serial_test::serial]
 fn resolve_agent_definition_retired_builtin_fails_closed_unless_custom_file_exists() {
@@ -554,7 +554,14 @@ fn resolve_agent_definition_retired_builtin_fails_closed_unless_custom_file_exis
         std::env::remove_var("GROK_AGENT");
     }
 
-    for retired in ["opencode", "codex", "grok-build-concise", "grok_build_concise"] {
+    for retired in [
+        "opencode",
+        "codex",
+        "grok-build-concise",
+        "grok_build_concise",
+        "browser-use",
+        "browser_use",
+    ] {
         let tmp = tempfile::tempdir().unwrap();
         let agent_config = config::AgentSelectionConfig {
             name: Some(retired.to_string()),
@@ -622,10 +629,9 @@ fn resolve_agent_definition_retired_builtin_fails_closed_unless_custom_file_exis
     }
 }
 
-/// ACP `_meta.agentProfile` naming a retired built-in (`codex`, `opencode`, `grok-build-concise`,
-/// `grok_build_concise`) must fail closed at session spawn with `InvalidParams` instead of silently
-/// falling back to `grok-build-plan`, must ignore untrusted project `.mlx-agent/agents/` files,
-/// and must resolve a user-home `$GROK_HOME/agents/<name>.md` custom override.
+/// ACP `_meta.agentProfile` naming a retired built-in (`RETIRED_BUILTIN_AGENT_NAMES`) must fail
+/// closed at session spawn with `InvalidParams` instead of silently falling back to
+/// `grok-build-plan`, must ignore untrusted project `.mlx-agent/agents/` files, and must resolve a user-home `$GROK_HOME/agents/<name>.md` custom override.
 #[test]
 #[serial_test::serial]
 fn acp_meta_agent_profile_retired_builtin_fails_closed_unless_custom_file_exists() {
@@ -646,7 +652,14 @@ fn acp_meta_agent_profile_retired_builtin_fails_closed_unless_custom_file_exists
                 .terminal(false),
         );
 
-        for retired in ["codex", "opencode", "grok-build-concise", "grok_build_concise"] {
+        for retired in [
+            "codex",
+            "opencode",
+            "grok-build-concise",
+            "grok_build_concise",
+            "browser-use",
+            "browser_use",
+        ] {
             let grok_home = tempfile::tempdir().unwrap();
             let _grok_home_env = EnvGuard::set("GROK_HOME", grok_home.path());
             let _grok_agent_env = EnvGuard::unset("GROK_AGENT");

@@ -276,15 +276,13 @@ pub struct PersonaDetail {
     pub scope_label: Option<String>,
 }
 /// Built-in agent names that should be shown to the user.
-/// Skips the internal variants:
-/// GrokBuildConcise, GrokBuildPlan, GrokBuildPlanNoSubagents, GrokBuildAskUser, Codex, Opencode, CursorExtended, GrokBuildOrchestrator.
+/// Skips GrokBuildPlan, GrokBuildPlanNoSubagents, GrokBuildAskUser, GrokBuildOrchestrator.
 fn user_visible_builtins() -> &'static [BuiltinAgentName] {
     &[
         BuiltinAgentName::GrokBuild,
         BuiltinAgentName::GeneralPurpose,
         BuiltinAgentName::Explore,
         BuiltinAgentName::Plan,
-        BuiltinAgentName::BrowserUse,
     ]
 }
 impl AgentsModalState {
