@@ -1256,7 +1256,8 @@ impl AgentDefinition {
             && self.source_path.is_none()
             && self.scope == AgentScope::BuiltIn
     }
-    pub fn include_browser_verification(&self) -> bool {
+    /// Plan agents put AGENTS.md into `<rules>` of the first user message instead of a reminder.
+    pub fn agents_md_in_rules(&self) -> bool {
         matches!(
             self.builtin_name,
             Some(BuiltinAgentName::GrokBuildPlan | BuiltinAgentName::GrokBuildPlanNoSubagents)
@@ -2091,15 +2092,15 @@ description: Test default tool config
         assert_eq!(def.scope, AgentScope::BuiltIn);
     }
     #[test]
-    fn same_name_acp_definition_does_not_enable_browser_verification() {
+    fn same_name_acp_definition_does_not_put_agents_md_in_rules() {
         let def = AgentDefinition::from_json(&serde_json::json!({
             "name": "grok-build-plan",
             "description": "Custom plan agent"
         }))
         .unwrap();
-        assert!(!def.include_browser_verification());
-        assert!(AgentDefinition::grok_build_plan().include_browser_verification());
-        assert!(AgentDefinition::grok_build_plan_no_subagents().include_browser_verification());
+        assert!(!def.agents_md_in_rules());
+        assert!(AgentDefinition::grok_build_plan().agents_md_in_rules());
+        assert!(AgentDefinition::grok_build_plan_no_subagents().agents_md_in_rules());
     }
     #[test]
     fn test_from_json_has_default_toolset_with_task_tool() {

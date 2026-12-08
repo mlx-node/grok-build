@@ -206,7 +206,7 @@ impl Agent {
         ctx.prompt_mode = definition.prompt_mode.clone();
         ctx.prompt_body = definition.prompt_body.clone();
         ctx.system_prompt = definition.system_prompt.clone();
-        ctx.include_browser_verification = definition.include_browser_verification();
+        ctx.agents_md_in_rules = definition.agents_md_in_rules();
         ctx.build_timestamp_utc = chrono::Utc::now().to_rfc3339();
 
         if !definition.agents_md {

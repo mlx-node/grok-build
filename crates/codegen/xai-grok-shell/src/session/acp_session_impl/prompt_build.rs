@@ -1117,13 +1117,10 @@ impl SessionActor {
             .unwrap_or(&self.session_info.cwd);
         let cwd = std::path::Path::new(display_path);
         use xai_grok_agent::prompt::user_message::UserMessageTemplate;
-        let (template, include_verification) = {
+        let (template, agents_md_in_rules) = {
             let agent = self.agent.borrow();
             let def = agent.definition();
-            (
-                def.user_message_template.clone(),
-                def.include_browser_verification(),
-            )
+            (def.user_message_template.clone(), def.agents_md_in_rules())
         };
         let mut prefix_carries_fallback_date = false;
         let (mut out, uses_legacy_prefix) = if !matches!(template, UserMessageTemplate::Default) {
@@ -1143,15 +1140,13 @@ impl SessionActor {
             (self.construct_legacy_prefix(cwd), true)
         };
         if uses_legacy_prefix {
-            let (workspace_rules, discovered_user_rules) = if include_verification {
+            let (workspace_rules, discovered_user_rules) = if agents_md_in_rules {
                 self.gather_partitioned_rules()
             } else {
                 (Vec::new(), Vec::new())
             };
             let mut user_rules = xai_grok_agent::prompt::user_message::built_in_user_rules();
-            if include_verification {
-                user_rules
-                    .extend(xai_grok_agent::prompt::browser_verification::synthetic_user_rules());
+            if agents_md_in_rules {
                 user_rules.extend(discovered_user_rules);
             }
             xai_grok_agent::prompt::user_message::append_rules_section(
@@ -1220,14 +1215,6 @@ impl SessionActor {
         let mut user_rules = xai_grok_agent::prompt::user_message::built_in_user_rules();
         let skills = self.slash_skills_for_resolve().await;
         let mcp_servers = self.gather_mcp_servers(cwd).await;
-        if self
-            .agent
-            .borrow()
-            .definition()
-            .include_browser_verification()
-        {
-            user_rules.extend(xai_grok_agent::prompt::browser_verification::synthetic_user_rules());
-        }
         user_rules.extend(discovered_user_rules);
         let shell = resolve_session_shell();
         let today_local = chrono::Local::now().date_naive();
