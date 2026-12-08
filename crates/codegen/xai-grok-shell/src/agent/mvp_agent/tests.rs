@@ -6054,6 +6054,35 @@ fn evict_sessions_refuses_the_next_prompt() {
         );
     });
 }
+/// A mode request for a session with no actor answers at once: a retired browser id is refused as such,
+/// any other id gets the unknown-session error.
+#[test]
+fn set_session_mode_without_an_actor_answers_at_once() {
+    use acp::Agent as _;
+    run_local_for_bridge_test(|| async {
+        let agent = build_minimal_agent_for_tests();
+        let sid = acp::SessionId::new("sess-no-actor-mode");
+        for (mode, error) in [
+            ("browser-use", MvpAgent::retired_builtin_agent_error("browser-use")),
+            ("browser_use", MvpAgent::retired_builtin_agent_error("browser_use")),
+            ("plan", "unknown session id".to_owned()),
+        ] {
+            let err = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                agent.set_session_mode(acp::SetSessionModeRequest::new(sid.clone(), mode)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{mode}: set_session_mode hung with no actor"))
+            .expect_err("no actor runs the mode");
+            assert_eq!(acp::Error::invalid_params().code, err.code, "{mode}");
+            assert_eq!(
+                Some(error.as_str()),
+                err.data.as_ref().and_then(|data| data.as_str()),
+                "{mode}"
+            );
+        }
+    });
+}
 /// The `IsBusy` keep-resident path. A between-turns session (`current_prompt_id = None`) whose actor answers `IsBusy = true` must be kept resident. True here means inputs are queued at the turn boundary.
 /// It must NOT be unloaded and must receive no `Shutdown`. This exercises the async round-trip that the sync fast-path tests skip.
 #[test]
