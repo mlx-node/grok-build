@@ -1283,7 +1283,15 @@ impl SessionActor {
         deferred_followups: &mut Vec<ConversationItem>,
         requested_model: Option<&str>,
     ) -> Result<Result<PreparedToolCall, ToolLoop>, acp::Error> {
-        let tool_call_id = acp::ToolCallId::new(Arc::from(call.id.clone()));
+        // A Chat Completions stream may name no id; the client binds a grant to this one, and dispatch sends it on.
+        // The tool result keeps `call.id`, so the next model request pairs the call as the provider sent it.
+        let tool_call_id = if call.id.is_empty() {
+            acp::ToolCallId::new(Arc::from(
+                xai_tool_protocol::ToolCallId::new_v7().into_inner(),
+            ))
+        } else {
+            acp::ToolCallId::new(Arc::from(call.id.clone()))
+        };
         let model_id = crate::session::telemetry::requested_model_snapshot(requested_model);
         let model_id_str = model_id.as_deref().unwrap_or("");
         tracing::info!(

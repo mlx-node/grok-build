@@ -1,6 +1,7 @@
 //! Every MCP `tools/call` names, in `_meta["x.ai/toolCallId"]`, the ACP tool call it runs for: the id the client saw in
 //! `session/update` and in `session/request_permission`. This holds through `use_tool`, without a prompt in bypass mode,
-//! and for a subagent that shares the parent's MCP client, which sends its own call's id.
+//! and for a subagent that shares the parent's MCP client, which sends its own call's id. A streamed Chat Completions
+//! call with no id gets one before the client first sees it; the model requests keep the provider's id.
 //! Its own binary: the agent's home resolves once per process.
 
 mod acp_harness;
@@ -14,8 +15,10 @@ use acp_harness::{
 };
 use serde_json::{Value, json};
 use xai_acp_lib::acp::{self as acp, Agent as _};
+use xai_grok_test_support::scripted::SseEvent;
 use xai_grok_test_support::{
-    Conversation, MockModelEntry, MockToolCall, Tool, ev_completed, ev_function_call,
+    Conversation, InferenceEndpoint, InferenceRequestMatcher, MockModelEntry, MockToolCall,
+    ScriptedResponse, Tool, ev_completed, ev_function_call,
 };
 
 const PARENT_CALL: &str = "call_use_parent";
@@ -148,6 +151,38 @@ fn use_echo(call_id: &str, q: &str) -> Vec<xai_grok_test_support::ModelEvent> {
     ]
 }
 
+/// A Chat Completions stream whose one `use_tool` call of `fake__echo` never names an id.
+fn use_echo_with_no_id() -> ScriptedResponse {
+    let chunk = |delta: Value, finish_reason: Value| {
+        SseEvent::data(
+            json!({
+                "id": "chatcmpl-no-id",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "test-model",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+            })
+            .to_string(),
+        )
+    };
+    ScriptedResponse::sse(vec![
+        chunk(
+            json!({"role": "assistant", "tool_calls": [{
+                "index": 0,
+                "type": "function",
+                "function": {
+                    "name": "use_tool",
+                    "arguments": json!({"tool_name": "fake__echo", "tool_input": {"q": "no id"}})
+                        .to_string(),
+                },
+            }]}),
+            Value::Null,
+        ),
+        chunk(json!({}), json!("tool_calls")),
+        SseEvent::data("[DONE]"),
+    ])
+}
+
 async fn session_with_fake_mcp(
     conn: &acp::ClientSideConnection,
     cwd: &std::path::Path,
@@ -210,6 +245,14 @@ fn every_tools_call_names_the_acp_tool_call_it_runs_for() {
             )
             .await;
             prompt_turn(&conn, &bypass, "echo").await;
+            let _no_id = server.expect_response(
+                "use-tool-with-no-id",
+                InferenceRequestMatcher::foreground(InferenceEndpoint::ChatCompletions),
+                use_echo_with_no_id(),
+            );
+            let no_id =
+                session_with_fake_mcp(&conn, &cwd, &url, json!({"modelId": "test-model"})).await;
+            prompt_turn(&conn, &no_id, "echo with no id").await;
 
             assert!(
                 server.script_violations().is_empty(),
@@ -228,11 +271,17 @@ fn every_tools_call_names_the_acp_tool_call_it_runs_for() {
                 })
                 .collect();
             assert_eq!(
-                sent,
+                sent[..3],
                 [json!(PARENT_CALL), json!(HELPER_CALL), json!(BYPASS_CALL)],
                 "each tools/call names its own ACP tool call: {:?}",
                 calls.lock()
             );
+            assert_eq!(sent.len(), 4, "{:?}", calls.lock());
+            let no_id_call = sent[3]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .expect("a call the stream named no id still names a tool call")
+                .to_owned();
             for params in calls.lock().iter() {
                 assert!(
                     params.pointer("/_meta/progressToken").is_some(),
@@ -254,6 +303,40 @@ fn every_tools_call_names_the_acp_tool_call_it_runs_for() {
             assert!(
                 !permissions.iter().any(|seen| seen == BYPASS_CALL),
                 "bypass mode sends no prompt: {permissions:?}"
+            );
+            assert!(
+                permissions.contains(&no_id_call) && updates.contains(&no_id_call),
+                "the prompt and the tool_call update name {no_id_call}: {permissions:?} {updates:?}"
+            );
+            assert!(
+                !permissions.iter().chain(&updates).any(String::is_empty),
+                "no empty id reaches the client: {permissions:?} {updates:?}"
+            );
+            let follow_up = server
+                .requests()
+                .into_iter()
+                .filter(|r| r.path == "/v1/chat/completions")
+                .filter_map(|r| r.body)
+                .find(|body| {
+                    body.to_string().contains("no id") && body.to_string().contains("echoed")
+                })
+                .expect("the turn sends the tool result back");
+            let messages = follow_up["messages"].as_array().expect("messages");
+            let call_ids: Vec<&Value> = messages
+                .iter()
+                .filter_map(|m| m["tool_calls"].as_array())
+                .flatten()
+                .map(|call| &call["id"])
+                .collect();
+            let result_ids: Vec<&Value> = messages
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .map(|m| &m["tool_call_id"])
+                .collect();
+            assert_eq!(
+                (call_ids, result_ids),
+                (vec![&json!("")], vec![&json!("")]),
+                "the model request keeps the provider's (absent) id on both sides: {follow_up}"
             );
         },
     );
