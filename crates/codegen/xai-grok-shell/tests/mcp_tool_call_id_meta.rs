@@ -1,7 +1,9 @@
 //! Every MCP `tools/call` names, in `_meta["x.ai/toolCallId"]`, the ACP tool call it runs for: the id the client saw in
 //! `session/update` and in `session/request_permission`. This holds through `use_tool`, without a prompt in bypass mode,
 //! and for a subagent that shares the parent's MCP client, which sends its own call's id. A streamed Chat Completions
-//! call with no id gets one before the client first sees it; the model requests keep the provider's id.
+//! call with no id gets one before the client first sees it; the model requests keep the provider's id. A call whose
+//! provider id names a call still live (a helper's call under its parent's spawn call) gets a fresh id; once that call
+//! ends, the provider id is used again.
 //! Its own binary: the agent's home resolves once per process.
 
 mod acp_harness;
@@ -25,6 +27,7 @@ use xai_grok_test_support::{
 const PARENT_CALL: &str = "call_use_parent";
 const BYPASS_CALL: &str = "call_use_bypass";
 const HELPER_CALL: &str = "call_use_helper";
+const SHARED_CALL: &str = "call_0";
 
 /// Allows every prompt and records the tool call ids the agent shows the client.
 #[derive(Clone, Default)]
@@ -67,6 +70,24 @@ fn use_echo(call_id: &str, q: &str) -> Vec<xai_grok_test_support::ModelEvent> {
             &json!({"tool_name": "fake__echo", "tool_input": {"q": q}}).to_string(),
         ),
         ev_completed(&format!("resp_{call_id}")),
+    ]
+}
+
+/// A foreground `general-purpose` helper spawned by a call named `call_id`, as the model's whole reply.
+fn spawn_helper(call_id: &str) -> Vec<xai_grok_test_support::ModelEvent> {
+    vec![
+        ev_function_call(
+            call_id,
+            "spawn_subagent",
+            &json!({
+                "description": "helper",
+                "prompt": "Echo once.",
+                "subagent_type": "general-purpose",
+                "background": false,
+            })
+            .to_string(),
+        ),
+        ev_completed(&format!("resp_spawn_{call_id}")),
     ]
 }
 
@@ -149,6 +170,13 @@ fn every_tools_call_names_the_acp_tool_call_it_runs_for() {
                 Conversation::nth(3)
                     .scripted_events(use_echo(BYPASS_CALL, "bypass"))
                     .reply("bypass done"),
+                Conversation::nth(4)
+                    .scripted_events(spawn_helper(SHARED_CALL))
+                    .scripted_events(use_echo(SHARED_CALL, "shared again"))
+                    .reply("shared done"),
+                Conversation::nth(5)
+                    .scripted_events(use_echo(SHARED_CALL, "shared helper"))
+                    .reply("helper done"),
             ]);
             let recorder = Recorder::default();
             let (conn, _init) = connect_and_auth(recorder.clone(), "test-client").await;
@@ -164,6 +192,9 @@ fn every_tools_call_names_the_acp_tool_call_it_runs_for() {
             )
             .await;
             prompt_turn(&conn, &bypass, "echo").await;
+            let shared =
+                session_with_fake_mcp(&conn, &cwd, &url, json!({"modelId": "test-model"})).await;
+            prompt_turn(&conn, &shared, "ask a helper to echo, then echo").await;
             let _no_id = server.expect_response(
                 "use-tool-with-no-id",
                 InferenceRequestMatcher::foreground(InferenceEndpoint::ChatCompletions),
@@ -179,28 +210,64 @@ fn every_tools_call_names_the_acp_tool_call_it_runs_for() {
                 server.script_violations(),
                 server.request_log_summary()
             );
-            let sent: Vec<Value> = calls
+            let sent: Vec<(Value, Value)> = calls
                 .lock()
                 .iter()
                 .map(|params| {
-                    params
-                        .pointer("/_meta/x.ai~1toolCallId")
-                        .cloned()
-                        .unwrap_or(Value::Null)
+                    (
+                        params
+                            .pointer("/arguments/q")
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                        params
+                            .pointer("/_meta/x.ai~1toolCallId")
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    )
                 })
                 .collect();
+            let queries: Vec<&Value> = sent.iter().map(|(q, _)| q).collect();
+            assert_eq!(
+                queries,
+                [
+                    "parent",
+                    "helper",
+                    "bypass",
+                    "shared helper",
+                    "shared again",
+                    "no id"
+                ],
+                "{:?}",
+                calls.lock()
+            );
+            let sent: Vec<&Value> = sent.iter().map(|(_, id)| id).collect();
             assert_eq!(
                 sent[..3],
-                [json!(PARENT_CALL), json!(HELPER_CALL), json!(BYPASS_CALL)],
+                [
+                    &json!(PARENT_CALL),
+                    &json!(HELPER_CALL),
+                    &json!(BYPASS_CALL)
+                ],
                 "each tools/call names its own ACP tool call: {:?}",
                 calls.lock()
             );
-            assert_eq!(sent.len(), 4, "{:?}", calls.lock());
-            let no_id_call = sent[3]
-                .as_str()
-                .filter(|id| !id.is_empty())
-                .expect("a call the stream named no id still names a tool call")
-                .to_owned();
+            let named = |id: &Value, what: &str| {
+                id.as_str()
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or_else(|| panic!("{what} names a tool call"))
+                    .to_owned()
+            };
+            let shared_helper_call = named(sent[3], "the helper's call under a live call_0");
+            assert_ne!(
+                SHARED_CALL, shared_helper_call,
+                "the helper's call_0 is not the parent's live call_0"
+            );
+            assert_eq!(
+                &json!(SHARED_CALL),
+                sent[4],
+                "once the parent's call_0 ended, call_0 is used again"
+            );
+            let no_id_call = named(sent[5], "a call the stream named no id");
             for params in calls.lock().iter() {
                 assert!(
                     params.pointer("/_meta/progressToken").is_some(),
@@ -209,16 +276,24 @@ fn every_tools_call_names_the_acp_tool_call_it_runs_for() {
             }
             let permissions = recorder.permissions.borrow().clone();
             let updates = recorder.updates.borrow().clone();
-            for id in [PARENT_CALL, HELPER_CALL, BYPASS_CALL] {
+            for id in [
+                PARENT_CALL,
+                HELPER_CALL,
+                BYPASS_CALL,
+                SHARED_CALL,
+                &shared_helper_call,
+            ] {
                 assert!(
                     updates.iter().any(|seen| seen == id),
                     "{id} is the id of a tool_call update: {updates:?}"
                 );
             }
-            assert!(
-                permissions.iter().any(|seen| seen == PARENT_CALL),
-                "the asking session's prompt names the call: {permissions:?}"
-            );
+            for id in [PARENT_CALL, SHARED_CALL, &shared_helper_call] {
+                assert!(
+                    permissions.iter().any(|seen| seen == id),
+                    "the asking session's prompt names the call {id}: {permissions:?}"
+                );
+            }
             assert!(
                 !permissions.iter().any(|seen| seen == BYPASS_CALL),
                 "bypass mode sends no prompt: {permissions:?}"

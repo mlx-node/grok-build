@@ -326,6 +326,7 @@ impl MvpAgent {
                 .map(|h| h.initial_client_mcp_servers.clone())
                 .unwrap_or_default(),
             managed_mcp_state: self.managed_mcp_cache.clone(),
+            live_tool_call_ids: self.live_tool_call_ids.clone(),
             parent_mcp_pool: None,
             parent_tool_definitions: None,
             parent_skills: None,

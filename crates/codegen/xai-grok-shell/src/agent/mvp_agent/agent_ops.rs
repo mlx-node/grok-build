@@ -1532,6 +1532,7 @@ impl MvpAgent {
             worktree_type,
             restore_code,
             managed_mcp_cache: Default::default(),
+            live_tool_call_ids: Default::default(),
             agent_mcp_state: std::sync::Arc::new(
                 tokio::sync::Mutex::new(
                     crate::session::mcp_servers::McpState::new(vec![]),
@@ -3504,6 +3505,7 @@ impl MvpAgent {
                     is_chat_kind,
                     None,
                     None,
+                    self.live_tool_call_ids.clone(),
                     spawn_trace,
                 )
                 .await?

@@ -608,6 +608,8 @@ pub(crate) struct PreparedToolCall {
     call_id: String,
     /// ACP-internal tool call ID.
     tool_call_id: acp::ToolCallId,
+    /// Holds `tool_call_id` live until the last copy of this call drops.
+    _live_tool_call_id: Arc<crate::session::live_tool_call_ids::LiveToolCallId>,
     /// The tool name as requested by the model.
     tool_name: String,
     /// Authored arguments; file references never expand into conversation payloads.
@@ -1136,6 +1138,8 @@ pub(crate) struct SessionActor {
     /// Turn-sampling gate: `None` is the main session (ungated), `Some` is the process tree's shared sampling semaphore.
     /// See `acquire_subagent_sampling_permit`.
     pub(crate) sampling_gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// The agent's live tool call ids, shared with every session it spawns.
+    pub(crate) live_tool_call_ids: crate::session::live_tool_call_ids::LiveToolCallIds,
     /// Cached recipe for constructing this session's [`xai_grok_agent::Agent`].
     /// Reused by `handle_rebuild_agent_for_definition` to build a fresh `Agent`.
     /// A fresh `Agent` covers the system prompt, the [`xai_grok_tools::bridge::ToolBridge`], and the tool registry.

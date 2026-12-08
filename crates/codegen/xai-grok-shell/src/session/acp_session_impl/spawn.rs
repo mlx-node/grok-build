@@ -285,6 +285,7 @@ pub(crate) async fn spawn_session_actor(
     is_chat_kind: bool,
     spawn_ctx: Option<xai_grok_telemetry::subagent_spawn::SpawnPhaseContext>,
     sampling_gate: Option<Arc<tokio::sync::Semaphore>>,
+    live_tool_call_ids: crate::session::live_tool_call_ids::LiveToolCallIds,
 ) -> Result<(SessionInitResult, tokio::sync::oneshot::Receiver<()>), xai_grok_agent::AgentBuildError>
 {
     if max_turns == Some(0) {
@@ -1510,6 +1511,7 @@ pub(crate) async fn spawn_session_actor(
         image_strip_rewrite_barrier: ImageStripRewriteBarrier::new(),
         sampler_handle,
         sampling_gate,
+        live_tool_call_ids,
         rebuild_spec: rebuild_spec.clone(),
         image_description_model,
         image_describe_cache: Arc::new(crate::session::image_describe::ImageDescribeCache::new()),
@@ -1983,6 +1985,7 @@ pub(crate) async fn spawn_session_on_thread(
     is_chat_kind: bool,
     spawn_ctx: Option<xai_grok_telemetry::subagent_spawn::SpawnPhaseContext>,
     sampling_gate: Option<Arc<tokio::sync::Semaphore>>,
+    live_tool_call_ids: crate::session::live_tool_call_ids::LiveToolCallIds,
     spawn_trace: Option<xai_grok_telemetry::startup::SpawnTraceContext>,
 ) -> Result<(SessionInitResult, SessionThread), acp::Error> {
     let (init_tx, init_rx) = tokio::sync::oneshot::channel::<
@@ -2170,6 +2173,7 @@ pub(crate) async fn spawn_session_on_thread(
                     is_chat_kind,
                     spawn_ctx,
                     sampling_gate,
+                    live_tool_call_ids,
                 );
                 let actor_result = actor_fut.instrument(session_spawn_span).await;
                 let (init, session_done_rx) = match actor_result {

@@ -1625,6 +1625,7 @@ pub(crate) async fn run_shell_child(
             parent: spawn_phase_parent,
         }),
         Some(ctx.subagent_sampling_semaphore.clone()),
+        ctx.live_tool_call_ids.clone(),
         None,
     )
     .await;

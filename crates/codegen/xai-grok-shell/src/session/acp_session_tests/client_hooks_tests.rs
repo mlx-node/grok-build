@@ -1000,6 +1000,10 @@ async fn post_tool_use_dispatch_merges_file_then_client_contributions() {
             let prepared = PreparedToolCall {
                 call_id: "call_1".to_string(),
                 tool_call_id: acp::ToolCallId::new("call_1"),
+                _live_tool_call_id: std::sync::Arc::new(
+                    crate::session::live_tool_call_ids::LiveToolCallIds::default()
+                        .claim("call_1"),
+                ),
                 tool_name: "search__memory".to_string(),
                 raw_arguments: "{}".to_string(),
                 mcp_file: None,

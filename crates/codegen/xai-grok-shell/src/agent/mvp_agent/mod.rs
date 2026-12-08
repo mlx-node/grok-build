@@ -656,6 +656,8 @@ pub struct MvpAgent {
     pub(crate) restore_code: bool,
     /// Managed MCP configs and gateway tool catalog; lazily fetched.
     managed_mcp_cache: crate::session::managed_mcp::ManagedMcpStateHandle,
+    /// The ACP ids of every session's live tool calls, helpers included.
+    pub(crate) live_tool_call_ids: crate::session::live_tool_call_ids::LiveToolCallIds,
     /// Agent-level MCP server state. LEADER-SAFE(shared): MCP servers are agent-scoped, not per-client.
     agent_mcp_state: std::sync::Arc<
         tokio::sync::Mutex<crate::session::mcp_servers::McpState>,

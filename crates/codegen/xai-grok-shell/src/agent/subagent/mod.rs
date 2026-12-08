@@ -330,6 +330,7 @@ pub(crate) struct SubagentSpawnContext {
     pub client_mcp_servers: Vec<xai_acp_lib::acp::McpServer>,
     /// Parent's managed MCP state handle (Arc-shared, no re-fetch).
     pub managed_mcp_state: crate::session::managed_mcp::ManagedMcpStateHandle,
+    pub live_tool_call_ids: crate::session::live_tool_call_ids::LiveToolCallIds,
     /// Snapshot of the parent session's MCP client pool at spawn time.
     pub parent_mcp_pool: Option<crate::session::mcp_servers::SharedMcpPool>,
     /// Exact parent tool schema, paired with its selection mode, for verbatim non-workflow forks.
