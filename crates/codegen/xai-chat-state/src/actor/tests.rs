@@ -898,7 +898,7 @@ async fn strip_conversation_images_replaces_only_listed_urls_and_persists() {
 
     let outcome = h
         .handle
-        .strip_conversation_images(vec!["data:image/png;base64,AAAA".into()], usize::MAX)
+        .strip_conversation_images(vec!["data:image/png;base64,AAAA".into()])
         .await;
     assert_eq!(
         outcome,
@@ -950,42 +950,6 @@ async fn strip_conversation_images_replaces_only_listed_urls_and_persists() {
 }
 
 #[tokio::test]
-async fn strip_conversation_images_leaves_items_past_the_bound() {
-    let with_image = || {
-        let mut user = match ConversationItem::user("look at this") {
-            ConversationItem::User(u) => u,
-            _ => unreachable!(),
-        };
-        user.add_image("data:image/png;base64,AAAA");
-        ConversationItem::User(user)
-    };
-    let h = TestHarness::with_conversation(vec![with_image(), with_image()]);
-
-    let outcome = h
-        .handle
-        .strip_conversation_images(vec!["data:image/png;base64,AAAA".into()], 1)
-        .await;
-    assert_eq!(outcome, crate::StripOutcome::Applied { stripped: 1 });
-
-    let conv = h.handle.get_conversation().await;
-    let has_image = |item: Option<&ConversationItem>| match item {
-        Some(ConversationItem::User(u)) => u
-            .content
-            .iter()
-            .any(|p| matches!(p, xai_grok_sampling_types::ContentPart::Image { .. })),
-        _ => false,
-    };
-    assert!(
-        !has_image(conv.first()),
-        "the item inside the bound is stripped"
-    );
-    assert!(
-        has_image(conv.get(1)),
-        "the item past the bound keeps its image"
-    );
-}
-
-#[tokio::test]
 async fn strip_conversation_images_does_not_reseed_provider_tokens() {
     let mut user = match ConversationItem::user("look at this") {
         ConversationItem::User(u) => u,
@@ -999,7 +963,7 @@ async fn strip_conversation_images_does_not_reseed_provider_tokens() {
 
     let outcome = h
         .handle
-        .strip_conversation_images(vec!["data:image/png;base64,AAAA".into()], usize::MAX)
+        .strip_conversation_images(vec!["data:image/png;base64,AAAA".into()])
         .await;
     assert_eq!(
         outcome,
@@ -1040,7 +1004,7 @@ async fn strip_conversation_images_reports_write_failure() {
 
     let outcome = h
         .handle
-        .strip_conversation_images(vec!["data:image/png;base64,AAAA".into()], usize::MAX)
+        .strip_conversation_images(vec!["data:image/png;base64,AAAA".into()])
         .await;
     assert_eq!(
         outcome,
@@ -1055,7 +1019,7 @@ async fn strip_conversation_images_is_a_noop_without_images() {
 
     let outcome = h
         .handle
-        .strip_conversation_images(vec!["data:image/png;base64,AAAA".into()], usize::MAX)
+        .strip_conversation_images(vec!["data:image/png;base64,AAAA".into()])
         .await;
     assert_eq!(
         outcome,

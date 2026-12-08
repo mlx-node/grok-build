@@ -200,19 +200,15 @@ impl ChatStateActor {
         report
     }
 
-    /// Same URL-scoped strip as the request's, as [`HistoryRewrite::ImageStrip`], over the first `before` items.
+    /// Same URL-scoped strip as the request's, as [`HistoryRewrite::ImageStrip`].
     /// `None` when nothing matched, else occurrence count + disk ack.
     pub(super) fn strip_conversation_images(
         &mut self,
         urls: &[std::sync::Arc<str>],
-        before: usize,
     ) -> Option<(usize, tokio::sync::oneshot::Receiver<std::io::Result<()>>)> {
         let (stripped, disk_ack) =
             self.rewrite_history(HistoryRewrite::ImageStrip, |conversation| {
-                let end = before.min(conversation.len());
-                let stripped = conversation.get_mut(..end).map_or(0, |items| {
-                    xai_grok_sampling_types::strip_images_by_url(items, urls)
-                });
+                let stripped = xai_grok_sampling_types::strip_images_by_url(conversation, urls);
                 if stripped > 0 {
                     tracing::warn!(
                         stripped,

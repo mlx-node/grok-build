@@ -255,7 +255,7 @@ mod subagent_sampling_gate_tests {
 
                 let queued = tokio::time::timeout(
                     Duration::from_millis(150),
-                    subagent.submit_turn_request(Default::default(), usize::MAX),
+                    subagent.submit_turn_request(Default::default()),
                 )
                 .await;
                 assert!(
@@ -271,7 +271,7 @@ mod subagent_sampling_gate_tests {
 
                 let ran = tokio::time::timeout(
                     Duration::from_millis(150),
-                    main.submit_turn_request(Default::default(), usize::MAX),
+                    main.submit_turn_request(Default::default()),
                 )
                 .await;
                 assert!(

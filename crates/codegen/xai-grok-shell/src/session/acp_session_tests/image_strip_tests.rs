@@ -84,39 +84,11 @@ async fn wait_for_conversation(
     }
 }
 
-/// A session store that keeps every strip backup it is asked for.
-fn backing_up_persistence() -> tokio::sync::mpsc::UnboundedSender<PersistenceMsg> {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
-    tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            match msg {
-                PersistenceMsg::BackupChatHistoryBeforeStripAndAck { respond_to } => {
-                    let _ = respond_to.send(Ok(()));
-                }
-                PersistenceMsg::FlushAndAck { respond_to } => {
-                    let _ = respond_to.send(Ok(()));
-                }
-                _ => {}
-            }
-        }
-    });
-    tx
-}
-
 fn own_request(actor: &SessionActor, request_id: &RequestId) {
-    own_request_built_from(actor, request_id, usize::MAX);
-}
-
-/// Owns `request_id` the way a submit does, for a request built from the first `history_len` items.
-fn own_request_built_from(actor: &SessionActor, request_id: &RequestId, history_len: usize) {
     let (tx, _rx) = tokio::sync::oneshot::channel();
     actor.turn_stream_drained.lock().insert(
         request_id.clone(),
-        crate::session::acp_session::StreamOwnership {
-            text_only: actor.sent_route_is_text_only(None),
-            history_len,
-            ..crate::session::acp_session::StreamOwnership::with_waiter(Some(tx))
-        },
+        crate::session::acp_session::StreamOwnership::with_waiter(Some(tx)),
     );
 }
 
@@ -172,7 +144,7 @@ async fn heuristic_images_stripped_does_not_rewrite_history() {
         .run_until(async {
             let (gateway_tx, mut gateway_rx) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let persistence_tx = backing_up_persistence();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
@@ -212,7 +184,7 @@ async fn server_rejected_strip_persists_only_after_completed() {
         .run_until(async {
             let (gateway_tx, mut gateway_rx) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let persistence_tx = backing_up_persistence();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
@@ -271,7 +243,7 @@ async fn timed_out_strip_survives_new_turn_until_late_completed() {
         .run_until(async {
             let (gateway_tx, _) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let persistence_tx = backing_up_persistence();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
@@ -365,7 +337,7 @@ async fn rewind_cancels_detached_image_strip_before_it_runs() {
         .run_until(async {
             let (gateway_tx, mut gateway_rx) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let persistence_tx = backing_up_persistence();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
@@ -478,7 +450,7 @@ async fn rejected_rewind_preserves_queued_image_strip() {
         .run_until(async {
             let (gateway_tx, _) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let persistence_tx = backing_up_persistence();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
@@ -545,7 +517,7 @@ async fn failed_compaction_replay_preserves_queued_image_strip() {
         .run_until(async {
             let (gateway_tx, _) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let persistence_tx = backing_up_persistence();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
             let unique = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -653,7 +625,7 @@ async fn pending_strip_bound_preserves_detached_and_new_url_entries() {
         .run_until(async {
             let (gateway_tx, _) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let persistence_tx = backing_up_persistence();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
@@ -680,8 +652,6 @@ async fn pending_strip_bound_preserves_detached_and_new_url_entries() {
                             urls: Vec::new(),
                             timed_out: true,
                             applying: false,
-                            text_only: false,
-                            history_len: usize::MAX,
                         },
                     );
                 }
@@ -733,7 +703,7 @@ async fn timed_out_strip_survives_when_images_stripped_is_still_queued() {
         .run_until(async {
             let (gateway_tx, _) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let persistence_tx = backing_up_persistence();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
@@ -747,8 +717,6 @@ async fn timed_out_strip_survives_when_images_stripped_is_still_queued() {
                             urls: vec![PERSIST_GATE_IMAGE_URI.into()],
                             timed_out: false,
                             applying: false,
-                            text_only: false,
-                            history_len: usize::MAX,
                         },
                     );
                 }
@@ -809,7 +777,7 @@ async fn non_applied_strip_outcome_still_notifies_the_user() {
         .run_until(async {
             let (gateway_tx, mut gateway_rx) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let persistence_tx = backing_up_persistence();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             // Nothing seeded: the buffered URL matches no stored image, so the apply resolves as `NoMatch` rather than `Applied`
@@ -846,7 +814,7 @@ async fn server_rejected_strip_persists_when_retry_fails() {
         .run_until(async {
             let (gateway_tx, mut gateway_rx) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let persistence_tx = backing_up_persistence();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
@@ -897,7 +865,7 @@ async fn multi_image_blame_is_judged_on_unique_urls() {
         .run_until(async {
             let (gateway_tx, _) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let persistence_tx = backing_up_persistence();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             let second_uri = "data:image/png;base64,c2Vjb25kLWltYWdl";
@@ -946,605 +914,6 @@ async fn multi_image_blame_is_judged_on_unique_urls() {
             assert!(
                 conversation_has_image(&conv, second_uri),
                 "the unrelated image must survive: {conv:?}"
-            );
-        })
-        .await;
-}
-
-const TEST_BASE_URL: &str = "http://localhost";
-
-/// Switches the actor to a catalog row with this image support; `None` switches to a model with no catalog row.
-async fn select_model_images(actor: &SessionActor, supports_images: Option<bool>) {
-    let id = match supports_images {
-        Some(true) => "vision-model",
-        Some(false) => "text-only-model",
-        None => "uncatalogued-model",
-    };
-    if let Some(supports) = supports_images {
-        add_catalog_row(actor, id, supports, TEST_BASE_URL);
-    }
-    switch_route(actor, id, TEST_BASE_URL).await;
-}
-
-/// Catalog image support, strip reason, stripped URLs, expected verdict.
-type DeferCase<'a> = (Option<bool>, StripReason, &'a [Arc<str>], bool);
-
-/// Text-only verdicts name the model, so every stripped image is to blame; vision or unknown keeps the URL rule.
-#[tokio::test(flavor = "current_thread")]
-async fn should_defer_image_strip_table() {
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let (gateway_tx, _) =
-                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let persistence_tx = backing_up_persistence();
-            let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
-            let one: Vec<Arc<str>> = vec![Arc::from("data:image/png;base64,AAAA")];
-            let two: Vec<Arc<str>> = vec![
-                Arc::from("data:image/png;base64,AAAA"),
-                Arc::from("data:image/png;base64,BBBB"),
-            ];
-            let cases: [DeferCase<'_>; 18] = [
-                (Some(false), StripReason::PayloadHeuristic, &[], false),
-                (Some(false), StripReason::PayloadHeuristic, &one, true),
-                (Some(false), StripReason::PayloadHeuristic, &two, true),
-                (Some(false), StripReason::ServerRejected, &[], false),
-                (Some(false), StripReason::ServerRejected, &one, true),
-                (Some(false), StripReason::ServerRejected, &two, true),
-                (None, StripReason::PayloadHeuristic, &[], false),
-                (None, StripReason::PayloadHeuristic, &one, false),
-                (None, StripReason::PayloadHeuristic, &two, false),
-                (None, StripReason::ServerRejected, &[], false),
-                (None, StripReason::ServerRejected, &one, true),
-                (None, StripReason::ServerRejected, &two, false),
-                (Some(true), StripReason::PayloadHeuristic, &[], false),
-                (Some(true), StripReason::PayloadHeuristic, &one, false),
-                (Some(true), StripReason::PayloadHeuristic, &two, false),
-                (Some(true), StripReason::ServerRejected, &[], false),
-                (Some(true), StripReason::ServerRejected, &one, true),
-                (Some(true), StripReason::ServerRejected, &two, false),
-            ];
-            for (supports_images, reason, urls, expected) in cases {
-                select_model_images(&actor, supports_images).await;
-                actor.prepare_sampler_for_turn().await;
-                assert_eq!(
-                    SessionActor::should_defer_image_strip(
-                        actor.sent_route_is_text_only(None),
-                        urls,
-                        &reason
-                    ),
-                    expected,
-                    "supports_images={supports_images:?} reason={reason:?} urls={}",
-                    urls.len()
-                );
-            }
-        })
-        .await;
-}
-
-async fn assert_text_only_heuristic_strip_persists(urls: &[&str]) {
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let (gateway_tx, mut gateway_rx) =
-                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let persistence_tx = backing_up_persistence();
-            let actor =
-                Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
-            select_model_images(&actor, Some(false)).await;
-            for url in urls {
-                seed_image(&actor, url).await;
-            }
-            let rid = RequestId::from("req-text-only");
-            submit_request(&actor, &rid).await;
-            actor
-                .handle_sampling_event(images_stripped(&rid, urls, StripReason::PayloadHeuristic))
-                .await;
-            assert!(
-                !drain_gateway_debug(&mut gateway_rx).contains("left out of the retry"),
-                "a text-only strip is not request-local"
-            );
-            actor.handle_sampling_event(completed_event(&rid)).await;
-            let conv = actor.chat_state_handle.get_conversation().await;
-            for url in urls {
-                assert!(
-                    !conversation_has_image(&conv, url),
-                    "Completed must persist a text-only strip: {conv:?}"
-                );
-            }
-            let sent = drain_gateway_debug(&mut gateway_rx);
-            assert!(
-                sent.contains(&format!(
-                    "The current model does not take images, so {} image(s) were removed",
-                    urls.len()
-                )),
-                "the note must say why, sent: {sent}"
-            );
-            assert!(
-                sent.contains("switching to a model that takes images"),
-                "the note must say how to get them back, sent: {sent}"
-            );
-        })
-        .await;
-}
-
-/// The mlx-node engine's uncoded 400 reads as a heuristic strip; on a text-only model it must still leave history.
-#[tokio::test(flavor = "current_thread")]
-async fn text_only_model_persists_multi_image_heuristic_strip() {
-    assert_text_only_heuristic_strip_persists(&[
-        PERSIST_GATE_IMAGE_URI,
-        "data:image/png;base64,c2Vjb25kLWltYWdl",
-    ])
-    .await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn text_only_model_persists_single_image_heuristic_strip() {
-    assert_text_only_heuristic_strip_persists(&[PERSIST_GATE_IMAGE_URI]).await;
-}
-
-const SECOND_IMAGE_URI: &str = "data:image/png;base64,c2Vjb25kLWltYWdl";
-
-/// Pushes the sampler config for the model selected now, then owns `rid` the way a submit does.
-async fn submit_request(actor: &SessionActor, rid: &RequestId) {
-    let history_len = actor.chat_state_handle.get_conversation_len().await;
-    actor.prepare_sampler_for_turn().await;
-    own_request_built_from(actor, rid, history_len);
-}
-
-/// The request went to a vision model; a switch to a text-only model while it is in flight must not turn its
-/// heuristic strip into a history rewrite.
-#[tokio::test(flavor = "current_thread")]
-async fn model_switch_mid_request_to_text_only_keeps_strip_request_local() {
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let (gateway_tx, mut gateway_rx) =
-                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let persistence_tx = backing_up_persistence();
-            let actor =
-                Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
-            seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
-            seed_image(&actor, SECOND_IMAGE_URI).await;
-            select_model_images(&actor, Some(true)).await;
-            let rid = RequestId::from("req-vision-then-switch");
-            submit_request(&actor, &rid).await;
-            select_model_images(&actor, Some(false)).await;
-
-            actor
-                .handle_sampling_event(images_stripped(
-                    &rid,
-                    &[PERSIST_GATE_IMAGE_URI, SECOND_IMAGE_URI],
-                    StripReason::PayloadHeuristic,
-                ))
-                .await;
-            actor.handle_sampling_event(completed_event(&rid)).await;
-            settle().await;
-
-            let conv = actor.chat_state_handle.get_conversation().await;
-            assert!(
-                conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI)
-                    && conversation_has_image(&conv, SECOND_IMAGE_URI),
-                "a strip on a vision request must not rewrite history after a switch: {conv:?}"
-            );
-            let sent = drain_gateway_debug(&mut gateway_rx);
-            assert!(
-                sent.contains("left out of the retry"),
-                "the strip stays request-local, sent: {sent}"
-            );
-            assert!(
-                !sent.contains("does not take images"),
-                "the vision request must not be blamed on the new model, sent: {sent}"
-            );
-        })
-        .await;
-}
-
-/// The request went to a text-only model; a switch to a vision model while it is in flight must not leave its
-/// images in history for the next request to resend.
-#[tokio::test(flavor = "current_thread")]
-async fn model_switch_mid_request_to_vision_still_persists_text_only_strip() {
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let (gateway_tx, mut gateway_rx) =
-                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let persistence_tx = backing_up_persistence();
-            let actor =
-                Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
-            seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
-            seed_image(&actor, SECOND_IMAGE_URI).await;
-            select_model_images(&actor, Some(false)).await;
-            let rid = RequestId::from("req-text-only-then-switch");
-            submit_request(&actor, &rid).await;
-            select_model_images(&actor, Some(true)).await;
-
-            actor
-                .handle_sampling_event(images_stripped(
-                    &rid,
-                    &[PERSIST_GATE_IMAGE_URI, SECOND_IMAGE_URI],
-                    StripReason::PayloadHeuristic,
-                ))
-                .await;
-            actor.handle_sampling_event(completed_event(&rid)).await;
-
-            let conv = wait_for_conversation(&actor, |conv| {
-                !conversation_has_image(conv, PERSIST_GATE_IMAGE_URI)
-                    && !conversation_has_image(conv, SECOND_IMAGE_URI)
-            })
-            .await;
-            assert!(
-                !conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI)
-                    && !conversation_has_image(&conv, SECOND_IMAGE_URI),
-                "a text-only request's strip must persist after a switch: {conv:?}"
-            );
-            let sent = drain_gateway_debug(&mut gateway_rx);
-            assert!(
-                !sent.contains("left out of the retry"),
-                "the strip is not request-local, sent: {sent}"
-            );
-            assert!(
-                sent.contains("does not take images, so 2 image(s) were removed"),
-                "the note names the request's model, sent: {sent}"
-            );
-        })
-        .await;
-}
-
-/// A drain timeout and a turn boundary leave only a placeholder; it must keep the request's model verdict so a
-/// late strip after a switch is still admitted and persisted.
-#[tokio::test(flavor = "current_thread")]
-async fn model_switch_after_drain_timeout_keeps_text_only_strip_admitted() {
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let (gateway_tx, _) =
-                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let persistence_tx = backing_up_persistence();
-            let actor =
-                Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
-            seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
-            seed_image(&actor, SECOND_IMAGE_URI).await;
-            select_model_images(&actor, Some(false)).await;
-            let rid = RequestId::from("req-text-only-timed-out");
-            submit_request(&actor, &rid).await;
-            actor.mark_stream_drain_timed_out(&rid);
-            actor.retain_timed_out_image_strips_for_new_turn();
-            actor.turn_stream_drained.lock().clear();
-            select_model_images(&actor, Some(true)).await;
-
-            actor
-                .handle_sampling_event(images_stripped(
-                    &rid,
-                    &[PERSIST_GATE_IMAGE_URI, SECOND_IMAGE_URI],
-                    StripReason::PayloadHeuristic,
-                ))
-                .await;
-            actor.handle_sampling_event(completed_event(&rid)).await;
-
-            let conv = wait_for_conversation(&actor, |conv| {
-                !conversation_has_image(conv, PERSIST_GATE_IMAGE_URI)
-                    && !conversation_has_image(conv, SECOND_IMAGE_URI)
-            })
-            .await;
-            assert!(
-                !conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI)
-                    && !conversation_has_image(&conv, SECOND_IMAGE_URI),
-                "the placeholder must admit the late text-only strip: {conv:?}"
-            );
-            assert!(actor.pending_image_strip.lock().is_empty());
-        })
-        .await;
-}
-
-/// Every gateway message as debug text; the ones that wait for an ack are answered so a real turn never blocks.
-fn collect_gateway(
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<xai_acp_lib::AcpClientMessage>,
-) -> Arc<parking_lot::Mutex<String>> {
-    let seen = Arc::new(parking_lot::Mutex::new(String::new()));
-    let sink = Arc::clone(&seen);
-    tokio::task::spawn_local(async move {
-        while let Some(msg) = rx.recv().await {
-            sink.lock().push_str(&format!("{msg:?}\n"));
-            if let xai_acp_lib::AcpClientMessage::SessionNotification(args) = msg {
-                let _ = args.response_tx.send(Ok(()));
-            }
-        }
-    });
-    seen
-}
-
-/// A session whose sampler talks to `server`, with the production event drainer.
-async fn actor_on_mock_server(
-    server: &xai_grok_test_support::MockInferenceServer,
-) -> (Arc<SessionActor>, Arc<parking_lot::Mutex<String>>) {
-    let (event_tx, mut event_rx) =
-        tokio::sync::mpsc::unbounded_channel::<xai_grok_sampler::SamplingEvent>();
-    let sampler = xai_grok_sampler::SamplerActor::spawn(
-        xai_grok_sampler::SamplerConfig {
-            base_url: server.url(),
-            model: "test".to_string(),
-            api_backend: xai_grok_sampler::ApiBackend::Responses,
-            context_window: 256_000,
-            max_retries: Some(5),
-            idle_timeout_secs: Some(30),
-            ..Default::default()
-        },
-        xai_grok_sampler::RetryPolicy {
-            max_retries: 5,
-            ..Default::default()
-        },
-        event_tx,
-    );
-    let (gateway_tx, gateway_rx) = tokio::sync::mpsc::unbounded_channel();
-    let seen = collect_gateway(gateway_rx);
-    let persistence_tx = backing_up_persistence();
-    let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
-    actor.sampler_handle = sampler;
-    actor.max_retries = 5;
-    let actor = Arc::new(actor);
-    let drainer = Arc::clone(&actor);
-    tokio::task::spawn_local(async move {
-        while let Some(event) = event_rx.recv().await {
-            drainer.handle_sampling_event(event).await;
-        }
-    });
-    (actor, seen)
-}
-
-fn add_catalog_row(actor: &SessionActor, id: &str, supports_images: bool, base_url: &str) {
-    let entry = crate::agent::config::ModelEntry::from_config_entry(
-        &crate::agent::config::ModelEntryConfig {
-            model: id.into(),
-            base_url: base_url.into(),
-            context_window: std::num::NonZeroU64::new(200_000).unwrap(),
-            supports_images: Some(supports_images),
-            ..Default::default()
-        },
-    );
-    actor.models_manager.insert_test_entry(id, entry);
-}
-
-/// What a model switch changes for routing: the selected catalog key and the session's sampling config.
-async fn switch_route(actor: &SessionActor, id: &str, base_url: &str) {
-    actor
-        .selected_model_key
-        .replace(Some(acp::ModelId::new(id)));
-    let mut cfg = actor
-        .chat_state_handle
-        .get_sampling_config()
-        .await
-        .expect("test actor has sampling config");
-    cfg.model = id.to_string();
-    cfg.base_url = base_url.to_string();
-    cfg.api_backend = xai_grok_sampling_types::ApiBackend::Responses;
-    actor.chat_state_handle.update_sampling_config(cfg);
-}
-
-/// The request keeps the model it was built with; a switch to a text-only model before the config push must not
-/// make the vision request's 413 strip a history rewrite.
-#[tokio::test(flavor = "current_thread")]
-async fn switch_after_request_build_judges_the_strip_by_the_model_sent() {
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let server = xai_grok_test_support::MockInferenceServer::start()
-                .await
-                .expect("mock inference server");
-            server.enqueue_response(
-                "/v1/responses",
-                xai_grok_test_support::ScriptedResponse::text(413, "request entity too large"),
-            );
-            let (actor, seen) = actor_on_mock_server(&server).await;
-            add_catalog_row(&actor, "vision-model", true, &server.url());
-            add_catalog_row(&actor, "text-only-model", false, &server.url());
-            switch_route(&actor, "vision-model", &server.url()).await;
-            seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
-            let history_len = actor.chat_state_handle.get_conversation_len().await;
-            let request = actor
-                .chat_state_handle
-                .build_request(
-                    Vec::new(),
-                    None,
-                    actor.session_id_string(),
-                    "req-built-for-vision".to_string(),
-                )
-                .await
-                .expect("chat state actor should be alive");
-            switch_route(&actor, "text-only-model", &server.url()).await;
-
-            let mut budget = actor.rate_limit_wait_budget(None);
-            actor
-                .run_turn_via_sampler(
-                    request,
-                    history_len,
-                    &mut budget,
-                    transient_state(0, false),
-                    false,
-                    TurnParkState::Fresh,
-                )
-                .await
-                .expect("the stripped retry succeeds");
-
-            let sent: Vec<String> = server
-                .requests()
-                .into_iter()
-                .filter(|r| r.path == "/v1/responses")
-                .map(|r| {
-                    r.body
-                        .as_ref()
-                        .and_then(|b| b.get("model"))
-                        .and_then(|m| m.as_str())
-                        .unwrap_or_default()
-                        .to_string()
-                })
-                .collect();
-            assert_eq!(
-                sent.first().map(String::as_str),
-                Some("vision-model"),
-                "the request goes to the model it was built for: {sent:?}"
-            );
-            let conv = actor.chat_state_handle.get_conversation().await;
-            assert!(
-                conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI),
-                "a strip of a request sent to a vision model stays request-local: {conv:?}"
-            );
-            let notes = seen.lock().clone();
-            assert!(
-                notes.contains("left out of the retry"),
-                "the user hears the request-local note, sent: {notes}"
-            );
-        })
-        .await;
-}
-
-/// A strip whose backup cannot be written must leave the live history alone, so a later ordinary rewrite cannot
-/// save the loss without a backup.
-#[tokio::test(flavor = "current_thread")]
-async fn failed_strip_backup_keeps_images_in_live_and_rewritten_history() {
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let (gateway_tx, mut gateway_rx) =
-                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let (persistence_tx, mut persistence_rx) =
-                tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
-            let rewrites = Arc::new(parking_lot::Mutex::new(Vec::<Vec<ConversationItem>>::new()));
-            let sink = Arc::clone(&rewrites);
-            // Every ack this store owes for a strip is a failure: the backup cannot be written
-            tokio::task::spawn_local(async move {
-                while let Some(msg) = persistence_rx.recv().await {
-                    match msg {
-                        PersistenceMsg::BackupChatHistoryBeforeStripAndAck { respond_to }
-                        | PersistenceMsg::ReplaceChatHistoryForStripAndAck { respond_to, .. } => {
-                            let _ = respond_to.send(Err(std::io::Error::other("backup failed")));
-                        }
-                        PersistenceMsg::ReplaceChatHistory(items) => sink.lock().push(items),
-                        PersistenceMsg::FlushAndAck { respond_to } => {
-                            let _ = respond_to.send(Ok(()));
-                        }
-                        _ => {}
-                    }
-                }
-            });
-            let (actor, _events) = create_test_actor_with_chat_persistence(
-                0,
-                256_000,
-                85,
-                gateway_tx,
-                persistence_tx.clone(),
-                Box::new(
-                    crate::session::chat_persistence::ChannelChatPersistence::new(persistence_tx),
-                ),
-            )
-            .await;
-            let actor = Arc::new(actor);
-            seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
-            seed_image(&actor, SECOND_IMAGE_URI).await;
-            select_model_images(&actor, Some(false)).await;
-            let rid = RequestId::from("req-backup-fails");
-            submit_request(&actor, &rid).await;
-            actor
-                .handle_sampling_event(images_stripped(
-                    &rid,
-                    &[PERSIST_GATE_IMAGE_URI, SECOND_IMAGE_URI],
-                    StripReason::PayloadHeuristic,
-                ))
-                .await;
-            actor.handle_sampling_event(completed_event(&rid)).await;
-
-            let conv = actor.chat_state_handle.get_conversation().await;
-            assert!(
-                conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI)
-                    && conversation_has_image(&conv, SECOND_IMAGE_URI),
-                "a strip that could not be backed up must leave the live history alone: {conv:?}"
-            );
-            let sent = drain_gateway_debug(&mut gateway_rx);
-            assert!(
-                sent.contains("left out of this request"),
-                "the user hears the images were only left out of this request, sent: {sent}"
-            );
-
-            actor.chat_state_handle.replace_conversation(conv);
-            let rewritten = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    if let Some(items) = rewrites.lock().last().cloned() {
-                        return items;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("the rewrite reaches the store");
-            assert!(
-                conversation_has_image(&rewritten, PERSIST_GATE_IMAGE_URI)
-                    && conversation_has_image(&rewritten, SECOND_IMAGE_URI),
-                "a later rewrite must save the images: {rewritten:?}"
-            );
-        })
-        .await;
-}
-
-fn image_count(conv: &[ConversationItem], url: &str) -> usize {
-    conv.iter()
-        .map(|item| match item {
-            ConversationItem::User(u) => u
-                .content
-                .iter()
-                .filter(|p| matches!(p, ContentPart::Image { url: u } if u.as_ref() == url))
-                .count(),
-            _ => 0,
-        })
-        .sum()
-}
-
-/// A text-only request whose terminal event comes late must not strip a same-image attachment made after it was sent.
-#[tokio::test(flavor = "current_thread")]
-async fn late_text_only_strip_keeps_a_newer_attachment_of_the_same_image() {
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let (gateway_tx, _) =
-                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let persistence_tx = backing_up_persistence();
-            let actor =
-                Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
-            seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
-            select_model_images(&actor, Some(false)).await;
-            let rid = RequestId::from("req-text-only-late");
-            submit_request(&actor, &rid).await;
-            actor.mark_stream_drain_timed_out(&rid);
-            actor.retain_timed_out_image_strips_for_new_turn();
-            actor.turn_stream_drained.lock().clear();
-
-            select_model_images(&actor, Some(true)).await;
-            seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
-            assert_eq!(
-                image_count(
-                    &actor.chat_state_handle.get_conversation().await,
-                    PERSIST_GATE_IMAGE_URI
-                ),
-                2
-            );
-
-            actor
-                .handle_sampling_event(images_stripped(
-                    &rid,
-                    &[PERSIST_GATE_IMAGE_URI],
-                    StripReason::PayloadHeuristic,
-                ))
-                .await;
-            actor.handle_sampling_event(completed_event(&rid)).await;
-
-            let conv = actor.chat_state_handle.get_conversation().await;
-            assert_eq!(
-                image_count(&conv, PERSIST_GATE_IMAGE_URI),
-                1,
-                "only the occurrence the late request held is removed: {conv:?}"
-            );
-            assert!(
-                conversation_has_image(&conv[conv.len() - 1..], PERSIST_GATE_IMAGE_URI),
-                "the newer attachment keeps its image: {conv:?}"
             );
         })
         .await;

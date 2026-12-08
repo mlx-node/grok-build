@@ -223,7 +223,6 @@ async fn subagent_429_wait_is_owned_and_capped_by_the_pacer() {
                 Duration::from_secs(300),
                 actor.run_turn_via_sampler(
                     request,
-                    usize::MAX,
                     &mut budget,
                     transient_state(0, true),
                     false,
@@ -278,7 +277,6 @@ async fn paced_wait_notifies_the_client_with_a_retrying_state() {
                 Duration::from_secs(30),
                 actor.run_turn_via_sampler(
                     request,
-                    usize::MAX,
                     &mut budget,
                     transient_state(0, true),
                     false,
@@ -344,7 +342,6 @@ async fn exhausted_subagent_budget_notifies_exhausted_with_the_attempts_taken() 
                 Duration::from_secs(60),
                 actor.run_turn_via_sampler(
                     request,
-                    usize::MAX,
                     &mut budget,
                     transient_state(0, true),
                     false,
@@ -416,7 +413,6 @@ async fn main_session_429_is_owned_by_the_sampler_never_the_pacer() {
                     Duration::from_secs(30),
                     actor.run_turn_via_sampler(
                         request,
-                        usize::MAX,
                         &mut budget,
                         transient_state(0, true),
                         false,
@@ -487,7 +483,6 @@ async fn run_burst(n: usize, cap: usize) -> BurstMetrics {
                     Duration::from_secs(60),
                     actor.run_turn_via_sampler(
                         request,
-                        usize::MAX,
                         &mut budget,
                         transient_state(0, true),
                         false,

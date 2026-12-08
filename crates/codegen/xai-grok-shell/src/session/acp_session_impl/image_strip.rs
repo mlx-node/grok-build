@@ -1,14 +1,10 @@
 //! Shell policy for sampler image strips: which strips may rewrite stored history, when, and what the user is told.
 //!
-//! - Only `ServerRejected` with unambiguous blame (exactly one unique URL in the rejected request), or any strip
-//!   when the catalog says the model the request was sent to takes no images, may touch history.
-//!   The server's verdict names the request, not an image; a text-only model makes every image the cause.
-//!   That verdict is captured at submit ([`StreamOwnership::text_only`]), so a model switch mid-request cannot change it.
+//! - Only `ServerRejected` with unambiguous blame (exactly one unique URL in the rejected request) may touch history.
+//!   The server's verdict names the request, not an image.
 //! - The rewrite waits for that request to terminal (`Completed` or `Failed`). The write is awaited
-//!   before the drain barrier releases so the next prompt cannot reread the image. Heuristic strips stay request-local
-//!   unless the model takes no images.
-//! - The backup is asked first and the live history is stripped only once it exists; the write is acknowledged
-//!   from disk ([`StripOutcome`]); only `Applied` claims the stored conversation changed.
+//!   before the drain barrier releases so the next prompt cannot reread the image. Heuristic strips stay request-local.
+//! - The write is gated on a backup and acknowledged from disk ([`StripOutcome`]); only `Applied` claims the stored conversation changed.
 //! - Scope: `chat_history.jsonl` only.
 //!   A rebuild replaying `updates.jsonl` (e.g. a remote pull) restores the image and pays one more strip cycle.
 
@@ -16,8 +12,7 @@ use xai_chat_state::StripOutcome;
 use xai_grok_sampler::{RequestId, StripReason};
 
 use crate::extensions::notification::SessionUpdate as XaiSessionUpdate;
-use crate::session::acp_session::{PendingImageStrip, SessionActor, StreamOwnership};
-use crate::session::persistence::PersistenceMsg;
+use crate::session::acp_session::{PendingImageStrip, SessionActor};
 
 const MAX_PENDING_IMAGE_STRIPS: usize = 16;
 
@@ -70,48 +65,18 @@ fn enforce_pending_image_strip_bound(
     );
 }
 
-fn timed_out_placeholder(ownership: &StreamOwnership) -> PendingImageStrip {
-    PendingImageStrip {
-        urls: Vec::new(),
-        timed_out: true,
-        applying: false,
-        text_only: ownership.text_only,
-        history_len: ownership.history_len,
-    }
-}
-
 impl SessionActor {
     pub(crate) fn should_defer_image_strip(
-        text_only: bool,
         stripped_urls: &[std::sync::Arc<str>],
         reason: &StripReason,
     ) -> bool {
         let Some(first) = stripped_urls.first() else {
             return false;
         };
-        if text_only {
-            return true;
-        }
         reason == &StripReason::ServerRejected
             && stripped_urls
                 .iter()
                 .all(|url| url.as_ref() == first.as_ref())
-    }
-
-    /// The verdict captured when the request was submitted, kept by its pending strip once ownership ends.
-    pub(crate) fn request_model_is_text_only(&self, request_id: &RequestId) -> bool {
-        self.submitted_request(request_id).0
-    }
-
-    /// The verdict and history length captured at submit; an unknown request strips nothing.
-    fn submitted_request(&self, request_id: &RequestId) -> (bool, usize) {
-        if let Some(ownership) = self.turn_stream_drained.lock().get(request_id) {
-            return (ownership.text_only, ownership.history_len);
-        }
-        self.pending_image_strip
-            .lock()
-            .get(request_id)
-            .map_or((false, 0), |strip| (strip.text_only, strip.history_len))
     }
 
     /// Drop abandoned strips at a turn boundary while retaining timed-out requests whose terminal event still owes one request-scoped side effect.
@@ -126,10 +91,17 @@ impl SessionActor {
             Some(_) => false,
             None => strip.timed_out || strip.applying,
         });
-        for (request_id, o) in ownership.iter().filter(|(_, o)| o.waiter.is_none()) {
+        for request_id in ownership
+            .iter()
+            .filter_map(|(request_id, o)| o.waiter.is_none().then_some(request_id))
+        {
             pending
                 .entry(request_id.clone())
-                .or_insert_with(|| timed_out_placeholder(o));
+                .or_insert_with(|| PendingImageStrip {
+                    urls: Vec::new(),
+                    timed_out: true,
+                    applying: false,
+                });
             enforce_pending_image_strip_bound(&mut pending, Some(request_id));
         }
     }
@@ -144,7 +116,11 @@ impl SessionActor {
         let mut pending = self.pending_image_strip.lock();
         pending
             .entry(request_id.clone())
-            .or_insert_with(|| timed_out_placeholder(o))
+            .or_insert_with(|| PendingImageStrip {
+                urls: Vec::new(),
+                timed_out: true,
+                applying: false,
+            })
             .timed_out = true;
         enforce_pending_image_strip_bound(&mut pending, Some(request_id));
     }
@@ -187,9 +163,8 @@ impl SessionActor {
     ) {
         let stripped = stripped_urls.len();
         // Blame is judged on unique URLs: the same image attached twice is still one suspect
-        // Distinct images are ambiguous, so the strip stays request-local, unless the model takes no images at all
-        let (text_only, history_len) = self.submitted_request(&request_id);
-        let persist_deferred = Self::should_defer_image_strip(text_only, &stripped_urls, &reason);
+        // Distinct images are ambiguous, so the strip stays request-local
+        let persist_deferred = Self::should_defer_image_strip(&stripped_urls, &reason);
         let mut unique = stripped_urls;
         unique.sort();
         unique.dedup();
@@ -204,8 +179,6 @@ impl SessionActor {
                     urls: unique,
                     timed_out,
                     applying: false,
-                    text_only,
-                    history_len,
                 },
             );
             enforce_pending_image_strip_bound(&mut pending, Some(&request_id));
@@ -232,13 +205,12 @@ impl SessionActor {
         }
     }
 
-    /// Persist a buffered strip (`ServerRejected`, or any strip on a text-only model) once the stripped retry terminals
-    /// (`Completed` or `Failed`).
+    /// Persist a buffered `ServerRejected` strip once the stripped retry terminals (`Completed` or `Failed`).
     pub(crate) async fn apply_pending_image_strip(&self, request_id: &RequestId) {
         // Acquire rewrite ownership before claiming URLs
         // Rewind either clears queued work first, or waits until this proven strip finishes
         let _rewrite_guard = self.image_strip_rewrite_barrier.lock_strip().await;
-        let (urls, text_only, history_len) = {
+        let urls = {
             let mut pending = self.pending_image_strip.lock();
             let Some(strip) = pending.get_mut(request_id) else {
                 return;
@@ -250,25 +222,9 @@ impl SessionActor {
                 return;
             }
             strip.applying = true;
-            (
-                std::mem::take(&mut strip.urls),
-                strip.text_only,
-                strip.history_len,
-            )
+            std::mem::take(&mut strip.urls)
         };
-        // Chat-state strips its live history before it writes; without a backup first, a failed backup would
-        // leave that history stripped for later requests and for the next ordinary rewrite to save
-        let outcome = match self.backup_chat_history_before_strip().await {
-            Ok(()) => Some(
-                self.chat_state_handle
-                    .strip_conversation_images(urls, history_len)
-                    .await,
-            ),
-            Err(error) => {
-                tracing::warn!(?error, "image strip skipped: history backup failed");
-                None
-            }
-        };
+        let outcome = self.chat_state_handle.strip_conversation_images(urls).await;
         let still_owned = self
             .pending_image_strip
             .lock()
@@ -278,11 +234,10 @@ impl SessionActor {
             return;
         }
         let (outcome_label, persisted) = match outcome {
-            Some(StripOutcome::Applied { stripped }) => ("applied", stripped),
-            Some(StripOutcome::NoMatch) => ("no_match", 0),
-            Some(StripOutcome::WriteFailed { .. }) => ("write_failed", 0),
-            Some(StripOutcome::ActorUnavailable) => ("actor_unavailable", 0),
-            None => ("backup_failed", 0),
+            StripOutcome::Applied { stripped } => ("applied", stripped),
+            StripOutcome::NoMatch => ("no_match", 0),
+            StripOutcome::WriteFailed { .. } => ("write_failed", 0),
+            StripOutcome::ActorUnavailable => ("actor_unavailable", 0),
         };
         xai_grok_telemetry::unified_log::warn(
             "shell.turn.images_strip_persisted",
@@ -296,24 +251,14 @@ impl SessionActor {
         // Every outcome answered without the user's image, so every outcome says so
         // Only `Applied` may also claim the stored conversation changed (a failed or missed write leaves the image on disk)
         let notes = match outcome {
-            Some(StripOutcome::Applied { stripped }) if text_only => {
-                vec![format!(
-                    "The current model does not take images, so {stripped} image(s) were \
-                     removed from the conversation. Re-attach them after switching to a model \
-                     that takes images."
-                )]
-            }
-            Some(StripOutcome::Applied { .. }) => vec![
+            StripOutcome::Applied { .. } => vec![
                 "The server could not process an image, so it was removed from \
                  the conversation. Re-attach it if it is still needed."
                     .to_string(),
             ],
-            Some(
-                StripOutcome::NoMatch
-                | StripOutcome::WriteFailed { .. }
-                | StripOutcome::ActorUnavailable,
-            )
-            | None => vec![
+            StripOutcome::NoMatch
+            | StripOutcome::WriteFailed { .. }
+            | StripOutcome::ActorUnavailable => vec![
                 "The server could not process an image, so it was left out of \
                  this request."
                     .to_string(),
@@ -321,16 +266,5 @@ impl SessionActor {
         };
         self.send_xai_notification(XaiSessionUpdate::ImageDropped { notes })
             .await;
-    }
-
-    /// Ask the session store for the pre-strip backup; a closed store or a lost ack is a failed backup.
-    async fn backup_chat_history_before_strip(&self) -> std::io::Result<()> {
-        let (respond_to, ack) = tokio::sync::oneshot::channel();
-        self.notifications
-            .persistence_tx
-            .send(PersistenceMsg::BackupChatHistoryBeforeStripAndAck { respond_to })
-            .map_err(|_| std::io::Error::other("session persistence actor unavailable"))?;
-        ack.await
-            .map_err(|_| std::io::Error::other("strip backup acknowledgement dropped"))?
     }
 }

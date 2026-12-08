@@ -182,6 +182,48 @@ fn error_after_stream_drain(
     }
 }
 
+/// Stands in for each image left out of a request to a model that takes no images.
+pub(crate) const IMAGE_OMITTED_NO_VISION: &str =
+    "[image omitted: the current model does not take images; its contents are unavailable]";
+
+/// Puts [`IMAGE_OMITTED_NO_VISION`] in place of every image in `items`.
+/// A tool result gets the note in its text: the wire formats read only images from its image list.
+fn omit_images(items: &mut [ConversationItem]) {
+    for item in items {
+        match item {
+            ConversationItem::User(user) => {
+                for part in &mut user.content {
+                    if matches!(part, ContentPart::Image { .. }) {
+                        *part = ContentPart::Text {
+                            text: Arc::<str>::from(IMAGE_OMITTED_NO_VISION),
+                        };
+                    }
+                }
+            }
+            ConversationItem::ToolResult(result) => {
+                let before = result.images.len();
+                result
+                    .images
+                    .retain(|part| !matches!(part, ContentPart::Image { .. }));
+                let omitted = before - result.images.len();
+                if omitted > 0 {
+                    let mut content = result.content.to_string();
+                    for _ in 0..omitted {
+                        content.push('\n');
+                        content.push_str(IMAGE_OMITTED_NO_VISION);
+                    }
+                    result.content = Arc::from(content);
+                }
+            }
+            // A new image-bearing variant must choose here, not keep its images
+            ConversationItem::System(_)
+            | ConversationItem::Assistant(_)
+            | ConversationItem::BackendToolCall(_)
+            | ConversationItem::Reasoning(_) => {}
+        }
+    }
+}
+
 fn revoked_sampling_info() -> xai_grok_sampler::SamplingErrorInfo {
     xai_grok_sampler::SamplingErrorInfo {
         kind: xai_grok_sampler::SamplingErrorKind::Api,
@@ -1323,12 +1365,20 @@ impl SessionActor {
         outcome
     }
 
+    /// Whether the catalog says the model and base URL a request is sent to take no images.
+    /// The sampler keeps a request's own model and sends it to the last pushed base URL, so a model switch after
+    /// the request was built does not change where it goes.
+    fn sent_route_is_text_only(&self, request_model: Option<&str>) -> bool {
+        let route = self.sampler_route.borrow();
+        let model = request_model.unwrap_or(route.0.as_str());
+        self.models_manager.route_takes_no_images(model, &route.1)
+    }
+
     /// Drive one turn through the sampler, pacing a subagent's 429s via `budget`.
     /// `Parked` resubmits skip the per-turn prepare and its provider mint; a parked turn re-mints only in the 401 arm.
     pub(crate) async fn run_turn_via_sampler(
         self: &Arc<Self>,
         request: ConversationRequest,
-        history_len: usize,
         budget: &mut RateLimitWaitBudget,
         transient: TransientRetryState,
         mid_salvage_continuation: bool,
@@ -1342,7 +1392,7 @@ impl SessionActor {
 
         if !budget.can_wait() {
             // Nothing will send this request a second time, so move it into the sampler instead of deep-cloning the whole message history on every main-session turn
-            return match self.submit_turn_request(request, history_len).await {
+            return match self.submit_turn_request(request).await {
                 Ok(outcome) => Ok(outcome),
                 Err(info) => {
                     self.recover_from_sampling_failure(
@@ -1357,7 +1407,7 @@ impl SessionActor {
         }
 
         loop {
-            match self.submit_turn_request(request.clone(), history_len).await {
+            match self.submit_turn_request(request.clone()).await {
                 Ok(outcome) => {
                     budget.record_submission_accepted();
                     return Ok(outcome);
@@ -1389,12 +1439,13 @@ impl SessionActor {
         }
     }
 
-    /// `history_len`: how many history items the request was built from.
     async fn submit_turn_request(
         self: &Arc<Self>,
         mut request: ConversationRequest,
-        history_len: usize,
     ) -> Result<SamplerTurnOutcome, xai_grok_sampler::SamplingErrorInfo> {
+        if self.sent_route_is_text_only(request.model.as_deref()) {
+            omit_images(&mut request.items);
+        }
         let request_id = xai_grok_sampler::RequestId::random();
         self.turn_phases.record_sampling_request();
         let _sampling_phase = self.turn_phases.begin_sampling();
@@ -1405,8 +1456,6 @@ impl SessionActor {
                 crate::session::acp_session::StreamOwnership {
                     generation: self.turn_phases.current_generation(),
                     waiter: Some(tx),
-                    text_only: self.sent_route_is_text_only(request.model.as_deref()),
-                    history_len,
                 },
             );
             rx

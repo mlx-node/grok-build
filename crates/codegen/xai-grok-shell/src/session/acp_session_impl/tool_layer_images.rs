@@ -1,5 +1,5 @@
 //! Pulls extracted images off tool output for the session's vision follow-up.
-//! The free functions do not depend on `SessionActor`, so tests call them as plain functions.
+//! Nothing here depends on `SessionActor`, so tests call these as plain functions.
 
 use super::*;
 use xai_grok_tools::util::base64_images::ExtractedImage;
@@ -41,28 +41,6 @@ impl DrainedToolSuccess {
 
     pub(super) fn into_parts(self) -> (ToolRunResult, Vec<ExtractedImage>) {
         (self.result, self.tool_layer_images)
-    }
-}
-
-impl SessionActor {
-    /// Whether the catalog says a request goes to a model that takes no images.
-    /// The sampler keeps a request's own model and sends it to the last pushed base URL, so a model switch after the
-    /// request was built does not change where it goes.
-    pub(super) fn sent_route_is_text_only(&self, request_model: Option<&str>) -> bool {
-        let route = self.sampler_route.borrow();
-        let model = request_model.unwrap_or(route.0.as_str());
-        self.models_manager.route_takes_no_images(model, &route.1)
-    }
-
-    /// The same verdict for the next request, which is built from the session's sampling config.
-    pub(super) async fn next_route_is_text_only(&self) -> bool {
-        self.chat_state_handle
-            .get_sampling_config()
-            .await
-            .is_some_and(|cfg| {
-                self.models_manager
-                    .route_takes_no_images(&cfg.model, &cfg.base_url)
-            })
     }
 }
 

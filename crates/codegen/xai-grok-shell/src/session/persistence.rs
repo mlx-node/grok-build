@@ -220,10 +220,6 @@ pub enum PersistenceMsg {
         messages: Vec<ConversationItem>,
         respond_to: tokio::sync::oneshot::Sender<io::Result<()>>,
     },
-    /// The strip backup alone, asked before the live history changes: chat-state strips in memory before its write.
-    BackupChatHistoryBeforeStripAndAck {
-        respond_to: tokio::sync::oneshot::Sender<io::Result<()>>,
-    },
     /// Persist the attach winner's identity and seed the writeback cache.
     StampSessionIdentity {
         identity: SessionIdentity,
@@ -2037,17 +2033,6 @@ impl SessionPersistence {
                     self.observe_io(&result);
                     if let Err(e) = &result {
                         tracing::warn!(?e, "image-strip history rewrite failed");
-                    }
-                    let _ = respond_to.send(result);
-                }
-                PersistenceMsg::BackupChatHistoryBeforeStripAndAck { respond_to } => {
-                    let result = self
-                        .storage
-                        .backup_chat_history_before_strip(&self.info)
-                        .await;
-                    self.observe_io(&result);
-                    if let Err(e) = &result {
-                        tracing::warn!(?e, "image-strip history backup failed");
                     }
                     let _ = respond_to.send(result);
                 }

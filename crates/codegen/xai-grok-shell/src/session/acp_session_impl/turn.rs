@@ -2453,8 +2453,6 @@ impl SessionActor {
                     build_request_ms = tracing::field::Empty,
                     item_count = tracing::field::Empty,
                 ));
-            // Read before the build: an item pushed in between is left out of a strip, never a newer one put in
-            let history_len = self.chat_state_handle.get_conversation_len().await;
             let request = self
                 .chat_state_handle
                 .build_request(
@@ -2528,7 +2526,6 @@ impl SessionActor {
             let model_sampler_outcome = self
                 .run_turn_via_sampler(
                     request.clone(),
-                    history_len,
                     &mut rate_limit_waits,
                     TransientRetryState {
                         step_attempts: transient_retry_attempts,

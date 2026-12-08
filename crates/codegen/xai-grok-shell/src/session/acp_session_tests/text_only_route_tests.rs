@@ -1,0 +1,413 @@
+//! A request whose model and base URL the catalog marks text-only carries no image; saved history keeps every image.
+
+use std::sync::Arc;
+
+use super::support::*;
+use super::*;
+use xai_grok_sampling_types::conversation::{AssistantItem, ToolCall};
+use xai_grok_sampling_types::{ContentPart, ConversationItem};
+use xai_grok_test_support::{
+    InferenceEndpoint, InferenceRequestMatcher, MockInferenceServer, ScriptedResponse,
+};
+
+const USER_IMAGE: &str = "data:image/png;base64,USERIMAGEMARK";
+const SECOND_USER_IMAGE: &str = "data:image/png;base64,SECONDUSERIMAGEMARK";
+const TOOL_IMAGE: &str = "data:image/png;base64,TOOLIMAGEMARK";
+const TEXT_ONLY: &str = "text-only-model";
+const VISION: &str = "vision-model";
+const SILENT: &str = "silent-model";
+
+/// Every gateway message as debug text; the ones that wait for an ack are answered so a turn never blocks.
+fn collect_gateway(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<xai_acp_lib::AcpClientMessage>,
+) -> Arc<parking_lot::Mutex<String>> {
+    let seen = Arc::new(parking_lot::Mutex::new(String::new()));
+    let sink = Arc::clone(&seen);
+    tokio::task::spawn_local(async move {
+        while let Some(msg) = rx.recv().await {
+            sink.lock().push_str(&format!("{msg:?}\n"));
+            if let xai_acp_lib::AcpClientMessage::SessionNotification(args) = msg {
+                let _ = args.response_tx.send(Ok(()));
+            }
+        }
+    });
+    seen
+}
+
+/// A session whose sampler talks to `server` through the production event drainer, with one catalog row per
+/// image verdict on the server's base URL.
+async fn actor_on(
+    server: &MockInferenceServer,
+) -> (Arc<SessionActor>, Arc<parking_lot::Mutex<String>>) {
+    let (event_tx, mut event_rx) =
+        tokio::sync::mpsc::unbounded_channel::<xai_grok_sampler::SamplingEvent>();
+    let sampler = xai_grok_sampler::SamplerActor::spawn(
+        xai_grok_sampler::SamplerConfig {
+            base_url: server.url(),
+            model: "test".to_string(),
+            api_backend: xai_grok_sampler::ApiBackend::Responses,
+            context_window: 256_000,
+            idle_timeout_secs: Some(30),
+            ..Default::default()
+        },
+        xai_grok_sampler::RetryPolicy::default(),
+        event_tx,
+    );
+    let (gateway_tx, gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+    let seen = collect_gateway(gateway_rx);
+    let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+    let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+    actor.sampler_handle = sampler;
+    for (id, supports_images) in [
+        (TEXT_ONLY, Some(false)),
+        (VISION, Some(true)),
+        (SILENT, None),
+    ] {
+        let entry = crate::agent::config::ModelEntry::from_config_entry(
+            &crate::agent::config::ModelEntryConfig {
+                model: id.into(),
+                base_url: server.url(),
+                context_window: std::num::NonZeroU64::new(200_000).unwrap(),
+                supports_images,
+                ..Default::default()
+            },
+        );
+        actor.models_manager.insert_test_entry(id, entry);
+    }
+    let actor = Arc::new(actor);
+    let drainer = Arc::clone(&actor);
+    tokio::task::spawn_local(async move {
+        while let Some(event) = event_rx.recv().await {
+            drainer.handle_sampling_event(event).await;
+        }
+    });
+    (actor, seen)
+}
+
+/// What a model switch changes for routing: the selected catalog key and the session's sampling config.
+async fn switch_to(actor: &SessionActor, server: &MockInferenceServer, id: &str) {
+    actor
+        .selected_model_key
+        .replace(Some(acp::ModelId::new(id)));
+    let mut cfg = actor
+        .chat_state_handle
+        .get_sampling_config()
+        .await
+        .expect("test actor has sampling config");
+    cfg.model = id.to_string();
+    cfg.base_url = server.url();
+    cfg.api_backend = xai_grok_sampling_types::ApiBackend::Responses;
+    actor.chat_state_handle.update_sampling_config(cfg);
+}
+
+/// A user message with `user_images`, then a `read_file` call whose result holds [`TOOL_IMAGE`].
+fn seed_history(actor: &SessionActor, user_images: &[&str]) {
+    let mut user = match ConversationItem::user("look at these") {
+        ConversationItem::User(u) => u,
+        _ => unreachable!(),
+    };
+    for url in user_images {
+        user.add_image(*url);
+    }
+    actor.chat_state_handle.replace_conversation(vec![
+        ConversationItem::system("you are a coding agent"),
+        ConversationItem::User(user),
+        ConversationItem::Assistant(AssistantItem {
+            content: String::new().into(),
+            tool_calls: vec![ToolCall {
+                id: "tc1".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+            model_id: None,
+            model_fingerprint: None,
+            reasoning_effort: None,
+        }),
+        ConversationItem::tool_result_with_images(
+            "tc1",
+            "Read image file: shot.png",
+            vec![ContentPart::Image {
+                url: Arc::from(TOOL_IMAGE),
+            }],
+        ),
+    ]);
+}
+
+async fn build(actor: &SessionActor, req_id: &str) -> ConversationRequest {
+    actor
+        .chat_state_handle
+        .build_request(
+            Vec::new(),
+            None,
+            actor.session_id_string(),
+            req_id.to_string(),
+        )
+        .await
+        .expect("chat state actor should be alive")
+}
+
+async fn send(actor: &Arc<SessionActor>, request: ConversationRequest) {
+    let mut budget = actor.rate_limit_wait_budget(None);
+    actor
+        .run_turn_via_sampler(
+            request,
+            &mut budget,
+            transient_state(0, false),
+            false,
+            TurnParkState::Fresh,
+        )
+        .await
+        .expect("the turn succeeds");
+}
+
+/// The body of every turn request the server got, in order.
+fn turn_bodies(server: &MockInferenceServer) -> Vec<String> {
+    server
+        .requests()
+        .into_iter()
+        .filter(|r| r.path == "/v1/responses")
+        .map(|r| r.body.map(|b| b.to_string()).unwrap_or_default())
+        .collect()
+}
+
+/// Every image URL in saved history, user images and tool-result images alike.
+async fn history_images(actor: &SessionActor) -> Vec<String> {
+    let conv = actor.chat_state_handle.get_conversation().await;
+    let mut urls = Vec::new();
+    for item in &conv {
+        let parts = match item {
+            ConversationItem::User(u) => u.content.as_slice(),
+            ConversationItem::ToolResult(t) => t.images.as_slice(),
+            _ => continue,
+        };
+        for part in parts {
+            if let ContentPart::Image { url } = part {
+                urls.push(url.to_string());
+            }
+        }
+    }
+    urls
+}
+
+fn assert_no_image(body: &str, what: &str) {
+    assert!(
+        !body.contains("data:image/"),
+        "{what}: no image is sent: {body}"
+    );
+    assert!(
+        body.contains(IMAGE_OMITTED_NO_VISION),
+        "{what}: the note is sent: {body}"
+    );
+}
+
+fn assert_images(body: &str, what: &str) {
+    assert!(
+        body.contains(USER_IMAGE) && body.contains(TOOL_IMAGE),
+        "{what}: the user image and the tool image are sent: {body}"
+    );
+    assert!(
+        !body.contains(IMAGE_OMITTED_NO_VISION),
+        "{what}: no note: {body}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn text_only_route_sends_no_image_and_history_keeps_them() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let server = MockInferenceServer::start()
+                .await
+                .expect("mock inference server");
+            let (actor, _) = actor_on(&server).await;
+            switch_to(&actor, &server, TEXT_ONLY).await;
+            seed_history(&actor, &[USER_IMAGE]);
+
+            send(&actor, build(&actor, "req-text-only").await).await;
+
+            let bodies = turn_bodies(&server);
+            assert_eq!(bodies.len(), 1, "one request: {bodies:?}");
+            assert_no_image(&bodies[0], "text-only route");
+            assert_eq!(
+                bodies[0].matches(IMAGE_OMITTED_NO_VISION).count(),
+                2,
+                "one note per image: {}",
+                bodies[0]
+            );
+            assert_eq!(
+                history_images(&actor).await,
+                [USER_IMAGE, TOOL_IMAGE],
+                "saved history keeps both images"
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn switch_from_text_only_to_vision_sends_the_images_again() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let server = MockInferenceServer::start()
+                .await
+                .expect("mock inference server");
+            let (actor, _) = actor_on(&server).await;
+            switch_to(&actor, &server, TEXT_ONLY).await;
+            seed_history(&actor, &[USER_IMAGE]);
+            send(&actor, build(&actor, "req-text-only").await).await;
+
+            switch_to(&actor, &server, VISION).await;
+            send(&actor, build(&actor, "req-vision").await).await;
+
+            let bodies = turn_bodies(&server);
+            assert_eq!(bodies.len(), 2, "two requests: {bodies:?}");
+            assert_no_image(&bodies[0], "before the switch");
+            assert_images(&bodies[1], "after the switch to a vision model");
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn switch_from_vision_to_text_only_after_tool_images_sends_no_image() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let server = MockInferenceServer::start()
+                .await
+                .expect("mock inference server");
+            let (actor, _) = actor_on(&server).await;
+            switch_to(&actor, &server, VISION).await;
+            seed_history(&actor, &[USER_IMAGE]);
+            send(&actor, build(&actor, "req-vision").await).await;
+
+            switch_to(&actor, &server, TEXT_ONLY).await;
+            send(&actor, build(&actor, "req-text-only").await).await;
+
+            let bodies = turn_bodies(&server);
+            assert_eq!(bodies.len(), 2, "two requests: {bodies:?}");
+            assert_images(&bodies[0], "before the switch");
+            assert_no_image(&bodies[1], "after the switch to a text-only model");
+            assert_eq!(history_images(&actor).await, [USER_IMAGE, TOOL_IMAGE]);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unknown_image_support_sends_images_unchanged() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let server = MockInferenceServer::start()
+                .await
+                .expect("mock inference server");
+            let (actor, _) = actor_on(&server).await;
+            seed_history(&actor, &[USER_IMAGE]);
+            for id in [SILENT, "unlisted-model"] {
+                switch_to(&actor, &server, id).await;
+                send(&actor, build(&actor, id).await).await;
+            }
+
+            let bodies = turn_bodies(&server);
+            assert_eq!(bodies.len(), 2, "two requests: {bodies:?}");
+            assert_images(&bodies[0], "a catalog row that does not say");
+            assert_images(&bodies[1], "a model with no catalog row");
+        })
+        .await;
+}
+
+/// The server would reject the distinct images with an uncoded 400, which a strip cannot pin on one of them.
+/// A text-only route never sends them, so there is nothing to strip and no retry.
+#[tokio::test(flavor = "current_thread")]
+async fn text_only_route_with_distinct_images_makes_no_strip_and_no_retry() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let server = MockInferenceServer::start()
+                .await
+                .expect("mock inference server");
+            let reject = ScriptedResponse::json(
+                400,
+                serde_json::json!({"error": "Could not process image"}),
+            );
+            let _foreground = server.expect_response(
+                "reject-images-foreground",
+                InferenceRequestMatcher::foreground_containing(
+                    InferenceEndpoint::Responses,
+                    "data:image/",
+                ),
+                reject.clone(),
+            );
+            let _auxiliary = server.expect_response(
+                "reject-images-auxiliary",
+                InferenceRequestMatcher::auxiliary_containing(
+                    InferenceEndpoint::Responses,
+                    "data:image/",
+                ),
+                reject,
+            );
+            let (actor, seen) = actor_on(&server).await;
+            switch_to(&actor, &server, TEXT_ONLY).await;
+            seed_history(&actor, &[USER_IMAGE, SECOND_USER_IMAGE]);
+
+            send(&actor, build(&actor, "req-distinct-images").await).await;
+
+            let bodies = turn_bodies(&server);
+            assert_eq!(bodies.len(), 1, "one request, no retry: {bodies:?}");
+            assert_no_image(&bodies[0], "text-only route");
+            assert!(
+                actor.pending_image_strip.lock().is_empty(),
+                "no strip is pending"
+            );
+            let notes = seen.lock().clone();
+            assert!(
+                !notes.contains("left out of the retry"),
+                "no strip note reaches the user: {notes}"
+            );
+            assert_eq!(
+                history_images(&actor).await,
+                [USER_IMAGE, SECOND_USER_IMAGE, TOOL_IMAGE],
+                "saved history keeps every image"
+            );
+        })
+        .await;
+}
+
+/// The request keeps the model it was built for, so the verdict follows that model, not the one selected when
+/// the request leaves.
+#[tokio::test(flavor = "current_thread")]
+async fn a_switch_after_the_build_judges_images_by_the_model_sent() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let server = MockInferenceServer::start()
+                .await
+                .expect("mock inference server");
+            let (actor, _) = actor_on(&server).await;
+            seed_history(&actor, &[USER_IMAGE]);
+
+            switch_to(&actor, &server, VISION).await;
+            let built_for_vision = build(&actor, "req-built-for-vision").await;
+            switch_to(&actor, &server, TEXT_ONLY).await;
+            send(&actor, built_for_vision).await;
+
+            let built_for_text_only = build(&actor, "req-built-for-text-only").await;
+            switch_to(&actor, &server, VISION).await;
+            send(&actor, built_for_text_only).await;
+
+            let bodies = turn_bodies(&server);
+            assert_eq!(bodies.len(), 2, "two requests: {bodies:?}");
+            assert!(
+                bodies[0].contains(&format!("\"model\":\"{VISION}\"")),
+                "{}",
+                bodies[0]
+            );
+            assert_images(&bodies[0], "built for the vision model");
+            assert!(
+                bodies[1].contains(&format!("\"model\":\"{TEXT_ONLY}\"")),
+                "{}",
+                bodies[1]
+            );
+            assert_no_image(&bodies[1], "built for the text-only model");
+        })
+        .await;
+}

@@ -294,8 +294,8 @@ impl ChatStateActor {
                 };
                 let _ = reply.send(result);
             }
-            ChatStateCommand::StripConversationImages { urls, before, reply } => {
-                match self.strip_conversation_images(&urls, before) {
+            ChatStateCommand::StripConversationImages { urls, reply } => {
+                match self.strip_conversation_images(&urls) {
                     None => {
                         let _ = reply.send(crate::StripOutcome::NoMatch);
                     }

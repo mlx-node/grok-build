@@ -788,8 +788,6 @@ async fn cancel_records_mid_turn_abort_interrupt_marker() {
                         urls: vec![std::sync::Arc::from("data:image/png;base64,cancelled")],
                         timed_out: false,
                         applying: false,
-                        text_only: false,
-                        history_len: usize::MAX,
                     },
                 );
                 pending.insert(
@@ -798,8 +796,6 @@ async fn cancel_records_mid_turn_abort_interrupt_marker() {
                         urls: vec![std::sync::Arc::from("data:image/png;base64,timed-out")],
                         timed_out: true,
                         applying: false,
-                        text_only: false,
-                        history_len: usize::MAX,
                     },
                 );
             }
