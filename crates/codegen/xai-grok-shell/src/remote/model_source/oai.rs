@@ -91,6 +91,8 @@ impl ModelSource for OaiModelSource {
             .get("etag")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
+        // The client follows redirects: the rows speak for the URL that served them, not the one asked
+        let served_base_url = list_base_url(response.url().as_str());
         let models_response: ModelsResponse = response.json()?;
         tracing::info!(
             "Fetched {} models from {}",
@@ -98,13 +100,16 @@ impl ModelSource for OaiModelSource {
             self.endpoint.url
         );
         let discovery_base_url = self.endpoint.base_url();
-        let lists_inference_base =
-            discovery_base_url.as_deref() == Some(self.inference_base_url.trim_end_matches('/'));
+        let lists_inference_base = served_base_url.is_some()
+            && served_base_url
+                == reqwest::Url::parse(&self.inference_base_url)
+                    .ok()
+                    .map(|url| url.as_str().trim_end_matches('/').to_owned());
         let mut models = Vec::with_capacity(models_response.data.len());
         for (idx, value) in models_response.data.into_iter().enumerate() {
             match parse_remote_model_value(&value, &self.inference_base_url) {
                 Some(mut model) => {
-                    // The image flag speaks for the endpoint that listed it or a baseUrl the row names
+                    // The image flag speaks for the endpoint that served it or a baseUrl the row names
                     if !lists_inference_base && value.as_object().and_then(row_base_url).is_none() {
                         model.supports_images = None;
                     }
@@ -134,6 +139,13 @@ fn list_fetch_api_key(auth: Option<&GrokAuth>) -> Result<String, BackendError> {
             BackendError::Auth("No API key for custom models endpoint. Set XAI_API_KEY.".into())
         })
 }
+/// `url` without its trailing `/models`, else `None`.
+fn list_base_url(url: &str) -> Option<String> {
+    url.trim_end_matches('/')
+        .strip_suffix("/models")
+        .map(|base| base.trim_end_matches('/').to_owned())
+        .filter(|base| !base.is_empty())
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EndpointAuth {
     ApiKey,
@@ -144,13 +156,9 @@ struct ListModelsEndpoint {
     auth: EndpointAuth,
 }
 impl ListModelsEndpoint {
-    /// The base URL this list belongs to: `url` without its trailing `/models`, else `None`.
+    /// The base URL this list belongs to.
     fn base_url(&self) -> Option<String> {
-        self.url
-            .trim_end_matches('/')
-            .strip_suffix("/models")
-            .map(|base| base.trim_end_matches('/').to_owned())
-            .filter(|base| !base.is_empty())
+        list_base_url(&self.url)
     }
     fn from_endpoints(endpoints: &EndpointsConfig, fetch_auth: ModelFetchAuth) -> Self {
         let url = crate::agent::remote_config::effective_models_list_url(endpoints, fetch_auth);

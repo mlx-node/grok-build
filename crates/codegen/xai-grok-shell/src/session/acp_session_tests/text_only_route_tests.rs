@@ -818,3 +818,40 @@ async fn a_flag_does_not_follow_the_rows_api_base_url() {
         })
         .await;
 }
+
+/// A list request that redirects to another host gets that host's rows; their flags say nothing of the endpoint
+/// requests go to, so images go there unchanged.
+#[tokio::test(flavor = "current_thread")]
+async fn a_flag_from_a_redirected_listing_leaves_images_in() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let elsewhere = MockInferenceServer::start_with_models(vec![
+                xai_grok_test_support::MockModelEntry::new(LISTED).with_supports_images(false),
+            ])
+            .await
+            .expect("other host");
+            let inference = MockInferenceServer::start()
+                .await
+                .expect("inference server");
+            let mut redirect = ScriptedResponse::text(302, "");
+            redirect
+                .headers
+                .push(("location".to_owned(), format!("{}/models", elsewhere.url())));
+            inference.enqueue_response("/v1/models", redirect);
+            let (actor, _) = actor_on(&inference).await;
+            seed_history(&actor, &[USER_IMAGE]);
+
+            send_after_listing(&actor, &inference, &inference, "req-redirected-listing").await;
+
+            assert_eq!(
+                elsewhere.request_count_for("/v1/models"),
+                1,
+                "the other host served the list"
+            );
+            let bodies = turn_bodies(&inference);
+            assert_eq!(bodies.len(), 1, "one request: {bodies:?}");
+            assert_images(&bodies[0], "a list served by another host");
+        })
+        .await;
+}

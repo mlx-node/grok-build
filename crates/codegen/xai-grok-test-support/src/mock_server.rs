@@ -935,6 +935,9 @@ impl MockInferenceServer {
                                     .map(str::to_owned),
                             );
                             state.stall_startup_fetch().await;
+                            if let Some(s) = state.overrides.pop_scripted("/v1/models") {
+                                return s.into_response_paced(None, None).await;
+                            }
                             let models_json = match &*state.models.read().unwrap() {
                                 ModelCatalog::Boot(entries) | ModelCatalog::Installed(entries) => {
                                     entries.clone()
@@ -944,6 +947,7 @@ impl MockInferenceServer {
                                 "object": "list",
                                 "data": models_json,
                             }))
+                            .into_response()
                         }
                     }
                 }),
