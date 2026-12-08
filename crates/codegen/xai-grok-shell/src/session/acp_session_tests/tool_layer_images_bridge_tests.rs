@@ -2,8 +2,10 @@
 use super::support::*;
 use super::*;
 use xai_grok_sampling_types::{ContentPart, ConversationItem};
-use xai_grok_tools::types::output::{MCPOutput, ToolOutput, ToolRunResult};
-use xai_grok_tools::util::base64_images::{ExtractedImage, IMAGE_CONTENT_PLACEHOLDER};
+use xai_grok_tools::types::output::{MCPOutput, ReadFileOutput, ToolOutput, ToolRunResult};
+use xai_grok_tools::util::base64_images::{
+    ExtractedImage, IMAGE_CONTENT_PLACEHOLDER, IMAGE_OMITTED_NO_VISION,
+};
 /// A 32×32 solid PNG, above the vision minimum side and area, so normalize keeps it.
 fn vision_ok_png_b64() -> String {
     use image::{ImageBuffer, Rgba};
@@ -383,6 +385,195 @@ async fn post_tool_use_rejection_downgrades_only_the_producing_run() {
                  (failed={failed}, success={success}): {:?}",
                 *updates
             );
+        })
+        .await;
+}
+/// A 64×64 PNG whose base64 is long enough for in-text extraction, which skips tiny icons.
+fn noisy_png_b64() -> String {
+    use image::{ImageBuffer, Rgba};
+    let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_fn(64, 64, |x, y| {
+        Rgba([
+            (x * 7 + y * 13) as u8,
+            (x * x + y * 3) as u8,
+            (x ^ y) as u8,
+            255,
+        ])
+    });
+    let mut buf = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+        .expect("encode png");
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(buf);
+    assert!(b64.len() > 1024, "payload must pass the extraction floor");
+    b64
+}
+/// Points the actor at a catalog row that says the model takes no images.
+fn select_text_only_model(actor: &SessionActor) {
+    let entry = crate::agent::config::ModelEntry::from_config_entry(
+        &crate::agent::config::ModelEntryConfig {
+            model: "text-only-model".into(),
+            context_window: std::num::NonZeroU64::new(200_000).unwrap(),
+            supports_images: Some(false),
+            ..Default::default()
+        },
+    );
+    actor
+        .models_manager
+        .insert_test_entry("text-only-model", entry);
+    actor
+        .selected_model_key
+        .replace(Some(acp::ModelId::new("text-only-model")));
+    assert!(actor.current_model_is_text_only());
+}
+fn tool_result_has_image(conv: &[ConversationItem]) -> bool {
+    conv.iter().any(|item| match item {
+        ConversationItem::ToolResult(tr) => !tr.images.is_empty(),
+        _ => false,
+    })
+}
+/// Text-only model: a drained MCP image is dropped, the placeholder says why, and no follow-up carries it.
+#[tokio::test(flavor = "current_thread")]
+async fn handle_bridge_tool_success_text_only_model_omits_mcp_image() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, _) =
+                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+            select_text_only_model(&actor);
+            let payload = vision_ok_png_b64();
+            let parsed_args = serde_json::json!({});
+            let followups = actor
+                .handle_bridge_tool_success(BridgeToolSuccess {
+                    tool_call_id: &acp::ToolCallId::new("tc-text-only"),
+                    call_id: "tc-text-only",
+                    requested_tool_name: "browser_screenshot",
+                    effective_tool_name: "browser_screenshot",
+                    drained: DrainedToolSuccess::new(mcp_screenshot_result(&payload)),
+                    concatenated_json_count: 0,
+                    coercion_note: None,
+                    model_id: "test-model",
+                    tool_parsed_args: &parsed_args,
+                    model_output_override: None,
+                })
+                .await
+                .expect("bridge success");
+            assert!(
+                followups.is_empty(),
+                "a text-only model gets no image follow-up: {followups:?}"
+            );
+            let conv = actor.chat_state_handle.get_conversation().await;
+            let text = last_tool_result_text(&conv);
+            assert!(
+                text.contains(IMAGE_OMITTED_NO_VISION),
+                "the placeholder says the image was omitted: {text}"
+            );
+            assert!(
+                !text.contains(IMAGE_CONTENT_PLACEHOLDER),
+                "no promise of a separate image: {text}"
+            );
+            assert!(!tool_result_has_image(&conv), "no image part: {conv:?}");
+        })
+        .await;
+}
+/// Text-only model: base64 in tool text is still pulled out of the text, then dropped.
+#[tokio::test(flavor = "current_thread")]
+async fn handle_bridge_tool_success_text_only_model_strips_inline_base64() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, _) =
+                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+            select_text_only_model(&actor);
+            let payload = noisy_png_b64();
+            let marker = format!("shot: data:image/png;base64,{payload} end");
+            let parsed_args = serde_json::json!({});
+            let followups = actor
+                .handle_bridge_tool_success(BridgeToolSuccess {
+                    tool_call_id: &acp::ToolCallId::new("tc-text-only-inline"),
+                    call_id: "tc-text-only-inline",
+                    requested_tool_name: "search__memory",
+                    effective_tool_name: "search__memory",
+                    drained: DrainedToolSuccess::new(mcp_text_result(&marker)),
+                    concatenated_json_count: 0,
+                    coercion_note: None,
+                    model_id: "test-model",
+                    tool_parsed_args: &parsed_args,
+                    model_output_override: None,
+                })
+                .await
+                .expect("bridge success");
+            assert!(
+                followups.is_empty(),
+                "a text-only model gets no image follow-up: {followups:?}"
+            );
+            let conv = actor.chat_state_handle.get_conversation().await;
+            let text = last_tool_result_text(&conv);
+            assert!(
+                !text.contains("data:image"),
+                "base64 must leave the text: {text}"
+            );
+            assert!(
+                text.contains(IMAGE_OMITTED_NO_VISION),
+                "the text says the image was omitted: {text}"
+            );
+        })
+        .await;
+}
+/// Text-only model: `read_file` of a PNG says why the image was not attached and attaches nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn handle_bridge_tool_success_text_only_model_read_file_png_note() {
+    use xai_grok_tools::types::output::ImageContent;
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, _) = tokio::sync::mpsc::unbounded_channel::<
+                xai_acp_lib::AcpClientMessage,
+            >();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<
+                PersistenceMsg,
+            >();
+            let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx)
+                .await;
+            select_text_only_model(&actor);
+            let result = ToolRunResult {
+                output: ToolOutput::ReadFile(ReadFileOutput::ImageContent(ImageContent {
+                    data: vision_ok_png_b64(),
+                    mime_type: "image/png".into(),
+                    annotations: None,
+                    uri: None,
+                    meta: None,
+                })),
+                prompt_text: "image".into(),
+                effective_tool_name: None,
+            };
+            let parsed_args = serde_json::json!({ "target_file": "/tmp/shot.png" });
+            let followups = actor
+                .handle_bridge_tool_success(BridgeToolSuccess {
+                    tool_call_id: &acp::ToolCallId::new("tc-text-only-read"),
+                    call_id: "tc-text-only-read",
+                    requested_tool_name: "read_file",
+                    effective_tool_name: "read_file",
+                    drained: DrainedToolSuccess::new(result),
+                    concatenated_json_count: 0,
+                    coercion_note: None,
+                    model_id: "test-model",
+                    tool_parsed_args: &parsed_args,
+                    model_output_override: None,
+                })
+                .await
+                .expect("bridge success");
+            assert!(followups.is_empty(), "no image follow-up: {followups:?}");
+            let conv = actor.chat_state_handle.get_conversation().await;
+            let text = last_tool_result_text(&conv);
+            assert_eq!(
+                text,
+                "[Image from /tmp/shot.png was not attached: the current model does not take images]"
+            );
+            assert!(!tool_result_has_image(&conv), "no image part: {conv:?}");
         })
         .await;
 }

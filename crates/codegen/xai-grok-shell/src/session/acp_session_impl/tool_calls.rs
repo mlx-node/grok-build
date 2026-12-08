@@ -2784,6 +2784,10 @@ impl SessionActor {
         Vec<xai_grok_tools::util::base64_images::ExtractedImage>,
     ) {
         use crate::session::acp_conversion::maybe_rewrite;
+        use xai_grok_tools::util::base64_images::{
+            IMAGE_CONTENT_PLACEHOLDER, IMAGE_OMITTED_NO_VISION,
+        };
+        let text_only = self.current_model_is_text_only();
         let mut prompt_text = prompt_text;
         let mut inline_images: Vec<ContentPart> = Vec::new();
         let extraction = if !self.is_cursor_harness()
@@ -2800,12 +2804,19 @@ impl SessionActor {
             }
         };
         let mut extracted_images = extraction.images;
+        // Extraction still runs for a text-only model so the base64 never stays in the text.
+        if text_only {
+            extracted_images.clear();
+        }
         split_tool_layer_for_harness(
-            self.is_cursor_harness(),
+            self.is_cursor_harness() || text_only,
             &mut extracted_images,
             tool_layer_images,
         );
         prompt_text = maybe_rewrite(path_rewriter, extraction.text);
+        if text_only {
+            prompt_text = prompt_text.replace(IMAGE_CONTENT_PLACEHOLDER, IMAGE_OMITTED_NO_VISION);
+        }
         if !self.is_cursor_harness()
             && let ToolsToolOutput::ReadFile(ReadFileOutput::ImageContent(ref image_content)) =
                 *output
@@ -2816,18 +2827,28 @@ impl SessionActor {
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
             use crate::session::image_normalize::{InlineAttachVerdict, inline_attach_verdict};
-            match inline_attach_verdict(&image_content.data) {
-                InlineAttachVerdict::TooSmall => {
+            let verdict = if text_only {
+                None
+            } else {
+                Some(inline_attach_verdict(&image_content.data))
+            };
+            match verdict {
+                None => {
+                    prompt_text = format!(
+                        "[Image from {path} was not attached: the current model does not take images]"
+                    );
+                }
+                Some(InlineAttachVerdict::TooSmall) => {
                     prompt_text = format!(
                         "[Image from {path} was not attached: too small for vision models]"
                     );
                 }
-                InlineAttachVerdict::Unreadable => {
+                Some(InlineAttachVerdict::Unreadable) => {
                     prompt_text = format!(
                         "[Image from {path} was not attached: invalid or unreadable image data]"
                     );
                 }
-                InlineAttachVerdict::Attach => {
+                Some(InlineAttachVerdict::Attach) => {
                     let url = format!(
                         "data:{};base64,{}",
                         image_content.mime_type, image_content.data
@@ -2842,22 +2863,30 @@ impl SessionActor {
         if !self.is_cursor_harness()
             && let ToolsToolOutput::ReadFile(ReadFileOutput::PdfPageImages(ref pdf)) = *output
         {
-            for page in &pdf.pages {
-                let url = format!("data:{};base64,{}", page.mime_type, page.data);
-                inline_images.push(ContentPart::Image {
-                    url: std::sync::Arc::<str>::from(url),
-                });
-            }
             let path = tool_parsed_args
                 .get("target_file")
                 .or_else(|| tool_parsed_args.get("path"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
-            prompt_text = format!(
-                "Read PDF file: {path} ({} pages rendered, {} total)",
-                pdf.pages.len(),
-                pdf.total_pages,
-            );
+            if text_only {
+                prompt_text = format!(
+                    "Read PDF file: {path} ({} pages rendered, {} total); page images not attached: the current model does not take images",
+                    pdf.pages.len(),
+                    pdf.total_pages,
+                );
+            } else {
+                for page in &pdf.pages {
+                    let url = format!("data:{};base64,{}", page.mime_type, page.data);
+                    inline_images.push(ContentPart::Image {
+                        url: std::sync::Arc::<str>::from(url),
+                    });
+                }
+                prompt_text = format!(
+                    "Read PDF file: {path} ({} pages rendered, {} total)",
+                    pdf.pages.len(),
+                    pdf.total_pages,
+                );
+            }
         }
         (prompt_text, inline_images, extracted_images)
     }

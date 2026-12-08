@@ -2967,6 +2967,7 @@ fn default_models(endpoints: &EndpointsConfig) -> IndexMap<String, ModelEntryCon
                 discovery_base_url: None,
                 variants: m.variants,
                 supports_backend_search: m.supports_backend_search,
+                supports_images: None,
                 compactions_remaining: m.compactions_remaining,
                 compaction_at_tokens: m.compaction_at_tokens,
                 show_model_fingerprint: m.show_model_fingerprint,
@@ -3095,6 +3096,9 @@ pub struct ModelEntryConfig {
     pub supported_in_api: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub supports_backend_search: bool,
+    /// Whether the model takes images, as the catalog says; `None` when it does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_images: Option<bool>,
     /// Per-model config for the `x-compactions-remaining` header; `None` disables it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compactions_remaining: Option<CompactionsRemaining>,
@@ -3160,6 +3164,7 @@ impl Default for ModelEntryConfig {
             hidden: false,
             supported_in_api: true,
             supports_backend_search: false,
+            supports_images: None,
             compactions_remaining: None,
             compaction_at_tokens: None,
             show_model_fingerprint: false,
@@ -3480,6 +3485,9 @@ pub struct ModelInfo {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variants: Vec<ModelVariant>,
     pub supports_backend_search: bool,
+    /// See [`ModelEntryConfig::supports_images`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_images: Option<bool>,
     /// Per-model config for the `x-compactions-remaining` header; `None` disables it.
     pub compactions_remaining: Option<CompactionsRemaining>,
     /// Per-model config for the `x-compaction-at` header; `None` disables it.
@@ -3545,6 +3553,7 @@ impl ModelInfo {
             discovery_base_url: None,
             variants: Vec::new(),
             supports_backend_search: false,
+            supports_images: None,
             compactions_remaining: None,
             compaction_at_tokens: None,
             show_model_fingerprint: false,
@@ -3592,6 +3601,7 @@ impl ModelInfo {
             discovery_base_url: entry.discovery_base_url.clone(),
             variants: entry.variants.clone(),
             supports_backend_search: entry.supports_backend_search,
+            supports_images: entry.supports_images,
             compactions_remaining: entry.compactions_remaining,
             compaction_at_tokens: entry.compaction_at_tokens,
             show_model_fingerprint: entry.show_model_fingerprint,
@@ -4340,6 +4350,7 @@ pub(crate) fn resolve_aux_model_sampling_config(
                 discovery_base_url: None,
                 variants: Vec::new(),
                 supports_backend_search: false,
+                supports_images: None,
                 compactions_remaining: None,
                 compaction_at_tokens: None,
                 show_model_fingerprint: false,
@@ -4578,6 +4589,7 @@ fn resolve_hidden_default_web_search_sampling_config(
             discovery_base_url: None,
             variants: Vec::new(),
             supports_backend_search: false,
+            supports_images: None,
             compactions_remaining: None,
             compaction_at_tokens: None,
             show_model_fingerprint: false,

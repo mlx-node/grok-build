@@ -233,6 +233,10 @@ pub(crate) fn parse_remote_model_value(
             .or_else(|| meta.and_then(|m| m.get("showModelFingerprint")))
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
+        supports_images: obj
+            .get("supportsImages")
+            .or_else(|| obj.get("supports_images"))
+            .and_then(|v| v.as_bool()),
         stream_tool_calls: obj
             .get("streamToolCalls")
             .or_else(|| obj.get("stream_tool_calls"))

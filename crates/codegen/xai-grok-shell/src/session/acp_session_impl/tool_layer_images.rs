@@ -1,5 +1,5 @@
 //! Pulls extracted images off tool output for the session's vision follow-up.
-//! Nothing here depends on `SessionActor`, so tests call these as plain functions.
+//! The free functions do not depend on `SessionActor`, so tests call them as plain functions.
 
 use super::*;
 use xai_grok_tools::util::base64_images::ExtractedImage;
@@ -41,6 +41,18 @@ impl DrainedToolSuccess {
 
     pub(super) fn into_parts(self) -> (ToolRunResult, Vec<ExtractedImage>) {
         (self.result, self.tool_layer_images)
+    }
+}
+
+impl SessionActor {
+    /// True only when the catalog says the session's current model takes no images.
+    /// An unknown model or a silent catalog row keeps images flowing.
+    pub(super) fn current_model_is_text_only(&self) -> bool {
+        self.selected_model_key
+            .borrow()
+            .as_ref()
+            .and_then(|key| self.models_manager.model_supports_images(key.0.as_ref()))
+            == Some(false)
     }
 }
 

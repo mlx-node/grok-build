@@ -424,6 +424,26 @@ fn model_show_model_fingerprint_reads_catalog_flag() {
     assert!(mgr.model_show_model_fingerprint("enterprise-key"));
 }
 #[test]
+fn model_supports_images_reads_catalog_flag() {
+    let mgr = test_manager();
+    let mut text_only = make_model_entry("text-slug");
+    text_only.info.supports_images = Some(false);
+    mgr.insert_test_entry("text-key", text_only);
+    let mut vision = make_model_entry("vision-model");
+    vision.info.supports_images = Some(true);
+    mgr.insert_test_entry("vision-model", vision);
+    mgr.insert_test_entry("silent-model", make_model_entry("silent-model"));
+    assert_eq!(mgr.model_supports_images("text-key"), Some(false));
+    assert_eq!(
+        mgr.model_supports_images("text-slug"),
+        Some(false),
+        "slug lookup must resolve to the catalog key and read the flag",
+    );
+    assert_eq!(mgr.model_supports_images("vision-model"), Some(true));
+    assert_eq!(mgr.model_supports_images("silent-model"), None);
+    assert_eq!(mgr.model_supports_images("missing-model"), None);
+}
+#[test]
 fn reasoning_effort_helpers_resolve_wire_name_to_catalog_key() {
     let mgr = test_manager();
     let mut custom = make_model_entry("enterprise-slug");

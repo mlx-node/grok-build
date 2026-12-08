@@ -640,6 +640,12 @@ impl ModelsManager {
             .unwrap_or(false)
     }
 
+    /// What the catalog says about image input for this model; `None` when the row is missing or silent.
+    pub(crate) fn model_supports_images(&self, model_id: &str) -> Option<bool> {
+        self.with_catalog_entry(model_id, |e| e.info().supports_images)
+            .flatten()
+    }
+
     pub(crate) fn prompt_suggest_model_pin(&self) -> crate::config::PromptSuggestModelPin {
         self.inner.cfg.read().prompt_suggest_model_pin.clone()
     }
