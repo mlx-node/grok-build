@@ -1014,7 +1014,6 @@ impl WorkspaceHandle {
 
     fn finalize_dropped_session(&self, session: &Arc<WorkspaceSession>) {
         session.shutdown_terminal_backend();
-        session.shutdown_browser_service();
         session.cancel_hunk_tracker();
     }
 

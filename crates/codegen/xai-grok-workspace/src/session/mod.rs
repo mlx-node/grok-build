@@ -217,9 +217,6 @@ impl WorkspaceSession {
         self.terminal_backend.shutdown();
     }
 
-    /// No-op when the browser tools are compiled out.
-    pub(crate) fn shutdown_browser_service(&self) {}
-
     /// Cancel the workspace-spawned hunk-tracker actor, if this session owns one.
     pub(crate) fn cancel_hunk_tracker(&self) {
         if let Some(token) = &self.hunk_tracker_cancel {

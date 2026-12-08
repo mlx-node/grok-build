@@ -1464,9 +1464,7 @@ impl FinalizedToolset {
     ) {
         seed(&mut *self.resources.lock().await);
     }
-    /// Clone a typed resource out of this toolset, if present. Used to carry session-scoped
-    /// backends (e.g. the browser service) across toolset rebuilds so live state survives a hot
-    /// reload.
+    /// Clone a typed resource out of this toolset, if present, so it survives a toolset rebuild.
     pub async fn get_resource_cloned<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
         self.resources.lock().await.get::<T>().cloned()
     }
