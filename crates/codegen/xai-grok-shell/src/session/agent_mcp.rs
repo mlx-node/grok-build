@@ -56,40 +56,9 @@ pub(crate) fn materialize_agent_mcp_servers(
         );
         Vec::new()
     } else {
-        parse_agent_mcp_server_refs(definition, named_lookup)
+        parse_agent_mcp_server_refs(definition, named_lookup, client_servers)
     };
-    let servers = skip_client_server_names(definition, servers, client_servers);
     crate::session::managed_mcp::filter_policy_blocked_agent_mcp(servers, cwd)
-}
-
-fn skip_client_server_names(
-    definition: &AgentDefinition,
-    servers: Vec<acp::McpServer>,
-    client_servers: &[acp::McpServer],
-) -> Vec<acp::McpServer> {
-    // The session merge keeps the last client entry of a name.
-    let client_servers: HashMap<&str, &acp::McpServer> = client_servers
-        .iter()
-        .map(|client| (mcp_server_name(client), client))
-        .collect();
-    servers
-        .into_iter()
-        .filter(|server| {
-            let name = mcp_server_name(server);
-            let Some(client) = client_servers.get(name) else {
-                return true;
-            };
-            if xai_grok_config::mcp_servers::mcp_server_definitions_equal(client, server) {
-                return true;
-            }
-            tracing::warn!(
-                agent = %definition.name,
-                server = name,
-                "mcpServers: skipping a server that would replace the client's server of the same name"
-            );
-            false
-        })
-        .collect()
 }
 
 /// Insert materialized agent.md servers by name so they win over the disk merge.
@@ -190,7 +159,13 @@ fn mcp_server_ref_name(entry: &McpServerRef) -> &str {
 fn parse_agent_mcp_server_refs(
     definition: &AgentDefinition,
     named_lookup: &[acp::McpServer],
+    client_servers: &[acp::McpServer],
 ) -> Vec<acp::McpServer> {
+    // The session merge keeps the last client entry of a name.
+    let client_servers: HashMap<&str, &acp::McpServer> = client_servers
+        .iter()
+        .map(|client| (mcp_server_name(client), client))
+        .collect();
     definition
         .mcp_servers
         .iter()
@@ -198,6 +173,7 @@ fn parse_agent_mcp_server_refs(
             McpServerRef::Named(name) => named_lookup
                 .iter()
                 .find(|s| mcp_server_name(s) == name)
+                .map(|found| client_servers.get(name.as_str()).copied().unwrap_or(found))
                 .cloned()
                 .or_else(|| {
                     tracing::warn!(
@@ -207,6 +183,15 @@ fn parse_agent_mcp_server_refs(
                     );
                     None
                 }),
+            // Even an equal copy: equality ignores header order, the transport does not.
+            McpServerRef::Inline { name, .. } if client_servers.contains_key(name.as_str()) => {
+                tracing::warn!(
+                    agent = %definition.name,
+                    server = name,
+                    "mcpServers: skipping a server that would replace the client's server of the same name"
+                );
+                None
+            }
             McpServerRef::Inline { name, config } => {
                 parse_inline_mcp_server(definition, name, config)
             }

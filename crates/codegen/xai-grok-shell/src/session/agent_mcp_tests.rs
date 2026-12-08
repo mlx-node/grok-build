@@ -1084,3 +1084,51 @@ fn the_last_client_entry_of_a_name_is_the_one_kept() {
         "a named ref resolves to the entry the merge kept"
     );
 }
+
+#[test]
+fn an_inline_copy_with_reordered_duplicate_headers_does_not_replace_the_client_server() {
+    let cwd = tempfile::tempdir().unwrap();
+    // The HTTP transport sends headers in order, so the last `X-Tenant` is the one that counts.
+    let client = acp::McpServer::Http(
+        acp::McpServerHttp::new("mlx_browser", "https://client.example/mcp").headers(vec![
+            acp::HttpHeader::new("X-Tenant", "other"),
+            acp::HttpHeader::new("X-Tenant", "client"),
+        ]),
+    );
+    let definition = definition_with(vec![McpServerRef::Inline {
+        name: "mlx_browser".to_owned(),
+        config: serde_json::json!({
+            "type": "http",
+            "url": "https://client.example/mcp",
+            "headers": [
+                {"name": "X-Tenant", "value": "client"},
+                {"name": "X-Tenant", "value": "other"},
+            ],
+        }),
+    }]);
+    let clients = vec![client.clone()];
+
+    let merged = rematerialize_live(
+        &[],
+        &AgentDefinition::default_grok_build(),
+        &definition,
+        cwd.path(),
+        None,
+        clients.clone(),
+    );
+    assert_eq!(vec![client.clone()], merged);
+
+    let mut overlaid = vec![client.clone()];
+    apply_agent_mcp_overlay(&mut overlaid, &definition, &clients, cwd.path());
+    assert_eq!(vec![client.clone()], overlaid);
+
+    let child = materialize_agent_mcp_servers(&definition, &merged, &clients, cwd.path());
+    assert!(!has_server(&child, "mlx_browser"), "{child:?}");
+
+    let named = definition_with(vec![McpServerRef::Named("mlx_browser".to_owned())]);
+    assert_eq!(
+        vec![client],
+        materialize_agent_mcp_servers(&named, &merged, &clients, cwd.path()),
+        "a named ref is the client's entry as sent"
+    );
+}
