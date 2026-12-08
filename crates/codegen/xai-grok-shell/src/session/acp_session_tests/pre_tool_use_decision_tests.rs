@@ -487,6 +487,149 @@ async fn pre_tool_use_request_names_every_hook_that_asked_in_order() {
         .await;
 }
 
+/// Asks only while `tool_input.input` is still the object the model sent.
+const ASK_ON_OBJECT_INPUT: &str = r#"case "$(cat)" in *'"input":{'*) echo '{"hookSpecificOutput":{"permissionDecision":"ask","permissionDecisionReason":"Confirm this run"}}';; esac"#;
+
+/// Asks only once coercion has made `tool_input.input` a string.
+const ASK_ON_STRING_INPUT: &str = r#"case "$(cat)" in *'"input":"'*) echo '{"hookSpecificOutput":{"permissionDecision":"ask","permissionDecisionReason":"Browser call"}}';; esac"#;
+
+/// The prompt a yolo session gives a `use_tool` call whose object `input` MCP coercion turns into a string,
+/// so `PreToolUse` runs once on the model's arguments and once on the coerced ones.
+async fn coerced_use_tool_prompt(
+    settings: Vec<xai_grok_hooks::config::HookSpec>,
+    plugin: Vec<xai_grok_hooks::config::HookSpec>,
+) -> RecordingGateway {
+    let (gateway_tx, gateway_rx) =
+        tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+    let actor = actor_with_hooks(
+        vec![ToolConfig::for_tool::<
+            xai_grok_tools::implementations::use_tool::UseTool,
+        >()],
+        settings,
+        /*yolo=*/ true,
+        gateway_tx,
+    )
+    .await;
+    let base = actor.hook_registry.borrow().clone();
+    *actor.hook_registry.borrow_mut() =
+        xai_grok_agent::plugins::hooks_adapter::replace_plugin_hooks(base, plugin);
+    actor.tool_metadata_snapshot.lock().unwrap().tools.push(
+        crate::session::tool_index::ToolMetadata {
+            qualified_name: "splunk__RunSearch".to_owned(),
+            server_name: "splunk".to_owned(),
+            tool_name: "RunSearch".to_owned(),
+            description: String::new(),
+            parameters: vec!["input".to_owned()],
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"input": {"type": "string"}},
+            }),
+        },
+    );
+    let gateway = RecordingGateway::spawn(gateway_rx, PromptAnswer::Select("allow-once"));
+    let call = ToolCallResponse {
+        id: "call_coerced".to_string(),
+        kind: "function".to_string(),
+        function: crate::sampling::types::ToolCallFunction::new(
+            "use_tool",
+            r#"{"tool_name":"splunk__RunSearch","tool_input":{"input":{"SPL":"index=main"}}}"#,
+        ),
+    };
+    let prepared = prepare_call(&Arc::new(actor), call)
+        .await
+        .unwrap_or_else(|blocked| panic!("the approved call must prepare, got {blocked:?}"));
+    assert_eq!(
+        prepared
+            .parsed_args
+            .pointer("/tool_input/input")
+            .and_then(|v| v.as_str()),
+        Some(r#"{"SPL":"index=main"}"#),
+        "the second pass must see the coerced input"
+    );
+    gateway
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_ask_before_coercion_comes_first_in_the_asks_after_it() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let both = coerced_use_tool_prompt(
+                vec![pre_tool_use_spec(
+                    "settings/confirm",
+                    None,
+                    ASK_ON_OBJECT_INPUT,
+                )],
+                vec![plugin_spec("browser", ASK_ON_STRING_INPUT)],
+            )
+            .await;
+            assert_eq!(both.prompts(), 1);
+            assert_eq!(
+                both.hook_asks(),
+                Some(serde_json::json!([
+                    "settings/confirm",
+                    "plugin/work-guard/browser"
+                ]))
+            );
+            assert_eq!(
+                both.hook_ask(),
+                Some(serde_json::json!({
+                    "hookName": "plugin/work-guard/browser",
+                    "reason": "Browser call",
+                })),
+                "hookAsk keeps the last ask"
+            );
+            assert!(
+                both.title()
+                    .ends_with("hook 'plugin/work-guard/browser' asks: Browser call"),
+                "{}",
+                both.title()
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_ask_before_coercion_forces_the_prompt_when_the_coerced_pass_asks_nothing() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let first_only = coerced_use_tool_prompt(
+                vec![pre_tool_use_spec(
+                    "settings/confirm",
+                    None,
+                    ASK_ON_OBJECT_INPUT,
+                )],
+                vec![],
+            )
+            .await;
+            assert_eq!(
+                first_only.prompts(),
+                1,
+                "an ask on the model's arguments forces the prompt under yolo"
+            );
+            assert_eq!(
+                first_only.hook_asks(),
+                Some(serde_json::json!(["settings/confirm"]))
+            );
+            assert_eq!(
+                first_only.hook_ask(),
+                Some(serde_json::json!({
+                    "hookName": "settings/confirm",
+                    "reason": "Confirm this run",
+                }))
+            );
+            assert!(
+                first_only
+                    .title()
+                    .ends_with("hook 'settings/confirm' asks: Confirm this run"),
+                "{}",
+                first_only.title()
+            );
+        })
+        .await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn pre_tool_use_ask_with_non_object_rewrite_still_forces_one_prompt() {
     let local = tokio::task::LocalSet::new();

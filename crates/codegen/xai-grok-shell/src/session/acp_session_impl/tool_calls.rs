@@ -29,6 +29,22 @@ struct ValidatedRewrite {
     updated_json: serde_json::Value,
     hook_name: String,
 }
+/// An ask on the arguments before MCP coercion still counts: its askers come first, the last ask leads.
+fn join_hook_asks(before: Option<HookAsk>, after: Option<HookAsk>) -> Option<HookAsk> {
+    let Some(before) = before else {
+        return after;
+    };
+    let Some(after) = after else {
+        return Some(before);
+    };
+    let mut earlier_askers = before.earlier_askers;
+    earlier_askers.push(before.hook_name);
+    earlier_askers.extend(after.earlier_askers);
+    Some(HookAsk {
+        earlier_askers,
+        ..after
+    })
+}
 /// Whether a tool name is an MCP `create_pull_request` (qualified `server__create_pull_request` or bare).
 fn is_mcp_create_pull_request(tool_name: &str) -> bool {
     match crate::session::mcp_servers::parse_mcp_tool_name(tool_name) {
@@ -1547,7 +1563,7 @@ impl SessionActor {
                 Ok(gate) => gate,
                 Err(blocked) => return Ok(Err(blocked)),
             };
-            hook_ask = gate.hook_ask;
+            hook_ask = join_hook_asks(hook_ask, gate.hook_ask);
             hook_additional_context = gate.additional_context;
             if let Some(rewrite) = gate.rewrite {
                 let sent_coerced_value = rewrite.raw_input == raw_input;
