@@ -1854,11 +1854,7 @@ fn agent_name_unchanged_without_harness_rebuild() {
     );
 }
 /// Requires a tokio runtime for SessionSignalsHandle::new().
-pub(super) fn make_test_handle(
-    model: &str,
-    yolo: bool,
-    client_id: Option<&str>,
-) -> SessionHandle {
+pub(super) fn make_test_handle(model: &str, yolo: bool, client_id: Option<&str>) -> SessionHandle {
     let (cmd_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let (persistence_tx, _persistence_rx) = tokio::sync::mpsc::unbounded_channel();
     let (hunk_event_tx, _hunk_event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -6063,8 +6059,14 @@ fn set_session_mode_without_an_actor_answers_at_once() {
         let agent = build_minimal_agent_for_tests();
         let sid = acp::SessionId::new("sess-no-actor-mode");
         for (mode, error) in [
-            ("browser-use", MvpAgent::retired_builtin_agent_error("browser-use")),
-            ("browser_use", MvpAgent::retired_builtin_agent_error("browser_use")),
+            (
+                "browser-use",
+                MvpAgent::retired_builtin_agent_error("browser-use"),
+            ),
+            (
+                "browser_use",
+                MvpAgent::retired_builtin_agent_error("browser_use"),
+            ),
             ("plan", "unknown session id".to_owned()),
         ] {
             let err = tokio::time::timeout(
