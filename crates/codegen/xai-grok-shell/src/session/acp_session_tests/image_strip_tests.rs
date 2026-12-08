@@ -88,7 +88,10 @@ fn own_request(actor: &SessionActor, request_id: &RequestId) {
     let (tx, _rx) = tokio::sync::oneshot::channel();
     actor.turn_stream_drained.lock().insert(
         request_id.clone(),
-        crate::session::acp_session::StreamOwnership::with_waiter(Some(tx)),
+        crate::session::acp_session::StreamOwnership {
+            text_only: actor.sampler_model_text_only.get(),
+            ..crate::session::acp_session::StreamOwnership::with_waiter(Some(tx))
+        },
     );
 }
 
@@ -652,6 +655,7 @@ async fn pending_strip_bound_preserves_detached_and_new_url_entries() {
                             urls: Vec::new(),
                             timed_out: true,
                             applying: false,
+                            text_only: false,
                         },
                     );
                 }
@@ -717,6 +721,7 @@ async fn timed_out_strip_survives_when_images_stripped_is_still_queued() {
                             urls: vec![PERSIST_GATE_IMAGE_URI.into()],
                             timed_out: false,
                             applying: false,
+                            text_only: false,
                         },
                     );
                 }
@@ -984,8 +989,13 @@ async fn should_defer_image_strip_table() {
             ];
             for (supports_images, reason, urls, expected) in cases {
                 select_model_images(&actor, supports_images);
+                actor.prepare_sampler_for_turn().await;
                 assert_eq!(
-                    actor.should_defer_image_strip(urls, &reason),
+                    SessionActor::should_defer_image_strip(
+                        actor.sampler_model_text_only.get(),
+                        urls,
+                        &reason
+                    ),
                     expected,
                     "supports_images={supports_images:?} reason={reason:?} urls={}",
                     urls.len()
@@ -1009,7 +1019,7 @@ async fn assert_text_only_heuristic_strip_persists(urls: &[&str]) {
                 seed_image(&actor, url).await;
             }
             let rid = RequestId::from("req-text-only");
-            own_request(&actor, &rid);
+            submit_request(&actor, &rid).await;
             actor
                 .handle_sampling_event(images_stripped(&rid, urls, StripReason::PayloadHeuristic))
                 .await;
@@ -1054,4 +1064,157 @@ async fn text_only_model_persists_multi_image_heuristic_strip() {
 #[tokio::test(flavor = "current_thread")]
 async fn text_only_model_persists_single_image_heuristic_strip() {
     assert_text_only_heuristic_strip_persists(&[PERSIST_GATE_IMAGE_URI]).await;
+}
+
+const SECOND_IMAGE_URI: &str = "data:image/png;base64,c2Vjb25kLWltYWdl";
+
+/// Pushes the sampler config for the model selected now, then owns `rid` the way a submit does.
+async fn submit_request(actor: &SessionActor, rid: &RequestId) {
+    actor.prepare_sampler_for_turn().await;
+    own_request(actor, rid);
+}
+
+/// The request went to a vision model; a switch to a text-only model while it is in flight must not turn its
+/// heuristic strip into a history rewrite.
+#[tokio::test(flavor = "current_thread")]
+async fn model_switch_mid_request_to_text_only_keeps_strip_request_local() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, mut gateway_rx) =
+                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let actor =
+                Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
+            seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
+            seed_image(&actor, SECOND_IMAGE_URI).await;
+            select_model_images(&actor, Some(true));
+            let rid = RequestId::from("req-vision-then-switch");
+            submit_request(&actor, &rid).await;
+            select_model_images(&actor, Some(false));
+
+            actor
+                .handle_sampling_event(images_stripped(
+                    &rid,
+                    &[PERSIST_GATE_IMAGE_URI, SECOND_IMAGE_URI],
+                    StripReason::PayloadHeuristic,
+                ))
+                .await;
+            actor.handle_sampling_event(completed_event(&rid)).await;
+            settle().await;
+
+            let conv = actor.chat_state_handle.get_conversation().await;
+            assert!(
+                conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI)
+                    && conversation_has_image(&conv, SECOND_IMAGE_URI),
+                "a strip on a vision request must not rewrite history after a switch: {conv:?}"
+            );
+            let sent = drain_gateway_debug(&mut gateway_rx);
+            assert!(
+                sent.contains("left out of the retry"),
+                "the strip stays request-local, sent: {sent}"
+            );
+            assert!(
+                !sent.contains("does not take images"),
+                "the vision request must not be blamed on the new model, sent: {sent}"
+            );
+        })
+        .await;
+}
+
+/// The request went to a text-only model; a switch to a vision model while it is in flight must not leave its
+/// images in history for the next request to resend.
+#[tokio::test(flavor = "current_thread")]
+async fn model_switch_mid_request_to_vision_still_persists_text_only_strip() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, mut gateway_rx) =
+                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let actor =
+                Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
+            seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
+            seed_image(&actor, SECOND_IMAGE_URI).await;
+            select_model_images(&actor, Some(false));
+            let rid = RequestId::from("req-text-only-then-switch");
+            submit_request(&actor, &rid).await;
+            select_model_images(&actor, Some(true));
+
+            actor
+                .handle_sampling_event(images_stripped(
+                    &rid,
+                    &[PERSIST_GATE_IMAGE_URI, SECOND_IMAGE_URI],
+                    StripReason::PayloadHeuristic,
+                ))
+                .await;
+            actor.handle_sampling_event(completed_event(&rid)).await;
+
+            let conv = wait_for_conversation(&actor, |conv| {
+                !conversation_has_image(conv, PERSIST_GATE_IMAGE_URI)
+                    && !conversation_has_image(conv, SECOND_IMAGE_URI)
+            })
+            .await;
+            assert!(
+                !conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI)
+                    && !conversation_has_image(&conv, SECOND_IMAGE_URI),
+                "a text-only request's strip must persist after a switch: {conv:?}"
+            );
+            let sent = drain_gateway_debug(&mut gateway_rx);
+            assert!(
+                !sent.contains("left out of the retry"),
+                "the strip is not request-local, sent: {sent}"
+            );
+            assert!(
+                sent.contains("does not take images, so 2 image(s) were removed"),
+                "the note names the request's model, sent: {sent}"
+            );
+        })
+        .await;
+}
+
+/// A drain timeout and a turn boundary leave only a placeholder; it must keep the request's model verdict so a
+/// late strip after a switch is still admitted and persisted.
+#[tokio::test(flavor = "current_thread")]
+async fn model_switch_after_drain_timeout_keeps_text_only_strip_admitted() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, _) =
+                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let actor =
+                Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
+            seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
+            seed_image(&actor, SECOND_IMAGE_URI).await;
+            select_model_images(&actor, Some(false));
+            let rid = RequestId::from("req-text-only-timed-out");
+            submit_request(&actor, &rid).await;
+            actor.mark_stream_drain_timed_out(&rid);
+            actor.retain_timed_out_image_strips_for_new_turn();
+            actor.turn_stream_drained.lock().clear();
+            select_model_images(&actor, Some(true));
+
+            actor
+                .handle_sampling_event(images_stripped(
+                    &rid,
+                    &[PERSIST_GATE_IMAGE_URI, SECOND_IMAGE_URI],
+                    StripReason::PayloadHeuristic,
+                ))
+                .await;
+            actor.handle_sampling_event(completed_event(&rid)).await;
+
+            let conv = wait_for_conversation(&actor, |conv| {
+                !conversation_has_image(conv, PERSIST_GATE_IMAGE_URI)
+                    && !conversation_has_image(conv, SECOND_IMAGE_URI)
+            })
+            .await;
+            assert!(
+                !conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI)
+                    && !conversation_has_image(&conv, SECOND_IMAGE_URI),
+                "the placeholder must admit the late text-only strip: {conv:?}"
+            );
+            assert!(actor.pending_image_strip.lock().is_empty());
+        })
+        .await;
 }

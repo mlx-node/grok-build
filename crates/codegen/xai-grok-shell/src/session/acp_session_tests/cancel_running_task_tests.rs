@@ -269,6 +269,7 @@ async fn persist_ack_waits_for_disk_flush_before_success() {
                 stream_apply_span: parking_lot::Mutex::new(None),
                 current_turn_span_id: parking_lot::Mutex::new(None),
                 turn_stream_drained: parking_lot::Mutex::new(std::collections::HashMap::new()),
+                sampler_model_text_only: std::cell::Cell::new(false),
                 cancelled_sampling_requests: Default::default(),
                 pending_image_strip: parking_lot::Mutex::new(std::collections::HashMap::new()),
                 image_strip_rewrite_barrier: ImageStripRewriteBarrier::new(),
@@ -655,6 +656,7 @@ async fn cancel_running_task_teardown_clears_running_and_pending_work() {
                 turn_stream_drained: parking_lot::Mutex::new(
                     std::collections::HashMap::new(),
                 ),
+                sampler_model_text_only: std::cell::Cell::new(false),
                 cancelled_sampling_requests: Default::default(),
                 pending_image_strip: parking_lot::Mutex::new(
                     std::collections::HashMap::new(),
@@ -786,6 +788,7 @@ async fn cancel_records_mid_turn_abort_interrupt_marker() {
                         urls: vec![std::sync::Arc::from("data:image/png;base64,cancelled")],
                         timed_out: false,
                         applying: false,
+                        text_only: false,
                     },
                 );
                 pending.insert(
@@ -794,6 +797,7 @@ async fn cancel_records_mid_turn_abort_interrupt_marker() {
                         urls: vec![std::sync::Arc::from("data:image/png;base64,timed-out")],
                         timed_out: true,
                         applying: false,
+                        text_only: false,
                     },
                 );
             }
@@ -2161,6 +2165,7 @@ async fn cancel_propagates_to_sampler_handle_so_no_further_emission() {
                 turn_stream_drained: parking_lot::Mutex::new(
                     std::collections::HashMap::new(),
                 ),
+                sampler_model_text_only: std::cell::Cell::new(false),
                 cancelled_sampling_requests: Default::default(),
                 pending_image_strip: parking_lot::Mutex::new(
                     std::collections::HashMap::new(),

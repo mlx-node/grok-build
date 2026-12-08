@@ -858,6 +858,8 @@ impl SessionActor {
     /// Refresh auth and push a fresh `SamplerConfig` before each turn.
     pub(crate) async fn prepare_sampler_for_turn(&self) {
         self.refresh_token_if_expired().await;
+        // No await between this read and the config query: a model switch lands before both or after both
+        let text_only = self.current_model_is_text_only();
         let mut sampler_config = self.reconstruct_full_config().await;
         if self.tool_context.task_output_token_budget.is_some()
             || self.tool_context.sampler_retry_only_before_output
@@ -867,6 +869,7 @@ impl SessionActor {
         // Carry over the session's per-chunk idle timeout via `SamplerConfig.idle_timeout_secs`
         sampler_config.idle_timeout_secs = Some(self.inference_idle_timeout.as_secs());
         self.sampler_handle.update_config(sampler_config);
+        self.sampler_model_text_only.set(text_only);
     }
 
     /// Terminal failure when consecutive Length salvages exceed the cap: executing more calls is not converging, so surface the pre-salvage `MaxTokensTruncation` failure.
@@ -1398,6 +1401,7 @@ impl SessionActor {
                 crate::session::acp_session::StreamOwnership {
                     generation: self.turn_phases.current_generation(),
                     waiter: Some(tx),
+                    text_only: self.sampler_model_text_only.get(),
                 },
             );
             rx

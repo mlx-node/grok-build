@@ -660,6 +660,8 @@ pub(crate) struct PendingImageStrip {
     pub(crate) urls: Vec<std::sync::Arc<str>>,
     pub(crate) timed_out: bool,
     pub(crate) applying: bool,
+    /// The request's [`StreamOwnership::text_only`], kept after its ownership ends.
+    pub(crate) text_only: bool,
 }
 pub(crate) struct ImageStripRewriteBarrier {
     gate: std::sync::Arc<tokio::sync::RwLock<()>>,
@@ -691,6 +693,8 @@ impl ImageStripRewriteBarrier {
 pub(crate) struct StreamOwnership {
     pub(crate) generation: u64,
     pub(crate) waiter: Option<tokio::sync::oneshot::Sender<()>>,
+    /// The catalog said the model this request was sent to takes no images; a later model switch does not change it.
+    pub(crate) text_only: bool,
 }
 #[cfg(test)]
 impl StreamOwnership {
@@ -698,6 +702,7 @@ impl StreamOwnership {
         Self {
             generation: 0,
             waiter,
+            text_only: false,
         }
     }
 }
@@ -1118,6 +1123,9 @@ pub(crate) struct SessionActor {
     /// Map presence owns the stream; a timeout clears the waiter without invalidating FIFO events already queued, and turn/cancel boundaries revoke abandoned ownership.
     pub(crate) turn_stream_drained:
         parking_lot::Mutex<std::collections::HashMap<xai_grok_sampler::RequestId, StreamOwnership>>,
+    /// Whether the catalog says the model of the config last pushed to the sampler takes no images.
+    /// Set with that push, so a request submitted after it can carry the verdict of the model it is really sent to.
+    pub(crate) sampler_model_text_only: std::cell::Cell<bool>,
     /// Bounded record of sampler request ids revoked by `cancel_active_sampling_requests`.
     /// Lets late `BackendToolCallCompleted` events for a cancelled request be dropped without breaking unowned non-cancelled completions.
     pub(crate) cancelled_sampling_requests: parking_lot::Mutex<CancelledSamplingRequests>,
