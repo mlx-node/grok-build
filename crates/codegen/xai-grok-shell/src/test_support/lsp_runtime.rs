@@ -98,6 +98,7 @@ pub(crate) fn ctx_with_toggle(toggle: HashMap<String, bool>) -> SubagentSpawnCon
         parent_model_agent_type: None,
         allowed_subagent_types: None,
         parent_mcp_configs: vec![],
+        client_mcp_servers: vec![],
         managed_mcp_state: crate::session::managed_mcp::ManagedMcpStateHandle::default(),
         managed_mcp_proxy_base_url: String::new(),
         parent_mcp_pool: None,

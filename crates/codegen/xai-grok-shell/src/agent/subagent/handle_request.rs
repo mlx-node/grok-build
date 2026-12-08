@@ -1417,6 +1417,7 @@ pub(crate) async fn run_shell_child(
     let agent_mcp_servers = crate::session::agent_mcp::materialize_agent_mcp_servers(
         &definition,
         &ctx.parent_mcp_configs,
+        &ctx.client_mcp_servers,
         &ctx.parent_cwd,
     );
     let parent_mcp_pool =

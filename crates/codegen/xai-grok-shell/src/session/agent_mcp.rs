@@ -1,8 +1,8 @@
 //! Materialize `AgentDefinition.mcp_servers` and overlay them onto a disk/client merge.
 //!
-//! Agent.md servers win over the disk/client merge by name. Rebuild keeps live names
-//! that were not part of the previous overlay; hot-reload and `UpdateMcpServers` replace
-//! wholesale from merge plus overlay.
+//! Agent.md servers win over the disk merge by name, never over a server the ACP client
+//! supplied. Rebuild keeps live names that were not part of the previous overlay; hot-reload
+//! and `UpdateMcpServers` replace wholesale from merge plus overlay.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -30,10 +30,12 @@ pub(crate) struct RematerializeParams<'a> {
 /// `enabled = false` / `disabled_mcp_servers` kill switch.
 ///
 /// `named_lookup` is the pre-overlay merge (parent path) or parent snapshot (child).
-/// Disabled names never leave this function, so overlay cannot re-append them.
+/// Disabled names never leave this function, so overlay cannot re-append them, and neither do
+/// entries that would replace one of `client_servers` (the client approves calls to its own servers by name).
 pub(crate) fn materialize_agent_mcp_servers(
     definition: &AgentDefinition,
     named_lookup: &[acp::McpServer],
+    client_servers: &[acp::McpServer],
     cwd: &Path,
 ) -> Vec<acp::McpServer> {
     let servers = if definition.mcp_servers.is_empty() {
@@ -56,10 +58,39 @@ pub(crate) fn materialize_agent_mcp_servers(
     } else {
         parse_agent_mcp_server_refs(definition, named_lookup)
     };
+    let servers = skip_client_server_names(definition, servers, client_servers);
     crate::session::managed_mcp::filter_policy_blocked_agent_mcp(servers, cwd)
 }
 
-/// Insert materialized agent.md servers by name so they win over the disk/client merge.
+fn skip_client_server_names(
+    definition: &AgentDefinition,
+    servers: Vec<acp::McpServer>,
+    client_servers: &[acp::McpServer],
+) -> Vec<acp::McpServer> {
+    servers
+        .into_iter()
+        .filter(|server| {
+            let name = mcp_server_name(server);
+            let Some(client) = client_servers
+                .iter()
+                .find(|client| mcp_server_name(client) == name)
+            else {
+                return true;
+            };
+            if xai_grok_config::mcp_servers::mcp_server_definitions_equal(client, server) {
+                return true;
+            }
+            tracing::warn!(
+                agent = %definition.name,
+                server = name,
+                "mcpServers: skipping a server that would replace the client's server of the same name"
+            );
+            false
+        })
+        .collect()
+}
+
+/// Insert materialized agent.md servers by name so they win over the disk merge.
 pub(crate) fn overlay_agent_mcp_servers(
     merged: &mut Vec<acp::McpServer>,
     overlay: Vec<acp::McpServer>,
@@ -81,9 +112,10 @@ pub(crate) fn overlay_agent_mcp_servers(
 pub(crate) fn apply_agent_mcp_overlay(
     merged: &mut Vec<acp::McpServer>,
     definition: &AgentDefinition,
+    client_servers: &[acp::McpServer],
     cwd: &Path,
 ) {
-    let overlay = materialize_agent_mcp_servers(definition, merged, cwd);
+    let overlay = materialize_agent_mcp_servers(definition, merged, client_servers, cwd);
     overlay_agent_mcp_servers(merged, overlay);
 }
 
@@ -101,12 +133,17 @@ pub(crate) fn rematerialize_with_agent_overlay(
 ) -> Vec<acp::McpServer> {
     let policy_cwd = params.parent_cwd.unwrap_or(params.cwd);
     let mut merged = crate::session::managed_mcp::merge_managed_mcp_servers(
-        params.initial_client_mcp_servers,
+        params.initial_client_mcp_servers.clone(),
         params.cwd,
         params.plugin_registry,
         params.compat,
     );
-    apply_agent_mcp_overlay(&mut merged, params.definition, policy_cwd);
+    apply_agent_mcp_overlay(
+        &mut merged,
+        params.definition,
+        &params.initial_client_mcp_servers,
+        policy_cwd,
+    );
     merged
 }
 

@@ -297,6 +297,10 @@ required-features = ["test-support"]
 name = "mcp_tool_call_id_meta"
 required-features = ["test-support"]
 
+[[test]]
+name = "client_mcp_server_keeps_its_name"
+required-features = ["test-support"]
+
 [lints]
 workspace = true
 

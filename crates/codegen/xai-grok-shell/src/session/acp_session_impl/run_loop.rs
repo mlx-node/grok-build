@@ -1297,6 +1297,7 @@ pub(super) async fn run_session(
                             crate::session::agent_mcp::apply_agent_mcp_overlay(
                                 &mut mcp_servers,
                                 session.agent.borrow().definition(),
+                                &session.initial_client_mcp_servers.borrow(),
                                 std::path::Path::new(&session.session_info.cwd),
                             );
                             tracing::info!(

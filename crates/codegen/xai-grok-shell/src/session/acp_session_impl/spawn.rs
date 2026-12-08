@@ -305,6 +305,7 @@ pub(crate) async fn spawn_session_actor(
         crate::session::agent_mcp::apply_agent_mcp_overlay(
             &mut mcp_servers,
             &agent_definition,
+            &initial_client_mcp_servers,
             tool_context.cwd.as_path(),
         );
     }
