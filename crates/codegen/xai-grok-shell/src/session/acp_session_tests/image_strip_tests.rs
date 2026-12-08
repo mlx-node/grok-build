@@ -104,11 +104,17 @@ fn backing_up_persistence() -> tokio::sync::mpsc::UnboundedSender<PersistenceMsg
 }
 
 fn own_request(actor: &SessionActor, request_id: &RequestId) {
+    own_request_built_from(actor, request_id, usize::MAX);
+}
+
+/// Owns `request_id` the way a submit does, for a request built from the first `history_len` items.
+fn own_request_built_from(actor: &SessionActor, request_id: &RequestId, history_len: usize) {
     let (tx, _rx) = tokio::sync::oneshot::channel();
     actor.turn_stream_drained.lock().insert(
         request_id.clone(),
         crate::session::acp_session::StreamOwnership {
             text_only: actor.sent_route_is_text_only(None),
+            history_len,
             ..crate::session::acp_session::StreamOwnership::with_waiter(Some(tx))
         },
     );
@@ -675,6 +681,7 @@ async fn pending_strip_bound_preserves_detached_and_new_url_entries() {
                             timed_out: true,
                             applying: false,
                             text_only: false,
+                            history_len: usize::MAX,
                         },
                     );
                 }
@@ -741,6 +748,7 @@ async fn timed_out_strip_survives_when_images_stripped_is_still_queued() {
                             timed_out: false,
                             applying: false,
                             text_only: false,
+                            history_len: usize::MAX,
                         },
                     );
                 }
@@ -1079,8 +1087,9 @@ const SECOND_IMAGE_URI: &str = "data:image/png;base64,c2Vjb25kLWltYWdl";
 
 /// Pushes the sampler config for the model selected now, then owns `rid` the way a submit does.
 async fn submit_request(actor: &SessionActor, rid: &RequestId) {
+    let history_len = actor.chat_state_handle.get_conversation_len().await;
     actor.prepare_sampler_for_turn().await;
-    own_request(actor, rid);
+    own_request_built_from(actor, rid, history_len);
 }
 
 /// The request went to a vision model; a switch to a text-only model while it is in flight must not turn its
@@ -1331,6 +1340,7 @@ async fn switch_after_request_build_judges_the_strip_by_the_model_sent() {
             add_catalog_row(&actor, "text-only-model", false, &server.url());
             switch_route(&actor, "vision-model", &server.url()).await;
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
+            let history_len = actor.chat_state_handle.get_conversation_len().await;
             let request = actor
                 .chat_state_handle
                 .build_request(
@@ -1347,6 +1357,7 @@ async fn switch_after_request_build_judges_the_strip_by_the_model_sent() {
             actor
                 .run_turn_via_sampler(
                     request,
+                    history_len,
                     &mut budget,
                     transient_state(0, false),
                     false,
@@ -1469,6 +1480,71 @@ async fn failed_strip_backup_keeps_images_in_live_and_rewritten_history() {
                 conversation_has_image(&rewritten, PERSIST_GATE_IMAGE_URI)
                     && conversation_has_image(&rewritten, SECOND_IMAGE_URI),
                 "a later rewrite must save the images: {rewritten:?}"
+            );
+        })
+        .await;
+}
+
+fn image_count(conv: &[ConversationItem], url: &str) -> usize {
+    conv.iter()
+        .map(|item| match item {
+            ConversationItem::User(u) => u
+                .content
+                .iter()
+                .filter(|p| matches!(p, ContentPart::Image { url: u } if u.as_ref() == url))
+                .count(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// A text-only request whose terminal event comes late must not strip a same-image attachment made after it was sent.
+#[tokio::test(flavor = "current_thread")]
+async fn late_text_only_strip_keeps_a_newer_attachment_of_the_same_image() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, _) =
+                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+            let persistence_tx = backing_up_persistence();
+            let actor =
+                Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
+            seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
+            select_model_images(&actor, Some(false)).await;
+            let rid = RequestId::from("req-text-only-late");
+            submit_request(&actor, &rid).await;
+            actor.mark_stream_drain_timed_out(&rid);
+            actor.retain_timed_out_image_strips_for_new_turn();
+            actor.turn_stream_drained.lock().clear();
+
+            select_model_images(&actor, Some(true)).await;
+            seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
+            assert_eq!(
+                image_count(
+                    &actor.chat_state_handle.get_conversation().await,
+                    PERSIST_GATE_IMAGE_URI
+                ),
+                2
+            );
+
+            actor
+                .handle_sampling_event(images_stripped(
+                    &rid,
+                    &[PERSIST_GATE_IMAGE_URI],
+                    StripReason::PayloadHeuristic,
+                ))
+                .await;
+            actor.handle_sampling_event(completed_event(&rid)).await;
+
+            let conv = actor.chat_state_handle.get_conversation().await;
+            assert_eq!(
+                image_count(&conv, PERSIST_GATE_IMAGE_URI),
+                1,
+                "only the occurrence the late request held is removed: {conv:?}"
+            );
+            assert!(
+                conversation_has_image(&conv[conv.len() - 1..], PERSIST_GATE_IMAGE_URI),
+                "the newer attachment keeps its image: {conv:?}"
             );
         })
         .await;

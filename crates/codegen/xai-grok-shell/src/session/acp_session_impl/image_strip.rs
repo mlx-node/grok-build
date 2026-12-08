@@ -76,6 +76,7 @@ fn timed_out_placeholder(ownership: &StreamOwnership) -> PendingImageStrip {
         timed_out: true,
         applying: false,
         text_only: ownership.text_only,
+        history_len: ownership.history_len,
     }
 }
 
@@ -99,13 +100,18 @@ impl SessionActor {
 
     /// The verdict captured when the request was submitted, kept by its pending strip once ownership ends.
     pub(crate) fn request_model_is_text_only(&self, request_id: &RequestId) -> bool {
+        self.submitted_request(request_id).0
+    }
+
+    /// The verdict and history length captured at submit; an unknown request strips nothing.
+    fn submitted_request(&self, request_id: &RequestId) -> (bool, usize) {
         if let Some(ownership) = self.turn_stream_drained.lock().get(request_id) {
-            return ownership.text_only;
+            return (ownership.text_only, ownership.history_len);
         }
         self.pending_image_strip
             .lock()
             .get(request_id)
-            .is_some_and(|strip| strip.text_only)
+            .map_or((false, 0), |strip| (strip.text_only, strip.history_len))
     }
 
     /// Drop abandoned strips at a turn boundary while retaining timed-out requests whose terminal event still owes one request-scoped side effect.
@@ -182,7 +188,7 @@ impl SessionActor {
         let stripped = stripped_urls.len();
         // Blame is judged on unique URLs: the same image attached twice is still one suspect
         // Distinct images are ambiguous, so the strip stays request-local, unless the model takes no images at all
-        let text_only = self.request_model_is_text_only(&request_id);
+        let (text_only, history_len) = self.submitted_request(&request_id);
         let persist_deferred = Self::should_defer_image_strip(text_only, &stripped_urls, &reason);
         let mut unique = stripped_urls;
         unique.sort();
@@ -199,6 +205,7 @@ impl SessionActor {
                     timed_out,
                     applying: false,
                     text_only,
+                    history_len,
                 },
             );
             enforce_pending_image_strip_bound(&mut pending, Some(&request_id));
@@ -231,7 +238,7 @@ impl SessionActor {
         // Acquire rewrite ownership before claiming URLs
         // Rewind either clears queued work first, or waits until this proven strip finishes
         let _rewrite_guard = self.image_strip_rewrite_barrier.lock_strip().await;
-        let (urls, text_only) = {
+        let (urls, text_only, history_len) = {
             let mut pending = self.pending_image_strip.lock();
             let Some(strip) = pending.get_mut(request_id) else {
                 return;
@@ -243,12 +250,20 @@ impl SessionActor {
                 return;
             }
             strip.applying = true;
-            (std::mem::take(&mut strip.urls), strip.text_only)
+            (
+                std::mem::take(&mut strip.urls),
+                strip.text_only,
+                strip.history_len,
+            )
         };
         // Chat-state strips its live history before it writes; without a backup first, a failed backup would
         // leave that history stripped for later requests and for the next ordinary rewrite to save
         let outcome = match self.backup_chat_history_before_strip().await {
-            Ok(()) => Some(self.chat_state_handle.strip_conversation_images(urls).await),
+            Ok(()) => Some(
+                self.chat_state_handle
+                    .strip_conversation_images(urls, history_len)
+                    .await,
+            ),
             Err(error) => {
                 tracing::warn!(?error, "image strip skipped: history backup failed");
                 None

@@ -662,6 +662,8 @@ pub(crate) struct PendingImageStrip {
     pub(crate) applying: bool,
     /// The request's [`StreamOwnership::text_only`], kept after its ownership ends.
     pub(crate) text_only: bool,
+    /// The request's [`StreamOwnership::history_len`], kept after its ownership ends.
+    pub(crate) history_len: usize,
 }
 pub(crate) struct ImageStripRewriteBarrier {
     gate: std::sync::Arc<tokio::sync::RwLock<()>>,
@@ -695,6 +697,8 @@ pub(crate) struct StreamOwnership {
     pub(crate) waiter: Option<tokio::sync::oneshot::Sender<()>>,
     /// The catalog said the model this request was sent to takes no images; a later model switch does not change it.
     pub(crate) text_only: bool,
+    /// How many history items the request was built from; a persistent strip touches only those.
+    pub(crate) history_len: usize,
 }
 #[cfg(test)]
 impl StreamOwnership {
@@ -703,6 +707,7 @@ impl StreamOwnership {
             generation: 0,
             waiter,
             text_only: false,
+            history_len: usize::MAX,
         }
     }
 }

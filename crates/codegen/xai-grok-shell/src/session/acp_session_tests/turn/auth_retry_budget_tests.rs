@@ -381,6 +381,7 @@ async fn parked_429_wait_does_not_re_mint_the_provider_token() {
                 Duration::from_secs(300),
                 actor.run_turn_via_sampler(
                     request,
+                    usize::MAX,
                     &mut budget,
                     transient_state(0, true),
                     false,

@@ -1328,6 +1328,7 @@ impl SessionActor {
     pub(crate) async fn run_turn_via_sampler(
         self: &Arc<Self>,
         request: ConversationRequest,
+        history_len: usize,
         budget: &mut RateLimitWaitBudget,
         transient: TransientRetryState,
         mid_salvage_continuation: bool,
@@ -1341,7 +1342,7 @@ impl SessionActor {
 
         if !budget.can_wait() {
             // Nothing will send this request a second time, so move it into the sampler instead of deep-cloning the whole message history on every main-session turn
-            return match self.submit_turn_request(request).await {
+            return match self.submit_turn_request(request, history_len).await {
                 Ok(outcome) => Ok(outcome),
                 Err(info) => {
                     self.recover_from_sampling_failure(
@@ -1356,7 +1357,7 @@ impl SessionActor {
         }
 
         loop {
-            match self.submit_turn_request(request.clone()).await {
+            match self.submit_turn_request(request.clone(), history_len).await {
                 Ok(outcome) => {
                     budget.record_submission_accepted();
                     return Ok(outcome);
@@ -1388,9 +1389,11 @@ impl SessionActor {
         }
     }
 
+    /// `history_len`: how many history items the request was built from.
     async fn submit_turn_request(
         self: &Arc<Self>,
         mut request: ConversationRequest,
+        history_len: usize,
     ) -> Result<SamplerTurnOutcome, xai_grok_sampler::SamplingErrorInfo> {
         let request_id = xai_grok_sampler::RequestId::random();
         self.turn_phases.record_sampling_request();
@@ -1403,6 +1406,7 @@ impl SessionActor {
                     generation: self.turn_phases.current_generation(),
                     waiter: Some(tx),
                     text_only: self.sent_route_is_text_only(request.model.as_deref()),
+                    history_len,
                 },
             );
             rx

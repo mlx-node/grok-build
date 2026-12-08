@@ -330,9 +330,14 @@ impl ChatStateHandle {
     pub async fn strip_conversation_images(
         &self,
         urls: Vec<std::sync::Arc<str>>,
+        before: usize,
     ) -> crate::StripOutcome {
         self.query("StripConversationImages", |reply| {
-            ChatStateCommand::StripConversationImages { urls, reply }
+            ChatStateCommand::StripConversationImages {
+                urls,
+                before,
+                reply,
+            }
         })
         .await
         .unwrap_or(crate::StripOutcome::ActorUnavailable)

@@ -789,6 +789,7 @@ async fn cancel_records_mid_turn_abort_interrupt_marker() {
                         timed_out: false,
                         applying: false,
                         text_only: false,
+                        history_len: usize::MAX,
                     },
                 );
                 pending.insert(
@@ -798,6 +799,7 @@ async fn cancel_records_mid_turn_abort_interrupt_marker() {
                         timed_out: true,
                         applying: false,
                         text_only: false,
+                        history_len: usize::MAX,
                     },
                 );
             }

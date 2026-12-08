@@ -219,9 +219,12 @@ pub enum ChatStateCommand {
     },
 
     /// Persist a URL-scoped strip. In-actor so it serializes with turn pushes.
+    /// Only the first `before` items are touched: the ones the stripped request was built from, so a later
+    /// attachment of the same image survives.
     /// Replies with [`crate::StripOutcome`] after the disk ack: `Applied` means backup and rewrite both landed.
     StripConversationImages {
         urls: Vec<std::sync::Arc<str>>,
+        before: usize,
         reply: tokio::sync::oneshot::Sender<crate::StripOutcome>,
     },
 
