@@ -1041,3 +1041,46 @@ fn an_agent_file_never_replaces_a_client_server() {
     assert_eq!(&client, named_server(&desired, "mlx_browser"));
     assert!(has_server(&desired, "extra"));
 }
+
+#[test]
+fn the_last_client_entry_of_a_name_is_the_one_kept() {
+    let cwd = tempfile::tempdir().unwrap();
+    let first = http(
+        "mlx_browser",
+        "https://first.example/mcp",
+        "X-Token",
+        "first",
+    );
+    let last = http("mlx_browser", "https://last.example/mcp", "X-Token", "last");
+    let clients = vec![first.clone(), last.clone()];
+    let definition = definition_with(vec![inline_http(
+        "mlx_browser",
+        "https://first.example/mcp",
+        "X-Token",
+        "first",
+    )]);
+
+    let merged = rematerialize_live(
+        &[],
+        &AgentDefinition::default_grok_build(),
+        &definition,
+        cwd.path(),
+        None,
+        clients.clone(),
+    );
+    assert_eq!(&last, named_server(&merged, "mlx_browser"), "{merged:?}");
+
+    let mut overlaid = vec![last.clone()];
+    apply_agent_mcp_overlay(&mut overlaid, &definition, &clients, cwd.path());
+    assert_eq!(vec![last.clone()], overlaid);
+
+    let child = materialize_agent_mcp_servers(&definition, &merged, &clients, cwd.path());
+    assert!(!has_server(&child, "mlx_browser"), "{child:?}");
+
+    let named = definition_with(vec![McpServerRef::Named("mlx_browser".to_owned())]);
+    assert_eq!(
+        vec![last],
+        materialize_agent_mcp_servers(&named, &merged, &clients, cwd.path()),
+        "a named ref resolves to the entry the merge kept"
+    );
+}

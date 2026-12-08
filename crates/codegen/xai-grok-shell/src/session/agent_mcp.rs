@@ -4,7 +4,7 @@
 //! supplied. Rebuild keeps live names that were not part of the previous overlay; hot-reload
 //! and `UpdateMcpServers` replace wholesale from merge plus overlay.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use xai_acp_lib::acp;
@@ -67,14 +67,16 @@ fn skip_client_server_names(
     servers: Vec<acp::McpServer>,
     client_servers: &[acp::McpServer],
 ) -> Vec<acp::McpServer> {
+    // The session merge keeps the last client entry of a name.
+    let client_servers: HashMap<&str, &acp::McpServer> = client_servers
+        .iter()
+        .map(|client| (mcp_server_name(client), client))
+        .collect();
     servers
         .into_iter()
         .filter(|server| {
             let name = mcp_server_name(server);
-            let Some(client) = client_servers
-                .iter()
-                .find(|client| mcp_server_name(client) == name)
-            else {
+            let Some(client) = client_servers.get(name) else {
                 return true;
             };
             if xai_grok_config::mcp_servers::mcp_server_definitions_equal(client, server) {
