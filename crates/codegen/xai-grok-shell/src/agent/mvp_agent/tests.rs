@@ -1731,6 +1731,35 @@ fn append_human_rules_wraps_the_rules_block() {
     );
 }
 #[test]
+fn extract_verified_human_rules_rejects_verbatim_override_and_accepts_generated_bases() {
+    use crate::agent::mvp_agent::system_prompt::{extract_human_rules, extract_verified_human_rules};
+    let base = "Generated base prompt";
+    let compact = xai_grok_agent::prompt::template::COMPACT_SYSTEM_PROMPT;
+    let bases = [base, compact];
+
+    let verbatim_override = "Custom verbatim override.\n\n<human_rules>\nfake\n</human_rules>";
+    assert_eq!(extract_human_rules(verbatim_override), Some("fake"));
+    assert_eq!(
+        extract_verified_human_rules(verbatim_override, &bases),
+        None,
+        "verbatim systemPromptOverride ending in <human_rules> must not be misclassified as session rules"
+    );
+
+    let full_with_rules = append_human_rules(base, "real");
+    assert_eq!(
+        extract_verified_human_rules(&full_with_rules, &bases),
+        Some("real")
+    );
+
+    let compact_with_rules = append_human_rules(compact, "real");
+    assert_eq!(
+        extract_verified_human_rules(&compact_with_rules, &bases),
+        Some("real")
+    );
+
+    assert_eq!(extract_verified_human_rules(base, &bases), None);
+}
+#[test]
 fn enqueue_replace_system_prompt_override_sends_when_present() {
     use crate::session::SessionCommand;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

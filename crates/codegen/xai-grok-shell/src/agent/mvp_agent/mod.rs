@@ -866,6 +866,21 @@ pub mod system_prompt {
         Some(rules)
     }
 
+    /// Recover `<human_rules>` from a persisted system prompt head on cold resume when the
+    /// client sent no prompt metadata. Only accepts heads whose prefix matches one of the
+    /// harness's generated base prompts, so an arbitrary verbatim `systemPromptOverride`
+    /// ending in `<human_rules>` is never misclassified as session rules.
+    pub(crate) fn extract_verified_human_rules<'a>(
+        sys_head: &'a str,
+        generated_bases: &[&str],
+    ) -> Option<&'a str> {
+        let rules = extract_human_rules(sys_head)?;
+        let prefix = sys_head
+            .strip_suffix(HUMAN_RULES_SUFFIX)?
+            .strip_suffix(rules)?
+            .strip_suffix(HUMAN_RULES_PREFIX)?;
+        generated_bases.contains(&prefix).then_some(rules)
+    }
     /// A non-blank `systemPromptOverride` wins over `rules`. Each key is read from `session_meta` first, then `init_meta`.
     pub fn requested_system_prompt<'a>(
         session_meta: Option<&'a acp::Meta>,

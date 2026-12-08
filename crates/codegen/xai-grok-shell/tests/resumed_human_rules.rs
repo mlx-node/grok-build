@@ -1,5 +1,6 @@
 //! A session saved with `<human_rules>` keeps them through a cold resume and a later model switch,
 //! also when the prompt it was saved with is no longer the one the agent renders today.
+//! A head the harness did not generate gives no rules, even when it ends in such a block.
 
 mod acp_harness;
 
@@ -83,8 +84,55 @@ fn turn_body(server: &xai_grok_test_support::MockInferenceServer, marker: &str) 
         .unwrap_or_else(|| panic!("no request carried {marker}"))
 }
 
+/// Loads the seeded session, checks resume kept `head`, switches the model, and returns the next turn's body.
+async fn body_after_resume_and_switch(
+    conn: &acp::ClientSideConnection,
+    server: &xai_grok_test_support::MockInferenceServer,
+    cwd: &std::path::Path,
+    id: &str,
+    head: &str,
+) -> String {
+    let info = seed_session(cwd, id, head).await;
+    tokio::time::timeout(
+        RPC_TIMEOUT,
+        conn.load_session(acp::LoadSessionRequest::new(
+            info.id.clone(),
+            cwd.to_path_buf(),
+        )),
+    )
+    .await
+    .expect("session/load timed out")
+    .expect("session/load failed");
+    assert_eq!(
+        saved_system_prompt(id).await,
+        head,
+        "{id}: resume keeps the saved head byte for byte"
+    );
+
+    tokio::time::timeout(
+        RPC_TIMEOUT,
+        conn.set_session_model(acp::SetSessionModelRequest::new(
+            info.id.clone(),
+            acp::ModelId::new("other-model"),
+        )),
+    )
+    .await
+    .expect("session/set_model timed out")
+    .expect("session/set_model failed");
+
+    let marker = format!("after the switch in {id}");
+    prompt_turn(conn, &info.id, &marker).await;
+    let body = turn_body(server, &marker);
+    assert!(
+        body.contains("other-model"),
+        "{id}: the turn goes to the new model"
+    );
+    body
+}
+
+/// One agent for every case: the grok home is cached per process, so a second agent would save under the first one's.
 #[test]
-fn rules_saved_under_the_pre_change_template_survive_resume_and_a_model_switch() {
+fn rules_survive_resume_and_a_model_switch_only_from_a_generated_head() {
     run_agent_test_with_models(
         vec![
             MockModelEntry::new("test-model"),
@@ -95,49 +143,26 @@ fn rules_saved_under_the_pre_change_template_survive_resume_and_a_model_switch()
             let fresh = new_session(&conn, &cwd).await;
             let base = saved_system_prompt(&fresh.0).await;
 
-            for (id, saved_base) in [
-                ("current-template-session", base.clone()),
-                ("legacy-template-session", format!("{base}{LEGACY_BROWSER_BLOCK}")),
+            for (id, saved_base, generated) in [
+                ("current-template-session", base.clone(), true),
+                (
+                    "legacy-template-session",
+                    format!("{base}{LEGACY_BROWSER_BLOCK}"),
+                    true,
+                ),
+                // A systemPromptOverride is kept verbatim, so it can end in a block the harness never wrote
+                (
+                    "verbatim-override-session",
+                    "A client's own prompt, sent as systemPromptOverride.".to_owned(),
+                    false,
+                ),
             ] {
                 let head = format!("{saved_base}\n\n<human_rules>\n{RULES}\n</human_rules>");
-                let info = seed_session(&cwd, id, &head).await;
-                tokio::time::timeout(
-                    RPC_TIMEOUT,
-                    conn.load_session(acp::LoadSessionRequest::new(
-                        info.id.clone(),
-                        cwd.to_path_buf(),
-                    )),
-                )
-                .await
-                .expect("session/load timed out")
-                .expect("session/load failed");
+                let body = body_after_resume_and_switch(&conn, &server, &cwd, id, &head).await;
                 assert_eq!(
-                    saved_system_prompt(id).await,
-                    head,
-                    "{id}: resume keeps the saved head byte for byte"
-                );
-
-                tokio::time::timeout(
-                    RPC_TIMEOUT,
-                    conn.set_session_model(acp::SetSessionModelRequest::new(
-                        info.id.clone(),
-                        acp::ModelId::new("other-model"),
-                    )),
-                )
-                .await
-                .expect("session/set_model timed out")
-                .expect("session/set_model failed");
-
-                let marker = format!("after the switch in {id}");
-                prompt_turn(&conn, &info.id, &marker).await;
-                let body = turn_body(&server, &marker);
-                assert!(
-                    body.contains("other-model"),
-                    "{id}: the turn goes to the new model"
-                );
-                assert!(
                     body.contains(RULES),
-                    "{id}: the saved rules reach the model after the switch"
+                    generated,
+                    "{id}: the saved rules reach the model after the switch only from a generated head"
                 );
             }
         },
