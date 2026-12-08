@@ -395,6 +395,122 @@ async fn text_only_route_with_distinct_images_makes_no_strip_and_no_retry() {
         .await;
 }
 
+fn too_large() -> ScriptedResponse {
+    ScriptedResponse::json(
+        413,
+        serde_json::json!({"error": "request entity too large"}),
+    )
+}
+
+fn invalid_image() -> ScriptedResponse {
+    ScriptedResponse::json(
+        400,
+        serde_json::json!({"code": "invalid_image", "error": "Invalid PNG image."}),
+    )
+}
+
+/// [`send`] for a turn that may fail.
+async fn try_send(actor: &Arc<SessionActor>, request: ConversationRequest) {
+    let mut budget = actor.rate_limit_wait_budget(None);
+    let _ = actor
+        .run_turn_via_sampler(
+            request,
+            &mut budget,
+            transient_state(0, false),
+            false,
+            TurnParkState::Fresh,
+        )
+        .await;
+}
+
+/// A refusal of a request that held no image says nothing about the images history keeps: no strip, no retry.
+/// The coded `invalid_image` case has one unique image, which a strip would remove from history.
+#[tokio::test(flavor = "current_thread")]
+async fn a_text_only_route_refusal_strips_no_image() {
+    for (what, refusal, user_images, kept) in [
+        ("413", too_large(), USER_IMAGE, [USER_IMAGE, TOOL_IMAGE]),
+        (
+            "invalid_image",
+            invalid_image(),
+            TOOL_IMAGE,
+            [TOOL_IMAGE, TOOL_IMAGE],
+        ),
+    ] {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let server = MockInferenceServer::start()
+                    .await
+                    .expect("mock inference server");
+                server.enqueue_response("/v1/responses", refusal);
+                let (actor, seen) = actor_on(&server).await;
+                switch_to(&actor, &server, TEXT_ONLY).await;
+                seed_history(&actor, &[user_images]);
+
+                try_send(&actor, build(&actor, "req-refused").await).await;
+
+                let bodies = turn_bodies(&server);
+                assert_eq!(bodies.len(), 1, "{what}: one request, no retry: {bodies:?}");
+                assert_no_image(&bodies[0], what);
+                assert!(
+                    actor.pending_image_strip.lock().is_empty(),
+                    "{what}: no strip is pending"
+                );
+                let notes = seen.lock().clone();
+                assert!(
+                    !notes.contains("left out of"),
+                    "{what}: no strip note reaches the user: {notes}"
+                );
+                assert_eq!(
+                    history_images(&actor).await,
+                    kept,
+                    "{what}: saved history keeps every image"
+                );
+            })
+            .await;
+    }
+}
+
+/// An attempt that sent its image is still stripped and retried; a coded `invalid_image` of one unique image
+/// still removes it from history.
+#[tokio::test(flavor = "current_thread")]
+async fn a_vision_route_refusal_strips_the_image_it_sent() {
+    let none: [&str; 0] = [];
+    for (what, refusal, kept) in [
+        ("413", too_large(), &[TOOL_IMAGE, TOOL_IMAGE][..]),
+        ("invalid_image", invalid_image(), &none[..]),
+    ] {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let server = MockInferenceServer::start()
+                    .await
+                    .expect("mock inference server");
+                server.enqueue_response("/v1/responses", refusal);
+                let (actor, _) = actor_on(&server).await;
+                switch_to(&actor, &server, VISION).await;
+                seed_history(&actor, &[TOOL_IMAGE]);
+
+                send(&actor, build(&actor, "req-refused").await).await;
+
+                let bodies = turn_bodies(&server);
+                assert_eq!(bodies.len(), 2, "{what}: a strip retry: {bodies:?}");
+                assert!(
+                    bodies[0].contains(TOOL_IMAGE),
+                    "{what}: the first attempt sends the image: {}",
+                    bodies[0]
+                );
+                assert!(
+                    !bodies[1].contains("data:image/") && bodies[1].contains("[image removed"),
+                    "{what}: the retry carries the strip placeholder: {}",
+                    bodies[1]
+                );
+                assert_eq!(history_images(&actor).await, kept, "{what}: history");
+            })
+            .await;
+    }
+}
+
 /// The request keeps the model it was built for, so the verdict follows that model, not the one selected when
 /// the request leaves.
 #[tokio::test(flavor = "current_thread")]

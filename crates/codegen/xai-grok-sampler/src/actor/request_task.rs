@@ -15,8 +15,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use xai_grok_sampling_types::{
-    ApiErrorCode, ConversationRequest, ConversationResponse, EmptyResponseContext, SamplingError,
-    SentCredential, error::Result as SamplingResult,
+    ApiErrorCode, ContentPart, ConversationItem, ConversationRequest, ConversationResponse,
+    EmptyResponseContext, SamplingError, SentCredential, error::Result as SamplingResult,
 };
 
 use crate::actor::request_metadata::{
@@ -144,18 +144,27 @@ pub(crate) async fn run_request_task(
 
         // Once the resample budget is spent, the attempt runs with the abort disarmed so it can complete and be accepted as-is
         let doom_check = doom_policy.filter(|_| doom_retry_count < doom_max_retries);
-        let outcome = run_one_attempt(
-            &client,
-            request.clone(),
-            request_id.clone(),
-            idle_timeout,
-            &event_tx,
-            &cancel_token,
-            doom_check,
-            Arc::clone(&output_observed),
-        )
-        .instrument(sampling_span.clone())
-        .await;
+        // The image verdict is made once, on this copy: a strip after a failure touches only the images it sent
+        let mut attempt = request.clone();
+        let prepared = client.apply_conversation_defaults(&mut attempt);
+        let sent_images = image_urls(&attempt.items);
+        let outcome = match prepared {
+            Ok(()) => {
+                run_one_attempt(
+                    &client,
+                    attempt,
+                    request_id.clone(),
+                    idle_timeout,
+                    &event_tx,
+                    &cancel_token,
+                    doom_check,
+                    Arc::clone(&output_observed),
+                )
+                .instrument(sampling_span.clone())
+                .await
+            }
+            Err(error) => AttemptOutcome::InitFailed { error },
+        };
 
         let effective_max_retries =
             if retry_policy.retry_only_before_output && output_observed.load(Ordering::Relaxed) {
@@ -238,6 +247,7 @@ pub(crate) async fn run_request_task(
                     &event_tx,
                     &request_id,
                     &mut request,
+                    &sent_images,
                     &mut client,
                     &config,
                     &cancel_token,
@@ -314,6 +324,7 @@ pub(crate) async fn run_request_task(
                     &event_tx,
                     &request_id,
                     &mut request,
+                    &sent_images,
                     &mut client,
                     &config,
                     &cancel_token,
@@ -339,6 +350,7 @@ pub(crate) async fn run_request_task(
                     &event_tx,
                     &request_id,
                     &mut request,
+                    &sent_images,
                     &mut client,
                     &config,
                     &cancel_token,
@@ -366,6 +378,7 @@ async fn apply_retry_decision(
     event_tx: &mpsc::UnboundedSender<SamplingEvent>,
     request_id: &RequestId,
     request: &mut ConversationRequest,
+    sent_images: &[Arc<str>],
     client: &mut SamplingClient,
     config: &SamplerConfig,
     cancel_token: &CancellationToken,
@@ -391,7 +404,7 @@ async fn apply_retry_decision(
             | RetryDecision::RetryWithClientRebuild { .. }
     );
     if will_retry && err.is_likely_body_rejected() {
-        let stripped_urls = request.strip_images();
+        let stripped_urls = strip_sent_images(request, sent_images);
         if !stripped_urls.is_empty() {
             tracing::warn!(
                 stripped = stripped_urls.len(),
@@ -429,9 +442,9 @@ async fn apply_retry_decision(
             }
         }
         RetryDecision::RetryWithImageStrip => {
-            let stripped_urls = request.strip_images();
+            let stripped_urls = strip_sent_images(request, sent_images);
             if stripped_urls.is_empty() {
-                // Nothing left to strip; upgrade to fatal.
+                // The attempt sent no image; upgrade to fatal.
                 let terminal_event_queued = emit_failed(event_tx, request_id, err);
                 send_completion(completion, Err(clone_error(err)), terminal_event_queued);
                 return false;
@@ -536,6 +549,7 @@ async fn sleep_or_cancel(
 
 /// Run a single attempt: build the raw stream, drive it through the matching L2 transform, and forward all non-terminal events to `event_tx`.
 /// `None` disarms the mid-stream abort and the terminal confidence check so the attempt completes and its response can be accepted.
+/// `request` comes from [`SamplingClient::apply_conversation_defaults`] and goes out as it is.
 #[allow(clippy::too_many_arguments)]
 async fn run_one_attempt(
     client: &SamplingClient,
@@ -550,7 +564,7 @@ async fn run_one_attempt(
     let length_policy = request.length_policy;
     match client.api_backend() {
         ApiBackend::ChatCompletions => {
-            let (raw, metadata) = match client.conversation_stream(request).await {
+            let (raw, metadata) = match client.send_conversation_stream(request).await {
                 Ok(pair) => pair,
                 Err(e) => return AttemptOutcome::InitFailed { error: e },
             };
@@ -571,7 +585,7 @@ async fn run_one_attempt(
         }
         ApiBackend::Responses => {
             let (raw, metadata, doom_loop) =
-                match client.conversation_stream_responses(request).await {
+                match client.send_conversation_stream_responses(request).await {
                     Ok(parts) => parts,
                     Err(e) => return AttemptOutcome::InitFailed { error: e },
                 };
@@ -610,7 +624,7 @@ async fn run_one_attempt(
             .await
         }
         ApiBackend::Messages => {
-            let (raw, metadata) = match client.conversation_stream_messages(request).await {
+            let (raw, metadata) = match client.send_conversation_stream_messages(request).await {
                 Ok(pair) => pair,
                 Err(e) => return AttemptOutcome::InitFailed { error: e },
             };
@@ -927,6 +941,36 @@ fn emit_retrying(
         doom_loop_triggers: info.doom_loop_triggers,
         doom_loop_aborted_at_chunk: info.doom_loop_aborted_at_chunk,
     });
+}
+
+/// The image URLs in `items`, in the order a strip meets them.
+fn image_urls(items: &[ConversationItem]) -> Vec<Arc<str>> {
+    let mut urls = Vec::new();
+    for item in items {
+        let parts = match item {
+            ConversationItem::User(user) => user.content.as_slice(),
+            ConversationItem::ToolResult(result) => result.images.as_slice(),
+            ConversationItem::System(_)
+            | ConversationItem::Assistant(_)
+            | ConversationItem::BackendToolCall(_)
+            | ConversationItem::Reasoning(_) => continue,
+        };
+        urls.extend(parts.iter().filter_map(|part| match part {
+            ContentPart::Image { url } => Some(Arc::clone(url)),
+            ContentPart::Text { .. } => None,
+        }));
+    }
+    urls
+}
+
+/// Strips from `request` only the images the failed attempt sent and returns them.
+/// A refusal of a request that held no image (a text-only route) says nothing about the images history keeps.
+fn strip_sent_images(request: &mut ConversationRequest, sent_images: &[Arc<str>]) -> Vec<Arc<str>> {
+    if sent_images.is_empty() {
+        return Vec::new();
+    }
+    xai_grok_sampling_types::strip_images_by_url(&mut request.items, sent_images);
+    sent_images.to_vec()
 }
 
 /// Coded `invalid_image` is `ServerRejected` at any status, including a
@@ -1518,6 +1562,7 @@ mod tests {
             &event_tx,
             &RequestId::from("cancel-backoff"),
             &mut request,
+            &[],
             &mut client,
             &config,
             &cancel_token,
@@ -1591,6 +1636,7 @@ mod tests {
             &event_tx,
             &RequestId::from("loopback-cap"),
             &mut request,
+            &[],
             &mut client,
             &config,
             &CancellationToken::new(),

@@ -2018,7 +2018,12 @@ impl SamplingClient {
     // Unified Conversation API
     // =========================================================================
 
-    fn apply_conversation_defaults(&self, request: &mut ConversationRequest) -> Result<()> {
+    /// Makes the image verdict. The actor's attempt calls it once, reads the images it left, and sends through a
+    /// `send_*` method, so the images it reads are the images sent.
+    pub(crate) fn apply_conversation_defaults(
+        &self,
+        request: &mut ConversationRequest,
+    ) -> Result<()> {
         if request.model.is_none() {
             request.model = Some(self.defaults.model.clone());
         }
@@ -2051,7 +2056,17 @@ impl SamplingClient {
         Option<ResponseModelMetadata>,
     )> {
         self.apply_conversation_defaults(&mut request)?;
+        self.send_conversation_stream(request).await
+    }
 
+    /// [`Self::conversation_stream`] for a request [`Self::apply_conversation_defaults`] already prepared.
+    pub(crate) async fn send_conversation_stream(
+        &self,
+        mut request: ConversationRequest,
+    ) -> Result<(
+        BoxStream<'static, Result<ChatCompletionChunk>>,
+        Option<ResponseModelMetadata>,
+    )> {
         let trace = request.trace.take();
         let mut chat_request: ChatCompletionRequest = request.into();
         if let Some(trace) = trace {
@@ -2090,7 +2105,19 @@ impl SamplingClient {
         Option<crate::doom_loop::DoomLoopSignalCollector>,
     )> {
         self.apply_conversation_defaults(&mut request)?;
+        self.send_conversation_stream_responses(request).await
+    }
 
+    /// [`Self::conversation_stream_responses`] for a request [`Self::apply_conversation_defaults`] already prepared.
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn send_conversation_stream_responses(
+        &self,
+        mut request: ConversationRequest,
+    ) -> Result<(
+        BoxStream<'static, Result<rs::ResponseStreamEvent>>,
+        Option<ResponseModelMetadata>,
+        Option<crate::doom_loop::DoomLoopSignalCollector>,
+    )> {
         let trace = request.trace.take();
         let x_grok_conv_id = request.x_grok_conv_id.clone();
         let x_grok_req_id = request.x_grok_req_id.clone();
@@ -2166,7 +2193,17 @@ impl SamplingClient {
         Option<ResponseModelMetadata>,
     )> {
         self.apply_conversation_defaults(&mut request)?;
+        self.send_conversation_stream_messages(request).await
+    }
 
+    /// [`Self::conversation_stream_messages`] for a request [`Self::apply_conversation_defaults`] already prepared.
+    pub(crate) async fn send_conversation_stream_messages(
+        &self,
+        mut request: ConversationRequest,
+    ) -> Result<(
+        BoxStream<'static, Result<messages::MessageStreamEvent>>,
+        Option<ResponseModelMetadata>,
+    )> {
         let trace = request.trace.take();
         let x_grok_conv_id = request.x_grok_conv_id.clone();
         let x_grok_req_id = request.x_grok_req_id.clone();
