@@ -35,7 +35,7 @@ fn collect_gateway(
     seen
 }
 
-/// A catalog row for model `id` on the server's base URL.
+/// A catalog row for model `id` on the server's base URL, as that URL's list gives it.
 fn catalog_row(
     server: &MockInferenceServer,
     id: &str,
@@ -46,6 +46,7 @@ fn catalog_row(
         base_url: server.url(),
         context_window: std::num::NonZeroU64::new(200_000).unwrap(),
         supports_images,
+        supports_images_route: Some(server.url()),
         ..Default::default()
     })
 }
@@ -1095,6 +1096,87 @@ async fn a_listing_read_with_a_query_binds_its_flags_to_that_query() {
             assert_eq!(sent_query, None);
             assert_images(&body, "the URL without the list's query");
             assert_eq!(server.request_count_for("/v1/models"), 2);
+        })
+        .await;
+}
+
+/// A list read with a routing query holds for requests whose settings add that query to an inference base without
+/// it, from the provider or from the model, and for no other query.
+#[tokio::test(flavor = "current_thread")]
+async fn a_listing_read_with_a_query_holds_when_settings_add_that_query() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let server = MockInferenceServer::start_with_models(vec![
+                xai_grok_test_support::MockModelEntry::new(LISTED).with_supports_images(false),
+            ])
+            .await
+            .expect("mock inference server");
+            let (actor, _) = actor_on(&server).await;
+            seed_history(&actor, &[USER_IMAGE]);
+            let listed: indexmap::IndexMap<_, _> =
+                fetch_catalog(format!("{}/models?route=text", server.url()), server.url())
+                    .await
+                    .iter()
+                    .map(|row| {
+                        (
+                            row.id.clone().unwrap_or_else(|| row.model.clone()),
+                            crate::agent::config::ModelEntry::from_config_entry(row),
+                        )
+                    })
+                    .collect();
+            let provider = |route: &str| {
+                format!(
+                    "[model_providers.gw.query_params]\nroute = \"{route}\"\n\
+                     [model.\"{LISTED}\"]\nmodel_provider = \"gw\""
+                )
+            };
+            for (settings, toml, sent, images) in [
+                ("provider", provider("text"), "route=text", false),
+                (
+                    "model",
+                    format!("[model.\"{LISTED}\"]\nquery_params = {{ route = \"text\" }}"),
+                    "route=text",
+                    false,
+                ),
+                (
+                    "another provider query",
+                    provider("vision"),
+                    "route=vision",
+                    true,
+                ),
+            ] {
+                let cfg = crate::agent::config::Config::new_from_toml_cfg(
+                    &toml::from_str(&toml).expect("settings toml"),
+                )
+                .expect("settings");
+                let row =
+                    crate::agent::remote_config::resolve_model_catalog(&cfg, Some(listed.clone()))
+                        [LISTED]
+                        .clone();
+                actor.models_manager.insert_test_entry(LISTED, row.clone());
+                let sampling = crate::agent::config::sampling_config_for_model(
+                    &row,
+                    crate::agent::config::resolve_credentials(&row, None),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                let query: Vec<_> = sampling
+                    .query_params
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                let (sent_query, body) =
+                    routed_turn(&actor, &server, LISTED, sampling.base_url.clone(), &query).await;
+                assert_eq!(sent_query.as_deref(), Some(sent), "{settings}");
+                if images {
+                    assert_images(&body, settings);
+                } else {
+                    assert_no_image(&body, settings);
+                }
+            }
         })
         .await;
 }

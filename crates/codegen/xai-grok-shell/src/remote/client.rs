@@ -235,6 +235,7 @@ pub(crate) fn parse_remote_model_value(
             .get("supportsImages")
             .or_else(|| obj.get("supports_images"))
             .and_then(|v| v.as_bool()),
+        supports_images_route: None,
         stream_tool_calls: obj
             .get("streamToolCalls")
             .or_else(|| obj.get("stream_tool_calls"))

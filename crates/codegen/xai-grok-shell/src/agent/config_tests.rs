@@ -1987,16 +1987,23 @@ fn config_override_applies_show_model_fingerprint() {
         "Some(false) override should disable show_model_fingerprint over a true base"
     );
 }
-/// The fetched image flag describes one model at one endpoint: an override that routes elsewhere must not inherit it.
+/// The fetched image flag describes one wire model at the route it was listed for: an override to another wire model
+/// drops it, and one that routes elsewhere leaves it on that route, where only a request to it reads it.
 #[test]
-fn route_override_does_not_inherit_the_fetched_image_flag() {
+fn an_override_keeps_the_image_flag_on_its_listed_route_unless_it_changes_the_wire_model() {
     let endpoints = EndpointsConfig::default();
     let mut base = test_model_entry("text-model", "https://test.api/v1", None, None, None);
     base.info.supports_images = Some(false);
+    base.info.supports_images_route = Some("https://test.api/v1".to_owned());
     let flag = |over: ConfigModelOverride| {
-        over.apply("text-model", Some(base.clone()), &endpoints)
-            .info
-            .supports_images
+        let info = over
+            .apply("text-model", Some(base.clone()), &endpoints)
+            .info;
+        assert_eq!(
+            info.supports_images_route.as_deref(),
+            Some("https://test.api/v1")
+        );
+        info.supports_images
     };
     assert_eq!(
         Some(false),
@@ -2025,12 +2032,12 @@ fn route_override_does_not_inherit_the_fetched_image_flag() {
         "another wire model is unknown"
     );
     assert_eq!(
-        None,
+        Some(false),
         flag(ConfigModelOverride {
             base_url: Some("https://other.api/v1".to_owned()),
             ..Default::default()
         }),
-        "another endpoint is unknown"
+        "another endpoint keeps the flag on the listed route, which its requests do not go to"
     );
     assert_eq!(
         Some(false),

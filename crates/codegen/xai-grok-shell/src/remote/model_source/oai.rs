@@ -100,19 +100,14 @@ impl ModelSource for OaiModelSource {
             models_response.data.len(),
             self.endpoint.url
         );
-        let lists_inference_base = served_base_url.is_some()
-            && served_base_url
-                == reqwest::Url::parse(&self.inference_base_url)
-                    .ok()
-                    .map(|url| xai_grok_sampler::request_base_url(url.as_str(), &IndexMap::new()));
         let mut models = Vec::with_capacity(models_response.data.len());
         for (idx, value) in models_response.data.into_iter().enumerate() {
             match parse_remote_model_value(&value, &self.inference_base_url) {
                 Some(mut model) => {
-                    // The image flag speaks for the endpoint that served it or a baseUrl the row names
-                    if !lists_inference_base && value.as_object().and_then(row_base_url).is_none() {
-                        model.supports_images = None;
-                    }
+                    model.supports_images_route = value
+                        .as_object()
+                        .and_then(row_base_url)
+                        .or_else(|| served_base_url.clone());
                     model.discovery_base_url.clone_from(&served_base_url);
                     models.push(model);
                 }

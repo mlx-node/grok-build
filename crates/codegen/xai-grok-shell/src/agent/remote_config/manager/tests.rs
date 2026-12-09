@@ -430,6 +430,7 @@ fn route_takes_no_images_reads_rows_for_the_wire_model_and_base_url() {
         let mut entry = make_model_entry(model);
         entry.info.base_url = base_url.to_string();
         entry.info.supports_images = supports_images;
+        entry.info.supports_images_route = Some(base_url.to_string());
         entry
     };
     mgr.insert_test_entry("text-key", row("text-slug", "http://a/v1", Some(false)));
@@ -465,6 +466,7 @@ fn an_api_base_url_override_keeps_the_text_only_flag_where_requests_still_go_to_
     let mut listed = make_model_entry("text-slug");
     listed.info.base_url = "http://listed/v1".to_owned();
     listed.info.supports_images = Some(false);
+    listed.info.supports_images_route = Some("http://listed/v1".to_owned());
     listed.env_key = Some(config::EnvKeys::single("R9_TEXT_MODEL_KEY"));
     let entry = config::ConfigModelOverride {
         api_base_url: Some("http://api-key/v1".to_owned()),
@@ -500,14 +502,15 @@ fn an_api_base_url_override_keeps_the_text_only_flag_where_requests_still_go_to_
         "no row lists that URL, so it is unknown"
     );
 }
-/// A `[model.<key>]` override that restates the listed route keeps the listed text-only flag in either query
-/// spelling, and the request the row sends reads it.
+/// A `[model.<key>]` override keeps the listed text-only flag on its listed route: the request the row sends reads it
+/// when it goes to that route, in either query spelling, and reads unknown anywhere else.
 #[test]
 fn a_same_route_override_keeps_the_text_only_flag_in_either_query_spelling() {
     let listed = || {
         let mut row = make_model_entry("text-slug");
         row.info.base_url = "http://gw/v1?route=text".to_owned();
         row.info.supports_images = Some(false);
+        row.info.supports_images_route = Some("http://gw/v1?route=text".to_owned());
         row.api_key = Some("model-key".to_owned());
         IndexMap::from([("text-key".to_owned(), row)])
     };
@@ -532,9 +535,12 @@ fn a_same_route_override_keeps_the_text_only_flag_in_either_query_spelling() {
         let cfg = config_from_toml(&format!("[model.\"text-key\"]\n{table}"));
         let row = resolve_model_catalog(&cfg, Some(listed()))["text-key"].clone();
         assert_eq!(
-            row.info.supports_images,
-            keeps.then_some(false),
-            "{spelling}"
+            (
+                row.info.supports_images,
+                row.info.supports_images_route.as_deref()
+            ),
+            (Some(false), Some("http://gw/v1?route=text")),
+            "{spelling}: the flag stays with the route it was listed for"
         );
         let mgr = test_manager();
         mgr.insert_test_entry("text-key", row.clone());

@@ -2968,6 +2968,7 @@ fn default_models(endpoints: &EndpointsConfig) -> IndexMap<String, ModelEntryCon
                 variants: m.variants,
                 supports_backend_search: m.supports_backend_search,
                 supports_images: None,
+                supports_images_route: None,
                 compactions_remaining: m.compactions_remaining,
                 compaction_at_tokens: m.compaction_at_tokens,
                 show_model_fingerprint: m.show_model_fingerprint,
@@ -3100,6 +3101,10 @@ pub struct ModelEntryConfig {
     /// Whether the model takes images, as the catalog says; `None` when it does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_images: Option<bool>,
+    /// The URL `supports_images` speaks for, before the path, query included: the `baseUrl` the row names, else the URL
+    /// that served its list after redirects. A request to any other URL reads the flag as unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_images_route: Option<String>,
     /// Per-model config for the `x-compactions-remaining` header; `None` disables it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compactions_remaining: Option<CompactionsRemaining>,
@@ -3166,6 +3171,7 @@ impl Default for ModelEntryConfig {
             supported_in_api: true,
             supports_backend_search: false,
             supports_images: None,
+            supports_images_route: None,
             compactions_remaining: None,
             compaction_at_tokens: None,
             show_model_fingerprint: false,
@@ -3264,7 +3270,7 @@ impl ConfigModelOverride {
         endpoints: &EndpointsConfig,
     ) -> ModelEntry {
         let mut entry = base.unwrap_or_else(|| ModelEntry::fallback(key, endpoints));
-        let (old_model, old_route) = (entry.info.model.clone(), entry.info.route());
+        let old_model = entry.info.model.clone();
         if let Some(ref v) = self.model {
             entry.info.model = v.clone();
         }
@@ -3396,9 +3402,8 @@ impl ConfigModelOverride {
         if self.api_base_url.is_some() {
             entry.api_base_url.clone_from(&self.api_base_url);
         }
-        // The fetched image flag describes one model at the URL its requests go to, query included. A request sent
-        // to `api_base_url` instead is judged by that URL when it leaves.
-        if entry.info.model != old_model || entry.info.route() != old_route {
+        // The fetched image flag describes one wire model at its route; a request is judged by the URL it goes to.
+        if entry.info.model != old_model {
             entry.info.supports_images = None;
         }
         if self.supported_in_api.is_none()
@@ -3408,6 +3413,14 @@ impl ConfigModelOverride {
         }
         entry
     }
+}
+/// `url`, a URL before its path ([`xai_grok_sampler::request_base_url`]), as the request line spells it: a list URL the
+/// client read after redirects is parsed (host case, default port) and a configured one is not.
+pub(crate) fn route_key(url: &str) -> String {
+    let url = xai_grok_sampler::request_base_url(url, &IndexMap::new());
+    reqwest::Url::parse(&url).map_or(url, |parsed| {
+        parsed.as_str().trim_end_matches('/').to_owned()
+    })
 }
 /// Shared model metadata: the common fields across all model sources.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -3495,6 +3508,9 @@ pub struct ModelInfo {
     /// See [`ModelEntryConfig::supports_images`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_images: Option<bool>,
+    /// See [`ModelEntryConfig::supports_images_route`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_images_route: Option<String>,
     /// Per-model config for the `x-compactions-remaining` header; `None` disables it.
     pub compactions_remaining: Option<CompactionsRemaining>,
     /// Per-model config for the `x-compaction-at` header; `None` disables it.
@@ -3561,6 +3577,7 @@ impl ModelInfo {
             variants: Vec::new(),
             supports_backend_search: false,
             supports_images: None,
+            supports_images_route: None,
             compactions_remaining: None,
             compaction_at_tokens: None,
             show_model_fingerprint: false,
@@ -3609,6 +3626,7 @@ impl ModelInfo {
             variants: entry.variants.clone(),
             supports_backend_search: entry.supports_backend_search,
             supports_images: entry.supports_images,
+            supports_images_route: entry.supports_images_route.clone(),
             compactions_remaining: entry.compactions_remaining,
             compaction_at_tokens: entry.compaction_at_tokens,
             show_model_fingerprint: entry.show_model_fingerprint,
@@ -3617,20 +3635,6 @@ impl ModelInfo {
             laziness_detector: entry.laziness_detector.clone(),
         }
     }
-    /// The URL requests to `base_url` go to before their path, `query_params` folded in.
-    pub(crate) fn route(&self) -> String {
-        xai_grok_sampler::request_base_url(&self.base_url, &self.query_params)
-    }
-}
-/// `url`, a URL before its path ([`xai_grok_sampler::request_base_url`]), as the request line spells it: a list URL the
-/// client read after redirects is parsed (host case, default port) and a configured one is not.
-pub(crate) fn route_key(url: &str) -> String {
-    let url = xai_grok_sampler::request_base_url(url, &IndexMap::new());
-    reqwest::Url::parse(&url).map_or(url, |parsed| {
-        parsed.as_str().trim_end_matches('/').to_owned()
-    })
-}
-impl ModelInfo {
     /// Whether `id` is one of the ids this model sends: its own, or the one it uses at some effort.
     pub(crate) fn has_model_id(&self, id: &str) -> bool {
         self.model == id || self.variants.iter().any(|variant| variant.model_id == id)
@@ -4372,6 +4376,7 @@ pub(crate) fn resolve_aux_model_sampling_config(
                 variants: Vec::new(),
                 supports_backend_search: false,
                 supports_images: None,
+                supports_images_route: None,
                 compactions_remaining: None,
                 compaction_at_tokens: None,
                 show_model_fingerprint: false,
@@ -4612,6 +4617,7 @@ fn resolve_hidden_default_web_search_sampling_config(
             variants: Vec::new(),
             supports_backend_search: false,
             supports_images: None,
+            supports_images_route: None,
             compactions_remaining: None,
             compaction_at_tokens: None,
             show_model_fingerprint: false,
