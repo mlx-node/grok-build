@@ -821,7 +821,7 @@ impl ModelsManager {
         let cache = self.inner.cache.clone();
         let etag = etag.to_owned();
         match tokio::task::spawn_blocking(move || {
-            cache.persist(&rows, Some(&etag), &stamp.scope, stamp.fetched)
+            cache.persist_confirmed(&rows, Some(&etag), &stamp.scope, stamp.fetched)
         })
         .await
         {

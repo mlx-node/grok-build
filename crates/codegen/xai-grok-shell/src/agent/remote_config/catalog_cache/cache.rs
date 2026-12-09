@@ -185,6 +185,29 @@ where
         scope: &ModelsCacheScope,
         fetched: FetchStamp,
     ) -> Persisted {
+        self.write_entry(models, etag, scope, fetched, false)
+    }
+
+    /// [`Self::persist`] for rows the endpoint confirmed just now: the entry is renewed as it is written, so it reads
+    /// fresh however long ago `fetched` was sent, and still orders by `fetched`.
+    pub(crate) fn persist_confirmed(
+        &self,
+        models: &IndexMap<String, E>,
+        etag: Option<&str>,
+        scope: &ModelsCacheScope,
+        fetched: FetchStamp,
+    ) -> Persisted {
+        self.write_entry(models, etag, scope, fetched, true)
+    }
+
+    fn write_entry(
+        &self,
+        models: &IndexMap<String, E>,
+        etag: Option<&str>,
+        scope: &ModelsCacheScope,
+        fetched: FetchStamp,
+        renewed: bool,
+    ) -> Persisted {
         let _guard = WRITE_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
@@ -197,7 +220,7 @@ where
         }
         let cache = ModelsCache {
             fetched_at: fetched.at,
-            renewed_at: None,
+            renewed_at: renewed.then(Utc::now),
             grok_version: Some(xai_grok_version::VERSION.to_string()),
             auth_method: Some(scope.auth_method.clone()),
             origin: Some(scope.origin.clone()),

@@ -1495,8 +1495,13 @@ struct CatalogRace {
 }
 impl CatalogRace {
     fn new() -> Self {
+        Self::with_ttl(CACHE_TTL)
+    }
+
+    /// [`Self::new`] over a cache whose entries stay fresh for `ttl`.
+    fn with_ttl(ttl: std::time::Duration) -> Self {
         let tmp = tempfile::TempDir::new().unwrap();
-        let cache = test_cache_manager(tmp.path());
+        let cache = ModelsCacheManager::at(tmp.path().join(MODELS_CACHE_FILE), ttl);
         let endpoint = Arc::new(QueuedEndpoint::default());
         let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
         let mgr = ModelsManagerBuilder::new(
@@ -1738,6 +1743,32 @@ async fn a_failed_cache_write_serves_its_rows_and_the_older_entry_never_comes_ba
         "a response with the new rows' ETag"
     );
     assert_eq!(race.memory(), race.disk());
+}
+/// Rows whose cache write failed are written by the first reply naming their ETag once the disk takes writes again, and
+/// that entry reads back fresh, however long the rows served from memory only.
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+async fn a_cache_entry_written_again_reads_back_fresh() {
+    use std::os::unix::fs::PermissionsExt;
+    let ttl = std::time::Duration::from_secs(1);
+    let race = CatalogRace::with_ttl(ttl);
+    let rows = race.fetched(&["grok-new"]);
+    let dir = race.cache.path.parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    race.land(race.begin(true, rows).await).await;
+    assert_eq!(race.disk(), None, "the write failed");
+    assert_eq!(race.memory(), catalog(&["grok-new"]), "the fetch serves");
+    tokio::time::sleep(ttl + std::time::Duration::from_millis(200)).await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    race.mgr.refresh_if_new_etag(etag_of(&["grok-new"])).await;
+    assert!(race.cache.path.exists(), "nothing written");
+    assert_eq!(
+        race.disk(),
+        catalog(&["grok-new"]),
+        "the entry a reply naming the rows' ETag wrote"
+    );
 }
 /// When the cache file was last renewed, if ever.
 fn renewed_at(cache: &ModelsCacheManager) -> Option<chrono::DateTime<Utc>> {
