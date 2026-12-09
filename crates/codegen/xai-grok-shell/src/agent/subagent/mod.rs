@@ -1423,6 +1423,26 @@ fn resolve_inherited_mcp_pool(
 ) -> Option<crate::session::mcp_servers::SharedMcpPool> {
     parent_pool.and_then(|pool| filter_pool_by_inheritance(pool, inheritance))
 }
+/// The client's server names `inheritance` takes from the parent that `pool` has no live client for.
+fn unconnected_client_names(
+    client_names: &[String],
+    inheritance: &McpInheritance,
+    pool: Option<&crate::session::mcp_servers::SharedMcpPool>,
+) -> Vec<String> {
+    client_names
+        .iter()
+        .filter(|name| {
+            let inherited = match inheritance {
+                McpInheritance::All => true,
+                McpInheritance::None => false,
+                McpInheritance::Named(names) => names.contains(name),
+                McpInheritance::Except(names) => !names.contains(name),
+            };
+            inherited && pool.is_none_or(|pool| pool.get_client(name).is_none())
+        })
+        .cloned()
+        .collect()
+}
 /// Apply `McpInheritance` filtering to a parent MCP pool snapshot.
 /// Returns `None` for `McpInheritance::None` (no pool at all, which avoids an empty import call downstream).
 /// For `Named`/`Except`, retains or removes the matching server names in-place.

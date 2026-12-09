@@ -38,6 +38,29 @@ pub(crate) fn materialize_agent_mcp_servers(
     client_names: &[String],
     cwd: &Path,
 ) -> Vec<acp::McpServer> {
+    materialize(definition, named_lookup, client_names, &[], cwd)
+}
+
+/// [`materialize_agent_mcp_servers`] for a helper against its parent's admitted list. An inline entry named for a
+/// client server in `unconnected` (the helper inherits that server, but the parent has no live client for it, as
+/// while it reconnects the server) becomes the parent's admitted entry of that name, so the helper starts its own.
+pub(crate) fn materialize_helper_mcp_servers(
+    definition: &AgentDefinition,
+    parent_configs: &[acp::McpServer],
+    client_names: &[String],
+    unconnected: &[String],
+    cwd: &Path,
+) -> Vec<acp::McpServer> {
+    materialize(definition, parent_configs, client_names, unconnected, cwd)
+}
+
+fn materialize(
+    definition: &AgentDefinition,
+    named_lookup: &[acp::McpServer],
+    client_names: &[String],
+    unconnected: &[String],
+    cwd: &Path,
+) -> Vec<acp::McpServer> {
     let servers = if definition.mcp_servers.is_empty() {
         Vec::new()
     } else if definition.plugin_name.is_some() {
@@ -56,7 +79,7 @@ pub(crate) fn materialize_agent_mcp_servers(
         );
         Vec::new()
     } else {
-        parse_agent_mcp_server_refs(definition, named_lookup, client_names)
+        parse_agent_mcp_server_refs(definition, named_lookup, client_names, unconnected)
     };
     crate::session::managed_mcp::filter_policy_blocked_agent_mcp(servers, cwd)
 }
@@ -152,6 +175,7 @@ fn parse_agent_mcp_server_refs(
     definition: &AgentDefinition,
     named_lookup: &[acp::McpServer],
     client_names: &[String],
+    unconnected: &[String],
 ) -> Vec<acp::McpServer> {
     definition
         .mcp_servers
@@ -172,6 +196,12 @@ fn parse_agent_mcp_server_refs(
                 }),
             // Even an equal copy: equality ignores header order, the transport does not.
             McpServerRef::Inline { name, .. } if client_names.contains(name) => {
+                if unconnected.contains(name)
+                    && let Some(admitted) =
+                        named_lookup.iter().find(|s| mcp_server_name(s) == name)
+                {
+                    return Some(admitted.clone());
+                }
                 tracing::warn!(
                     agent = %definition.name,
                     server = name,

@@ -7,10 +7,57 @@ use serde_json::{Value, json};
 /// The `params` of every `tools/call` the fake MCP server got.
 pub type Calls = Arc<parking_lot::Mutex<Vec<Value>>>;
 
+/// Holds the first `initialize` a gated fake MCP server gets until [`InitGate::release`], and counts every one.
+// Each test binary that includes this module uses the gate or not.
+#[allow(dead_code)]
+#[derive(Clone, Default)]
+pub struct InitGate {
+    initializes: Arc<std::sync::atomic::AtomicUsize>,
+    reached: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[allow(dead_code)]
+impl InitGate {
+    /// Waits for the first `initialize` to arrive.
+    pub async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    pub fn release(&self) {
+        self.release.notify_one();
+    }
+
+    pub fn initializes(&self) -> usize {
+        self.initializes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[derive(Clone)]
+struct FakeMcp {
+    calls: Calls,
+    gate: Option<InitGate>,
+}
+
 /// Runs on its own thread so the agent's blocking MCP init cannot starve it. Returns its URL and the calls it records.
 pub fn spawn_fake_mcp() -> (String, Calls) {
+    spawn(None)
+}
+
+/// [`spawn_fake_mcp`] behind an [`InitGate`].
+#[allow(dead_code)]
+pub fn spawn_fake_mcp_gated() -> (String, Calls, InitGate) {
+    let gate = InitGate::default();
+    let (url, calls) = spawn(Some(gate.clone()));
+    (url, calls, gate)
+}
+
+fn spawn(gate: Option<InitGate>) -> (String, Calls) {
     let calls = Calls::default();
-    let recorded = Arc::clone(&calls);
+    let recorded = FakeMcp {
+        calls: Arc::clone(&calls),
+        gate,
+    };
     let (url_tx, url_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -36,14 +83,25 @@ pub fn spawn_fake_mcp() -> (String, Calls) {
 }
 
 async fn fake_mcp_post(
-    axum::extract::State(calls): axum::extract::State<Calls>,
+    axum::extract::State(FakeMcp { calls, gate }): axum::extract::State<FakeMcp>,
     axum::Json(req): axum::Json<Value>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let params = req.get("params").cloned().unwrap_or(Value::Null);
     let result = |result: Value| axum::Json(json!({"jsonrpc": "2.0", "id": id, "result": result}));
-    match req.get("method").and_then(Value::as_str) {
+    let method = req.get("method").and_then(Value::as_str);
+    if method == Some("initialize")
+        && let Some(gate) = gate
+        && gate
+            .initializes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            == 0
+    {
+        gate.reached.notify_one();
+        gate.release.notified().await;
+    }
+    match method {
         Some("initialize") => (
             [("mcp-session-id", "fake-session")],
             result(json!({
