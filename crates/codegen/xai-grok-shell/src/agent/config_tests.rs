@@ -2033,12 +2033,12 @@ fn route_override_does_not_inherit_the_fetched_image_flag() {
         "another endpoint is unknown"
     );
     assert_eq!(
-        None,
+        Some(false),
         flag(ConfigModelOverride {
             api_base_url: Some("https://other.api/v1".to_owned()),
             ..Default::default()
         }),
-        "another API-key endpoint is unknown"
+        "the API-key endpoint alone keeps the flag for base_url"
     );
 }
 #[test]

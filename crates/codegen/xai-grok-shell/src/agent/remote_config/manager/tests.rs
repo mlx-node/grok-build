@@ -459,6 +459,48 @@ fn route_takes_no_images_reads_rows_for_the_wire_model_and_base_url() {
     assert!(!mgr.route_takes_no_images("shared", "http://b/v1"));
 }
 #[test]
+#[serial]
+fn an_api_base_url_override_keeps_the_text_only_flag_where_requests_still_go_to_base_url() {
+    let mgr = test_manager();
+    let mut listed = make_model_entry("text-slug");
+    listed.info.base_url = "http://listed/v1".to_owned();
+    listed.info.supports_images = Some(false);
+    listed.env_key = Some(config::EnvKeys::single("R9_TEXT_MODEL_KEY"));
+    let entry = config::ConfigModelOverride {
+        api_base_url: Some("http://api-key/v1".to_owned()),
+        ..Default::default()
+    }
+    .apply(
+        "text-key",
+        Some(listed),
+        &config::EndpointsConfig::default(),
+    );
+    mgr.insert_test_entry("text-key", entry.clone());
+    let _xai_key = EnvGuard::set("XAI_API_KEY", "env-key");
+
+    let model_key = EnvGuard::set("R9_TEXT_MODEL_KEY", "model-key");
+    let to_base_url = resolve_credentials(&entry, None).base_url;
+    assert_eq!(
+        "http://listed/v1", to_base_url,
+        "a per-model key sends to base_url"
+    );
+    assert!(
+        mgr.route_takes_no_images("text-slug", &to_base_url),
+        "the listed route keeps its text-only flag"
+    );
+    drop(model_key);
+
+    let to_api_base_url = resolve_credentials(&entry, None).base_url;
+    assert_eq!(
+        "http://api-key/v1", to_api_base_url,
+        "the API-key fallback sends to api_base_url"
+    );
+    assert!(
+        !mgr.route_takes_no_images("text-slug", &to_api_base_url),
+        "no row lists that URL, so it is unknown"
+    );
+}
+#[test]
 fn reasoning_effort_helpers_resolve_wire_name_to_catalog_key() {
     let mgr = test_manager();
     let mut custom = make_model_entry("enterprise-slug");
