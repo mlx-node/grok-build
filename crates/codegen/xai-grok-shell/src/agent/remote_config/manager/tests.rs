@@ -1036,6 +1036,47 @@ fn from_config_without_prefetch_produces_usable_catalog() {
     );
 }
 #[test]
+#[serial]
+fn rows_the_previous_build_cached_serve_with_unknown_image_flags_until_a_fetch_replaces_them() {
+    let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
+    let cfg = config::Config::default();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cache = test_cache_manager(tmp.path());
+    let scope = resolve_models_cache_scope(
+        &cfg.endpoints,
+        ModelFetchAuth::resolve(&cfg.endpoints, false),
+        None,
+    );
+    let mut rows = make_prefetched(&["grok-previous"]);
+    rows["grok-previous"].info.supports_images = Some(false);
+    cache.persist(
+        &rows,
+        Some("etag-previous"),
+        &previous_models_cache_scope(&scope).expect("this build's mark"),
+        Utc::now(),
+    );
+
+    let mgr = ModelsManager::from_config_with_cache(&cfg, None, auth_manager, cache).unwrap();
+    let previous = mgr.models().get("grok-previous").cloned();
+    assert_eq!(
+        previous.map(|entry| entry.info.supports_images),
+        Some(None),
+        "the previous build's row serves, its image flag unknown"
+    );
+    assert!(
+        !mgr.has_fetched_real_catalog(),
+        "a fetch must still replace them"
+    );
+    assert!(mgr.inner.catalog.read().etag.is_none());
+
+    let mut fresh = make_prefetched(&["grok-fresh"]);
+    fresh["grok-fresh"].info.supports_images = Some(false);
+    assert!(mgr.apply_refresh_result(&cfg, Some(fresh), None));
+    let models = mgr.models();
+    assert!(!models.contains_key("grok-previous"));
+    assert_eq!(models["grok-fresh"].info.supports_images, Some(false));
+}
+#[test]
 fn first_apply_refresh_reselects_default_model() {
     let mgr = test_manager();
     let mut cfg = config::Config::default();

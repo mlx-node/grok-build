@@ -35,7 +35,7 @@ pub(crate) use model_fetch_auth::{
     task_model_error_for_catalog,
 };
 pub(in crate::agent::remote_config) use model_fetch_auth::{
-    resolve_live_models_cache_scope, resolve_models_cache_scope,
+    previous_models_cache_scope, resolve_live_models_cache_scope, resolve_models_cache_scope,
 };
 pub(in crate::agent::remote_config) use prefetch::resolve_startup_endpoints;
 pub(crate) use prefetch::{

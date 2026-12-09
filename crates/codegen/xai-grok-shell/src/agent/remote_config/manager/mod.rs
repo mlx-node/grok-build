@@ -12,8 +12,8 @@ use super::{
     HttpModelsEndpoint, ModelFetchAuth, ModelsCacheManager, ModelsCacheScope, ModelsEndpoint,
     allowlist_excludes_all_message, allowlist_matches_nothing, available_models,
     is_campaign_only_flip, models_fetch_enabled, resolve_catalog_key, resolve_default_model,
-    resolve_model_catalog, resolve_models_cache_scope, task_model_error_for_catalog,
-    validate_selectable,
+    previous_models_cache_scope, resolve_model_catalog, resolve_models_cache_scope,
+    task_model_error_for_catalog, validate_selectable,
 };
 use crate::agent::config::{self, ModelEntry, resolve_credentials, sampling_config_for_model};
 use crate::agent::remote_config::task_model_policy::{
@@ -174,7 +174,6 @@ impl ModelsManagerBuilder {
         self
     }
 
-    #[cfg(test)]
     pub(crate) fn cache(mut self, cache: ModelsCacheManager) -> Self {
         self.cache = cache;
         self
@@ -237,6 +236,20 @@ impl ModelsManager {
         prefetched_models: Option<IndexMap<String, ModelEntry>>,
         auth_manager: Arc<AuthManager>,
     ) -> Result<Self, String> {
+        Self::from_config_with_cache(
+            cfg,
+            prefetched_models,
+            auth_manager,
+            ModelsCacheManager::new(),
+        )
+    }
+
+    fn from_config_with_cache(
+        cfg: &config::Config,
+        prefetched_models: Option<IndexMap<String, ModelEntry>>,
+        auth_manager: Arc<AuthManager>,
+        cache: ModelsCacheManager,
+    ) -> Result<Self, String> {
         let has_session = auth_manager.current_or_expired().is_some();
         let is_session_auth = auth_manager
             .current_or_expired()
@@ -248,12 +261,22 @@ impl ModelsManager {
             auth_manager.current_or_expired().as_ref(),
         );
         let mut cached_etag = None;
+        let mut previous_build_rows = false;
         let prefetched_models = prefetched_models.or_else(|| {
-            let cache = ModelsCacheManager::new();
-            cache.load_fresh(&scope).map(|c| {
-                cached_etag = c.etag;
-                c.models
-            })
+            if let Some(cached) = cache.load_fresh(&scope) {
+                cached_etag = cached.etag;
+                return Some(cached.models);
+            }
+            // The previous build's rows never carried `supportsImages`. They serve with image flags unknown until a
+            // fetch replaces them.
+            let mut models = cache
+                .load_fresh(&previous_models_cache_scope(&scope)?)?
+                .models;
+            for entry in models.values_mut() {
+                entry.info.supports_images = None;
+            }
+            previous_build_rows = true;
+            Some(models)
         });
         let has_prefetched = prefetched_models.is_some();
         let catalog = resolve_model_catalog(cfg, prefetched_models.clone());
@@ -274,14 +297,16 @@ impl ModelsManager {
 
         let current_model_id = acp::ModelId::new(Arc::from(current_model_key));
 
-        let mgr = Self::new(
+        let mgr = ModelsManagerBuilder::new(
             prefetched_models,
             catalog,
             current_model_id,
             auth_manager,
             cfg.clone(),
-        );
-        if has_prefetched {
+        )
+        .cache(cache)
+        .build();
+        if has_prefetched && !previous_build_rows {
             let mut cat = mgr.inner.catalog.write();
             cat.has_fetched_real_catalog = true;
             // With the etag, the first check renews instead of refetching.
