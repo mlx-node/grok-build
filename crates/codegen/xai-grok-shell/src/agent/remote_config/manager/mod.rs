@@ -44,9 +44,9 @@ struct CatalogState {
     etag: Option<String>,
     /// Gates whether the apply path reselects the default (first real catalog)
     has_fetched_real_catalog: bool,
-    /// The rows are the previous build's: they rule model policy as a fetched catalog does, but a fetch must still
-    /// fill their image flags.
-    image_flags_pending: bool,
+    /// The rows are the previous build's: they rule model policy as a fetched catalog does, but their image flags and
+    /// `extra_body` effort wait for a fetch.
+    route_capabilities_pending: bool,
     /// `allowed_models` matched nothing; the prompt path blocks instead.
     allowlist_excludes_all: bool,
 }
@@ -265,21 +265,22 @@ impl ModelsManager {
             auth_manager.current_or_expired().as_ref(),
         );
         let mut cached_etag = None;
-        let mut image_flags_pending = false;
+        let mut route_capabilities_pending = false;
         let prefetched_models = prefetched_models.or_else(|| {
             if let Some(cached) = cache.load_fresh(&scope) {
                 cached_etag = cached.etag;
                 return Some(cached.models);
             }
-            // The previous build's rows never carried `supportsImages`. They serve with image flags unknown until a
-            // fetch replaces them.
+            // The previous build's rows never carried `supportsImages` and bound the `extra_body` effort to the list
+            // URL it asked, not the one that served the list. They serve with both unknown until a fetch replaces them.
             let mut models = cache
                 .load_fresh(&previous_models_cache_scope(&scope)?)?
                 .models;
             for entry in models.values_mut() {
                 entry.info.supports_images = None;
+                entry.info.discovery_base_url = None;
             }
-            image_flags_pending = true;
+            route_capabilities_pending = true;
             Some(models)
         });
         let has_prefetched = prefetched_models.is_some();
@@ -314,7 +315,7 @@ impl ModelsManager {
         if has_prefetched {
             let mut cat = mgr.inner.catalog.write();
             cat.has_fetched_real_catalog = true;
-            cat.image_flags_pending = image_flags_pending;
+            cat.route_capabilities_pending = route_capabilities_pending;
             // With the etag, the first check renews instead of refetching.
             cat.etag = cached_etag;
             mgr.inner
@@ -914,10 +915,10 @@ impl ModelsManager {
         });
     }
 
-    /// Whether the catalog still waits for a fetch: none has given one yet, or its image flags are pending.
+    /// Whether the catalog still waits for a fetch: none has given one yet, or its rows' route capabilities.
     fn needs_fetch(&self) -> bool {
         let cat = self.inner.catalog.read();
-        !cat.has_fetched_real_catalog || cat.image_flags_pending
+        !cat.has_fetched_real_catalog || cat.route_capabilities_pending
     }
 
     /// One-shot background catalog refresh after readiness; no-op when a fresh disk cache already loaded a real catalog.
@@ -1119,7 +1120,7 @@ impl ModelsManager {
             let mut cat = self.inner.catalog.write();
             let first_real_catalog = !cat.has_fetched_real_catalog;
             cat.has_fetched_real_catalog = true;
-            cat.image_flags_pending = false;
+            cat.route_capabilities_pending = false;
             cat.prefetched = Some(models);
             cat.models = resolve_model_catalog(cfg, cat.prefetched.clone());
             cat.etag = new_etag;

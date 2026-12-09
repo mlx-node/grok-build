@@ -1134,6 +1134,8 @@ fn rows_the_previous_build_cached_serve_with_unknown_image_flags_until_a_fetch_r
     );
     let mut rows = make_prefetched(&["grok-previous"]);
     rows["grok-previous"].info.supports_images = Some(false);
+    rows["grok-previous"].info.extra_body_reasoning_effort = true;
+    rows["grok-previous"].info.discovery_base_url = Some("http://gw/v1".to_owned());
     cache.persist(
         &rows,
         Some("etag-previous"),
@@ -1150,15 +1152,22 @@ fn rows_the_previous_build_cached_serve_with_unknown_image_flags_until_a_fetch_r
         Some(None),
         "the previous build's row serves, its image flag unknown"
     );
+    assert!(
+        !mgr.reads_extra_body_effort("grok-previous", "http://gw/v1"),
+        "the previous build bound the effort to the list URL it asked, not the one that served it"
+    );
     assert!(mgr.needs_fetch(), "a fetch must still replace them");
     assert!(mgr.inner.catalog.read().etag.is_none());
 
     let mut fresh = make_prefetched(&["grok-fresh"]);
     fresh["grok-fresh"].info.supports_images = Some(false);
+    fresh["grok-fresh"].info.extra_body_reasoning_effort = true;
+    fresh["grok-fresh"].info.discovery_base_url = Some("http://gw/v1".to_owned());
     assert!(mgr.apply_refresh_result(&cfg, Some(fresh), None));
     let models = mgr.models();
     assert!(!models.contains_key("grok-previous"));
     assert_eq!(models["grok-fresh"].info.supports_images, Some(false));
+    assert!(mgr.reads_extra_body_effort("grok-fresh", "http://gw/v1"));
     assert!(!mgr.needs_fetch());
 }
 /// Answers each fetch with the next reply, then with a failure.
