@@ -6,8 +6,7 @@ use crate::session::managed_mcp::ClientMcpSeed;
 
 use super::{
     RematerializeParams, apply_agent_mcp_overlay, materialize_agent_mcp_servers,
-    materialize_helper_mcp_servers, overlay_agent_mcp_servers, rematerialize_live_for_agent_seat,
-    rematerialize_with_agent_overlay,
+    overlay_agent_mcp_servers, rematerialize_live_for_agent_seat, rematerialize_with_agent_overlay,
 };
 
 fn http(name: &str, url: &str, header: &str, value: &str) -> acp::McpServer {
@@ -254,46 +253,6 @@ fn materialize_named_ref_resolves_against_pre_overlay_merge() {
     let definition = definition_with(vec![McpServerRef::Named("adder".to_owned())]);
     let got = materialize_agent_mcp_servers(&definition, &lookup, &[], cwd.path());
     assert_eq!(lookup, got);
-}
-
-/// A helper's servers taken from its parent's list, by a named reference or by an inline entry for a client server the
-/// parent has no live client for, come with the parent's `_meta.mcpConfig` of their names; its own inline servers and
-/// a client server it leaves to the parent's live client do not.
-#[test]
-fn helper_servers_taken_from_the_parent_keep_the_parents_mcp_config() {
-    let cwd = tempfile::tempdir().unwrap();
-    let definition = definition_with(vec![
-        McpServerRef::Named("docs".to_owned()),
-        inline_http("reconnecting", "https://agent.example/a", "X-A", "a"),
-        inline_http("live", "https://agent.example/b", "X-B", "b"),
-        inline_http("own", "https://agent.example/c", "X-C", "c"),
-    ]);
-    let parent: Vec<_> = ["docs", "reconnecting", "live", "own"]
-        .into_iter()
-        .map(|name| http(name, "https://client.example/mcp", "X-Client", name))
-        .collect();
-    let meta: crate::session::mcp_servers::McpMetaConfigMap = names(&parent)
-        .into_iter()
-        .map(|name| {
-            let config = crate::session::mcp_servers::McpServerMetaConfig {
-                startup_timeout_ms: Some(20_000),
-                ..Default::default()
-            };
-            (name, config)
-        })
-        .collect();
-    let (servers, got) = materialize_helper_mcp_servers(
-        &definition,
-        &parent,
-        &meta,
-        &["reconnecting".to_owned(), "live".to_owned()],
-        &["reconnecting".to_owned()],
-        cwd.path(),
-    );
-    assert_eq!(names(&servers), ["docs", "reconnecting", "own"]);
-    let mut got: Vec<_> = got.into_keys().collect();
-    got.sort();
-    assert_eq!(got, ["docs", "reconnecting"]);
 }
 
 #[test]

@@ -1606,7 +1606,6 @@ pub(super) async fn run_session(
                             let _ = respond_to.send(crate::session::commands::ParentMcpSnapshot {
                                 configs: mcp_state.configs.clone(),
                                 client_names: session.initial_client_mcp_servers.borrow().names.clone(),
-                                meta: mcp_state.meta_config_map.clone(),
                                 pool,
                             });
                         }

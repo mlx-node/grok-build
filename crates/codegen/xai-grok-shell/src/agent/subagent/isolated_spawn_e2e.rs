@@ -117,7 +117,6 @@ fn spawn_ctx(parent_cwd: PathBuf) -> SubagentSpawnContext {
         allowed_subagent_types: None,
         parent_mcp_configs: vec![],
         client_mcp_names: vec![],
-        parent_mcp_meta: Default::default(),
         managed_mcp_state: crate::session::managed_mcp::ManagedMcpStateHandle::default(),
         live_tool_call_ids: Default::default(),
         managed_mcp_proxy_base_url: String::new(),

@@ -305,14 +305,6 @@ required-features = ["test-support"]
 name = "client_mcp_server_keeps_its_name"
 required-features = ["test-support"]
 
-[[test]]
-name = "helper_keeps_the_clients_server_while_the_parent_reconnects"
-required-features = ["test-support"]
-
-[[test]]
-name = "helper_reconnect_keeps_the_clients_mcp_config"
-required-features = ["test-support"]
-
 [lints]
 workspace = true
 

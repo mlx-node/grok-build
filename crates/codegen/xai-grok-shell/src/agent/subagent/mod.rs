@@ -328,8 +328,6 @@ pub(crate) struct SubagentSpawnContext {
     pub parent_mcp_configs: Vec<xai_acp_lib::acp::McpServer>,
     /// The server names the ACP client sent to the root session. The child's agent file cannot take them.
     pub client_mcp_names: Vec<String>,
-    /// The client's `_meta.mcpConfig` by server name, which the parent builds its clients with.
-    pub parent_mcp_meta: crate::session::mcp_servers::McpMetaConfigMap,
     /// Parent's managed MCP state handle (Arc-shared, no re-fetch).
     pub managed_mcp_state: crate::session::managed_mcp::ManagedMcpStateHandle,
     pub live_tool_call_ids: crate::session::live_tool_call_ids::LiveToolCallIds,
@@ -366,7 +364,7 @@ const _: () = {
     assert_send::<SubagentSpawnContext>()
 };
 impl SubagentSpawnContext {
-    /// Fills the parent's MCP servers, client names, `_meta.mcpConfig` and pool from one reply of the parent's actor.
+    /// Fills the parent's MCP servers, client names and pool from one reply of the parent's actor.
     /// A handle's own fields would not do: `x.ai/session/update_mcp_servers` sets them before the actor applies the update.
     /// `false` when the actor is gone.
     pub(crate) async fn inherit_parent_mcp(
@@ -378,7 +376,6 @@ impl SubagentSpawnContext {
         };
         self.parent_mcp_configs = snapshot.configs;
         self.client_mcp_names = snapshot.client_names;
-        self.parent_mcp_meta = snapshot.meta;
         self.parent_mcp_pool = snapshot.pool;
         true
     }
@@ -1425,26 +1422,6 @@ fn resolve_inherited_mcp_pool(
     inheritance: &xai_grok_agent::config::McpInheritance,
 ) -> Option<crate::session::mcp_servers::SharedMcpPool> {
     parent_pool.and_then(|pool| filter_pool_by_inheritance(pool, inheritance))
-}
-/// The client's server names `inheritance` takes from the parent that `pool` has no live client for.
-fn unconnected_client_names(
-    client_names: &[String],
-    inheritance: &McpInheritance,
-    pool: Option<&crate::session::mcp_servers::SharedMcpPool>,
-) -> Vec<String> {
-    client_names
-        .iter()
-        .filter(|name| {
-            let inherited = match inheritance {
-                McpInheritance::All => true,
-                McpInheritance::None => false,
-                McpInheritance::Named(names) => names.contains(name),
-                McpInheritance::Except(names) => !names.contains(name),
-            };
-            inherited && pool.is_none_or(|pool| pool.get_client(name).is_none())
-        })
-        .cloned()
-        .collect()
 }
 /// Apply `McpInheritance` filtering to a parent MCP pool snapshot.
 /// Returns `None` for `McpInheritance::None` (no pool at all, which avoids an empty import call downstream).
