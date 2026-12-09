@@ -4243,7 +4243,7 @@ fn chat_session_spawn_options_matches_thin_profile() {
         false,
     );
     assert!(opts.mcp_servers.is_empty());
-    assert!(opts.initial_client_mcp_servers.is_empty());
+    assert_eq!(opts.initial_client_mcp_servers, Default::default());
     assert!(!opts.client_terminal);
     assert!(!opts.client_fs_read);
     assert!(!opts.client_fs_write);

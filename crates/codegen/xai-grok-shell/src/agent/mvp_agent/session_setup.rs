@@ -129,7 +129,7 @@ struct ReplayRouting<'a> {
 struct SessionWorkspace {
     cwd: AbsPathBuf,
     remote_settings: Option<crate::util::config::RemoteSettings>,
-    initial_client_mcp_servers: Vec<acp::McpServer>,
+    initial_client_mcp_servers: crate::session::managed_mcp::ClientMcpSeed,
     mcp_servers: Vec<acp::McpServer>,
     mcp_meta_config_map: McpMetaConfigMap,
     project_trusted: bool,

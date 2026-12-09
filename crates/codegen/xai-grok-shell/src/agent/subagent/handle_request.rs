@@ -1417,7 +1417,7 @@ pub(crate) async fn run_shell_child(
     let agent_mcp_servers = crate::session::agent_mcp::materialize_agent_mcp_servers(
         &definition,
         &ctx.parent_mcp_configs,
-        &ctx.client_mcp_servers,
+        &ctx.client_mcp_names,
         &ctx.parent_cwd,
     );
     let parent_mcp_pool =
@@ -1480,7 +1480,7 @@ pub(crate) async fn run_shell_child(
         Some(ctx.auth_manager.clone()),
         tool_ctx,
         agent_mcp_servers,
-        vec![],
+        Default::default(),
         Default::default(),
         parent_mcp_pool,
         Vec::new(),

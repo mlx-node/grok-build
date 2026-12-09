@@ -626,7 +626,7 @@ pub enum SessionCommand {
         mcp_servers: Vec<acp::McpServer>,
         /// Admitted client list. `Some` replaces the actor seed; `None` leaves it
         /// (disk/plugin rematerialize).
-        client_seed: Option<Vec<acp::McpServer>>,
+        client_seed: Option<crate::session::managed_mcp::ClientMcpSeed>,
         respond_to: oneshot::Sender<Result<(), acp::Error>>,
     },
     /// Re-apply per-attachment policy (MCP init strategy, delivery tools) from a resident `session/load` that carried explicit `startupHints`.

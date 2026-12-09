@@ -326,8 +326,8 @@ pub(crate) struct SubagentSpawnContext {
     /// Parent's MCP server configs for resolving named references in agent mcpServers. NOTE: This is a snapshot from `SessionHandle` (populated at spawn_session_actor time).
     /// Servers added later via `UpdateMcpServers` (managed MCPs, plugin reload) will not appear here. Named references only resolve against the initial config.
     pub parent_mcp_configs: Vec<xai_acp_lib::acp::McpServer>,
-    /// The servers the ACP client supplied to the root session. The child's agent file cannot replace them.
-    pub client_mcp_servers: Vec<xai_acp_lib::acp::McpServer>,
+    /// The server names the ACP client sent to the root session. The child's agent file cannot take them.
+    pub client_mcp_names: Vec<String>,
     /// Parent's managed MCP state handle (Arc-shared, no re-fetch).
     pub managed_mcp_state: crate::session::managed_mcp::ManagedMcpStateHandle,
     pub live_tool_call_ids: crate::session::live_tool_call_ids::LiveToolCallIds,

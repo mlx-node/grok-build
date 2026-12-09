@@ -78,7 +78,7 @@ pub struct SessionHandle {
     pub mcp_servers: super::mcp_servers::AdmittedMcpServers,
     /// Client-provided MCP servers as admitted by the vendor `mcps` kill-switch, before merging with disk/plugin/managed servers.
     /// Writers assign this through `with_resident_mut` before enqueue. The actor keeps its own copy, updated from `UpdateMcpServers.client_seed`.
-    pub initial_client_mcp_servers: Vec<acp::McpServer>,
+    pub initial_client_mcp_servers: super::managed_mcp::ClientMcpSeed,
     /// Stable display path for forked sessions (original project path).
     /// When set, the hunk tracker extension handler rewrites worktree paths in API responses to this path.
     /// The client UI then shows the original project path, not the worktree path.

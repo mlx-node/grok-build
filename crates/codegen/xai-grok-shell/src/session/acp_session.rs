@@ -1000,7 +1000,8 @@ pub(crate) struct SessionActor {
     pub(crate) managed_mcp_handle: crate::session::managed_mcp::ManagedMcpStateHandle,
     /// Admitted client MCP seed. Set from `UpdateMcpServers.client_seed` on this actor.
     /// `RefCell` matches `agent` and `plugin_registry`: the session task is single-threaded.
-    pub(crate) initial_client_mcp_servers: std::cell::RefCell<Vec<acp::McpServer>>,
+    pub(crate) initial_client_mcp_servers:
+        std::cell::RefCell<crate::session::managed_mcp::ClientMcpSeed>,
     /// Shared MCP tool metadata for the BM25 search index. Updated after MCP init.
     pub(crate) tool_metadata_snapshot:
         Arc<std::sync::Mutex<crate::session::tool_index::ToolMetadataSnapshot>>,

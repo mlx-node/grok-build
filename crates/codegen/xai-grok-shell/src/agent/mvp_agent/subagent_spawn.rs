@@ -321,9 +321,9 @@ impl MvpAgent {
                 .as_ref()
                 .map(|h| crate::session::agent_mcp::mcp_servers_for_fork(&h.mcp_servers))
                 .unwrap_or_default(),
-            client_mcp_servers: parent_handle
+            client_mcp_names: parent_handle
                 .as_ref()
-                .map(|h| h.initial_client_mcp_servers.clone())
+                .map(|h| h.initial_client_mcp_servers.names.clone())
                 .unwrap_or_default(),
             managed_mcp_state: self.managed_mcp_cache.clone(),
             live_tool_call_ids: self.live_tool_call_ids.clone(),

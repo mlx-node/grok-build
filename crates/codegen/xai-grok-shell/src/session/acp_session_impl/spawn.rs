@@ -182,7 +182,7 @@ pub(crate) async fn spawn_session_actor(
     auth_manager: Option<Arc<AuthManager>>,
     mut tool_context: ToolContext,
     mcp_servers: Vec<acp::McpServer>,
-    initial_client_mcp_servers: Vec<acp::McpServer>,
+    initial_client_mcp_servers: crate::session::managed_mcp::ClientMcpSeed,
     mcp_meta_config_map: McpMetaConfigMap,
     parent_mcp_pool: Option<crate::session::mcp_servers::SharedMcpPool>,
     acp_mcp_servers: Vec<crate::session::mcp_servers::AcpServerEntry>,
@@ -306,7 +306,7 @@ pub(crate) async fn spawn_session_actor(
         crate::session::agent_mcp::apply_agent_mcp_overlay(
             &mut mcp_servers,
             &agent_definition,
-            &initial_client_mcp_servers,
+            &initial_client_mcp_servers.names,
             tool_context.cwd.as_path(),
         );
     }
@@ -1883,7 +1883,7 @@ pub(crate) async fn spawn_session_on_thread(
     auth_manager: Option<Arc<AuthManager>>,
     tool_context: ToolContext,
     mcp_servers: Vec<acp::McpServer>,
-    initial_client_mcp_servers: Vec<acp::McpServer>,
+    initial_client_mcp_servers: crate::session::managed_mcp::ClientMcpSeed,
     mcp_meta_config_map: McpMetaConfigMap,
     parent_mcp_pool: Option<crate::session::mcp_servers::SharedMcpPool>,
     acp_mcp_servers: Vec<crate::session::mcp_servers::AcpServerEntry>,

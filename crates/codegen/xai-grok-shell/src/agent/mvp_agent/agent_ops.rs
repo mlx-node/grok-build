@@ -438,23 +438,23 @@ impl MvpAgent {
         &self,
         client_servers: Vec<acp::McpServer>,
         cwd: &std::path::Path,
-    ) -> (Vec<acp::McpServer>, Vec<acp::McpServer>) {
+    ) -> (
+        crate::session::managed_mcp::ClientMcpSeed,
+        Vec<acp::McpServer>,
+    ) {
         self.report_setup_phase(super::session_setup::SessionSetupPhase::PluginRegistry);
         self.ensure_plugin_registry();
         let compat = self.cfg.borrow().compat_resolved;
-        let admitted = crate::session::managed_mcp::admit_client_mcp_servers(
-            client_servers,
-            cwd,
-            &compat,
-        );
+        let seed =
+            crate::session::managed_mcp::ClientMcpSeed::admit(client_servers, cwd, &compat);
         self.report_setup_phase(super::session_setup::SessionSetupPhase::McpMerge);
         let merged = crate::session::managed_mcp::merge_managed_mcp_servers(
-            admitted.clone(),
+            seed.admitted.clone(),
             cwd,
             self.plugin_registry_handle.snapshot().as_deref(),
             &compat,
         );
-        (admitted, merged)
+        (seed, merged)
     }
     /// Adopt the leader's [`AgentActivity`].
     /// The auto-update checker then sees the agent's live view of running turns/subagents and can flush sessions at shutdown.

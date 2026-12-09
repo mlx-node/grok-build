@@ -15,6 +15,32 @@ use xai_grok_workspace::permission::resolution::{
 
 pub(crate) use xai_grok_config::mcp_servers::{admit_client_mcp_servers, mcp_server_name};
 
+/// The MCP servers an ACP client sent (`session/new`, `session/load`, `x.ai/session/update_mcp_servers`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClientMcpSeed {
+    /// What vendor admission kept; every merge starts from it.
+    pub admitted: Vec<acp::McpServer>,
+    /// Every name the client sent. Admission may drop all entries of a name; an agent file still never takes it.
+    pub names: Vec<String>,
+}
+
+impl ClientMcpSeed {
+    pub(crate) fn admit(
+        sent: Vec<acp::McpServer>,
+        cwd: &std::path::Path,
+        compat: &xai_grok_tools::types::compat::CompatConfig,
+    ) -> Self {
+        let names = sent
+            .iter()
+            .map(|server| mcp_server_name(server).to_owned())
+            .collect();
+        Self {
+            admitted: admit_client_mcp_servers(sent, cwd, compat),
+            names,
+        }
+    }
+}
+
 pub(crate) fn merge_managed_mcp_servers(
     client_mcp_servers: Vec<acp::McpServer>,
     cwd: &std::path::Path,
