@@ -16,11 +16,11 @@ pub(in crate::agent::remote_config) use catalog_cache::Commit;
 pub(in crate::agent::remote_config) use catalog_cache::{
     CACHE_TTL, CacheAuthMethod, MODELS_CACHE_FILE, evaluate_models_commit,
 };
-pub(crate) use catalog_cache::{
-    ModelGlobSet, ModelsCacheScope, is_campaign_only_flip, resolve_deployment_id,
-};
 pub(in crate::agent::remote_config) use catalog_cache::{
     FetchStamp, ModelsPrefetch, Persisted, resolve_disk_auth, settings_cache_identity,
+};
+pub(crate) use catalog_cache::{
+    ModelGlobSet, ModelsCacheScope, is_campaign_only_flip, resolve_deployment_id,
 };
 
 pub(in crate::agent::remote_config) type ModelsCacheManager =
