@@ -61,6 +61,7 @@ fn make_request(command: &str, timeout_secs: u64) -> TerminalRunRequest {
         output_file,
         notification_handle: ToolNotificationHandle::noop(),
         tool_call_id: format!("cgroup-test-{}", uuid::Uuid::now_v7()),
+        model_call_id: None,
         display_command: None,
         auto_background_on_timeout: false,
         foreground_block_budget: None,

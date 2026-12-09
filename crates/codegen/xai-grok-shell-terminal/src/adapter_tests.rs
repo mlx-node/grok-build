@@ -147,6 +147,7 @@ fn foreground_request(
         output_file,
         notification_handle: ToolNotificationHandle::noop(),
         tool_call_id: "call-1".into(),
+        model_call_id: None,
         display_command: None,
         auto_background_on_timeout,
         // `timeout` alone ends the foreground block
@@ -386,6 +387,7 @@ fn background_request(output_file: PathBuf) -> TerminalRunRequest {
         output_file,
         notification_handle: ToolNotificationHandle::noop(),
         tool_call_id: "call-1".into(),
+        model_call_id: None,
         display_command: Some("[monitor] watch".into()),
         auto_background_on_timeout: false,
         foreground_block_budget: None,

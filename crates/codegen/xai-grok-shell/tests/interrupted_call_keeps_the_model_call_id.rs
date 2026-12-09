@@ -1,13 +1,15 @@
 //! A tool call has two ids: the provider's, which the transcript pairs the call's result by, and the ACP id the client
 //! sees. They differ when the provider's id names a call still live in another session. A stop or a send-now that
-//! moves a running helper to the background must answer the provider's id and name the helper, or the next turn reads
-//! halt text and cannot reach the helper that is still running.
+//! moves a running helper or command to the background must answer the provider's id and name the task, or the next
+//! turn reads halt text and cannot reach the work that is still running.
 //! Its own binary: the agent's home resolves once per process.
 
 mod acp_harness;
 
 use std::cell::RefCell;
+use std::path::Path;
 use std::rc::Rc;
+use std::time::Duration;
 
 use acp_harness::{RPC_TIMEOUT, allow_once, connect_and_auth, new_session, run_agent_test};
 use serde_json::{Value, json};
@@ -114,6 +116,22 @@ fn spawn_helper(call_id: &str) -> Vec<ModelEvent> {
     ]
 }
 
+/// A foreground command that touches `started`, then runs on, called `call_id`, as the model's whole reply.
+fn run_command(call_id: &str, started: &str) -> Vec<ModelEvent> {
+    vec![
+        ev_function_call(
+            call_id,
+            "run_terminal_command",
+            &json!({
+                "command": format!("touch {started} && sleep 30"),
+                "description": "wait",
+            })
+            .to_string(),
+        ),
+        ev_completed(&format!("resp_run_{call_id}")),
+    ]
+}
+
 fn start_prompt(
     conn: &Rc<acp::ClientSideConnection>,
     session: &acp::SessionId,
@@ -142,6 +160,16 @@ async fn parked(server: &MockInferenceServer, park: u64) {
     tokio::time::timeout(RPC_TIMEOUT, server.wait_until_scripted_park(park))
         .await
         .expect("the helper's reply parks");
+}
+
+async fn exists(path: &Path) {
+    tokio::time::timeout(RPC_TIMEOUT, async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the command starts");
 }
 
 /// The text every result for `call_id` carries in the last model request that contains `marker`, in any wire format.
@@ -175,7 +203,7 @@ fn results_for(server: &MockInferenceServer, marker: &str, call_id: &str) -> Vec
 }
 
 #[test]
-fn a_helper_moved_to_the_background_answers_the_model_call() {
+fn work_moved_to_the_background_answers_the_model_call() {
     run_agent_test(|cwd, server| async move {
         let parks = [
             server.arm_scripted_park(),
@@ -195,6 +223,9 @@ fn a_helper_moved_to_the_background_answers_the_model_call() {
                 .scripted_events(spawn_helper(SHARED_CALL))
                 .reply("sent now done"),
             Conversation::nth(6).hold_for(parks[2]).reply("helper done"),
+            Conversation::nth(7)
+                .scripted_events(run_command(SHARED_CALL, "started"))
+                .reply("command done"),
         ]);
         let recorder = Recorder::default();
         let (conn, _init) = connect_and_auth(recorder.clone(), "test-client").await;
@@ -228,6 +259,18 @@ fn a_helper_moved_to_the_background_answers_the_model_call() {
         );
         assert_eq!(acp::StopReason::EndTurn, after_send_now.await.unwrap());
         first_turn.await.unwrap();
+
+        let commanded = new_session(&conn, &cwd).await;
+        let command_turn = start_prompt(&conn, &commanded, "run, then send now", None);
+        exists(&cwd.join("started")).await;
+        let after_command = start_prompt(
+            &conn,
+            &commanded,
+            "after the command moved",
+            Some(json!({"sendNow": true})),
+        );
+        assert_eq!(acp::StopReason::EndTurn, after_command.await.unwrap());
+        command_turn.await.unwrap();
 
         for (session, marker, cause) in [
             (&stopped, "after the stop", "the user stopped this turn"),
@@ -264,6 +307,22 @@ fn a_helper_moved_to_the_background_answers_the_model_call() {
                 )
             })
             .collect();
+        let task_id = recorder.tool_call_of(&commanded);
+        assert_ne!(SHARED_CALL, task_id, "the command's call has a fresh id");
+        let results = results_for(&server, "after the command moved", SHARED_CALL);
+        let [result] = results.as_slice() else {
+            panic!("one result answers {SHARED_CALL}: {results:?}");
+        };
+        assert!(
+            result.contains("Command was moved to the background")
+                && result.contains(&format!("(task_id: {task_id})")),
+            "the result names the command still running: {result}"
+        );
+        assert_eq!(
+            Vec::<String>::new(),
+            results_for(&server, "after the command moved", &task_id),
+            "no result answers a call the model never made"
+        );
         assert!(
             unexpected.is_empty(),
             "{unexpected:?}\n{}",

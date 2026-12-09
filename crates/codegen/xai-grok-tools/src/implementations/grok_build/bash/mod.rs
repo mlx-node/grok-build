@@ -1881,6 +1881,9 @@ impl xai_tool_runtime::Tool for BashTool {
 
         let cwd = crate::types::tool_metadata::resolve_cwd(&ctx, &resources).await?;
         let tool_call_id = ctx.call_id.clone();
+        let model_call_id = ctx
+            .get::<crate::types::tool_call_origin::ModelCallId>()
+            .map(|id| id.0.clone());
 
         // --- Read resources ---
         let (backend, session_folder, env, notification_handle, owner_session_id) = {
@@ -2035,6 +2038,7 @@ impl xai_tool_runtime::Tool for BashTool {
                 output_file,
                 notification_handle: notification_handle.clone(),
                 tool_call_id: tool_call_id.as_str().to_owned(),
+                model_call_id,
                 display_command: display_command.clone(),
                 auto_background_on_timeout: false,
                 foreground_block_budget: None,
@@ -2120,6 +2124,7 @@ impl xai_tool_runtime::Tool for BashTool {
                 output_file: output_file.clone(),
                 notification_handle: notification_handle.clone(),
                 tool_call_id: tool_call_id.as_str().to_owned(),
+                model_call_id,
                 display_command,
                 // Honour `auto_background_on_timeout` regardless of whether the model supplied an explicit `timeout`. The relaxed
                 // semantics matter here: every Shell call carries an explicit `block_until_ms` and the harness's observed behavior is
