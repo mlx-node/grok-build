@@ -44,6 +44,9 @@ struct CatalogState {
     etag: Option<String>,
     /// Gates whether the apply path reselects the default (first real catalog)
     has_fetched_real_catalog: bool,
+    /// The rows are the previous build's: they rule model policy as a fetched catalog does, but a fetch must still
+    /// fill their image flags.
+    image_flags_pending: bool,
     /// `allowed_models` matched nothing; the prompt path blocks instead.
     allowlist_excludes_all: bool,
 }
@@ -168,7 +171,6 @@ impl ModelsManagerBuilder {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn endpoint(mut self, endpoint: Arc<dyn ModelsEndpoint>) -> Self {
         self.endpoint = endpoint;
         self
@@ -236,19 +238,21 @@ impl ModelsManager {
         prefetched_models: Option<IndexMap<String, ModelEntry>>,
         auth_manager: Arc<AuthManager>,
     ) -> Result<Self, String> {
-        Self::from_config_with_cache(
+        Self::from_config_with(
             cfg,
             prefetched_models,
             auth_manager,
             ModelsCacheManager::new(),
+            Arc::new(HttpModelsEndpoint),
         )
     }
 
-    fn from_config_with_cache(
+    fn from_config_with(
         cfg: &config::Config,
         prefetched_models: Option<IndexMap<String, ModelEntry>>,
         auth_manager: Arc<AuthManager>,
         cache: ModelsCacheManager,
+        endpoint: Arc<dyn ModelsEndpoint>,
     ) -> Result<Self, String> {
         let has_session = auth_manager.current_or_expired().is_some();
         let is_session_auth = auth_manager
@@ -261,7 +265,7 @@ impl ModelsManager {
             auth_manager.current_or_expired().as_ref(),
         );
         let mut cached_etag = None;
-        let mut previous_build_rows = false;
+        let mut image_flags_pending = false;
         let prefetched_models = prefetched_models.or_else(|| {
             if let Some(cached) = cache.load_fresh(&scope) {
                 cached_etag = cached.etag;
@@ -275,7 +279,7 @@ impl ModelsManager {
             for entry in models.values_mut() {
                 entry.info.supports_images = None;
             }
-            previous_build_rows = true;
+            image_flags_pending = true;
             Some(models)
         });
         let has_prefetched = prefetched_models.is_some();
@@ -305,10 +309,12 @@ impl ModelsManager {
             cfg.clone(),
         )
         .cache(cache)
+        .endpoint(endpoint)
         .build();
-        if has_prefetched && !previous_build_rows {
+        if has_prefetched {
             let mut cat = mgr.inner.catalog.write();
             cat.has_fetched_real_catalog = true;
+            cat.image_flags_pending = image_flags_pending;
             // With the etag, the first check renews instead of refetching.
             cat.etag = cached_etag;
             mgr.inner
@@ -860,13 +866,13 @@ impl ModelsManager {
                 || {
                     let mgr = mgr.clone();
                     async move {
-                        if mgr.inner.catalog.read().has_fetched_real_catalog {
+                        if !mgr.needs_fetch() {
                             return Ok(());
                         }
 
                         mgr.fetch_and_apply().await;
 
-                        if mgr.inner.catalog.read().has_fetched_real_catalog {
+                        if !mgr.needs_fetch() {
                             Ok(())
                         } else {
                             Err("model catalog fetch returned no models")
@@ -908,13 +914,19 @@ impl ModelsManager {
         });
     }
 
+    /// Whether the catalog still waits for a fetch: none has given one yet, or its image flags are pending.
+    fn needs_fetch(&self) -> bool {
+        let cat = self.inner.catalog.read();
+        !cat.has_fetched_real_catalog || cat.image_flags_pending
+    }
+
     /// One-shot background catalog refresh after readiness; no-op when a fresh disk cache already loaded a real catalog.
     pub fn spawn_background_refresh(&self) {
         self.spawn_background_refresh_inner(self.is_models_fetch_enabled());
     }
 
     fn spawn_background_refresh_inner(&self, remote_fetch_enabled: bool) {
-        if self.inner.catalog.read().has_fetched_real_catalog {
+        if !self.needs_fetch() {
             tracing::debug!(
                 "skipping startup background model refresh: fresh cache already loaded"
             );
@@ -1107,6 +1119,7 @@ impl ModelsManager {
             let mut cat = self.inner.catalog.write();
             let first_real_catalog = !cat.has_fetched_real_catalog;
             cat.has_fetched_real_catalog = true;
+            cat.image_flags_pending = false;
             cat.prefetched = Some(models);
             cat.models = resolve_model_catalog(cfg, cat.prefetched.clone());
             cat.etag = new_etag;

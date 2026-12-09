@@ -1141,17 +1141,16 @@ fn rows_the_previous_build_cached_serve_with_unknown_image_flags_until_a_fetch_r
         Utc::now(),
     );
 
-    let mgr = ModelsManager::from_config_with_cache(&cfg, None, auth_manager, cache).unwrap();
+    let mgr =
+        ModelsManager::from_config_with(&cfg, None, auth_manager, cache, Arc::new(FailingEndpoint))
+            .unwrap();
     let previous = mgr.models().get("grok-previous").cloned();
     assert_eq!(
         previous.map(|entry| entry.info.supports_images),
         Some(None),
         "the previous build's row serves, its image flag unknown"
     );
-    assert!(
-        !mgr.has_fetched_real_catalog(),
-        "a fetch must still replace them"
-    );
+    assert!(mgr.needs_fetch(), "a fetch must still replace them");
     assert!(mgr.inner.catalog.read().etag.is_none());
 
     let mut fresh = make_prefetched(&["grok-fresh"]);
@@ -1160,6 +1159,115 @@ fn rows_the_previous_build_cached_serve_with_unknown_image_flags_until_a_fetch_r
     let models = mgr.models();
     assert!(!models.contains_key("grok-previous"));
     assert_eq!(models["grok-fresh"].info.supports_images, Some(false));
+    assert!(!mgr.needs_fetch());
+}
+/// Answers each fetch with the next reply, then with a failure.
+struct ScriptedEndpoint {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    replies:
+        Arc<parking_lot::Mutex<std::collections::VecDeque<Option<IndexMap<String, ModelEntry>>>>>,
+}
+impl ModelsEndpoint for ScriptedEndpoint {
+    fn fetch_models(
+        &self,
+        _endpoints: config::EndpointsConfig,
+        _auth: Option<GrokAuth>,
+        _fetch_auth: ModelFetchAuth,
+    ) -> ModelsFetchFuture {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let reply = self.replies.lock().pop_front().flatten();
+        Box::pin(async move { reply })
+    }
+}
+/// A manager built from `rows` cached under `scope`, and the Task schema an inheritance-enabled session latches on it.
+async fn latched_from_cache(
+    cfg: &config::Config,
+    scope: &ModelsCacheScope,
+    rows: &IndexMap<String, ModelEntry>,
+    endpoint: Arc<dyn ModelsEndpoint>,
+) -> (
+    ModelsManager,
+    crate::agent::remote_config::task_model_policy::TaskModelPresentation,
+) {
+    use crate::agent::remote_config::task_model_policy::{
+        TaskModelPolicyInputs, latch_task_model_presentation,
+    };
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cache = test_cache_manager(tmp.path());
+    cache.persist(rows, Some("etag-cached"), scope, Utc::now());
+    let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
+    let mgr = ModelsManager::from_config_with(cfg, None, auth_manager, cache, endpoint).unwrap();
+    let inputs = TaskModelPolicyInputs {
+        inheritance: config::Resolved::new(true, config::ConfigSource::Default),
+        remote_fetch_enabled: true,
+        forked_selection: None,
+    };
+    let latched = latch_task_model_presentation(&mgr, &inputs).await;
+    (mgr, latched)
+}
+/// The previous build's rows rule model policy and the Task schema as a fresh catalog does, while the listing is
+/// down; the background fetch for their image flags still runs, and a later fetch that succeeds fills the flags.
+#[tokio::test]
+#[serial]
+async fn rows_the_previous_build_cached_latch_the_task_schema_a_fresh_catalog_latches() {
+    use crate::agent::remote_config::task_model_policy::TaskModelSelection;
+    let cfg = config::Config::default();
+    let scope = resolve_models_cache_scope(
+        &cfg.endpoints,
+        ModelFetchAuth::resolve(&cfg.endpoints, false),
+        None,
+    );
+    let mut rows = make_prefetched(&["grok-cached"]);
+    rows["grok-cached"].info.model_family = Some("xai".to_owned());
+    let (_, fresh) = latched_from_cache(&cfg, &scope, &rows, Arc::new(FailingEndpoint)).await;
+    assert_eq!(fresh.selection, TaskModelSelection::Inherited);
+
+    let mut listed = rows.clone();
+    listed["grok-cached"].info.supports_images = Some(false);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let replies = Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::from([
+        None,
+        Some(listed),
+    ])));
+    let (mgr, latched) = latched_from_cache(
+        &cfg,
+        &previous_models_cache_scope(&scope).expect("this build's mark"),
+        &rows,
+        Arc::new(ScriptedEndpoint {
+            calls: calls.clone(),
+            replies,
+        }),
+    )
+    .await;
+    assert_eq!(
+        latched, fresh,
+        "an inheritance-enabled session latches the Task schema of a fresh catalog"
+    );
+
+    mgr.spawn_background_refresh_inner(true);
+    for _ in 0..500 {
+        if calls.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the fetch for the image flags runs, and the listing is down"
+    );
+    assert_eq!(mgr.models()["grok-cached"].info.supports_images, None);
+    assert_eq!(
+        mgr.task_model_catalog_snapshot(true).authority,
+        CatalogAuthority::Complete
+    );
+
+    mgr.fetch_and_apply_inner(true).await;
+    assert_eq!(
+        mgr.models()["grok-cached"].info.supports_images,
+        Some(false),
+        "a later fetch fills the flag"
+    );
 }
 #[test]
 fn first_apply_refresh_reselects_default_model() {
