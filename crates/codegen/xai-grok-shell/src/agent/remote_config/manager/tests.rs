@@ -500,6 +500,61 @@ fn an_api_base_url_override_keeps_the_text_only_flag_where_requests_still_go_to_
         "no row lists that URL, so it is unknown"
     );
 }
+/// A `[model.<key>]` override that restates the listed route keeps the listed text-only flag in either query
+/// spelling, and the request the row sends reads it.
+#[test]
+fn a_same_route_override_keeps_the_text_only_flag_in_either_query_spelling() {
+    let listed = || {
+        let mut row = make_model_entry("text-slug");
+        row.info.base_url = "http://gw/v1?route=text".to_owned();
+        row.info.supports_images = Some(false);
+        row.api_key = Some("model-key".to_owned());
+        IndexMap::from([("text-key".to_owned(), row)])
+    };
+    for (spelling, table, keeps) in [
+        (
+            "query in query_params",
+            "base_url = \"http://gw/v1\"\nquery_params = { route = \"text\" }",
+            true,
+        ),
+        (
+            "query in base_url",
+            "base_url = \"http://gw/v1/?route=text\"",
+            true,
+        ),
+        ("no query", "base_url = \"http://gw/v1\"", false),
+        (
+            "another query",
+            "base_url = \"http://gw/v1\"\nquery_params = { route = \"vision\" }",
+            false,
+        ),
+    ] {
+        let cfg = config_from_toml(&format!("[model.\"text-key\"]\n{table}"));
+        let row = resolve_model_catalog(&cfg, Some(listed()))["text-key"].clone();
+        assert_eq!(
+            row.info.supports_images,
+            keeps.then_some(false),
+            "{spelling}"
+        );
+        let mgr = test_manager();
+        mgr.insert_test_entry("text-key", row.clone());
+        let sampling = sampling_config_for_model(
+            &row,
+            resolve_credentials(&row, None),
+            None,
+            None,
+            None,
+            None,
+        );
+        let sends_to =
+            xai_grok_sampler::request_base_url(&sampling.base_url, &sampling.query_params);
+        assert_eq!(
+            mgr.route_takes_no_images("text-slug", &sends_to),
+            keeps,
+            "{spelling}: {sends_to}"
+        );
+    }
+}
 #[test]
 fn reasoning_effort_helpers_resolve_wire_name_to_catalog_key() {
     let mgr = test_manager();

@@ -667,19 +667,15 @@ impl ModelsManager {
 
     /// Whether every catalog row that sends `model` (a wire name) to `url` says it takes no images.
     /// No such row, or a silent one, keeps images flowing.
-    /// The flag speaks only for the row's `base_url`, query included; its `api_base_url` is another endpoint the list
-    /// says nothing of, and its `query_params` route a request to a URL no list was read from.
+    /// The flag speaks only for the row's `base_url` with its `query_params`, the URL the list bound it to (an override
+    /// that routes elsewhere drops it); its `api_base_url` is another endpoint the list says nothing of.
     pub(crate) fn route_takes_no_images(&self, model: &str, url: &str) -> bool {
-        let no_query = IndexMap::new();
-        let url = xai_grok_sampler::request_base_url(url, &no_query);
+        let url = xai_grok_sampler::request_base_url(url, &IndexMap::new());
         let cat = self.inner.catalog.read();
         let mut rows = cat
             .models
             .values()
-            .filter(|e| {
-                e.info().has_model_id(model)
-                    && xai_grok_sampler::request_base_url(&e.info().base_url, &no_query) == url
-            })
+            .filter(|e| e.info().has_model_id(model) && e.info().route() == url)
             .peekable();
         rows.peek().is_some() && rows.all(|e| e.info().supports_images == Some(false))
     }
