@@ -11,8 +11,8 @@ use xai_acp_lib::acp;
 use super::{
     HttpModelsEndpoint, ModelFetchAuth, ModelsCacheManager, ModelsCacheScope, ModelsEndpoint,
     allowlist_excludes_all_message, allowlist_matches_nothing, available_models,
-    is_campaign_only_flip, models_fetch_enabled, resolve_catalog_key, resolve_default_model,
-    previous_models_cache_scope, resolve_model_catalog, resolve_models_cache_scope,
+    is_campaign_only_flip, models_fetch_enabled, previous_models_cache_scope, resolve_catalog_key,
+    resolve_default_model, resolve_model_catalog, resolve_models_cache_scope,
     task_model_error_for_catalog, validate_selectable,
 };
 use crate::agent::config::{self, ModelEntry, resolve_credentials, sampling_config_for_model};
