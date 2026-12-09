@@ -1170,11 +1170,12 @@ fn rows_the_previous_build_cached_serve_with_unknown_image_flags_until_a_fetch_r
     assert!(mgr.reads_extra_body_effort("grok-fresh", "http://gw/v1"));
     assert!(!mgr.needs_fetch());
 }
+type ScriptedReplies =
+    Arc<parking_lot::Mutex<std::collections::VecDeque<Option<IndexMap<String, ModelEntry>>>>>;
 /// Answers each fetch with the next reply, then with a failure.
 struct ScriptedEndpoint {
     calls: Arc<std::sync::atomic::AtomicUsize>,
-    replies:
-        Arc<parking_lot::Mutex<std::collections::VecDeque<Option<IndexMap<String, ModelEntry>>>>>,
+    replies: ScriptedReplies,
 }
 impl ModelsEndpoint for ScriptedEndpoint {
     fn fetch_models(

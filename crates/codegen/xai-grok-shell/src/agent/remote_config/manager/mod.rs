@@ -915,7 +915,7 @@ impl ModelsManager {
         });
     }
 
-    /// Whether the catalog still waits for a fetch: none has given one yet, or its rows' route capabilities.
+    /// Whether the catalog still waits for a fetch: none has given one yet, or its rows' route capabilities are pending.
     fn needs_fetch(&self) -> bool {
         let cat = self.inner.catalog.read();
         !cat.has_fetched_real_catalog || cat.route_capabilities_pending
