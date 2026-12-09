@@ -1004,7 +1004,12 @@ async fn load_listing(
     lister: &MockInferenceServer,
     models_base: &MockInferenceServer,
 ) {
-    for row in fetch_catalog(format!("{}/models", lister.url()), models_base.url()).await {
+    load_rows(actor, format!("{}/models", lister.url()), models_base.url()).await;
+}
+
+/// Loads the rows `/models` at `list_url` gives, for requests to `models_base_url`, into the session.
+async fn load_rows(actor: &SessionActor, list_url: String, models_base_url: String) {
+    for row in fetch_catalog(list_url, models_base_url).await {
         let key = row.id.clone().unwrap_or_else(|| row.model.clone());
         actor.models_manager.insert_test_entry(
             key,
@@ -1053,6 +1058,43 @@ async fn a_flag_listed_by_another_endpoint_leaves_images_in() {
             assert_images(&bodies[0], "a list from another endpoint");
             assert_no_image(&bodies[1], "the endpoint's own list");
             assert_no_image(&bodies[2], "a row bound to the endpoint by its baseUrl");
+        })
+        .await;
+}
+
+/// A list read with a routing query speaks for the URL with that query. Rows that name no `baseUrl` keep their
+/// flag when requests go to that URL, in either spelling, and read unknown when requests go to the URL without it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_listing_read_with_a_query_binds_its_flags_to_that_query() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let server = MockInferenceServer::start_with_models(vec![
+                xai_grok_test_support::MockModelEntry::new(LISTED).with_supports_images(false),
+            ])
+            .await
+            .expect("mock inference server");
+            let (actor, _) = actor_on(&server).await;
+            seed_history(&actor, &[USER_IMAGE]);
+            let list_url = format!("{}/models?route=text", server.url());
+            let routed = format!("{}?route=text", server.url());
+
+            load_rows(&actor, list_url.clone(), routed.clone()).await;
+            for (base_url, query) in [
+                (routed.clone(), &[][..]),
+                (server.url(), &[("route", "text")][..]),
+            ] {
+                let (sent_query, body) =
+                    routed_turn(&actor, &server, LISTED, base_url.clone(), query).await;
+                assert_eq!(sent_query.as_deref(), Some("route=text"), "{base_url}");
+                assert_no_image(&body, &format!("the URL the list was read at ({base_url})"));
+            }
+
+            load_rows(&actor, list_url, server.url()).await;
+            let (sent_query, body) = routed_turn(&actor, &server, LISTED, server.url(), &[]).await;
+            assert_eq!(sent_query, None);
+            assert_images(&body, "the URL without the list's query");
+            assert_eq!(server.request_count_for("/v1/models"), 2);
         })
         .await;
 }

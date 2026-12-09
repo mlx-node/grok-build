@@ -5,6 +5,7 @@ use crate::remote::client::{
     BackendError, FetchModelsResult, parse_remote_model_value, row_base_url,
 };
 use crate::remote::model_source::ModelSource;
+use indexmap::IndexMap;
 use serde::Deserialize;
 use xai_grok_login::GrokAuth;
 use xai_grok_login::backend::{ActiveAuthBackend, AuthBackend};
@@ -104,7 +105,7 @@ impl ModelSource for OaiModelSource {
             && served_base_url
                 == reqwest::Url::parse(&self.inference_base_url)
                     .ok()
-                    .map(|url| url.as_str().trim_end_matches('/').to_owned());
+                    .map(|url| xai_grok_sampler::request_base_url(url.as_str(), &IndexMap::new()));
         let mut models = Vec::with_capacity(models_response.data.len());
         for (idx, value) in models_response.data.into_iter().enumerate() {
             match parse_remote_model_value(&value, &self.inference_base_url) {
@@ -139,12 +140,26 @@ fn list_fetch_api_key(auth: Option<&GrokAuth>) -> Result<String, BackendError> {
             BackendError::Auth("No API key for custom models endpoint. Set XAI_API_KEY.".into())
         })
 }
-/// `url` without its trailing `/models`, else `None`.
+/// `url` without the `/models` its path ends in, query kept, as [`xai_grok_sampler::request_base_url`] spells it;
+/// else `None`. The rest stays as written, as the sampler sends a configured URL.
 fn list_base_url(url: &str) -> Option<String> {
-    url.trim_end_matches('/')
-        .strip_suffix("/models")
-        .map(|base| base.trim_end_matches('/').to_owned())
-        .filter(|base| !base.is_empty())
+    let url = url.split_once('#').map_or(url, |(url, _fragment)| url);
+    let (path, query) = match url.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (url, None),
+    };
+    let base = path
+        .trim_end_matches('/')
+        .strip_suffix("/models")?
+        .trim_end_matches('/');
+    if base.is_empty() {
+        return None;
+    }
+    let base = match query {
+        Some(query) => format!("{base}?{query}"),
+        None => base.to_owned(),
+    };
+    Some(xai_grok_sampler::request_base_url(&base, &IndexMap::new()))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EndpointAuth {
@@ -229,7 +244,20 @@ mod tests {
                 "http://127.0.0.1:8080/v1/models/",
                 Some("http://127.0.0.1:8080/v1"),
             ),
+            (
+                "http://127.0.0.1:8080/v1/models?route=text",
+                Some("http://127.0.0.1:8080/v1?route=text"),
+            ),
+            (
+                "http://127.0.0.1:8080/v1/models/?route=text#top",
+                Some("http://127.0.0.1:8080/v1?route=text"),
+            ),
+            (
+                "http://LOCALHOST:8080/v1/models",
+                Some("http://LOCALHOST:8080/v1"),
+            ),
             ("https://models.acme.com/catalog.json", None),
+            ("https://models.acme.com/catalog?of=/models", None),
             ("/models", None),
         ] {
             let endpoint = ListModelsEndpoint {
