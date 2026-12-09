@@ -554,20 +554,17 @@ impl ModelsManager {
     }
 
     /// mlx-node fork: whether `url` reads the effort of a Messages request for `model` from `extra_body.reasoning_effort`.
-    /// Only when `url` itself, query included, listed `model` as an mlx-node engine row with levels; any other endpoint
-    /// answers 400 to the field.
+    /// Only when `url` itself, query included, served the list (after redirects) that names `model` as an mlx-node
+    /// engine row with levels; any other endpoint answers 400 to the field.
     pub(crate) fn reads_extra_body_effort(&self, model: &str, url: &str) -> bool {
-        let no_query = IndexMap::new();
-        let url = xai_grok_sampler::request_base_url(url, &no_query);
+        let url = config::route_key(url);
         self.inner.catalog.read().models.values().any(|e| {
             e.info.extra_body_reasoning_effort
                 && e.info.has_model_id(model)
                 && e.info
                     .discovery_base_url
                     .as_deref()
-                    .is_some_and(|listed_at| {
-                        xai_grok_sampler::request_base_url(listed_at, &no_query) == url
-                    })
+                    .is_some_and(|listed_at| config::route_key(listed_at) == url)
         })
     }
 

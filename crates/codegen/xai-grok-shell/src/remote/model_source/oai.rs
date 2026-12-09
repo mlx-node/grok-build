@@ -100,7 +100,6 @@ impl ModelSource for OaiModelSource {
             models_response.data.len(),
             self.endpoint.url
         );
-        let discovery_base_url = self.endpoint.base_url();
         let lists_inference_base = served_base_url.is_some()
             && served_base_url
                 == reqwest::Url::parse(&self.inference_base_url)
@@ -114,7 +113,7 @@ impl ModelSource for OaiModelSource {
                     if !lists_inference_base && value.as_object().and_then(row_base_url).is_none() {
                         model.supports_images = None;
                     }
-                    model.discovery_base_url.clone_from(&discovery_base_url);
+                    model.discovery_base_url.clone_from(&served_base_url);
                     models.push(model);
                 }
                 None => {
@@ -171,10 +170,6 @@ struct ListModelsEndpoint {
     auth: EndpointAuth,
 }
 impl ListModelsEndpoint {
-    /// The base URL this list belongs to.
-    fn base_url(&self) -> Option<String> {
-        list_base_url(&self.url)
-    }
     fn from_endpoints(endpoints: &EndpointsConfig, fetch_auth: ModelFetchAuth) -> Self {
         let url = crate::agent::remote_config::effective_models_list_url(endpoints, fetch_auth);
         let auth = if endpoints.has_custom_endpoint() || fetch_auth == ModelFetchAuth::ApiKey {
@@ -260,12 +255,81 @@ mod tests {
             ("https://models.acme.com/catalog?of=/models", None),
             ("/models", None),
         ] {
-            let endpoint = ListModelsEndpoint {
-                url: url.to_owned(),
-                auth: EndpointAuth::ApiKey,
-            };
-            assert_eq!(endpoint.base_url().as_deref(), base, "{url}");
+            assert_eq!(list_base_url(url).as_deref(), base, "{url}");
         }
+    }
+    /// The rows a real list fetch from `list_url` gives when requests go to `models_base_url`, in a catalog.
+    async fn listed_catalog(
+        list_url: String,
+        models_base_url: String,
+    ) -> crate::agent::remote_config::ModelsManager {
+        let endpoints = EndpointsConfig::from_config_value(
+            &toml::from_str(&format!(
+                "[endpoints]\nmodels_list_url = \"{list_url}\"\nmodels_base_url = \"{models_base_url}\""
+            ))
+            .expect("endpoints toml"),
+        );
+        let rows = tokio::task::spawn_blocking(move || {
+            OaiModelSource::new(&endpoints, ModelFetchAuth::CustomEndpoint).fetch(None)
+        })
+        .await
+        .expect("fetch task")
+        .expect("the list fetch succeeds")
+        .models;
+        let catalog = crate::agent::remote_config::ModelsManager::default();
+        for row in rows {
+            catalog.insert_test_entry(
+                row.model.clone(),
+                crate::agent::config::ModelEntry::from_config_entry(&row),
+            );
+        }
+        catalog
+    }
+    /// A list request redirected to another route is that route's list: its mlx-node rows read `extra_body` there and
+    /// say nothing of the route the list was asked at. With no redirect the listed URL reads in any spelling.
+    #[tokio::test]
+    async fn a_redirected_listing_reads_extra_body_only_on_the_route_that_served_it() {
+        use xai_grok_test_support::{MockInferenceServer, MockModelEntry, ScriptedResponse};
+        let server = MockInferenceServer::start_with_models(vec![
+            MockModelEntry::new("mlx-row")
+                .with_api_backend("messages")
+                .with_owned_by("mlx-node")
+                .with_reasoning_efforts(vec![
+                    serde_json::json!({ "value": "high", "label": "High", "default": true }),
+                ]),
+        ])
+        .await
+        .expect("mock server");
+        let mut redirect = ScriptedResponse::text(302, "");
+        redirect.headers.push((
+            "location".to_owned(),
+            format!("{}/models?route=mlx", server.url()),
+        ));
+        server.enqueue_response("/v1/models", redirect);
+        let asked = format!("{}?route=text", server.url());
+
+        let catalog =
+            listed_catalog(format!("{}/models?route=text", server.url()), asked.clone()).await;
+        assert_eq!(
+            server.request_count_for("/v1/models"),
+            2,
+            "the list request was redirected"
+        );
+        assert!(
+            !catalog.reads_extra_body_effort("mlx-row", &asked),
+            "the route the list was asked at"
+        );
+        assert!(
+            catalog.reads_extra_body_effort("mlx-row", &format!("{}?route=mlx", server.url())),
+            "the route that served the list"
+        );
+
+        let spelled = server.url().replacen("http://", "HTTP://", 1);
+        let catalog = listed_catalog(format!("{spelled}/models"), spelled.clone()).await;
+        assert!(
+            catalog.reads_extra_body_effort("mlx-row", &spelled),
+            "the configured spelling of the URL that served the list"
+        );
     }
     #[test]
     #[serial_test::serial]

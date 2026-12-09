@@ -3035,7 +3035,8 @@ pub struct ModelEntryConfig {
     /// mlx-node fork: the row is an mlx-node engine's and lists `reasoningEfforts`, so that engine reads the effort from `extra_body.reasoning_effort`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub extra_body_reasoning_effort: bool,
-    /// The base URL whose `/models` listed this row; `None` for rows from anywhere else.
+    /// The base URL whose `/models` listed this row, query included: the one that served the list after redirects.
+    /// `None` for rows from anywhere else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery_base_url: Option<String>,
     /// The id to send for each effort, empty unless the backend spells the effort into the model id.
@@ -3620,6 +3621,16 @@ impl ModelInfo {
     pub(crate) fn route(&self) -> String {
         xai_grok_sampler::request_base_url(&self.base_url, &self.query_params)
     }
+}
+/// `url`, a URL before its path ([`xai_grok_sampler::request_base_url`]), as the request line spells it: a list URL the
+/// client read after redirects is parsed (host case, default port) and a configured one is not.
+pub(crate) fn route_key(url: &str) -> String {
+    let url = xai_grok_sampler::request_base_url(url, &IndexMap::new());
+    reqwest::Url::parse(&url).map_or(url, |parsed| {
+        parsed.as_str().trim_end_matches('/').to_owned()
+    })
+}
+impl ModelInfo {
     /// Whether `id` is one of the ids this model sends: its own, or the one it uses at some effort.
     pub(crate) fn has_model_id(&self, id: &str) -> bool {
         self.model == id || self.variants.iter().any(|variant| variant.model_id == id)
