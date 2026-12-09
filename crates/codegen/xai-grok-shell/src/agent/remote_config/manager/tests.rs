@@ -1645,7 +1645,7 @@ async fn overlapping_fetches_end_on_the_one_sent_last_with_its_own_etag() {
     let ModelsPrefetch::Fetched(write) = race.fetched(&["grok-stored"]) else {
         unreachable!("a fresh fetch");
     };
-    assert_eq!(write.store().0, Persisted::Written);
+    assert_eq!(write.store(), Persisted::Written);
     let reread = super::super::catalog_cache::fetch_catalog(
         &race.cache,
         &race.mgr.cache_scope(),
@@ -1661,7 +1661,7 @@ async fn overlapping_fetches_end_on_the_one_sent_last_with_its_own_etag() {
     );
 }
 /// A background fetch that read the cache before a newer catalog for its scope landed, from a fetch or a disk reload,
-/// changes neither the disk nor memory; and a fetch the disk refuses as older never reaches memory.
+/// changes neither the disk nor memory; and a fetch the disk refuses as older gives way to the disk's newer rows.
 #[tokio::test]
 #[serial]
 async fn a_fetch_older_than_the_live_catalog_changes_neither_disk_nor_memory() {
@@ -1686,7 +1686,7 @@ async fn a_fetch_older_than_the_live_catalog_changes_neither_disk_nor_memory() {
     let ModelsPrefetch::Fetched(write) = race.fetched(&["grok-newer"]) else {
         unreachable!("a fresh fetch");
     };
-    assert_eq!(write.store().0, Persisted::Written);
+    assert_eq!(write.store(), Persisted::Written);
     race.mgr.reload_from_disk_cache().await;
     race.land(late).await;
     assert_eq!(race.disk(), catalog(&["grok-newer"]));
@@ -1706,8 +1706,7 @@ async fn a_fetch_older_than_the_live_catalog_changes_neither_disk_nor_memory() {
     );
     race.land(late).await;
     assert_eq!(race.disk(), catalog(&["grok-elsewhere"]));
-    assert_eq!(race.memory(), None, "the disk refused the rows");
-    assert!(race.mgr.needs_fetch());
+    assert_eq!(race.memory(), race.disk(), "the disk refused the rows");
 }
 /// A fetch whose cache write fails still serves its rows, while the cache keeps the older entry it held: a disk reload
 /// never puts the older rows back, and a response whose ETag matches the new rows writes them again instead of renewing
@@ -1792,7 +1791,7 @@ async fn an_etag_match_renews_only_the_rows_it_matched() {
         let mgr = race.mgr.clone();
         let cache = race.cache.clone();
         move || {
-            assert_eq!(b.store().0, Persisted::Written);
+            assert_eq!(b.store(), Persisted::Written);
             reload_from(&mgr, &cache);
         }
     }));
@@ -1860,7 +1859,7 @@ async fn a_held_cache_read_leaves_the_event_loop_free() {
     let ModelsPrefetch::Fetched(write) = race.fetched(&["grok-held"]) else {
         unreachable!("a fresh fetch");
     };
-    assert_eq!(write.store().0, Persisted::Written);
+    assert_eq!(write.store(), Persisted::Written);
     let bytes = std::fs::read(&race.cache.path).unwrap();
     std::fs::remove_file(&race.cache.path).unwrap();
     // A FIFO holds the reload's read until its writer sends the rows and closes.
@@ -1901,6 +1900,151 @@ async fn a_held_cache_read_leaves_the_event_loop_free() {
 
     assert!(ran_while_held, "a task waited on the cache read");
     assert_eq!(race.memory(), catalog(&["grok-held"]));
+}
+/// A FIFO in place of the cache file: the first open for reading waits until `release` sends, then reads `bytes`.
+#[cfg(unix)]
+struct HeldCacheFile {
+    held: tokio::sync::oneshot::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+    holder: std::thread::JoinHandle<()>,
+}
+#[cfg(unix)]
+impl HeldCacheFile {
+    fn new(cache: &ModelsCacheManager, bytes: Vec<u8>) -> Self {
+        nix::unistd::mkfifo(&cache.path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let (held_tx, held) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn({
+            let path = cache.path.clone();
+            move || {
+                use std::io::Write;
+                let mut fifo = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+                let _ = held_tx.send(());
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+                fifo.write_all(&bytes).unwrap();
+            }
+        });
+        Self {
+            held,
+            release,
+            holder,
+        }
+    }
+
+    /// Waits until a reader opened the file.
+    async fn reached(&mut self) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), &mut self.held)
+            .await
+            .expect("nothing read the cache file")
+            .unwrap();
+    }
+
+    fn release(self) {
+        let _ = self.release.send(());
+        self.holder.join().unwrap();
+    }
+}
+/// A model override for `grok-held`.
+#[cfg(unix)]
+const RENAME_HELD: &str = r#"
+    [model.grok-held]
+    name = "Reloaded"
+"#;
+/// A config reload of `toml`, which must land while the cache file is held.
+#[cfg(unix)]
+async fn reload_config_while_held(mgr: &ModelsManager, toml: &str, what: &str) {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        mgr.apply_config(config_from_toml(toml)),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the config reload waited on the held {what}"));
+}
+/// A store of `grok-held`, whose cache file is then held for the next read.
+#[cfg(unix)]
+fn held_stored_catalog() -> (CatalogRace, HeldCacheFile) {
+    let race = CatalogRace::new();
+    let ModelsPrefetch::Fetched(write) = race.fetched(&["grok-held"]) else {
+        unreachable!("a fresh fetch");
+    };
+    assert_eq!(write.store(), Persisted::Written);
+    let bytes = std::fs::read(&race.cache.path).unwrap();
+    std::fs::remove_file(&race.cache.path).unwrap();
+    let file = HeldCacheFile::new(&race.cache, bytes);
+    (race, file)
+}
+/// A cache write the home volume holds up holds up only other cache writes: its rows serve at once, a config reload
+/// lands while it waits, and so do a fetch sent after it; once the write ends, disk and memory hold the rows sent last.
+/// A held disk-cache reload holds up no config reload either: its rows land under the reloaded config, and not at all
+/// when the reload moved the list to another endpoint.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+#[serial]
+async fn a_held_cache_file_holds_up_no_config_reload() {
+    let race = CatalogRace::new();
+    let held = race.fetched(&["grok-held"]);
+    let newer = race.fetched(&["grok-newer"]);
+    let mut file = HeldCacheFile::new(&race.cache, Vec::new());
+    let (gate, retry) = race.begin(true, held).await;
+    gate.notify_one();
+    file.reached().await;
+    assert_eq!(
+        race.memory(),
+        catalog(&["grok-held"]),
+        "the rows serve while their write waits"
+    );
+    reload_config_while_held(&race.mgr, RENAME_HELD, "cache write").await;
+    assert_eq!(
+        race.mgr.models()["grok-held"].info.name.as_deref(),
+        Some("Reloaded")
+    );
+    let newer = race.begin(false, newer).await;
+    newer.0.notify_one();
+    for _ in 0..500 {
+        if race.memory() == catalog(&["grok-newer"]) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        race.memory(),
+        catalog(&["grok-newer"]),
+        "a fetch sent later serves while the older write waits"
+    );
+    file.release();
+    retry.expect("the retry").await.unwrap();
+    race.land(newer).await;
+    assert_eq!(race.disk(), catalog(&["grok-newer"]));
+    assert_eq!(race.memory(), race.disk());
+
+    for (toml, rows) in [
+        (RENAME_HELD, catalog(&["grok-held"])),
+        (
+            r#"
+                [endpoints]
+                models_list_url = "http://127.0.0.1:9/v1/models"
+            "#,
+            None,
+        ),
+    ] {
+        let (race, mut file) = held_stored_catalog();
+        let reload = tokio::spawn({
+            let mgr = race.mgr.clone();
+            async move { mgr.reload_from_disk_cache().await }
+        });
+        file.reached().await;
+        reload_config_while_held(&race.mgr, toml, "cache read").await;
+        file.release();
+        reload.await.unwrap();
+        assert_eq!(race.memory(), rows, "{toml}");
+        if rows.is_some() {
+            assert_eq!(
+                race.mgr.models()["grok-held"].info.name.as_deref(),
+                Some("Reloaded"),
+                "the reloaded rows resolve against the reloaded config"
+            );
+        }
+    }
 }
 #[test]
 fn first_apply_refresh_reselects_default_model() {

@@ -34,9 +34,14 @@ pub(crate) struct ModelsCacheWrite<E> {
     cache: ModelsCacheManager<E>,
 }
 
-impl<E> ModelsCacheWrite<E> {
-    pub(crate) fn fetched(&self) -> FetchStamp {
-        self.fetched
+impl<E: Clone> ModelsCacheWrite<E> {
+    /// The fetched rows, their ETag and stamp, as a read of the entry this write stores would give them.
+    pub(crate) fn rows(&self) -> CacheResult<E> {
+        CacheResult {
+            models: self.models.clone(),
+            etag: self.etag.clone(),
+            fetched: self.fetched,
+        }
     }
 
     /// The fetched catalog without persisting it.
@@ -60,20 +65,14 @@ where
         self.models
     }
 
-    /// Writes the rows, their ETag and their fetch time to the cache, and hands them back with what the write did.
-    pub(crate) fn store(self) -> (Persisted, CacheResult<E>) {
-        let persisted = self.cache.persist(
+    /// Writes the rows, their ETag and their fetch time to the cache.
+    pub(crate) fn store(self) -> Persisted {
+        self.cache.persist(
             &self.models,
             self.etag.as_deref(),
             &self.scope,
             self.fetched,
-        );
-        let rows = CacheResult {
-            models: self.models,
-            etag: self.etag,
-            fetched: self.fetched,
-        };
-        (persisted, rows)
+        )
     }
 }
 

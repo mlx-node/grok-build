@@ -62,8 +62,9 @@ struct CatalogStamp {
 
 struct Inner {
     catalog: RwLock<CatalogState>,
-    /// Held by a config reload, a disk-cache reload, and a fetch commit across its disk write: each reads the config
-    /// and the rows and writes the catalog as one. Async, so a slow disk never holds the event loop.
+    /// Held by a config reload, a disk-cache reload and a fetch commit while each reads the config and the rows and
+    /// writes the catalog as one. Never held across disk I/O: cache reads and writes run outside it, and what they
+    /// found is checked against the rows in use once they end.
     catalog_update: tokio::sync::Mutex<()>,
     current_model_id: RwLock<acp::ModelId>,
     current_reasoning_effort: RwLock<Option<ReasoningEffort>>,
@@ -805,7 +806,12 @@ impl ModelsManager {
         let Some(stamp) = stamp.filter(|stamp| stamp.scope == self.cache_scope()) else {
             return;
         };
-        if self.inner.cache.renew_ttl(&stamp.scope, stamp.fetched).await {
+        if self
+            .inner
+            .cache
+            .renew_ttl(&stamp.scope, stamp.fetched)
+            .await
+        {
             return;
         }
         let rows = {
@@ -861,16 +867,28 @@ impl ModelsManager {
     }
 
     /// Hot-reload the catalog from `~/.grok/models_cache.json` after an external write (config-watcher detected).
-    /// The update lock is fair, so a config reload that asked for it first still lands first.
+    /// The file is read before the update lock is taken; the rows apply only if the endpoint and login they were read
+    /// for are still current, and only over rows in use that are not newer.
     pub(crate) async fn reload_from_disk_cache(&self) {
-        let _update = self.inner.catalog_update.lock().await;
         let cache = self.inner.cache.clone();
         let scope = self.cache_scope();
         let read_scope = scope.clone();
-        match tokio::task::spawn_blocking(move || cache.load_fresh(&read_scope)).await {
-            Ok(cached) => self.apply_disk_cache(scope, cached),
-            Err(error) => tracing::warn!(%error, "models cache reload did not finish"),
+        let cached = match tokio::task::spawn_blocking(move || cache.load_fresh(&read_scope)).await
+        {
+            Ok(cached) => cached,
+            Err(error) => {
+                tracing::warn!(%error, "models cache reload did not finish");
+                return;
+            }
+        };
+        let _update = self.inner.catalog_update.lock().await;
+        if self.cache_scope() != scope {
+            tracing::debug!(
+                "models cache reload dropped: the endpoint or login changed while it read"
+            );
+            return;
         }
+        self.apply_disk_cache(scope, cached);
     }
 
     fn apply_disk_cache(&self, scope: ModelsCacheScope, cached: Option<CacheResult>) {
@@ -1216,60 +1234,62 @@ impl ModelsManager {
         )
     }
 
-    /// Writes rows fetched under `scope` to the disk cache, then publishes them with the ETag their response carried,
-    /// against the config current now. Rows are dropped before either write when a reload left their endpoint or login,
-    /// or the rows in use for `scope` come from a fetch sent after theirs; rows the disk refuses as older than its own
-    /// never reach memory. Rows whose write failed are published all the same; the cache keeps its older entry, which
-    /// [`Self::renew_cached_rows`] does not renew and a disk reload does not apply. A dropped fetch leaves the catalog
-    /// needing the next one.
+    /// Publishes rows fetched under `scope` with the ETag their response carried, against the config current now, then
+    /// writes them to the disk cache. Rows are dropped before either when a reload left their endpoint or login, or the
+    /// rows in use for `scope` come from a fetch sent after theirs; a dropped fetch leaves the catalog needing the next
+    /// one. The write runs after the update lock is released, so a slow disk holds up only other cache writes; what it
+    /// did counts only while these rows are still in use. Rows whose write failed keep serving while the cache keeps its
+    /// older entry, which [`Self::renew_cached_rows`] does not renew and a disk reload does not apply; rows the disk
+    /// refuses for a newer entry give way to that entry.
     async fn commit_fetch(
         &self,
         scope: &ModelsCacheScope,
         fetched: ModelsPrefetch<ModelEntry>,
     ) -> bool {
-        let _update = self.inner.catalog_update.lock().await;
-        let rows = match fetched {
+        let (rows, write) = match fetched {
             ModelsPrefetch::Unavailable => {
                 self.note_failed_fetch();
                 return false;
             }
-            ModelsPrefetch::Cached(rows) => {
-                if !self.fetch_is_current(scope, rows.fetched) {
-                    return false;
-                }
-                rows
-            }
-            ModelsPrefetch::Fetched(write) => {
-                if !self.fetch_is_current(scope, write.fetched()) {
-                    return false;
-                }
-                match tokio::task::spawn_blocking(move || write.store()).await {
-                    Ok((Persisted::Written, rows)) => rows,
-                    Ok((Persisted::IoFailed, rows)) => {
-                        tracing::warn!(
-                            "model catalog fetch kept in memory only: its disk cache write failed"
-                        );
-                        rows
-                    }
-                    Ok((Persisted::NewerOnDisk, _)) => {
-                        tracing::info!(
-                            "model catalog fetch dropped: the disk cache holds a newer one"
-                        );
-                        return false;
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "model catalog fetch dropped: its disk write did not finish");
-                        return false;
-                    }
-                }
-            }
+            ModelsPrefetch::Cached(rows) => (rows, None),
+            ModelsPrefetch::Fetched(write) => (write.rows(), Some(write)),
         };
         let stamp = CatalogStamp {
             scope: scope.clone(),
             fetched: rows.fetched,
         };
-        let cfg = self.inner.cfg.read().clone();
-        self.apply_catalog(&cfg, rows.models, rows.etag, Some(stamp));
+        {
+            let _update = self.inner.catalog_update.lock().await;
+            if !self.fetch_is_current(scope, rows.fetched) {
+                return false;
+            }
+            let cfg = self.inner.cfg.read().clone();
+            self.apply_catalog(&cfg, rows.models, rows.etag, Some(stamp.clone()));
+        }
+        let Some(write) = write else {
+            return true;
+        };
+        let persisted = tokio::task::spawn_blocking(move || write.store())
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "models cache write did not finish");
+                Persisted::IoFailed
+            });
+        if self.inner.catalog.read().stamp.as_ref() != Some(&stamp) {
+            return true;
+        }
+        match persisted {
+            Persisted::Written => {}
+            Persisted::IoFailed => {
+                tracing::warn!(
+                    "model catalog fetch kept in memory only: its disk cache write failed"
+                )
+            }
+            Persisted::NewerOnDisk => {
+                tracing::info!("model catalog fetch gives way to the newer one in the disk cache");
+                self.reload_from_disk_cache().await;
+            }
+        }
         true
     }
 
