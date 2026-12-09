@@ -810,7 +810,10 @@ impl SamplingClient {
     fn reads_extra_body_effort(&self, request: &ConversationRequest) -> bool {
         request.reasoning_effort.is_some()
             && self.extra_body_effort_gate.as_ref().is_some_and(|gate| {
-                gate.reads_extra_body_effort(request.model.as_deref().unwrap_or(""), &self.base_url)
+                gate.reads_extra_body_effort(
+                    request.model.as_deref().unwrap_or(""),
+                    &self.endpoint.base(),
+                )
             })
     }
 
@@ -2851,7 +2854,7 @@ mod tests {
         assert!(std::str::from_utf8(&body).unwrap().contains(&input));
     }
 
-    /// Says yes for one model at any base URL, and records every `(model, base_url)` it was asked about.
+    /// Says yes for one model at any URL, and records every `(model, url)` it was asked about.
     #[derive(Debug)]
     struct OneModelGate {
         model: &'static str,
@@ -2859,11 +2862,11 @@ mod tests {
     }
 
     impl crate::config::ExtraBodyEffortGate for OneModelGate {
-        fn reads_extra_body_effort(&self, model: &str, base_url: &str) -> bool {
+        fn reads_extra_body_effort(&self, model: &str, url: &str) -> bool {
             self.asked
                 .lock()
                 .unwrap()
-                .push((model.to_owned(), base_url.to_owned()));
+                .push((model.to_owned(), url.to_owned()));
             model == self.model
         }
     }
@@ -2979,6 +2982,24 @@ mod tests {
                     "streaming={streaming} {effort:?}: only extra_body differs"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_extra_body_gate_is_asked_with_the_url_requests_go_to() {
+        use xai_grok_sampling_types::ReasoningEffort as E;
+        for streaming in [false, true] {
+            let (config, gate) = gated("test-model");
+            let config = SamplerConfig {
+                query_params: IndexMap::from([("route".to_owned(), "text".to_owned())]),
+                ..config
+            };
+            let (_, base_url) = capture_messages_body(config, streaming, None, Some(E::Low)).await;
+            assert_eq!(
+                *gate.asked.lock().unwrap(),
+                [("test-model".to_owned(), format!("{base_url}?route=text"))],
+                "streaming={streaming}: the query rides in query_params"
+            );
         }
     }
 

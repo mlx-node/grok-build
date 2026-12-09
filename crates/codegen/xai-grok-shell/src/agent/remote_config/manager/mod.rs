@@ -553,17 +553,21 @@ impl ModelsManager {
         .unwrap_or(false)
     }
 
-    /// mlx-node fork: whether `base_url` reads the effort of a Messages request for `model` from `extra_body.reasoning_effort`.
-    /// Only when `base_url` itself listed `model` as an mlx-node engine row with levels; any other endpoint answers 400 to the field.
-    pub(crate) fn reads_extra_body_effort(&self, model: &str, base_url: &str) -> bool {
-        let base_url = base_url.trim_end_matches('/');
+    /// mlx-node fork: whether `url` reads the effort of a Messages request for `model` from `extra_body.reasoning_effort`.
+    /// Only when `url` itself, query included, listed `model` as an mlx-node engine row with levels; any other endpoint
+    /// answers 400 to the field.
+    pub(crate) fn reads_extra_body_effort(&self, model: &str, url: &str) -> bool {
+        let no_query = IndexMap::new();
+        let url = xai_grok_sampler::request_base_url(url, &no_query);
         self.inner.catalog.read().models.values().any(|e| {
             e.info.extra_body_reasoning_effort
                 && e.info.has_model_id(model)
                 && e.info
                     .discovery_base_url
                     .as_deref()
-                    .is_some_and(|listed_at| listed_at.trim_end_matches('/') == base_url)
+                    .is_some_and(|listed_at| {
+                        xai_grok_sampler::request_base_url(listed_at, &no_query) == url
+                    })
         })
     }
 
@@ -1219,8 +1223,8 @@ impl std::fmt::Debug for CatalogExtraBodyEffortGate {
 }
 
 impl xai_grok_sampler::ExtraBodyEffortGate for CatalogExtraBodyEffortGate {
-    fn reads_extra_body_effort(&self, model: &str, base_url: &str) -> bool {
-        self.0.reads_extra_body_effort(model, base_url)
+    fn reads_extra_body_effort(&self, model: &str, url: &str) -> bool {
+        self.0.reads_extra_body_effort(model, url)
     }
 }
 

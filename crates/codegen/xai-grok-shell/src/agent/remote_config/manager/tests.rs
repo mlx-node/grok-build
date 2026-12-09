@@ -555,6 +555,30 @@ fn a_same_route_override_keeps_the_text_only_flag_in_either_query_spelling() {
         );
     }
 }
+/// An mlx-node row's `extra_body` effort speaks for the URL whose list it came from, query included, in any spelling.
+#[test]
+fn the_extra_body_effort_reads_the_listed_url_query_included() {
+    let mgr = test_manager();
+    let row = |listed_at: &str| {
+        let mut entry = make_model_entry("mlx-row");
+        entry.info.extra_body_reasoning_effort = true;
+        entry.info.discovery_base_url = Some(listed_at.to_owned());
+        entry
+    };
+    mgr.insert_test_entry("mlx-row", row("http://gw/v1?route=text"));
+    assert!(mgr.reads_extra_body_effort("mlx-row", "http://gw/v1?route=text"));
+    assert!(
+        mgr.reads_extra_body_effort("mlx-row", "http://gw/v1/?route=text"),
+        "the same URL with a slash before its query"
+    );
+    assert!(!mgr.reads_extra_body_effort("mlx-row", "http://gw/v1"));
+    mgr.insert_test_entry("mlx-row", row("http://gw/v1/"));
+    assert!(mgr.reads_extra_body_effort("mlx-row", "http://gw/v1"));
+    assert!(
+        !mgr.reads_extra_body_effort("mlx-row", "http://gw/v1?route=text"),
+        "a list read without the query says nothing of the query's route"
+    );
+}
 #[test]
 fn reasoning_effort_helpers_resolve_wire_name_to_catalog_key() {
     let mgr = test_manager();

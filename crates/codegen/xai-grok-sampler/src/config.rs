@@ -207,10 +207,12 @@ pub trait HeaderInjector: Send + Sync + std::fmt::Debug {
 
 pub type SharedHeaderInjector = std::sync::Arc<dyn HeaderInjector>;
 
-/// mlx-node fork: whether the endpoint at `base_url` reads the effort of a Messages request for `model` from `extra_body.reasoning_effort`.
+/// mlx-node fork: whether the endpoint at `url`, the URL requests go to before their path, query included
+/// ([`crate::client::request_base_url`]), reads the effort of a Messages request for `model` from
+/// `extra_body.reasoning_effort`.
 /// A strict Messages endpoint answers 400 to that field, so the answer must come from the endpoint's own model listing.
 pub trait ExtraBodyEffortGate: Send + Sync + std::fmt::Debug {
-    fn reads_extra_body_effort(&self, model: &str, base_url: &str) -> bool;
+    fn reads_extra_body_effort(&self, model: &str, url: &str) -> bool;
 }
 
 pub type SharedExtraBodyEffortGate = std::sync::Arc<dyn ExtraBodyEffortGate>;
