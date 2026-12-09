@@ -164,6 +164,18 @@ struct CaptureLayer {
     spans: Arc<parking_lot::Mutex<Vec<CapturedSpan>>>,
 }
 
+fn capture_spans(
+    spans: &Arc<parking_lot::Mutex<Vec<CapturedSpan>>>,
+) -> tracing::subscriber::DefaultGuard {
+    // While this scoped subscriber is the only one registered, tracing-core caches a callsite's
+    // interest from the thread that hits it first: another test's thread with no default caches
+    // `never` for `tool.execution`. A second, global dispatcher stops that and enables nothing.
+    let _ = tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::default());
+    tracing::subscriber::set_default(tracing_subscriber::registry().with(CaptureLayer {
+        spans: Arc::clone(spans),
+    }))
+}
+
 struct FieldVisitor<'a>(&'a mut HashMap<String, String>);
 
 impl tracing::field::Visit for FieldVisitor<'_> {
@@ -338,10 +350,7 @@ async fn execute_tool_calls_records_the_execution_span() {
             actor.session_info.cwd = repo.to_string_lossy().into_owned();
 
             let spans = Arc::new(parking_lot::Mutex::new(Vec::new()));
-            let subscriber = tracing_subscriber::registry().with(CaptureLayer {
-                spans: Arc::clone(&spans),
-            });
-            let _guard = tracing::subscriber::set_default(subscriber);
+            let _guard = capture_spans(&spans);
 
             actor
                 .execute_tool_calls(
@@ -492,10 +501,7 @@ async fn read_profile_records_on_the_execution_span() {
                 )
                 .expect("bind_local_session");
             let spans = Arc::new(parking_lot::Mutex::new(Vec::new()));
-            let subscriber = tracing_subscriber::registry().with(CaptureLayer {
-                spans: Arc::clone(&spans),
-            });
-            let _guard = tracing::subscriber::set_default(subscriber);
+            let _guard = capture_spans(&spans);
             let note_path = note.to_string_lossy().into_owned();
             let missing_path = missing.to_string_lossy().into_owned();
             let huge_path = huge.to_string_lossy().into_owned();
