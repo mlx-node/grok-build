@@ -59,7 +59,7 @@ impl ModelsEndpoint for FailingEndpoint {
         _auth: Option<GrokAuth>,
         _fetch_auth: ModelFetchAuth,
     ) -> ModelsFetchFuture {
-        Box::pin(async { None })
+        Box::pin(async { ModelsPrefetch::Unavailable })
     }
 }
 struct CountingEndpoint {
@@ -73,7 +73,7 @@ impl ModelsEndpoint for CountingEndpoint {
         _fetch_auth: ModelFetchAuth,
     ) -> ModelsFetchFuture {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Box::pin(async { None })
+        Box::pin(async { ModelsPrefetch::Unavailable })
     }
 }
 struct SlowEndpoint {
@@ -91,7 +91,7 @@ impl ModelsEndpoint for SlowEndpoint {
         let delay = self.delay;
         Box::pin(async move {
             tokio::time::sleep(delay).await;
-            Some(catalog)
+            ModelsPrefetch::Cached(catalog)
         })
     }
 }
@@ -111,9 +111,9 @@ async fn catalog_retry_recovers_after_endpoint_returns() {
         ) -> ModelsFetchFuture {
             let n = self.calls.fetch_add(1, Ordering::SeqCst);
             let out = if n == 0 {
-                None
+                ModelsPrefetch::Unavailable
             } else {
-                Some(self.catalog.clone())
+                ModelsPrefetch::Cached(self.catalog.clone())
             };
             Box::pin(async move { out })
         }
@@ -1185,7 +1185,12 @@ impl ModelsEndpoint for ScriptedEndpoint {
         _fetch_auth: ModelFetchAuth,
     ) -> ModelsFetchFuture {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let reply = self.replies.lock().pop_front().flatten();
+        let reply = self
+            .replies
+            .lock()
+            .pop_front()
+            .flatten()
+            .map_or(ModelsPrefetch::Unavailable, ModelsPrefetch::Cached);
         Box::pin(async move { reply })
     }
 }
@@ -1279,25 +1284,29 @@ async fn rows_the_previous_build_cached_latch_the_task_schema_a_fresh_catalog_la
         "a later fetch fills the flag"
     );
 }
-/// Notifies `started` as each fetch begins, then answers it with `reply` once `release` is notified.
+/// Notifies `started` as each fetch begins, then answers it with `reply` once `release` is notified, through `cache`
+/// as the production transport does.
 struct GatedEndpoint {
     started: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
     reply: IndexMap<String, ModelEntry>,
+    cache: ModelsCacheManager,
 }
 impl ModelsEndpoint for GatedEndpoint {
     fn fetch_models(
         &self,
-        _endpoints: config::EndpointsConfig,
-        _auth: Option<GrokAuth>,
-        _fetch_auth: ModelFetchAuth,
+        endpoints: config::EndpointsConfig,
+        auth: Option<GrokAuth>,
+        fetch_auth: ModelFetchAuth,
     ) -> ModelsFetchFuture {
         self.started.notify_one();
         let release = self.release.clone();
         let reply = self.reply.clone();
+        let cache = self.cache.clone();
+        let scope = resolve_models_cache_scope(&endpoints, fetch_auth, auth.as_ref());
         Box::pin(async move {
             release.notified().await;
-            Some(reply)
+            super::super::catalog_cache::fetch_catalog(&cache, &scope, true, || Some((reply, None)))
         })
     }
 }
@@ -1328,6 +1337,7 @@ fn upgrading_previous_cache(
         started: started.clone(),
         release: release.clone(),
         reply: listed,
+        cache: cache.clone(),
     };
     let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
     let mgr = ModelsManager::from_config_with(cfg, None, auth_manager, cache, Arc::new(endpoint))
@@ -1382,14 +1392,16 @@ async fn a_config_reload_during_the_cache_upgrade_fetch_holds_after_it() {
         "the override and the allowlist hold after the fetch"
     );
 }
-/// A fetch begun for one models endpoint is dropped when a reload moves the list elsewhere while it runs; the next
-/// fetch, for the new endpoint, lands.
+/// A fetch begun for one models endpoint is dropped, on disk and in memory, when a reload moves the list elsewhere
+/// while it runs; the next fetch, for the new endpoint, lands in both.
 #[tokio::test]
 #[serial]
 async fn a_fetch_begun_for_an_endpoint_a_reload_left_is_dropped() {
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let (mgr, _tmp) = upgrading_previous_cache(&config::Config::default(), &started, &release);
+    let on_disk = || std::fs::read(&mgr.inner.cache.path).expect("the previous build's cache");
+    let before = on_disk();
 
     let fetch = tokio::spawn({
         let mgr = mgr.clone();
@@ -1410,6 +1422,10 @@ async fn a_fetch_begun_for_an_endpoint_a_reload_left_is_dropped() {
         "rows listed for the endpoint the reload left"
     );
     assert!(mgr.needs_fetch(), "the next refresh still runs");
+    assert!(
+        on_disk() == before,
+        "the dropped fetch left the disk cache as it was"
+    );
 
     release.notify_one();
     mgr.fetch_and_apply_inner(true).await;
@@ -1419,6 +1435,15 @@ async fn a_fetch_begun_for_an_endpoint_a_reload_left_is_dropped() {
         "a fetch for the current endpoint lands"
     );
     assert!(!mgr.needs_fetch());
+    let cached = mgr
+        .inner
+        .cache
+        .load_fresh(&mgr.cache_scope())
+        .expect("the current endpoint's rows are cached");
+    assert_eq!(
+        cached.models["grok-cached"].info.supports_images,
+        Some(false)
+    );
 }
 #[test]
 fn first_apply_refresh_reselects_default_model() {

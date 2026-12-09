@@ -10,7 +10,7 @@ use xai_acp_lib::acp;
 
 use super::{
     HttpModelsEndpoint, ModelFetchAuth, ModelsCacheManager, ModelsCacheScope, ModelsEndpoint,
-    allowlist_excludes_all_message, allowlist_matches_nothing, available_models,
+    ModelsPrefetch, allowlist_excludes_all_message, allowlist_matches_nothing, available_models,
     is_campaign_only_flip, models_fetch_enabled, previous_models_cache_scope, resolve_catalog_key,
     resolve_default_model, resolve_model_catalog, resolve_models_cache_scope,
     task_model_error_for_catalog, validate_selectable,
@@ -1042,19 +1042,19 @@ impl ModelsManager {
             let _attempt = attempt;
             let _refresh_guard = RefreshInFlightGuard(mgr.inner.clone());
             let auth = Self::bounded_startup_auth(&auth_manager).await;
-            let new_prefetched = match tokio::time::timeout(
+            let fetched = match tokio::time::timeout(
                 crate::http::STARTUP_FETCH_TIMEOUT,
                 endpoint.fetch_models(endpoints, auth, fetch_auth),
             )
             .await
             {
-                Ok(models) => models,
+                Ok(fetched) => fetched,
                 Err(_) => {
                     tracing::warn!("etag-triggered model refresh timed out");
-                    None
+                    ModelsPrefetch::Unavailable
                 }
             };
-            if !mgr.apply_refresh_result(&cfg, new_prefetched, new_etag) {
+            if !mgr.apply_refresh_result(&cfg, fetched.commit(), new_etag) {
                 return;
             }
             tracing::info!("models manager refreshed");
@@ -1091,22 +1091,22 @@ impl ModelsManager {
             })),
         );
         let endpoint = self.inner.endpoint.clone();
-        let new_prefetched = match tokio::time::timeout(
+        let fetched = match tokio::time::timeout(
             crate::http::STARTUP_FETCH_TIMEOUT,
             endpoint.fetch_models(endpoints, auth, fetch_auth),
         )
         .await
         {
-            Ok(res) => res,
+            Ok(fetched) => fetched,
             Err(_elapsed) => {
                 tracing::warn!(
                     timeout_secs = crate::http::STARTUP_FETCH_TIMEOUT.as_secs(),
                     "model catalog fetch timed out"
                 );
-                None
+                ModelsPrefetch::Unavailable
             }
         };
-        let success = self.commit_fetch(&scope, new_prefetched);
+        let success = self.commit_fetch(&scope, fetched);
         if success {
             xai_grok_telemetry::unified_log::info(
                 "model catalog: fetch succeeded",
@@ -1118,22 +1118,19 @@ impl ModelsManager {
         }
     }
 
-    /// [`Self::apply_refresh_result`] for rows fetched under `scope`, resolved against the config current now. Rows
-    /// fetched for an endpoint or login a reload left are dropped, so the catalog still needs the next fetch.
-    fn commit_fetch(
-        &self,
-        scope: &ModelsCacheScope,
-        new_prefetched: Option<IndexMap<String, ModelEntry>>,
-    ) -> bool {
+    /// Writes rows fetched under `scope` to the disk cache, then [`Self::apply_refresh_result`] against the config
+    /// current now. Rows fetched for an endpoint or login a reload left are dropped before either write, so the catalog
+    /// still needs the next fetch.
+    fn commit_fetch(&self, scope: &ModelsCacheScope, fetched: ModelsPrefetch<ModelEntry>) -> bool {
         let _update = self.inner.catalog_update.lock();
-        if new_prefetched.is_some() && self.cache_scope() != *scope {
+        if !matches!(fetched, ModelsPrefetch::Unavailable) && self.cache_scope() != *scope {
             tracing::info!(
                 "model catalog fetch dropped: the endpoint or login changed while it ran"
             );
             return false;
         }
         let cfg = self.inner.cfg.read().clone();
-        self.apply_refresh_result(&cfg, new_prefetched, None)
+        self.apply_refresh_result(&cfg, fetched.commit(), None)
     }
 
     /// Publish a resolved catalog under one atomic write, then reselect the model (default on first real catalog, else keep current if present).

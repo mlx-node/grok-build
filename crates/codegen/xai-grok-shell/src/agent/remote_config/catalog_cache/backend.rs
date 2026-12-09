@@ -17,7 +17,8 @@ impl<E> ModelsPrefetch<E>
 where
     E: Serialize + DeserializeOwned + Clone,
 {
-    fn commit(self) -> Option<IndexMap<String, E>> {
+    /// The rows, a fetched catalog written to its cache first.
+    pub(crate) fn commit(self) -> Option<IndexMap<String, E>> {
         match self {
             Self::Cached(models) => Some(models),
             Self::Fetched(write) => Some(write.commit()),
