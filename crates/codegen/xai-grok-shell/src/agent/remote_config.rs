@@ -25,6 +25,8 @@ pub(in crate::agent::remote_config) use catalog_cache::{
 
 pub(in crate::agent::remote_config) type ModelsCacheManager =
     catalog_cache::ModelsCacheManager<crate::agent::config::ModelEntry>;
+pub(in crate::agent::remote_config) type CacheResult =
+    catalog_cache::CacheResult<crate::agent::config::ModelEntry>;
 
 pub(crate) use endpoint::{HttpModelsEndpoint, ModelsEndpoint};
 pub(in crate::agent::remote_config) use fetch::fetch_models_uncommitted;

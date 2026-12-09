@@ -91,7 +91,7 @@ impl ModelsEndpoint for SlowEndpoint {
         let delay = self.delay;
         Box::pin(async move {
             tokio::time::sleep(delay).await;
-            ModelsPrefetch::Cached(catalog)
+            cached(catalog)
         })
     }
 }
@@ -113,7 +113,7 @@ async fn catalog_retry_recovers_after_endpoint_returns() {
             let out = if n == 0 {
                 ModelsPrefetch::Unavailable
             } else {
-                ModelsPrefetch::Cached(self.catalog.clone())
+                cached(self.catalog.clone())
             };
             Box::pin(async move { out })
         }
@@ -252,9 +252,9 @@ async fn etag_refresh_is_bounded_and_single_flighted() {
         calls: calls.clone(),
     }))
     .build();
-    mgr.spawn_fetch_inner(Some("etag-1".into()), true);
+    mgr.spawn_fetch_inner(true);
     tokio::task::yield_now().await;
-    mgr.spawn_fetch_inner(Some("etag-2".into()), true);
+    mgr.spawn_fetch_inner(true);
     tokio::task::yield_now().await;
     assert_eq!(
         calls.load(Ordering::SeqCst),
@@ -263,14 +263,14 @@ async fn etag_refresh_is_bounded_and_single_flighted() {
     );
     tokio::time::sleep(crate::http::STARTUP_FETCH_TIMEOUT * 2).await;
     tokio::task::yield_now().await;
-    mgr.spawn_fetch_inner(Some("etag-3".into()), true);
+    mgr.spawn_fetch_inner(true);
     tokio::task::yield_now().await;
     assert_eq!(
         calls.load(Ordering::SeqCst),
         2,
         "after the timeout cleared the in-flight guard, a new etag fetch proceeds",
     );
-    mgr.spawn_fetch_inner(Some("etag-4".into()), false);
+    mgr.spawn_fetch_inner(false);
     tokio::task::yield_now().await;
     assert_eq!(
         calls.load(Ordering::SeqCst),
@@ -299,7 +299,7 @@ async fn first_catalog_wait_unblocks_on_fetch_and_skips_dead_dwell() {
             .await
     );
     assert_eq!(start.elapsed(), std::time::Duration::ZERO);
-    mgr.spawn_fetch_inner(None, true);
+    mgr.spawn_fetch_inner(true);
     assert!(
         mgr.wait_for_first_catalog(/*remote_fetch_enabled*/ true)
             .await,
@@ -321,7 +321,7 @@ async fn first_catalog_wait_unblocks_on_failed_fetch() {
     );
     let budget = crate::http::STARTUP_AUTH_REFRESH_TIMEOUT + crate::http::STARTUP_FETCH_TIMEOUT;
     let start = tokio::time::Instant::now();
-    mgr.spawn_fetch_inner(None, true);
+    mgr.spawn_fetch_inner(true);
     assert!(
         !mgr.wait_for_first_catalog(/*remote_fetch_enabled*/ true)
             .await
@@ -352,7 +352,7 @@ async fn first_catalog_wait_skips_when_remote_fetch_disabled_for_xai_endpoint() 
     let mgr = cold_manager(cfg, Arc::new(HangingEndpoint));
     assert!(!mgr.is_models_fetch_enabled());
     let start = tokio::time::Instant::now();
-    mgr.spawn_fetch_inner(None, false);
+    mgr.spawn_fetch_inner(false);
     assert!(!mgr.wait_for_first_catalog(mgr.is_models_fetch_enabled()).await);
     assert_eq!(start.elapsed(), std::time::Duration::ZERO);
 }
@@ -1039,6 +1039,14 @@ fn make_prefetched(ids: &[&str]) -> IndexMap<String, ModelEntry> {
         .map(|id| (id.to_string(), make_model_entry(id)))
         .collect()
 }
+/// `models` as a read of a cache that stored them now, with no ETag.
+fn cached(models: IndexMap<String, ModelEntry>) -> ModelsPrefetch<ModelEntry> {
+    ModelsPrefetch::Cached(CacheResult {
+        models,
+        etag: None,
+        fetched_at: Utc::now(),
+    })
+}
 #[test]
 fn spawn_background_refresh_is_noop_when_real_catalog_present() {
     let mgr = test_manager();
@@ -1190,7 +1198,7 @@ impl ModelsEndpoint for ScriptedEndpoint {
             .lock()
             .pop_front()
             .flatten()
-            .map_or(ModelsPrefetch::Unavailable, ModelsPrefetch::Cached);
+            .map_or(ModelsPrefetch::Unavailable, cached);
         Box::pin(async move { reply })
     }
 }
@@ -1501,13 +1509,13 @@ impl CatalogRace {
         }
     }
 
-    /// `ids` fetched now, unwritten, as the production transport hands a fetch back.
+    /// `ids` fetched now with their [`etag_of`], unwritten, as the production transport hands a fetch back.
     fn fetched(&self, ids: &[&str]) -> ModelsPrefetch<ModelEntry> {
         let fetched = super::super::catalog_cache::fetch_catalog(
             &self.cache,
             &self.mgr.cache_scope(),
             true,
-            || Some((make_prefetched(ids), None)),
+            || Some((make_prefetched(ids), Some(etag_of(ids)))),
         );
         assert!(matches!(fetched, ModelsPrefetch::Fetched(_)));
         fetched
@@ -1533,8 +1541,7 @@ impl CatalogRace {
             tokio::spawn(async move { mgr.fetch_and_apply_inner(true).await })
         });
         if retry.is_none() {
-            self.mgr
-                .spawn_fetch_inner(Some("etag-refresh".to_owned()), true);
+            self.mgr.spawn_fetch_inner(true);
         }
         started.await;
         // The next stamp must be later than this one.
@@ -1564,66 +1571,95 @@ impl CatalogRace {
         }
     }
 
-    fn memory(&self) -> Option<BTreeSet<String>> {
-        let prefetched = self.mgr.inner.catalog.read().prefetched.clone()?;
-        Some(prefetched.into_keys().collect())
+    fn memory(&self) -> Option<(BTreeSet<String>, Option<String>)> {
+        let cat = self.mgr.inner.catalog.read();
+        let prefetched = cat.prefetched.clone()?;
+        Some((prefetched.into_keys().collect(), cat.etag.clone()))
     }
 
-    fn disk(&self) -> Option<BTreeSet<String>> {
+    fn disk(&self) -> Option<(BTreeSet<String>, Option<String>)> {
         let cached = self.cache.load_fresh(&self.mgr.cache_scope())?;
-        Some(cached.models.into_keys().collect())
+        Some((cached.models.into_keys().collect(), cached.etag))
     }
+}
+/// The ETag a test response carries with `ids`, so rows and their ETag can be matched wherever they land.
+fn etag_of(ids: &[&str]) -> String {
+    format!("etag:{}", ids.join(","))
+}
+/// `ids` with the ETag their response carried, as [`CatalogRace::memory`] and [`CatalogRace::disk`] read them.
+fn catalog(ids: &[&str]) -> Option<(BTreeSet<String>, Option<String>)> {
+    Some((
+        ids.iter().map(|id| id.to_string()).collect(),
+        Some(etag_of(ids)),
+    ))
 }
 /// A disk-cache reload from `cache`, read in place.
 fn reload_from(mgr: &ModelsManager, cache: &ModelsCacheManager) {
-    mgr.apply_disk_cache(
-        cache
-            .load_fresh(&mgr.cache_scope())
-            .map(|cached| (cached.models, cached.etag)),
-    );
+    let scope = mgr.cache_scope();
+    let cached = cache.load_fresh(&scope);
+    mgr.apply_disk_cache(scope, cached);
 }
-fn ids(ids: &[&str]) -> Option<BTreeSet<String>> {
-    Some(ids.iter().map(|id| id.to_string()).collect())
-}
-/// A background fetch that began before a newer catalog for its scope landed changes neither the disk nor memory,
-/// whichever writer lands last and whether it fetched or read the cache; and a fetch the disk refuses as older never
-/// reaches memory.
+/// Two background fetches that overlap publish in the order they were sent, whichever lands first: disk and memory end
+/// on the rows sent last, with the ETag their own response carried. Rows a refresh reads from the cache keep the ETag
+/// they were stored with.
 #[tokio::test]
 #[serial]
-async fn a_fetch_older_than_the_live_catalog_changes_neither_disk_nor_memory() {
-    for retry_lands_last in [true, false] {
-        let race = CatalogRace::new();
-        let late = race
-            .begin(retry_lands_last, race.fetched(&["grok-older"]))
-            .await;
-        let early = race
-            .begin(!retry_lands_last, race.fetched(&["grok-newer"]))
-            .await;
-        race.land(early).await;
-        race.land(late).await;
-        assert_eq!(
-            race.disk(),
-            ids(&["grok-newer"]),
-            "retry lands last: {retry_lands_last}"
-        );
-        assert_eq!(
-            race.memory(),
-            race.disk(),
-            "retry lands last: {retry_lands_last}"
-        );
+async fn overlapping_fetches_end_on_the_one_sent_last_with_its_own_etag() {
+    for older_is_retry in [true, false] {
+        for older_lands_first in [true, false] {
+            let race = CatalogRace::new();
+            let older = race
+                .begin(older_is_retry, race.fetched(&["grok-older"]))
+                .await;
+            let newer = race
+                .begin(!older_is_retry, race.fetched(&["grok-newer"]))
+                .await;
+            let (first, last) = if older_lands_first {
+                (older, newer)
+            } else {
+                (newer, older)
+            };
+            race.land(first).await;
+            race.land(last).await;
+            let case =
+                format!("older is the retry: {older_is_retry}, lands first: {older_lands_first}");
+            assert_eq!(race.disk(), catalog(&["grok-newer"]), "{case}");
+            assert_eq!(race.memory(), race.disk(), "{case}");
+        }
     }
 
     let race = CatalogRace::new();
+    let ModelsPrefetch::Fetched(write) = race.fetched(&["grok-stored"]) else {
+        unreachable!("a fresh fetch");
+    };
+    assert!(write.store().is_some());
+    let reread = super::super::catalog_cache::fetch_catalog(
+        &race.cache,
+        &race.mgr.cache_scope(),
+        true,
+        || None,
+    );
+    assert!(matches!(reread, ModelsPrefetch::Cached(_)));
+    race.land(race.begin(false, reread).await).await;
+    assert_eq!(
+        race.memory(),
+        catalog(&["grok-stored"]),
+        "rows the etag refresh read from the cache"
+    );
+}
+/// A background fetch that read the cache before a newer catalog for its scope landed, from a fetch or a disk reload,
+/// changes neither the disk nor memory; and a fetch the disk refuses as older never reaches memory.
+#[tokio::test]
+#[serial]
+async fn a_fetch_older_than_the_live_catalog_changes_neither_disk_nor_memory() {
+    let race = CatalogRace::new();
     let late = race
-        .begin(
-            true,
-            ModelsPrefetch::Cached(make_prefetched(&["grok-cached"])),
-        )
+        .begin(true, cached(make_prefetched(&["grok-cached"])))
         .await;
     let early = race.begin(false, race.fetched(&["grok-newer"])).await;
     race.land(early).await;
     race.land(late).await;
-    assert_eq!(race.disk(), ids(&["grok-newer"]));
+    assert_eq!(race.disk(), catalog(&["grok-newer"]));
     assert_eq!(
         race.memory(),
         race.disk(),
@@ -1631,15 +1667,32 @@ async fn a_fetch_older_than_the_live_catalog_changes_neither_disk_nor_memory() {
     );
 
     let race = CatalogRace::new();
+    let late = race
+        .begin(true, cached(make_prefetched(&["grok-cached"])))
+        .await;
+    let ModelsPrefetch::Fetched(write) = race.fetched(&["grok-newer"]) else {
+        unreachable!("a fresh fetch");
+    };
+    assert!(write.store().is_some());
+    race.mgr.reload_from_disk_cache().await;
+    race.land(late).await;
+    assert_eq!(race.disk(), catalog(&["grok-newer"]));
+    assert_eq!(
+        race.memory(),
+        race.disk(),
+        "rows read from the cache before a reload of newer ones"
+    );
+
+    let race = CatalogRace::new();
     let late = race.begin(true, race.fetched(&["grok-older"])).await;
     race.cache.persist(
         &make_prefetched(&["grok-elsewhere"]),
-        None,
+        Some(&etag_of(&["grok-elsewhere"])),
         &race.mgr.cache_scope(),
         Utc::now(),
     );
     race.land(late).await;
-    assert_eq!(race.disk(), ids(&["grok-elsewhere"]));
+    assert_eq!(race.disk(), catalog(&["grok-elsewhere"]));
     assert_eq!(race.memory(), None, "the disk refused the rows");
     assert!(race.mgr.needs_fetch());
 }
@@ -1685,7 +1738,7 @@ async fn a_held_cache_write_leaves_the_event_loop_free() {
     holder.join().unwrap();
 
     assert!(ran_while_held, "a task waited on the cache write");
-    assert_eq!(race.disk(), ids(&["grok-held"]));
+    assert_eq!(race.disk(), catalog(&["grok-held"]));
     assert_eq!(race.memory(), race.disk());
 }
 /// A disk-cache reload the home volume holds up leaves the event loop free too: another task runs while the read
@@ -1738,7 +1791,7 @@ async fn a_held_cache_read_leaves_the_event_loop_free() {
     holder.join().unwrap();
 
     assert!(ran_while_held, "a task waited on the cache read");
-    assert_eq!(race.memory(), ids(&["grok-held"]));
+    assert_eq!(race.memory(), catalog(&["grok-held"]));
 }
 #[test]
 fn first_apply_refresh_reselects_default_model() {
@@ -2852,7 +2905,7 @@ async fn empty_models_reply_is_a_failed_refresh_that_keeps_the_last_list() {
             true,
         ) {
             super::super::ModelsPrefetch::Unavailable => None,
-            super::super::ModelsPrefetch::Cached(models) => Some(models),
+            super::super::ModelsPrefetch::Cached(cached) => Some(cached.models),
             super::super::ModelsPrefetch::Fetched(write) => Some(write.into_models()),
         }
     })

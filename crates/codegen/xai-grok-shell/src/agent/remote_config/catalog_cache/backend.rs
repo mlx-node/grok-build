@@ -4,11 +4,11 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::Commit;
-use super::cache::ModelsCacheManager;
+use super::cache::{CacheResult, ModelsCacheManager};
 use super::validation::{ModelsCacheScope, evaluate_models_commit};
 
 pub(crate) enum ModelsPrefetch<E> {
-    Cached(IndexMap<String, E>),
+    Cached(CacheResult<E>),
     Fetched(ModelsCacheWrite<E>),
     Unavailable,
 }
@@ -19,7 +19,7 @@ where
 {
     fn commit(self) -> Option<IndexMap<String, E>> {
         match self {
-            Self::Cached(models) => Some(models),
+            Self::Cached(cached) => Some(cached.models),
             Self::Fetched(write) => Some(write.commit()),
             Self::Unavailable => None,
         }
@@ -35,6 +35,10 @@ pub(crate) struct ModelsCacheWrite<E> {
 }
 
 impl<E> ModelsCacheWrite<E> {
+    pub(crate) fn fetched_at(&self) -> DateTime<Utc> {
+        self.fetched_at
+    }
+
     /// The fetched catalog without persisting it.
     #[cfg(test)]
     pub(crate) fn into_models(self) -> IndexMap<String, E> {
@@ -56,8 +60,9 @@ where
         self.models
     }
 
-    /// The rows once written to the cache; `None`, with nothing written, when the cache holds a newer fetch.
-    pub(crate) fn store(self) -> Option<IndexMap<String, E>> {
+    /// The rows, their ETag and their fetch time once written to the cache; `None`, with nothing written, when the
+    /// cache holds a newer fetch.
+    pub(crate) fn store(self) -> Option<CacheResult<E>> {
         self.cache
             .persist(
                 &self.models,
@@ -65,8 +70,28 @@ where
                 &self.scope,
                 self.fetched_at,
             )
-            .then_some(self.models)
+            .then_some(CacheResult {
+                models: self.models,
+                etag: self.etag,
+                fetched_at: self.fetched_at,
+            })
     }
+}
+
+/// When a fetch is sent: the wall clock, but always after every earlier stamp in this process, so its fetches order by
+/// when they were sent even if the clock steps back.
+fn fetch_stamp() -> DateTime<Utc> {
+    static LAST: std::sync::Mutex<Option<DateTime<Utc>>> = std::sync::Mutex::new(None);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Utc::now();
+    let stamp = match *last {
+        Some(previous) if now <= previous => previous + chrono::TimeDelta::nanoseconds(1),
+        _ => now,
+    };
+    *last = Some(stamp);
+    stamp
 }
 
 pub(crate) fn fetch_catalog<E>(
@@ -79,7 +104,7 @@ where
     E: Serialize + DeserializeOwned + Clone,
 {
     if let Some(cached) = cache.load_fresh(scope) {
-        return ModelsPrefetch::Cached(cached.models);
+        return ModelsPrefetch::Cached(cached);
     }
 
     if !remote_fetch_enabled {
@@ -87,7 +112,7 @@ where
         return ModelsPrefetch::Unavailable;
     }
 
-    let fetched_at = Utc::now();
+    let fetched_at = fetch_stamp();
     match fetch() {
         Some((models, etag)) => ModelsPrefetch::Fetched(ModelsCacheWrite {
             models,
@@ -125,7 +150,7 @@ where
     E: Serialize + DeserializeOwned + Clone,
 {
     match fetched {
-        ModelsPrefetch::Cached(models) => Some(models),
+        ModelsPrefetch::Cached(cached) => Some(cached.models),
         ModelsPrefetch::Fetched(write) => {
             let (live_scope, fetch_enabled) = live();
             apply_models_commit(

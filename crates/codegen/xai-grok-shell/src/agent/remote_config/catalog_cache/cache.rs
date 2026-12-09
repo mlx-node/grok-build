@@ -40,6 +40,7 @@ pub(crate) struct ModelsCache<E> {
 pub(crate) struct CacheResult<E> {
     pub(crate) models: IndexMap<String, E>,
     pub(crate) etag: Option<String>,
+    pub(crate) fetched_at: DateTime<Utc>,
 }
 
 #[derive(Clone)]
@@ -107,6 +108,7 @@ where
         Ok(CacheResult {
             models: cache.models,
             etag: cache.etag,
+            fetched_at: cache.fetched_at,
         })
     }
 
