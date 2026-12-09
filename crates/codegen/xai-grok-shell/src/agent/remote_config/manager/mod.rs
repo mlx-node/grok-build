@@ -55,8 +55,9 @@ struct CatalogState {
 
 struct Inner {
     catalog: RwLock<CatalogState>,
-    /// Held by a config reload and by a fetch commit: each reads the config and the rows and writes the catalog as one.
-    catalog_update: parking_lot::Mutex<()>,
+    /// Held by a config reload, a disk-cache reload, and a fetch commit across its disk write: each reads the config
+    /// and the rows and writes the catalog as one. Async, so a slow disk never holds the event loop.
+    catalog_update: tokio::sync::Mutex<()>,
     current_model_id: RwLock<acp::ModelId>,
     current_reasoning_effort: RwLock<Option<ReasoningEffort>>,
     auth_manager: Arc<AuthManager>,
@@ -197,7 +198,7 @@ impl ModelsManagerBuilder {
                     models: self.models,
                     ..Default::default()
                 }),
-                catalog_update: parking_lot::Mutex::new(()),
+                catalog_update: tokio::sync::Mutex::new(()),
                 current_model_id: RwLock::new(self.current_model_id),
                 current_reasoning_effort: RwLock::new(current_reasoning_effort),
                 auth_manager: self.auth_manager,
@@ -335,12 +336,12 @@ impl ModelsManager {
     }
 
     /// Swap config, rebuild catalog, and reselect the model.
-    pub(crate) fn apply_config(&self, new_config: config::Config) {
+    pub(crate) async fn apply_config(&self, new_config: config::Config) {
         if let Err(e) = new_config.validate_model_filters() {
             tracing::error!(error = %e, "ignoring config reload: invalid model filters");
             return;
         }
-        let _update = self.inner.catalog_update.lock();
+        let _update = self.inner.catalog_update.lock().await;
         let prefetched = self.inner.catalog.read().prefetched.clone();
         let new_catalog = resolve_model_catalog(&new_config, prefetched);
         let has_real_catalog = self.inner.catalog.read().has_fetched_real_catalog;
@@ -399,8 +400,8 @@ impl ModelsManager {
     }
 
     /// [`Self::apply_config`] plus an unconditional default re-resolve, for remote-settings arrival while no session exists.
-    pub(crate) fn apply_config_reselecting_default(&self, new_config: config::Config) {
-        self.apply_config(new_config.clone());
+    pub(crate) async fn apply_config_reselecting_default(&self, new_config: config::Config) {
+        self.apply_config(new_config.clone()).await;
         self.reselect_default_model(&new_config);
         self.notify_models_updated();
     }
@@ -800,7 +801,9 @@ impl ModelsManager {
     }
 
     /// Hot-reload the catalog from `~/.grok/models_cache.json` after an external write (config-watcher detected).
-    pub(crate) fn reload_from_disk_cache(&self) {
+    /// The update lock is fair, so a config reload that asked for it first still lands first.
+    pub(crate) async fn reload_from_disk_cache(&self) {
+        let _update = self.inner.catalog_update.lock().await;
         self.reload_from_cache_manager(&self.inner.cache);
     }
 
@@ -1056,7 +1059,7 @@ impl ModelsManager {
                     ModelsPrefetch::Unavailable
                 }
             };
-            if !mgr.commit_fetch(&scope, revision, fetched, new_etag) {
+            if !mgr.commit_fetch(&scope, revision, fetched, new_etag).await {
                 return;
             }
             tracing::info!("models manager refreshed");
@@ -1104,7 +1107,7 @@ impl ModelsManager {
                 ModelsPrefetch::Unavailable
             }
         };
-        let success = self.commit_fetch(&scope, revision, fetched, None);
+        let success = self.commit_fetch(&scope, revision, fetched, None).await;
         if success {
             xai_grok_telemetry::unified_log::info(
                 "model catalog: fetch succeeded",
@@ -1134,14 +1137,14 @@ impl ModelsManager {
     /// current now. Rows are dropped before either write when a reload left their endpoint or login, or a catalog
     /// landed after `revision`; rows the disk refuses as older than its own never reach memory. A dropped fetch leaves
     /// the catalog needing the next one.
-    fn commit_fetch(
+    async fn commit_fetch(
         &self,
         scope: &ModelsCacheScope,
         revision: u64,
         fetched: ModelsPrefetch<ModelEntry>,
         new_etag: Option<String>,
     ) -> bool {
-        let _update = self.inner.catalog_update.lock();
+        let _update = self.inner.catalog_update.lock().await;
         if !matches!(fetched, ModelsPrefetch::Unavailable)
             && (self.cache_scope() != *scope || self.inner.catalog.read().revision != revision)
         {
@@ -1154,11 +1157,19 @@ impl ModelsManager {
             ModelsPrefetch::Unavailable => None,
             ModelsPrefetch::Cached(rows) => Some(rows),
             ModelsPrefetch::Fetched(write) => {
-                let Some(rows) = write.store() else {
-                    tracing::info!("model catalog fetch dropped: the disk cache holds a newer one");
-                    return false;
-                };
-                Some(rows)
+                match tokio::task::spawn_blocking(move || write.store()).await {
+                    Ok(Some(rows)) => Some(rows),
+                    Ok(None) => {
+                        tracing::info!(
+                            "model catalog fetch dropped: the disk cache holds a newer one"
+                        );
+                        return false;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "model catalog fetch dropped: its disk write did not finish");
+                        return false;
+                    }
+                }
             }
         };
         let cfg = self.inner.cfg.read().clone();

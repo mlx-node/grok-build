@@ -178,7 +178,7 @@ async fn disk_cache_reload_applies_without_fetching() {
         &mgr.cache_scope(),
         Utc::now(),
     );
-    mgr.reload_from_disk_cache();
+    mgr.reload_from_disk_cache().await;
     assert_eq!(
         calls.load(Ordering::SeqCst),
         0,
@@ -1370,7 +1370,8 @@ async fn a_config_reload_during_the_cache_upgrade_fetch_holds_after_it() {
             [model.grok-cached]
             name = "Reloaded"
             "#,
-    ));
+    ))
+    .await;
     let reloaded = (Some("Reloaded".to_owned()), false);
     assert_eq!(policy(&mgr), reloaded, "the reload applies at once");
 
@@ -1413,7 +1414,8 @@ async fn a_fetch_begun_for_an_endpoint_a_reload_left_is_dropped() {
             [endpoints]
             models_list_url = "http://127.0.0.1:9/v1/models"
             "#,
-    ));
+    ))
+    .await;
     release.notify_one();
     fetch.await.unwrap();
     assert_eq!(
@@ -1633,6 +1635,51 @@ async fn a_fetch_older_than_the_live_catalog_changes_neither_disk_nor_memory() {
     assert_eq!(race.memory(), None, "the disk refused the rows");
     assert!(race.mgr.needs_fetch());
 }
+/// A disk-cache write the home volume holds up leaves the event loop free: another task on the same runtime runs while
+/// the write waits, and the fetch lands in disk and memory once the write ends.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+#[serial]
+async fn a_held_cache_write_leaves_the_event_loop_free() {
+    let race = CatalogRace::new();
+    let reply = race.fetched(&["grok-held"]);
+    // The write reads the cache file first; a FIFO there holds that read until its writer closes.
+    nix::unistd::mkfifo(&race.cache.path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let released = Arc::new(AtomicBool::new(false));
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn({
+        let path = race.cache.path.clone();
+        let released = released.clone();
+        move || {
+            let fifo = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            let _ = held_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+            released.store(true, Ordering::SeqCst);
+            drop(fifo);
+        }
+    });
+
+    let (gate, retry) = race.begin(true, reply).await;
+    gate.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(10), held_rx)
+        .await
+        .expect("the write never reached the cache file")
+        .unwrap();
+    let ran_while_held = tokio::spawn({
+        let released = released.clone();
+        async move { !released.load(Ordering::SeqCst) }
+    })
+    .await
+    .unwrap();
+    let _ = release_tx.send(());
+    retry.expect("the retry").await.unwrap();
+    holder.join().unwrap();
+
+    assert!(ran_while_held, "a task waited on the cache write");
+    assert_eq!(race.disk(), ids(&["grok-held"]));
+    assert_eq!(race.memory(), race.disk());
+}
 #[test]
 fn first_apply_refresh_reselects_default_model() {
     let mgr = test_manager();
@@ -1678,8 +1725,8 @@ fn subsequent_refresh_reselects_when_model_removed() {
         "should fall back to config default when current is removed"
     );
 }
-#[test]
-fn apply_config_honors_new_preferred_model() {
+#[tokio::test]
+async fn apply_config_honors_new_preferred_model() {
     let mgr = test_manager();
     let mut cfg = config::Config::default();
     cfg.models.default = Some("grok-3".to_string());
@@ -1691,30 +1738,30 @@ fn apply_config_honors_new_preferred_model() {
     *mgr.inner.cfg.write() = stale_cfg;
     let mut new_cfg = config::Config::default();
     new_cfg.models.default = Some("grok-3".to_string());
-    mgr.apply_config(new_cfg);
+    mgr.apply_config(new_cfg).await;
     assert_eq!(
         mgr.current_model_id().0.as_ref(),
         "grok-3",
         "apply_config must honor updated preferred model from config"
     );
 }
-#[test]
-fn apply_config_preserves_current_when_preferred_unchanged() {
+#[tokio::test]
+async fn apply_config_preserves_current_when_preferred_unchanged() {
     let mgr = test_manager();
     let cfg = config::Config::default();
     let prefetched = make_prefetched(&["grok-3", "grok-4"]);
     mgr.apply_refresh_result(&cfg, Some(prefetched), None);
     mgr.set_current_model_id(acp::ModelId::new("grok-4"));
     let new_cfg = config::Config::default();
-    mgr.apply_config(new_cfg);
+    mgr.apply_config(new_cfg).await;
     assert_eq!(
         mgr.current_model_id().0.as_ref(),
         "grok-4",
         "apply_config must not reset model when preferred hasn't changed"
     );
 }
-#[test]
-fn apply_config_falls_back_when_preferred_not_in_catalog() {
+#[tokio::test]
+async fn apply_config_falls_back_when_preferred_not_in_catalog() {
     let mgr = test_manager();
     let mut cfg = config::Config::default();
     cfg.models.default = Some("grok-3".to_string());
@@ -1723,7 +1770,7 @@ fn apply_config_falls_back_when_preferred_not_in_catalog() {
     mgr.set_current_model_id(acp::ModelId::new("grok-4"));
     let mut new_cfg = config::Config::default();
     new_cfg.models.default = Some("grok-nonexistent".to_string());
-    mgr.apply_config(new_cfg);
+    mgr.apply_config(new_cfg).await;
     let current = mgr.current_model_id();
     let first_available = mgr.available().keys().next().unwrap().clone();
     assert_eq!(
@@ -1732,23 +1779,23 @@ fn apply_config_falls_back_when_preferred_not_in_catalog() {
         "should fall back to first visible model when preferred not in catalog"
     );
 }
-#[test]
-fn apply_config_both_none_preferred_preserves_current() {
+#[tokio::test]
+async fn apply_config_both_none_preferred_preserves_current() {
     let mgr = test_manager();
     let cfg = config::Config::default();
     let prefetched = make_prefetched(&["grok-3", "grok-4"]);
     mgr.apply_refresh_result(&cfg, Some(prefetched), None);
     mgr.set_current_model_id(acp::ModelId::new("grok-4"));
     let new_cfg = config::Config::default();
-    mgr.apply_config(new_cfg);
+    mgr.apply_config(new_cfg).await;
     assert_eq!(
         mgr.current_model_id().0.as_ref(),
         "grok-4",
         "both-None preferred must preserve user's runtime model"
     );
 }
-#[test]
-fn apply_config_old_some_new_none_preserves_current() {
+#[tokio::test]
+async fn apply_config_old_some_new_none_preserves_current() {
     let mgr = test_manager();
     let mut cfg = config::Config::default();
     cfg.models.default = Some("grok-3".to_string());
@@ -1757,15 +1804,15 @@ fn apply_config_old_some_new_none_preserves_current() {
     assert_eq!(mgr.current_model_id().0.as_ref(), "grok-3");
     mgr.set_current_model_id(acp::ModelId::new("grok-4"));
     let new_cfg = config::Config::default();
-    mgr.apply_config(new_cfg);
+    mgr.apply_config(new_cfg).await;
     assert_eq!(
         mgr.current_model_id().0.as_ref(),
         "grok-4",
         "old=Some new=None must not reset model (is_some guard)"
     );
 }
-#[test]
-fn auth_refresh_then_config_reload_preserves_user_model() {
+#[tokio::test]
+async fn auth_refresh_then_config_reload_preserves_user_model() {
     let mgr = test_manager();
     let mut cfg = config::Config::default();
     cfg.models.default = Some("grok-3".to_string());
@@ -1779,7 +1826,7 @@ fn auth_refresh_then_config_reload_preserves_user_model() {
     assert_eq!(mgr.current_model_id().0.as_ref(), "grok-4");
     let mut new_cfg = config::Config::default();
     new_cfg.models.default = Some("grok-4".to_string());
-    mgr.apply_config(new_cfg);
+    mgr.apply_config(new_cfg).await;
     assert_eq!(mgr.current_model_id().0.as_ref(), "grok-4");
 }
 fn test_cache_manager(dir: &std::path::Path) -> ModelsCacheManager {
@@ -2223,8 +2270,8 @@ fn reload_from_disk_cache_ignores_legacy_cache_without_origin() {
     mgr.reload_from_cache_manager(&cache);
     assert!(!mgr.models().contains_key("grok-legacy"));
 }
-#[test]
-fn campaign_only_flip_does_not_reselect_live_session() {
+#[tokio::test]
+async fn campaign_only_flip_does_not_reselect_live_session() {
     let mgr = test_manager();
     let mut cfg = config::Config::default();
     cfg.models.default = Some("alpha".to_string());
@@ -2234,7 +2281,7 @@ fn campaign_only_flip_does_not_reselect_live_session() {
     let mut new_cfg = config::Config::default();
     new_cfg.models.default = Some("beta".to_string());
     new_cfg.models.default_is_campaign_driven = true;
-    mgr.apply_config(new_cfg);
+    mgr.apply_config(new_cfg).await;
     assert_eq!(
         mgr.current_model_id().0.as_ref(),
         "alpha",
@@ -2247,7 +2294,7 @@ fn campaign_only_flip_does_not_reselect_live_session() {
     *mgr2.inner.cfg.write() = cfg2.clone();
     let mut new_cfg2 = config::Config::default();
     new_cfg2.models.default = Some("beta".to_string());
-    mgr2.apply_config(new_cfg2);
+    mgr2.apply_config(new_cfg2).await;
     assert_eq!(
         mgr2.current_model_id().0.as_ref(),
         "beta",

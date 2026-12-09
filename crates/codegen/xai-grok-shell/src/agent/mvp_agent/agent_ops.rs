@@ -1237,7 +1237,7 @@ impl MvpAgent {
     }
     /// Apply settings side effects and push `x.ai/settings/update` to clients.
     /// Shared tail for every settings-arrival site.
-    pub(super) fn on_remote_settings_changed(&self) {
+    pub(super) async fn on_remote_settings_changed(&self) {
         {
             let cfg = self.cfg.borrow();
             crate::agent::config::apply_remote_settings_side_effects(
@@ -1248,9 +1248,11 @@ impl MvpAgent {
         {
             let cfg_snapshot = self.cfg.borrow().clone();
             if self.session_registry.resident_count() == 0 {
-                self.models_manager.apply_config_reselecting_default(cfg_snapshot);
+                self.models_manager
+                    .apply_config_reselecting_default(cfg_snapshot)
+                    .await;
             } else {
-                self.models_manager.apply_config(cfg_snapshot);
+                self.models_manager.apply_config(cfg_snapshot).await;
             }
         }
         self.sync_collection_config_gate();
@@ -1273,12 +1275,12 @@ impl MvpAgent {
         }
     }
     /// Stores settings and fans out side effects via [`Self::on_remote_settings_changed`].
-    pub(super) fn install_remote_settings(
+    pub(super) async fn install_remote_settings(
         &self,
         settings: crate::util::config::RemoteSettings,
     ) {
         self.store_remote_settings(settings);
-        self.on_remote_settings_changed();
+        self.on_remote_settings_changed().await;
     }
     pub(super) fn apply_polled_settings(
         &self,

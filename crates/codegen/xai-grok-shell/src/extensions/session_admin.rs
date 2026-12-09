@@ -67,8 +67,8 @@ async fn handle_internal(
         }
         InternalMethod::ReloadSkills => handle_reload_skills(agent),
         InternalMethod::ReloadWorkflows => handle_reload_workflows(agent),
-        InternalMethod::ReloadModels => handle_reload_models(agent),
-        InternalMethod::ReloadModelsCache => handle_reload_models_cache(agent),
+        InternalMethod::ReloadModels => handle_reload_models(agent).await,
+        InternalMethod::ReloadModelsCache => handle_reload_models_cache(agent).await,
         // Arrives as a notification, so it never reaches this request path.
         InternalMethod::EvictSessions => Err(acp::Error::method_not_found()),
     }
@@ -545,7 +545,7 @@ fn cwd_matches(session_cwd: &std::path::Path, target_cwd: &std::path::Path) -> b
 /// Re-resolve the agent model list from config.toml. Called by the config hot-reload watcher when `[model.*]` or `[models]` changes.
 /// Re-reads config from disk, re-runs the `new_with_models()` resolution logic for user TOML config entries, and swaps the model list in-place.
 /// Prefetched (API) and default models are NOT re-fetched; only BYOK entries from config are updated.
-fn handle_reload_models(agent: &MvpAgent) -> ExtResult {
+async fn handle_reload_models(agent: &MvpAgent) -> ExtResult {
     let disk_config = crate::config::load_effective_config()
         .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
 
@@ -579,7 +579,7 @@ fn handle_reload_models(agent: &MvpAgent) -> ExtResult {
     }
     let merged_config = agent.cfg.borrow().clone();
 
-    agent.models_manager.apply_config(merged_config);
+    agent.models_manager.apply_config(merged_config).await;
     agent.sync_process_static_api_key(None);
 
     let count = agent.models_manager.models().len();
@@ -594,8 +594,8 @@ fn handle_reload_models(agent: &MvpAgent) -> ExtResult {
 /// Hot-reload the model catalog from `~/.grok/models_cache.json` after an external write detected by the config watcher.
 /// Routed through the agent's ACP stream (injected by the `ConfigUpdate::ModelsCacheChanged` arm in `agent/app.rs`).
 /// It is not applied directly on the manager from the config-update task: stream requests are processed in order. When `config.toml` and `models_cache.json` change in the same watcher batch, this runs strictly after `reload_models`' `apply_config`. That avoids rebuilding the catalog and notifying clients mid-flight, before the new config was accepted or rejected.
-fn handle_reload_models_cache(agent: &MvpAgent) -> ExtResult {
-    agent.models_manager.reload_from_disk_cache();
+async fn handle_reload_models_cache(agent: &MvpAgent) -> ExtResult {
+    agent.models_manager.reload_from_disk_cache().await;
     agent.sync_process_static_api_key(None);
     ExtMethodResult::success(serde_json::json!({ "reloaded": true }))
         .to_ext_response()
