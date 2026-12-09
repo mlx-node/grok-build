@@ -117,7 +117,7 @@ pub struct SamplerConfig {
     #[serde(skip)]
     pub extra_body_effort_gate: Option<SharedExtraBodyEffortGate>,
 
-    /// mlx-node fork: asked as each request leaves, with its model and this `base_url`.
+    /// mlx-node fork: asked as each request leaves, with its model and the URL it goes to.
     /// `None` sends images as they are.
     #[serde(skip)]
     pub image_gate: Option<SharedImageGate>,
@@ -215,9 +215,10 @@ pub trait ExtraBodyEffortGate: Send + Sync + std::fmt::Debug {
 
 pub type SharedExtraBodyEffortGate = std::sync::Arc<dyn ExtraBodyEffortGate>;
 
-/// mlx-node fork: whether the model listing says `model` at `base_url` takes no images.
+/// mlx-node fork: whether the model listing says `model` takes no images at `url`, the URL requests go to before
+/// their path, query included ([`crate::client::request_base_url`]).
 pub trait ImageGate: Send + Sync + std::fmt::Debug {
-    fn takes_no_images(&self, model: &str, base_url: &str) -> bool;
+    fn takes_no_images(&self, model: &str, url: &str) -> bool;
 }
 
 pub type SharedImageGate = std::sync::Arc<dyn ImageGate>;

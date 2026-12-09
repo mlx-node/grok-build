@@ -33,7 +33,9 @@ pub mod types;
 // Public re-exports: the API consumers see
 pub use actor::SamplerActor;
 pub use actor::request_task::CompletionResult;
-pub use client::{ApiBackend, IMAGE_OMITTED_NO_VISION, SamplingClient, user_agent_string_for};
+pub use client::{
+    ApiBackend, IMAGE_OMITTED_NO_VISION, SamplingClient, request_base_url, user_agent_string_for,
+};
 pub use config::{
     AuthScheme, BearerResolver, BearerUnavailable, ExtraBodyEffortGate, HeaderInjector, ImageGate,
     OriginClientInfo, PrepareForSend, RequestCompression, RetryPolicy, SamplerConfig,

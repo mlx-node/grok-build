@@ -640,17 +640,20 @@ impl ModelsManager {
             .unwrap_or(false)
     }
 
-    /// Whether every catalog row that sends `model` (a wire name) to `base_url` says it takes no images.
+    /// Whether every catalog row that sends `model` (a wire name) to `url` says it takes no images.
     /// No such row, or a silent one, keeps images flowing.
-    /// The flag speaks only for the row's `base_url`; its `api_base_url` is another endpoint the list says nothing of.
-    pub(crate) fn route_takes_no_images(&self, model: &str, base_url: &str) -> bool {
-        let base_url = base_url.trim_end_matches('/');
+    /// The flag speaks only for the row's `base_url`, query included; its `api_base_url` is another endpoint the list
+    /// says nothing of, and its `query_params` route a request to a URL no list was read from.
+    pub(crate) fn route_takes_no_images(&self, model: &str, url: &str) -> bool {
+        let no_query = IndexMap::new();
+        let url = xai_grok_sampler::request_base_url(url, &no_query);
         let cat = self.inner.catalog.read();
         let mut rows = cat
             .models
             .values()
             .filter(|e| {
-                e.info().has_model_id(model) && e.info().base_url.trim_end_matches('/') == base_url
+                e.info().has_model_id(model)
+                    && xai_grok_sampler::request_base_url(&e.info().base_url, &no_query) == url
             })
             .peekable();
         rows.peek().is_some() && rows.all(|e| e.info().supports_images == Some(false))
@@ -1209,8 +1212,8 @@ impl std::fmt::Debug for CatalogImageGate {
 }
 
 impl xai_grok_sampler::ImageGate for CatalogImageGate {
-    fn takes_no_images(&self, model: &str, base_url: &str) -> bool {
-        self.0.route_takes_no_images(model, base_url)
+    fn takes_no_images(&self, model: &str, url: &str) -> bool {
+        self.0.route_takes_no_images(model, url)
     }
 }
 

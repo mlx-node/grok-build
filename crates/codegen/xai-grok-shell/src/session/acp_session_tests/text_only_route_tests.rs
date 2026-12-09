@@ -338,7 +338,49 @@ async fn unknown_image_support_sends_images_unchanged() {
         .await;
 }
 
-/// A routing query can pick another backend behind the same base URL and model, and no catalog row speaks for it.
+/// Sends one turn for `model` to `base_url` with `query`, both as the session's sampling config holds them,
+/// and returns the query and body of the request the server got.
+async fn routed_turn(
+    actor: &Arc<SessionActor>,
+    server: &MockInferenceServer,
+    model: &str,
+    base_url: String,
+    query: &[(&str, &str)],
+) -> (Option<String>, String) {
+    actor
+        .selected_model_key
+        .replace(Some(acp::ModelId::new(model)));
+    let mut cfg = actor
+        .chat_state_handle
+        .get_sampling_config()
+        .await
+        .expect("test actor has sampling config");
+    cfg.model = model.to_owned();
+    cfg.base_url = base_url;
+    cfg.query_params = query
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    cfg.api_backend = xai_grok_sampling_types::ApiBackend::Responses;
+    actor.chat_state_handle.update_sampling_config(cfg);
+    let before = server.requests().len();
+    send(actor, build(actor, &format!("req-{before}")).await).await;
+    let turns: Vec<_> = server.requests()[before..]
+        .iter()
+        .filter(|r| r.path == "/v1/responses")
+        .cloned()
+        .collect();
+    assert_eq!(turns.len(), 1, "one request: {turns:?}");
+    let body = turns[0]
+        .body
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    (turns[0].query.clone(), body)
+}
+
+/// A routing query can pick another backend behind the same base URL and model, and no catalog row speaks for it,
+/// whether the query rides in `base_url` or in `query_params`.
 #[tokio::test(flavor = "current_thread")]
 async fn a_query_routed_request_sends_images_whatever_the_row_says() {
     let local = tokio::task::LocalSet::new();
@@ -348,35 +390,52 @@ async fn a_query_routed_request_sends_images_whatever_the_row_says() {
                 .await
                 .expect("mock inference server");
             let (actor, _) = actor_on(&server).await;
-            switch_to(&actor, &server, TEXT_ONLY).await;
-            let mut cfg = actor
-                .chat_state_handle
-                .get_sampling_config()
-                .await
-                .expect("test actor has sampling config");
-            cfg.query_params = [("route".to_owned(), "vision".to_owned())]
-                .into_iter()
-                .collect();
-            actor.chat_state_handle.update_sampling_config(cfg);
             seed_history(&actor, &[USER_IMAGE]);
 
-            send(&actor, build(&actor, "req-query-routed").await).await;
+            for (base_url, query) in [
+                (server.url(), &[("route", "vision")][..]),
+                (format!("{}?route=vision", server.url()), &[][..]),
+            ] {
+                let (sent_query, body) =
+                    routed_turn(&actor, &server, TEXT_ONLY, base_url.clone(), query).await;
+                assert_eq!(sent_query.as_deref(), Some("route=vision"), "{base_url}");
+                assert_images(
+                    &body,
+                    &format!("a query-routed request to a model listed text-only ({base_url})"),
+                );
+            }
+        })
+        .await;
+}
 
-            let turns: Vec<_> = server
-                .requests()
-                .into_iter()
-                .filter(|r| r.path == "/v1/responses")
-                .collect();
-            assert_eq!(turns.len(), 1, "one request: {turns:?}");
-            assert_eq!(turns[0].query.as_deref(), Some("route=vision"));
-            assert_images(
-                &turns[0]
-                    .body
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or_default(),
-                "a query-routed request to a model listed text-only",
-            );
+/// A row whose `baseUrl` holds a routing query binds its flag to that URL, query included: a request to that URL
+/// is judged by the row whether its query rides in `base_url` or in `query_params`.
+#[tokio::test(flavor = "current_thread")]
+async fn a_flag_bound_to_a_query_url_holds_for_that_url_however_it_is_spelled() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let server = MockInferenceServer::start()
+                .await
+                .expect("mock inference server");
+            server.set_models(vec![
+                xai_grok_test_support::MockModelEntry::new(LISTED)
+                    .with_supports_images(false)
+                    .with_base_url(format!("{}?route=text", server.url())),
+            ]);
+            let (actor, _) = actor_on(&server).await;
+            load_listing(&actor, &server, &server).await;
+            seed_history(&actor, &[USER_IMAGE]);
+
+            for (base_url, query) in [
+                (format!("{}?route=text", server.url()), &[][..]),
+                (server.url(), &[("route", "text")][..]),
+            ] {
+                let (sent_query, body) =
+                    routed_turn(&actor, &server, LISTED, base_url.clone(), query).await;
+                assert_eq!(sent_query.as_deref(), Some("route=text"), "{base_url}");
+                assert_no_image(&body, &format!("the URL the flag is bound to ({base_url})"));
+            }
         })
         .await;
 }

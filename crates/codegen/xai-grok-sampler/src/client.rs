@@ -447,8 +447,6 @@ pub struct SamplingClient {
     extra_body_effort_gate: Option<crate::config::SharedExtraBodyEffortGate>,
     /// See `SamplerConfig::image_gate`.
     image_gate: Option<crate::config::SharedImageGate>,
-    /// Requests carry routing query params. The model listing is read without them, so no row speaks for this route.
-    routes_by_query: bool,
     /// Endpoint URL builder, resolved once from `base_url` and `query_params`.
     endpoint: EndpointTemplate,
     first_use_noted: Arc<AtomicBool>,
@@ -542,6 +540,20 @@ impl EndpointTemplate {
             Self::WithQuery { prefix, suffix } => format!("{prefix}/{path}{suffix}"),
         }
     }
+
+    /// The URL without a path, its query included.
+    fn base(&self) -> String {
+        match self {
+            Self::Plain(base) => base.clone(),
+            Self::WithQuery { prefix, suffix } => format!("{prefix}{suffix}"),
+        }
+    }
+}
+
+/// The URL every request to `base_url` with `query_params` goes to before its path, query included, spelled as
+/// [`SamplingClient`] builds it, so one URL reads the same whether its query rides in `base_url` or in `query_params`.
+pub fn request_base_url(base_url: &str, query_params: &IndexMap<String, String>) -> String {
+    EndpointTemplate::new(base_url, query_params).base()
 }
 
 // =============================================================================
@@ -779,7 +791,6 @@ impl SamplingClient {
         };
 
         let endpoint = EndpointTemplate::new(&config.base_url, &config.query_params);
-        let routes_by_query = !config.query_params.is_empty();
 
         Ok(Self {
             http,
@@ -790,7 +801,6 @@ impl SamplingClient {
             header_injector: config.header_injector,
             extra_body_effort_gate: config.extra_body_effort_gate,
             image_gate: config.image_gate,
-            routes_by_query,
             endpoint,
             first_use_noted: Arc::new(AtomicBool::new(false)),
         })
@@ -804,15 +814,14 @@ impl SamplingClient {
             })
     }
 
-    /// Puts [`IMAGE_OMITTED_NO_VISION`] in place of each image in `items` when the image gate says `model` at this
-    /// client's base URL takes no images, and no routing query picks another route.
+    /// Puts [`IMAGE_OMITTED_NO_VISION`] in place of each image in `items` when the image gate says `model` at the
+    /// URL this client's requests go to, query included, takes no images.
     /// The conversation methods call it on their own copy; a caller that builds the wire request itself calls it first.
     pub fn omit_images_if_text_only(&self, model: &str, items: &mut [ConversationItem]) {
-        if !self.routes_by_query
-            && self
-                .image_gate
-                .as_ref()
-                .is_some_and(|gate| gate.takes_no_images(model, &self.base_url))
+        if self
+            .image_gate
+            .as_ref()
+            .is_some_and(|gate| gate.takes_no_images(model, &self.endpoint.base()))
         {
             omit_images(items);
         }
@@ -3173,6 +3182,22 @@ mod tests {
         );
         assert!(url.contains("api-version=x"), "url: {url}");
         assert!(!url.contains("x/responses"), "url: {url}");
+    }
+
+    #[test]
+    fn request_base_url_reads_one_url_the_same_in_either_spelling() {
+        let in_base = request_base_url("https://gateway.example/v1/?route=x", &IndexMap::new());
+        let in_params = request_base_url(
+            "https://gateway.example/v1",
+            &IndexMap::from([("route".to_owned(), "x".to_owned())]),
+        );
+        assert_eq!(in_base, "https://gateway.example/v1?route=x");
+        assert_eq!(in_params, in_base);
+        assert_eq!(request_base_url(&in_base, &IndexMap::new()), in_base);
+        assert_eq!(
+            request_base_url("https://gateway.example/v1/", &IndexMap::new()),
+            "https://gateway.example/v1"
+        );
     }
 
     #[test]
