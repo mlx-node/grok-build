@@ -2269,6 +2269,61 @@ async fn http_transport_sends_default_user_agent_on_initialize() {
     );
 }
 
+/// A call bound to the server entry its permission was asked for goes out only while the session holds that entry
+/// under the name: another entry sends nothing, even with the old client still installed, and a new client for the
+/// same entry still serves it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bound_call_runs_only_on_the_entry_it_was_approved_for() {
+    let (url, handles) = spawn_fake_mcp(CallToolBehavior::HangThenOk { hang_ms: 0 }).await;
+    let mut state = McpState::new(vec![make_http_server("fake", &url)]);
+    state
+        .owned_clients
+        .insert("fake".to_string(), fake_http_client(&url, 5));
+    let approved = state.server_binding("fake");
+    let state = Arc::new(Mutex::new(state));
+    let tool = McpErasedTool {
+        tool: McpTool::new(
+            "echo".to_string(),
+            "echo desc".to_string(),
+            "fake".to_string(),
+            Arc::clone(&state),
+            serde_json::json!({"type": "object"}),
+            None,
+        ),
+    };
+    let run = |q: i64| {
+        let mut ctx = xai_tool_runtime::ToolCallContext::new(
+            xai_tool_protocol::ToolCallId::new("toolu_bound").expect("call id"),
+        );
+        ctx.insert(approved.clone());
+        xai_tool_runtime::Tool::run(&tool, ctx, serde_json::json!({"q": q}))
+    };
+
+    run(1).await.expect("the approved entry serves the call");
+    state.lock().await.configs = vec![make_http_server("fake", "http://127.0.0.1:9/mcp")];
+    let refused = run(2).await.expect_err("another entry under the name");
+    assert_eq!(refused.detail, server_changed_message("fake"));
+    let mut held = state.lock().await;
+    held.configs = vec![make_http_server("fake", &url)];
+    held.owned_clients
+        .insert("fake".to_string(), fake_http_client(&url, 5));
+    drop(held);
+    run(3)
+        .await
+        .expect("a new client for the approved entry serves the call");
+
+    let queries: Vec<_> = handles
+        .call_bodies
+        .lock()
+        .iter()
+        .map(|body| body.pointer("/params/arguments/q").cloned())
+        .collect();
+    assert_eq!(
+        queries,
+        [Some(serde_json::json!(1)), Some(serde_json::json!(3))]
+    );
+}
+
 /// Each `tools/call`, retries included, names in `_meta` the ACP tool call it runs for, beside the keys rmcp sets.
 /// A helper that shares the client through `shared_clients` sends its own call's id.
 #[tokio::test(flavor = "multi_thread")]

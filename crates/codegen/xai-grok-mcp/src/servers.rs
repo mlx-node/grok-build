@@ -51,6 +51,8 @@ use xai_grok_tools::types::{
 };
 use xai_grok_tools::util::{ProcessGroup, ProcessScope};
 
+pub use xai_grok_tools::types::tool_call_origin::McpServerBinding;
+
 pub use crate::tool_name::{
     MCP_QUALIFIED_NAME_MAX_CHARS, McpToolAdmissionError, PROVIDER_TOOL_NAME_MAX_CHARS,
     parse_mcp_qualified_name, parse_mcp_tool_name, qualify_mcp_tool_name, validate_tool_name,
@@ -1063,6 +1065,20 @@ impl McpState {
         self.init_progress.handshaking_count()
     }
 
+    /// What a call to `server` is bound to now. The config entry is serialized as the config diff compares it, so an
+    /// entry the diff keeps (and its live client) still matches, and a changed or removed one does not.
+    pub fn server_binding(&self, server: &str) -> McpServerBinding {
+        McpServerBinding {
+            server: server.to_owned(),
+            config: self
+                .configs
+                .iter()
+                .rev()
+                .find(|config| mcp_server_name(config) == server)
+                .and_then(|config| serde_json::to_string(config).ok()),
+        }
+    }
+
     /// Look up a client by server name.
     /// Owned clients take priority (they can override inherited ones).
     pub fn get_client(&self, name: &str) -> Option<&Arc<McpClient>> {
@@ -1656,6 +1672,14 @@ impl McpTool {
 /// The `tools/call` `_meta` key naming the ACP tool call the call runs for, so a client can bind a grant to that exact call.
 pub const TOOL_CALL_ID_META_KEY: &str = "x.ai/toolCallId";
 
+/// The result text of a call whose server changed after its permission was asked.
+pub fn server_changed_message(server: &str) -> String {
+    format!(
+        "MCP server '{server}' changed after this call was approved, so the call was not sent. \
+         Call the tool again if it is still needed."
+    )
+}
+
 /// MCP tool wrapper for runtime dispatch.
 ///
 /// MCP tools are already untyped (JSON in, JSON out), so they implement `xai_tool_runtime::Tool` directly instead of going through typed wrappers.
@@ -1723,6 +1747,15 @@ impl xai_tool_runtime::Tool for McpErasedTool {
         let state_lock_span = region!("mcp.state_lock", Parent::Explicit(call_span.span()));
         let (client, event_writer) = {
             let state = self.tool.mcp_state.lock().await;
+            if ctx
+                .get::<McpServerBinding>()
+                .is_some_and(|approved| *approved != state.server_binding(&self.tool.server_name))
+            {
+                return Err(xai_tool_runtime::ToolError::custom(
+                    "mcp_server_changed",
+                    server_changed_message(&self.tool.server_name),
+                ));
+            }
             let c = Arc::clone(state.get_client(&self.tool.server_name).ok_or_else(|| {
                 xai_tool_runtime::ToolError::custom(
                     "process_manager",

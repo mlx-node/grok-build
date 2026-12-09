@@ -115,3 +115,12 @@ impl ModelCallId {
             .map_or_else(|| ctx.call_id.as_str().to_owned(), |id| id.0.clone())
     }
 }
+
+/// The MCP server a call's permission was asked for, and the config entry the session held under its name then
+/// (`None` for an in-process SDK or an inherited client: both are fixed for the session's life). The MCP tool sends
+/// nothing once the name resolves to another entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpServerBinding {
+    pub server: String,
+    pub config: Option<String>,
+}

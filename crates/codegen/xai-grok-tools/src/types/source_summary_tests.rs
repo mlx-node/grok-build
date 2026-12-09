@@ -3,7 +3,9 @@ use crate::types::source_summary::{
     SourceSummarySlot, ToolOutputLimit, ToolSourceDetail, ToolSourceResult, ToolSourceSummary,
     copy_call_facts,
 };
-use crate::types::tool_call_origin::{InvocationSource, ModelCallId, ToolCallOrigin};
+use crate::types::tool_call_origin::{
+    InvocationSource, McpServerBinding, ModelCallId, ToolCallOrigin,
+};
 
 #[test]
 fn copied_slot_sees_a_later_record() {
@@ -44,6 +46,19 @@ fn a_nested_call_keeps_the_model_call_id() {
     assert_eq!("call_0", ModelCallId::of(&child));
     let unmarked = xai_tool_runtime::ToolCallContext::default();
     assert_eq!(unmarked.call_id.as_str(), ModelCallId::of(&unmarked));
+}
+
+#[test]
+fn a_nested_call_keeps_its_mcp_server_binding() {
+    let binding = McpServerBinding {
+        server: "mlx_browser".to_owned(),
+        config: Some("{}".to_owned()),
+    };
+    let mut parent = xai_tool_runtime::ToolCallContext::default();
+    parent.insert(binding.clone());
+    let mut child = xai_tool_runtime::ToolCallContext::new(parent.call_id.clone());
+    copy_call_facts(&parent, &mut child);
+    assert_eq!(child.get::<McpServerBinding>().as_deref(), Some(&binding));
 }
 
 #[test]

@@ -546,6 +546,26 @@ impl SessionActor {
         if mcp_surface_requested {
             self.retry_unreachable_servers().await;
         }
+        // The MCP tool rechecks the entry when it runs; an owner change that keeps the entry keeps its client.
+        let mut bound = Vec::with_capacity(approved.len());
+        for prepared in approved {
+            if let Some(binding) = &prepared.mcp_binding
+                && !self.mcp_binding_holds(binding).await
+            {
+                self.handle_tool_not_executed(
+                    &prepared.call_id,
+                    &prepared.tool_call_id,
+                    crate::session::mcp_servers::server_changed_message(
+                        &binding.registration.server,
+                    ),
+                )
+                .await?;
+                self.events.tool_finished();
+                continue;
+            }
+            bound.push(prepared);
+        }
+        let approved = bound;
         let dispatch_cwd = self.tool_context.cwd.to_path_buf();
         let lock_args: Vec<_> = {
             let toolset = self.agent.borrow().tool_bridge().toolset();
@@ -1600,6 +1620,13 @@ impl SessionActor {
                 .await?;
             return Ok(Err(ToolLoop::Continue));
         }
+        let mcp_binding = self
+            .mcp_call_binding(
+                &tool_input
+                    .dispatch_target_name()
+                    .unwrap_or_else(|| call.function.name.clone()),
+            )
+            .await;
         let plan_file_auto_approve = match &access_kind {
             AccessKind::Edit(path) if hook_ask.is_none() => self
                 .plan_mode
@@ -1948,6 +1975,7 @@ impl SessionActor {
             is_read_only,
             rewriting_hook,
             additional_context: hook_additional_context,
+            mcp_binding,
         };
         Ok(Ok(prepared))
     }

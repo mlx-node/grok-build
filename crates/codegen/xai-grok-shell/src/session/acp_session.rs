@@ -176,6 +176,8 @@ mod length_salvage;
 #[path = "acp_session_impl/sampler_turn.rs"]
 mod sampler_turn;
 use sampler_turn::*;
+#[path = "acp_session_impl/mcp_call_binding.rs"]
+mod mcp_call_binding;
 #[path = "acp_session_impl/mcp_file_input.rs"]
 mod mcp_file_input;
 #[path = "acp_session_impl/tool_dispatch.rs"]
@@ -636,6 +638,8 @@ pub(crate) struct PreparedToolCall {
     is_read_only: bool,
     rewriting_hook: Option<String>,
     additional_context: Vec<xai_grok_hooks::dispatcher::AdditionalContext>,
+    /// The MCP server the permission was asked for; `None` for a call that names none.
+    mcp_binding: Option<mcp_call_binding::McpCallBinding>,
 }
 impl PreparedToolCall {
     /// The tool name hooks see: the resolved dispatch target, else the wire name.
