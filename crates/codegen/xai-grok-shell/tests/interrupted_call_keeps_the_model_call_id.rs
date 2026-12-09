@@ -178,8 +178,7 @@ fn results_for(server: &MockInferenceServer, marker: &str, call_id: &str) -> Vec
         .requests()
         .into_iter()
         .filter_map(|request| request.body)
-        .filter(|body| body.to_string().contains(marker))
-        .next_back()
+        .rfind(|body| body.to_string().contains(marker))
         .unwrap_or_else(|| panic!("a model request carries {marker:?}"));
     let mut results = Vec::new();
     let mut stack = vec![&body];
