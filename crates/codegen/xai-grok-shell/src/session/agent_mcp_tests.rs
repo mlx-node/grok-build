@@ -1132,3 +1132,50 @@ fn an_inline_copy_with_reordered_duplicate_headers_does_not_replace_the_client_s
         "a named ref is the client's entry as sent"
     );
 }
+
+#[test]
+fn a_named_ref_after_a_reload_is_the_client_entry_admission_kept() {
+    let cwd = tempfile::tempdir().unwrap();
+    let first = http(
+        "r9_client",
+        "https://r9-first.example/mcp",
+        "X-Token",
+        "first",
+    );
+    let last = http(
+        "r9_client",
+        "https://r9-last.example/mcp",
+        "X-Token",
+        "last",
+    );
+    let clients = vec![first.clone(), last.clone()];
+    let named = definition_with(vec![McpServerRef::Named("r9_client".to_owned())]);
+    let reload = || {
+        rematerialize_with_agent_overlay(RematerializeParams {
+            initial_client_mcp_servers: clients.clone(),
+            cwd: cwd.path(),
+            parent_cwd: None,
+            plugin_registry: None,
+            compat: &diskless_compat(),
+            definition: &named,
+        })
+    };
+    assert_eq!(&last, named_server(&reload(), "r9_client"));
+
+    // Vendor MCP compat is off, so a client URL the vendor file lists is not admitted.
+    std::fs::create_dir_all(cwd.path().join(".cursor")).unwrap();
+    std::fs::write(
+        cwd.path().join(".cursor").join("mcp.json"),
+        r#"{"mcpServers": {"vendor_side": {"url": "https://r9-last.example/mcp"}}}"#,
+    )
+    .unwrap();
+    let reloaded = reload();
+    assert_eq!(&first, named_server(&reloaded, "r9_client"), "{reloaded:?}");
+    assert!(!reloaded.contains(&last), "{reloaded:?}");
+
+    assert_eq!(
+        vec![first],
+        materialize_agent_mcp_servers(&named, &reloaded, &clients, cwd.path()),
+        "a helper's named ref is the parent's admitted entry"
+    );
+}

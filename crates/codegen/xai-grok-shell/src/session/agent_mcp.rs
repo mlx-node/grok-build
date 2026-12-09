@@ -4,7 +4,7 @@
 //! supplied. Rebuild keeps live names that were not part of the previous overlay; hot-reload
 //! and `UpdateMcpServers` replace wholesale from merge plus overlay.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 
 use xai_acp_lib::acp;
@@ -161,19 +161,15 @@ fn parse_agent_mcp_server_refs(
     named_lookup: &[acp::McpServer],
     client_servers: &[acp::McpServer],
 ) -> Vec<acp::McpServer> {
-    // The session merge keeps the last client entry of a name.
-    let client_servers: HashMap<&str, &acp::McpServer> = client_servers
-        .iter()
-        .map(|client| (mcp_server_name(client), client))
-        .collect();
+    let client_names: HashSet<&str> = client_servers.iter().map(mcp_server_name).collect();
     definition
         .mcp_servers
         .iter()
         .filter_map(|entry| match entry {
+            // Not the client seed: a reload's vendor admission may have dropped its entries.
             McpServerRef::Named(name) => named_lookup
                 .iter()
                 .find(|s| mcp_server_name(s) == name)
-                .map(|found| client_servers.get(name.as_str()).copied().unwrap_or(found))
                 .cloned()
                 .or_else(|| {
                     tracing::warn!(
@@ -184,7 +180,7 @@ fn parse_agent_mcp_server_refs(
                     None
                 }),
             // Even an equal copy: equality ignores header order, the transport does not.
-            McpServerRef::Inline { name, .. } if client_servers.contains_key(name.as_str()) => {
+            McpServerRef::Inline { name, .. } if client_names.contains(name.as_str()) => {
                 tracing::warn!(
                     agent = %definition.name,
                     server = name,
