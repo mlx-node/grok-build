@@ -49,6 +49,8 @@ struct CatalogState {
     route_capabilities_pending: bool,
     /// `allowed_models` matched nothing; the prompt path blocks instead.
     allowlist_excludes_all: bool,
+    /// Bumped by every publish, so a fetch can tell that a catalog landed after it began.
+    revision: u64,
 }
 
 struct Inner {
@@ -1031,8 +1033,7 @@ impl ModelsManager {
             return;
         }
         let attempt = FetchAttemptGuard::begin(&self.inner);
-        let cfg = self.inner.cfg.read().clone();
-        let endpoints = cfg.endpoints.clone();
+        let endpoints = self.inner.cfg.read().endpoints.clone();
         let fetch_auth = *self.inner.fetch_auth.read();
         let auth_manager = self.inner.auth_manager.clone();
         let endpoint = self.inner.endpoint.clone();
@@ -1042,6 +1043,7 @@ impl ModelsManager {
             let _attempt = attempt;
             let _refresh_guard = RefreshInFlightGuard(mgr.inner.clone());
             let auth = Self::bounded_startup_auth(&auth_manager).await;
+            let (scope, revision) = mgr.fetch_start(&endpoints, fetch_auth);
             let fetched = match tokio::time::timeout(
                 crate::http::STARTUP_FETCH_TIMEOUT,
                 endpoint.fetch_models(endpoints, auth, fetch_auth),
@@ -1054,7 +1056,7 @@ impl ModelsManager {
                     ModelsPrefetch::Unavailable
                 }
             };
-            if !mgr.apply_refresh_result(&cfg, fetched.commit(), new_etag) {
+            if !mgr.commit_fetch(&scope, revision, fetched, new_etag) {
                 return;
             }
             tracing::info!("models manager refreshed");
@@ -1077,11 +1079,7 @@ impl ModelsManager {
         let has_auth = auth.is_some();
         let fetch_auth = *self.inner.fetch_auth.read();
         let endpoints = self.inner.cfg.read().endpoints.clone();
-        let scope = resolve_models_cache_scope(
-            &endpoints,
-            fetch_auth,
-            self.inner.auth_manager.current_or_expired().as_ref(),
-        );
+        let (scope, revision) = self.fetch_start(&endpoints, fetch_auth);
         xai_grok_telemetry::unified_log::info(
             "model catalog: fetching",
             None,
@@ -1106,7 +1104,7 @@ impl ModelsManager {
                 ModelsPrefetch::Unavailable
             }
         };
-        let success = self.commit_fetch(&scope, fetched);
+        let success = self.commit_fetch(&scope, revision, fetched, None);
         if success {
             xai_grok_telemetry::unified_log::info(
                 "model catalog: fetch succeeded",
@@ -1118,19 +1116,53 @@ impl ModelsManager {
         }
     }
 
+    /// The scope a fetch of `endpoints` with `fetch_auth` writes under, and the catalog revision it begins after.
+    fn fetch_start(
+        &self,
+        endpoints: &config::EndpointsConfig,
+        fetch_auth: ModelFetchAuth,
+    ) -> (ModelsCacheScope, u64) {
+        let scope = resolve_models_cache_scope(
+            endpoints,
+            fetch_auth,
+            self.inner.auth_manager.current_or_expired().as_ref(),
+        );
+        (scope, self.inner.catalog.read().revision)
+    }
+
     /// Writes rows fetched under `scope` to the disk cache, then [`Self::apply_refresh_result`] against the config
-    /// current now. Rows fetched for an endpoint or login a reload left are dropped before either write, so the catalog
-    /// still needs the next fetch.
-    fn commit_fetch(&self, scope: &ModelsCacheScope, fetched: ModelsPrefetch<ModelEntry>) -> bool {
+    /// current now. Rows are dropped before either write when a reload left their endpoint or login, or a catalog
+    /// landed after `revision`; rows the disk refuses as older than its own never reach memory. A dropped fetch leaves
+    /// the catalog needing the next one.
+    fn commit_fetch(
+        &self,
+        scope: &ModelsCacheScope,
+        revision: u64,
+        fetched: ModelsPrefetch<ModelEntry>,
+        new_etag: Option<String>,
+    ) -> bool {
         let _update = self.inner.catalog_update.lock();
-        if !matches!(fetched, ModelsPrefetch::Unavailable) && self.cache_scope() != *scope {
+        if !matches!(fetched, ModelsPrefetch::Unavailable)
+            && (self.cache_scope() != *scope || self.inner.catalog.read().revision != revision)
+        {
             tracing::info!(
-                "model catalog fetch dropped: the endpoint or login changed while it ran"
+                "model catalog fetch dropped: the endpoint or login changed, or a newer catalog landed, while it ran"
             );
             return false;
         }
+        let rows = match fetched {
+            ModelsPrefetch::Unavailable => None,
+            ModelsPrefetch::Cached(rows) => Some(rows),
+            ModelsPrefetch::Fetched(write) => {
+                let Some(rows) = write.store() else {
+                    tracing::info!("model catalog fetch dropped: the disk cache holds a newer one");
+                    return false;
+                };
+                Some(rows)
+            }
+        };
         let cfg = self.inner.cfg.read().clone();
-        self.apply_refresh_result(&cfg, fetched.commit(), None)
+        self.apply_refresh_result(&cfg, rows, new_etag)
     }
 
     /// Publish a resolved catalog under one atomic write, then reselect the model (default on first real catalog, else keep current if present).
@@ -1149,6 +1181,7 @@ impl ModelsManager {
             cat.models = resolve_model_catalog(cfg, cat.prefetched.clone());
             cat.etag = new_etag;
             cat.allowlist_excludes_all = allowlist_matches_nothing(cfg, &cat.models);
+            cat.revision += 1;
             self.inner
                 .catalog_progress
                 .send_replace(CatalogProgress::Ready);

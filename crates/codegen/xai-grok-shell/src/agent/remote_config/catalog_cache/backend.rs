@@ -17,8 +17,7 @@ impl<E> ModelsPrefetch<E>
 where
     E: Serialize + DeserializeOwned + Clone,
 {
-    /// The rows, a fetched catalog written to its cache first.
-    pub(crate) fn commit(self) -> Option<IndexMap<String, E>> {
+    fn commit(self) -> Option<IndexMap<String, E>> {
         match self {
             Self::Cached(models) => Some(models),
             Self::Fetched(write) => Some(write.commit()),
@@ -55,6 +54,18 @@ where
             self.fetched_at,
         );
         self.models
+    }
+
+    /// The rows once written to the cache; `None`, with nothing written, when the cache holds a newer fetch.
+    pub(crate) fn store(self) -> Option<IndexMap<String, E>> {
+        self.cache
+            .persist(
+                &self.models,
+                self.etag.as_deref(),
+                &self.scope,
+                self.fetched_at,
+            )
+            .then_some(self.models)
     }
 }
 

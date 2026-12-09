@@ -110,13 +110,14 @@ where
         })
     }
 
+    /// False, with nothing written, when the cache already holds a newer fetch for `scope`.
     pub(crate) fn persist(
         &self,
         models: &IndexMap<String, E>,
         etag: Option<&str>,
         scope: &ModelsCacheScope,
         fetched_at: DateTime<Utc>,
-    ) {
+    ) -> bool {
         let _guard = WRITE_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
@@ -125,7 +126,7 @@ where
             .is_some_and(|disk| disk > fetched_at)
         {
             tracing::debug!("models cache commit skipped: a newer fetch is already stored");
-            return;
+            return false;
         }
         let cache = ModelsCache {
             fetched_at,
@@ -138,6 +139,7 @@ where
             models: models.clone(),
         };
         self.atomic_write(&cache);
+        true
     }
 
     fn disk_fetched_at(&self, scope: &ModelsCacheScope) -> Option<DateTime<Utc>> {

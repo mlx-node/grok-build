@@ -1445,6 +1445,194 @@ async fn a_fetch_begun_for_an_endpoint_a_reload_left_is_dropped() {
         Some(false)
     );
 }
+/// Answers each fetch with the next queued reply once that reply's gate opens.
+#[derive(Default)]
+struct QueuedEndpoint {
+    started: Arc<tokio::sync::Notify>,
+    replies: parking_lot::Mutex<
+        std::collections::VecDeque<(ModelsPrefetch<ModelEntry>, Arc<tokio::sync::Notify>)>,
+    >,
+}
+impl ModelsEndpoint for QueuedEndpoint {
+    fn fetch_models(
+        &self,
+        _endpoints: config::EndpointsConfig,
+        _auth: Option<GrokAuth>,
+        _fetch_auth: ModelFetchAuth,
+    ) -> ModelsFetchFuture {
+        let (reply, gate) = self.replies.lock().pop_front().expect("a queued reply");
+        self.started.notify_one();
+        Box::pin(async move {
+            gate.notified().await;
+            reply
+        })
+    }
+}
+/// A cold manager whose background fetches answer from a [`QueuedEndpoint`], over its own disk cache.
+struct CatalogRace {
+    mgr: ModelsManager,
+    endpoint: Arc<QueuedEndpoint>,
+    cache: ModelsCacheManager,
+    _tmp: tempfile::TempDir,
+}
+impl CatalogRace {
+    fn new() -> Self {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache = test_cache_manager(tmp.path());
+        let endpoint = Arc::new(QueuedEndpoint::default());
+        let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
+        let mgr = ModelsManagerBuilder::new(
+            None,
+            IndexMap::new(),
+            acp::ModelId::new("default"),
+            auth_manager,
+            config::Config::default(),
+        )
+        .endpoint(endpoint.clone())
+        .cache(cache.clone())
+        .build();
+        Self {
+            mgr,
+            endpoint,
+            cache,
+            _tmp: tmp,
+        }
+    }
+
+    /// `ids` fetched now, unwritten, as the production transport hands a fetch back.
+    fn fetched(&self, ids: &[&str]) -> ModelsPrefetch<ModelEntry> {
+        let fetched = super::super::catalog_cache::fetch_catalog(
+            &self.cache,
+            &self.mgr.cache_scope(),
+            true,
+            || Some((make_prefetched(ids), None)),
+        );
+        assert!(matches!(fetched, ModelsPrefetch::Fetched(_)));
+        fetched
+    }
+
+    /// Begins the catalog retry (else the etag refresh), which gets `reply` once the returned gate opens.
+    async fn begin(
+        &self,
+        retry: bool,
+        reply: ModelsPrefetch<ModelEntry>,
+    ) -> (
+        Arc<tokio::sync::Notify>,
+        Option<tokio::task::JoinHandle<()>>,
+    ) {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        self.endpoint
+            .replies
+            .lock()
+            .push_back((reply, gate.clone()));
+        let started = self.endpoint.started.notified();
+        let retry = retry.then(|| {
+            let mgr = self.mgr.clone();
+            tokio::spawn(async move { mgr.fetch_and_apply_inner(true).await })
+        });
+        if retry.is_none() {
+            self.mgr
+                .spawn_fetch_inner(Some("etag-refresh".to_owned()), true);
+        }
+        started.await;
+        // The next stamp must be later than this one.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        (gate, retry)
+    }
+
+    async fn land(
+        &self,
+        (gate, retry): (
+            Arc<tokio::sync::Notify>,
+            Option<tokio::task::JoinHandle<()>>,
+        ),
+    ) {
+        gate.notify_one();
+        match retry {
+            Some(retry) => retry.await.unwrap(),
+            None => {
+                for _ in 0..500 {
+                    if !self.mgr.inner.refresh_in_flight.load(Ordering::Acquire) {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                panic!("the etag refresh never landed");
+            }
+        }
+    }
+
+    fn memory(&self) -> Option<BTreeSet<String>> {
+        let prefetched = self.mgr.inner.catalog.read().prefetched.clone()?;
+        Some(prefetched.into_keys().collect())
+    }
+
+    fn disk(&self) -> Option<BTreeSet<String>> {
+        let cached = self.cache.load_fresh(&self.mgr.cache_scope())?;
+        Some(cached.models.into_keys().collect())
+    }
+}
+fn ids(ids: &[&str]) -> Option<BTreeSet<String>> {
+    Some(ids.iter().map(|id| id.to_string()).collect())
+}
+/// A background fetch that began before a newer catalog for its scope landed changes neither the disk nor memory,
+/// whichever writer lands last and whether it fetched or read the cache; and a fetch the disk refuses as older never
+/// reaches memory.
+#[tokio::test]
+#[serial]
+async fn a_fetch_older_than_the_live_catalog_changes_neither_disk_nor_memory() {
+    for retry_lands_last in [true, false] {
+        let race = CatalogRace::new();
+        let late = race
+            .begin(retry_lands_last, race.fetched(&["grok-older"]))
+            .await;
+        let early = race
+            .begin(!retry_lands_last, race.fetched(&["grok-newer"]))
+            .await;
+        race.land(early).await;
+        race.land(late).await;
+        assert_eq!(
+            race.disk(),
+            ids(&["grok-newer"]),
+            "retry lands last: {retry_lands_last}"
+        );
+        assert_eq!(
+            race.memory(),
+            race.disk(),
+            "retry lands last: {retry_lands_last}"
+        );
+    }
+
+    let race = CatalogRace::new();
+    let late = race
+        .begin(
+            true,
+            ModelsPrefetch::Cached(make_prefetched(&["grok-cached"])),
+        )
+        .await;
+    let early = race.begin(false, race.fetched(&["grok-newer"])).await;
+    race.land(early).await;
+    race.land(late).await;
+    assert_eq!(race.disk(), ids(&["grok-newer"]));
+    assert_eq!(
+        race.memory(),
+        race.disk(),
+        "rows read from the cache before it"
+    );
+
+    let race = CatalogRace::new();
+    let late = race.begin(true, race.fetched(&["grok-older"])).await;
+    race.cache.persist(
+        &make_prefetched(&["grok-elsewhere"]),
+        None,
+        &race.mgr.cache_scope(),
+        Utc::now(),
+    );
+    race.land(late).await;
+    assert_eq!(race.disk(), ids(&["grok-elsewhere"]));
+    assert_eq!(race.memory(), None, "the disk refused the rows");
+    assert!(race.mgr.needs_fetch());
+}
 #[test]
 fn first_apply_refresh_reselects_default_model() {
     let mgr = test_manager();
