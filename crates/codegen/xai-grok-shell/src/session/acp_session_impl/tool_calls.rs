@@ -1307,8 +1307,9 @@ impl SessionActor {
         deferred_followups: &mut Vec<ConversationItem>,
         requested_model: Option<&str>,
     ) -> Result<Result<PreparedToolCall, ToolLoop>, acp::Error> {
-        // The client binds a grant to this id, and dispatch sends it on. The tool result keeps `call.id`,
-        // so the next model request pairs the call as the provider sent it.
+        // The client binds a grant to this id, and dispatch sends it on. The tool result and every hook
+        // payload keep `call.id`: the next model request pairs the call as the provider sent it, and a
+        // hook pairs one call's events by it.
         let live_tool_call_id = Arc::new(self.live_tool_call_ids.claim(&call.id));
         let tool_call_id = live_tool_call_id.tool_call_id();
         let model_id = crate::session::telemetry::requested_model_snapshot(requested_model);
@@ -1726,7 +1727,7 @@ impl SessionActor {
                         xai_grok_hooks::event::HookEventName::PermissionDenied,
                         xai_grok_hooks::event::HookPayload::PermissionDenied {
                             tool_name: resolved_tool_name.clone(),
-                            tool_use_id: tool_call_id.to_string(),
+                            tool_use_id: call.id.clone(),
                             tool_input: tool_input_value,
                             tool_input_truncated,
                         },

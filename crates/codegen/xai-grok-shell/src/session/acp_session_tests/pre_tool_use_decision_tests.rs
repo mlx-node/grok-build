@@ -262,6 +262,7 @@ enum PromptAnswer {
 
 #[derive(Default)]
 struct CapturedPrompt {
+    tool_call_id: Option<String>,
     title: Option<String>,
     raw_input: Option<serde_json::Value>,
     meta: Option<serde_json::Map<String, serde_json::Value>>,
@@ -289,6 +290,7 @@ impl RecordingGateway {
                     xai_acp_lib::AcpClientMessage::RequestPermission(args) => {
                         prompts.fetch_add(1, Ordering::SeqCst);
                         *captured.lock().unwrap() = CapturedPrompt {
+                            tool_call_id: Some(args.request.tool_call.tool_call_id.0.to_string()),
                             title: args.request.tool_call.fields.title.clone(),
                             raw_input: args.request.tool_call.fields.raw_input.clone(),
                             meta: args.request.meta.clone(),
@@ -319,6 +321,15 @@ impl RecordingGateway {
 
     fn prompts(&self) -> usize {
         self.prompts.load(Ordering::SeqCst)
+    }
+
+    fn tool_call_id(&self) -> String {
+        self.captured
+            .lock()
+            .unwrap()
+            .tool_call_id
+            .clone()
+            .expect("the prompt must carry a tool call id")
     }
 
     fn title(&self) -> String {
@@ -737,6 +748,61 @@ async fn pre_tool_use_ask_hook_reject_blocks_the_call() {
                 "a rejected hook ask must block as a normal permission rejection, got {result:?}"
             );
             assert_eq!(gateway.prompts(), 1);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_denied_call_with_a_fresh_acp_id_names_the_provider_id_in_every_hook() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let record = |file: &str| format!("cat > '{}'", dir.path().join(file).display());
+            let specs = vec![
+                pre_tool_use_spec(
+                    "test/pretooluse",
+                    None,
+                    &format!("{}; {ASK_HOOK}", record("pre.json")),
+                ),
+                xai_grok_hooks::config::HookSpec {
+                    event: xai_grok_hooks::event::HookEventName::PermissionDenied,
+                    ..pre_tool_use_spec("test/denied", None, &record("denied.json"))
+                },
+            ];
+            let (gateway_tx, gateway_rx) =
+                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+            let actor = Arc::new(
+                actor_with_hooks(
+                    read_and_edit_toolset(),
+                    specs,
+                    /*yolo=*/ true,
+                    gateway_tx,
+                )
+                .await,
+            );
+            let gateway = RecordingGateway::spawn(gateway_rx, PromptAnswer::Select("reject-once"));
+            let _live = actor.live_tool_call_ids.claim("call_live");
+
+            let result = prepare_call(&actor, read_file_call("call_live")).await;
+            assert!(
+                matches!(result, Err(ToolLoop::PermissionReject { .. })),
+                "{result:?}"
+            );
+            assert_ne!(
+                "call_live",
+                gateway.tool_call_id(),
+                "the prompt names a fresh ACP id"
+            );
+            let tool_use_id = |file: &str| {
+                let payload: serde_json::Value = serde_json::from_str(
+                    &std::fs::read_to_string(dir.path().join(file)).expect(file),
+                )
+                .expect(file);
+                j(&payload, "toolUseId").clone()
+            };
+            assert_eq!("call_live", tool_use_id("pre.json"));
+            assert_eq!("call_live", tool_use_id("denied.json"));
         })
         .await;
 }
