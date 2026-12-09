@@ -12,7 +12,7 @@ use serde::Deserialize;
 use xai_grok_agent::config::{AgentDefinition, McpServerRef};
 use xai_grok_tools::types::compat::CompatConfig;
 
-use crate::session::mcp_servers::mcp_server_name;
+use crate::session::mcp_servers::{McpMetaConfigMap, mcp_server_name};
 
 /// Inputs shared by disk rematerialize and the rebuild keep-live path.
 pub(crate) struct RematerializeParams<'a> {
@@ -38,29 +38,40 @@ pub(crate) fn materialize_agent_mcp_servers(
     client_names: &[String],
     cwd: &Path,
 ) -> Vec<acp::McpServer> {
-    materialize(definition, named_lookup, client_names, &[], cwd)
+    materialize(definition, named_lookup, client_names, &[], cwd).0
 }
 
 /// [`materialize_agent_mcp_servers`] for a helper against its parent's admitted list. An inline entry named for a
 /// client server in `unconnected` (the helper inherits that server, but the parent has no live client for it, as
 /// while it reconnects the server) becomes the parent's admitted entry of that name, so the helper starts its own.
+/// Each server taken from the parent's list comes with the parent's `_meta.mcpConfig` entry of its name, so the
+/// helper's client is built as the parent's is.
 pub(crate) fn materialize_helper_mcp_servers(
     definition: &AgentDefinition,
     parent_configs: &[acp::McpServer],
+    parent_meta: &McpMetaConfigMap,
     client_names: &[String],
     unconnected: &[String],
     cwd: &Path,
-) -> Vec<acp::McpServer> {
-    materialize(definition, parent_configs, client_names, unconnected, cwd)
+) -> (Vec<acp::McpServer>, McpMetaConfigMap) {
+    let (servers, from_parent) =
+        materialize(definition, parent_configs, client_names, unconnected, cwd);
+    let meta = from_parent
+        .into_iter()
+        .filter_map(|name| parent_meta.get(&name).cloned().map(|meta| (name, meta)))
+        .collect();
+    (servers, meta)
 }
 
+/// The servers, and the names of those taken from `named_lookup`.
 fn materialize(
     definition: &AgentDefinition,
     named_lookup: &[acp::McpServer],
     client_names: &[String],
     unconnected: &[String],
     cwd: &Path,
-) -> Vec<acp::McpServer> {
+) -> (Vec<acp::McpServer>, Vec<String>) {
+    let mut from_lookup = Vec::new();
     let servers = if definition.mcp_servers.is_empty() {
         Vec::new()
     } else if definition.plugin_name.is_some() {
@@ -79,9 +90,17 @@ fn materialize(
         );
         Vec::new()
     } else {
-        parse_agent_mcp_server_refs(definition, named_lookup, client_names, unconnected)
+        parse_agent_mcp_server_refs(
+            definition,
+            named_lookup,
+            client_names,
+            unconnected,
+            &mut from_lookup,
+        )
     };
-    crate::session::managed_mcp::filter_policy_blocked_agent_mcp(servers, cwd)
+    let servers = crate::session::managed_mcp::filter_policy_blocked_agent_mcp(servers, cwd);
+    from_lookup.retain(|name| servers.iter().any(|s| mcp_server_name(s) == name));
+    (servers, from_lookup)
 }
 
 /// Insert materialized agent.md servers by name so they win over the disk merge.
@@ -176,31 +195,37 @@ fn parse_agent_mcp_server_refs(
     named_lookup: &[acp::McpServer],
     client_names: &[String],
     unconnected: &[String],
+    from_lookup: &mut Vec<String>,
 ) -> Vec<acp::McpServer> {
+    let mut take = |name: &str| {
+        let found = named_lookup
+            .iter()
+            .find(|s| mcp_server_name(s) == name)
+            .cloned();
+        if found.is_some() {
+            from_lookup.push(name.to_owned());
+        }
+        found
+    };
     definition
         .mcp_servers
         .iter()
         .filter_map(|entry| match entry {
             // Not the client seed: a reload's vendor admission may have dropped its entries.
-            McpServerRef::Named(name) => named_lookup
-                .iter()
-                .find(|s| mcp_server_name(s) == name)
-                .cloned()
-                .or_else(|| {
-                    tracing::warn!(
-                        agent = %definition.name,
-                        server = name,
-                        "mcpServers: named ref not found in parent"
-                    );
-                    None
-                }),
+            McpServerRef::Named(name) => take(name).or_else(|| {
+                tracing::warn!(
+                    agent = %definition.name,
+                    server = name,
+                    "mcpServers: named ref not found in parent"
+                );
+                None
+            }),
             // Even an equal copy: equality ignores header order, the transport does not.
             McpServerRef::Inline { name, .. } if client_names.contains(name) => {
                 if unconnected.contains(name)
-                    && let Some(admitted) =
-                        named_lookup.iter().find(|s| mcp_server_name(s) == name)
+                    && let Some(admitted) = take(name)
                 {
-                    return Some(admitted.clone());
+                    return Some(admitted);
                 }
                 tracing::warn!(
                     agent = %definition.name,

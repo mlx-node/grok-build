@@ -34,6 +34,9 @@ pub struct ForkedToolSnapshot {
 pub struct ParentMcpSnapshot {
     pub configs: Vec<acp::McpServer>,
     pub client_names: Vec<String>,
+    /// The client's `_meta.mcpConfig` by server name, which the parent builds its clients with; there even while
+    /// no client is live.
+    pub meta: crate::session::mcp_servers::McpMetaConfigMap,
     pub pool: Option<crate::session::mcp_servers::SharedMcpPool>,
 }
 /// The ways a `/btw` side question can fail.

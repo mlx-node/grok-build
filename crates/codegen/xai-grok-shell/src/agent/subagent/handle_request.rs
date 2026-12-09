@@ -1421,13 +1421,15 @@ pub(crate) async fn run_shell_child(
         &definition.mcp_inheritance,
         parent_mcp_pool.as_ref(),
     );
-    let agent_mcp_servers = crate::session::agent_mcp::materialize_helper_mcp_servers(
-        &definition,
-        &ctx.parent_mcp_configs,
-        &ctx.client_mcp_names,
-        &unconnected,
-        &ctx.parent_cwd,
-    );
+    let (agent_mcp_servers, agent_mcp_meta) =
+        crate::session::agent_mcp::materialize_helper_mcp_servers(
+            &definition,
+            &ctx.parent_mcp_configs,
+            &ctx.parent_mcp_meta,
+            &ctx.client_mcp_names,
+            &unconnected,
+            &ctx.parent_cwd,
+        );
     let mcp_inherited_count = parent_mcp_pool
         .as_ref()
         .map(|p| p.len() as u32)
@@ -1487,7 +1489,7 @@ pub(crate) async fn run_shell_child(
         tool_ctx,
         agent_mcp_servers,
         Default::default(),
-        Default::default(),
+        agent_mcp_meta,
         parent_mcp_pool,
         Vec::new(),
         true,

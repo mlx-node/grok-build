@@ -319,6 +319,7 @@ impl MvpAgent {
                 .and_then(|h| h.allowed_subagent_types.clone()),
             parent_mcp_configs: Vec::new(),
             client_mcp_names: Vec::new(),
+            parent_mcp_meta: Default::default(),
             managed_mcp_state: self.managed_mcp_cache.clone(),
             live_tool_call_ids: self.live_tool_call_ids.clone(),
             parent_mcp_pool: None,
