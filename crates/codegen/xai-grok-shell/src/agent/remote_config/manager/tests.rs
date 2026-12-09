@@ -176,7 +176,7 @@ async fn disk_cache_reload_applies_without_fetching() {
         &make_prefetched(&["grok-4.5"]),
         Some("etag-x"),
         &mgr.cache_scope(),
-        Utc::now(),
+        FetchStamp::sent_at(Utc::now()),
     );
     mgr.reload_from_disk_cache().await;
     assert_eq!(
@@ -1044,7 +1044,7 @@ fn cached(models: IndexMap<String, ModelEntry>) -> ModelsPrefetch<ModelEntry> {
     ModelsPrefetch::Cached(CacheResult {
         models,
         etag: None,
-        fetched_at: Utc::now(),
+        fetched: FetchStamp::sent_at(Utc::now()),
     })
 }
 #[test]
@@ -1148,7 +1148,7 @@ fn rows_the_previous_build_cached_serve_with_unknown_image_flags_until_a_fetch_r
         &rows,
         Some("etag-previous"),
         &previous_models_cache_scope(&scope).expect("this build's mark"),
-        Utc::now(),
+        FetchStamp::sent_at(Utc::now()),
     );
 
     let mgr =
@@ -1217,7 +1217,12 @@ async fn latched_from_cache(
     };
     let tmp = tempfile::TempDir::new().unwrap();
     let cache = test_cache_manager(tmp.path());
-    cache.persist(rows, Some("etag-cached"), scope, Utc::now());
+    cache.persist(
+        rows,
+        Some("etag-cached"),
+        scope,
+        FetchStamp::sent_at(Utc::now()),
+    );
     let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
     let mgr = ModelsManager::from_config_with(cfg, None, auth_manager, cache, endpoint).unwrap();
     let inputs = TaskModelPolicyInputs {
@@ -1337,7 +1342,7 @@ fn upgrading_previous_cache(
         &rows,
         Some("etag-previous"),
         &previous_models_cache_scope(&scope).expect("this build's mark"),
-        Utc::now(),
+        FetchStamp::sent_at(Utc::now()),
     );
     let mut listed = rows;
     listed["grok-cached"].info.supports_images = Some(false);
@@ -1689,7 +1694,7 @@ async fn a_fetch_older_than_the_live_catalog_changes_neither_disk_nor_memory() {
         &make_prefetched(&["grok-elsewhere"]),
         Some(&etag_of(&["grok-elsewhere"])),
         &race.mgr.cache_scope(),
-        Utc::now(),
+        FetchStamp::sent_at(Utc::now()),
     );
     race.land(late).await;
     assert_eq!(race.disk(), catalog(&["grok-elsewhere"]));
@@ -1955,7 +1960,7 @@ fn reload_from_disk_cache_applies_external_catalog() {
         &make_prefetched(&["grok-4.5", "grok-4.3"]),
         Some("etag-ext"),
         &mgr.cache_scope(),
-        Utc::now(),
+        FetchStamp::sent_at(Utc::now()),
     );
     reload_from(&mgr, &cache);
     assert!(mgr.has_fetched_real_catalog());
@@ -1980,7 +1985,7 @@ fn reload_from_disk_cache_recomputes_allowlist_excludes_all() {
         &make_prefetched(&["keep-1"]),
         Some("etag-keep"),
         &mgr.cache_scope(),
-        Utc::now(),
+        FetchStamp::sent_at(Utc::now()),
     );
     reload_from(&mgr, &cache);
     assert!(mgr.models().contains_key("keep-1"));
@@ -2002,7 +2007,7 @@ fn reload_from_disk_cache_resolves_default_on_first_catalog() {
         &make_prefetched(&["keep-1", "other-1"]),
         Some("etag-first"),
         &mgr.cache_scope(),
-        Utc::now(),
+        FetchStamp::sent_at(Utc::now()),
     );
     reload_from(&mgr, &cache);
     assert!(mgr.has_fetched_real_catalog());
@@ -2022,7 +2027,12 @@ fn reload_from_disk_cache_skips_identical_catalog_and_adopts_etag() {
     mgr.set_current_model_id(acp::ModelId::new("grok-4"));
     let tmp = tempfile::TempDir::new().unwrap();
     let cache = test_cache_manager(tmp.path());
-    cache.persist(&prefetched, Some("etag-b"), &mgr.cache_scope(), Utc::now());
+    cache.persist(
+        &prefetched,
+        Some("etag-b"),
+        &mgr.cache_scope(),
+        FetchStamp::sent_at(Utc::now()),
+    );
     reload_from(&mgr, &cache);
     assert_eq!(
         mgr.current_model_id().0.as_ref(),
@@ -2050,6 +2060,7 @@ fn reload_from_disk_cache_ignores_stale_cache() {
         origin: Some(scope.origin.clone()),
         identity: Some(scope.identity.clone()),
         etag: Some("etag-stale".into()),
+        fetch_order: None,
         models: make_prefetched(&["grok-stale"]),
     };
     std::fs::write(&cache.path, serde_json::to_vec_pretty(&stale).unwrap()).unwrap();
@@ -2068,7 +2079,7 @@ async fn renew_ttl_does_not_shadow_a_newer_content_write() {
         &make_prefetched(&["grok-a"]),
         Some("etag-a"),
         &scope,
-        a_fetched,
+        FetchStamp::sent_at(a_fetched),
     );
     cache.renew_ttl(&scope).await;
     let b_fetched = Utc::now() - ChronoDuration::seconds(30);
@@ -2076,7 +2087,7 @@ async fn renew_ttl_does_not_shadow_a_newer_content_write() {
         &make_prefetched(&["grok-b"]),
         Some("etag-b"),
         &scope,
-        b_fetched,
+        FetchStamp::sent_at(b_fetched),
     );
     let loaded = cache
         .load_fresh(&scope)
@@ -2106,7 +2117,7 @@ fn reload_from_disk_cache_ignores_auth_method_mismatch() {
         &make_prefetched(&["grok-other-auth"]),
         Some("etag-x"),
         &other,
-        Utc::now(),
+        FetchStamp::sent_at(Utc::now()),
     );
     reload_from(&mgr, &cache);
     assert!(!mgr.models().contains_key("grok-other-auth"));
@@ -2125,7 +2136,7 @@ fn reload_from_disk_cache_ignores_origin_mismatch() {
         &make_prefetched(&["grok-other-origin"]),
         Some("etag-y"),
         &other,
-        Utc::now(),
+        FetchStamp::sent_at(Utc::now()),
     );
     reload_from(&mgr, &cache);
     assert!(!mgr.models().contains_key("grok-other-origin"));
@@ -2137,7 +2148,8 @@ fn models_persist_does_not_regress_to_an_older_fetch() {
     let tmp = tempfile::TempDir::new().unwrap();
     let cache = test_cache_manager(tmp.path());
     let scope = mgr.cache_scope();
-    let newer = Utc::now() - ChronoDuration::seconds(30);
+    let older = FetchStamp::sent_at(Utc::now() - ChronoDuration::seconds(90));
+    let newer = FetchStamp::sent_at(Utc::now() - ChronoDuration::seconds(30));
     cache.persist(
         &make_prefetched(&["grok-new"]),
         Some("etag-new"),
@@ -2148,7 +2160,7 @@ fn models_persist_does_not_regress_to_an_older_fetch() {
         &make_prefetched(&["grok-old"]),
         Some("etag-old"),
         &scope,
-        newer - ChronoDuration::seconds(60),
+        older,
     );
     let got = cache.load_fresh(&scope).unwrap();
     assert!(got.models.contains_key("grok-new"));
@@ -2172,7 +2184,7 @@ fn models_cache_read_is_scoped_by_identity() {
         &make_prefetched(&["grok-a"]),
         Some("etag-a"),
         &scope_a,
-        Utc::now(),
+        FetchStamp::sent_at(Utc::now()),
     );
     assert!(
         cache.load_fresh(&scope_b).is_none(),
@@ -2204,7 +2216,7 @@ fn models_cache_read_is_scoped_by_alpha_test_key() {
         &make_prefetched(&["grok-a"]),
         Some("etag-a"),
         &scope_a,
-        Utc::now(),
+        FetchStamp::sent_at(Utc::now()),
     );
     assert!(
         cache.load_fresh(&scope_b).is_none(),
@@ -2377,6 +2389,7 @@ fn reload_from_disk_cache_ignores_legacy_cache_without_origin() {
         origin: None,
         identity: Some(scope.identity.clone()),
         etag: Some("etag-legacy".into()),
+        fetch_order: None,
         models: make_prefetched(&["grok-legacy"]),
     };
     std::fs::write(&cache.path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();

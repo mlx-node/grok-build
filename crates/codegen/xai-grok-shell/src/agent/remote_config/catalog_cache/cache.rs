@@ -34,13 +34,69 @@ pub(crate) struct ModelsCache<E> {
     pub(crate) identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fetch_order: Option<FetchOrder>,
     pub(crate) models: IndexMap<String, E>,
+}
+
+impl<E> ModelsCache<E> {
+    fn stamp(&self) -> FetchStamp {
+        FetchStamp {
+            at: self.fetched_at,
+            order: self.fetch_order,
+        }
+    }
 }
 
 pub(crate) struct CacheResult<E> {
     pub(crate) models: IndexMap<String, E>,
     pub(crate) etag: Option<String>,
-    pub(crate) fetched_at: DateTime<Utc>,
+    pub(crate) fetched: FetchStamp,
+}
+
+/// When a fetch was sent. `at` is the wall clock, which the TTL counts from; `order` places the fetch among those of
+/// the process that sent it, which keep the order they were sent in when the clock steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FetchStamp {
+    at: DateTime<Utc>,
+    /// `None` on an entry an older build wrote.
+    order: Option<FetchOrder>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FetchOrder {
+    process: uuid::Uuid,
+    seq: u64,
+}
+
+impl FetchStamp {
+    /// A fetch sent at `at`, after every fetch this process stamped before.
+    pub(crate) fn sent_at(at: DateTime<Utc>) -> Self {
+        static PROCESS: std::sync::LazyLock<uuid::Uuid> =
+            std::sync::LazyLock::new(uuid::Uuid::new_v4);
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self {
+            at,
+            order: Some(FetchOrder {
+                process: *PROCESS,
+                seq: SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            }),
+        }
+    }
+
+    /// Whether rows of the fetch stamped `self` replace rows of the fetch stamped `held`. Of one process's fetches the
+    /// one sent later does. Across processes the later wall clock does, the sequence breaking a tie, and a `held` time
+    /// past the clock (it stepped back since) gives way.
+    pub(crate) fn replaces(&self, held: &Self) -> bool {
+        match (self.order, held.order) {
+            (Some(new), Some(old)) if new.process == old.process => old.seq < new.seq,
+            _ => held.at > Utc::now() || (held.at, held.seq()) < (self.at, self.seq()),
+        }
+    }
+
+    fn seq(&self) -> u64 {
+        self.order.map_or(0, |order| order.seq)
+    }
 }
 
 #[derive(Clone)]
@@ -106,45 +162,46 @@ where
         }
         tracing::debug!(count = cache.models.len(), "loaded models from disk cache");
         Ok(CacheResult {
+            fetched: cache.stamp(),
             models: cache.models,
             etag: cache.etag,
-            fetched_at: cache.fetched_at,
         })
     }
 
-    /// False, with nothing written, when the cache already holds a newer fetch for `scope`.
+    /// False, with nothing written, when the cache holds a fetch for `scope` that `fetched` does not replace.
     pub(crate) fn persist(
         &self,
         models: &IndexMap<String, E>,
         etag: Option<&str>,
         scope: &ModelsCacheScope,
-        fetched_at: DateTime<Utc>,
+        fetched: FetchStamp,
     ) -> bool {
         let _guard = WRITE_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         if self
-            .disk_fetched_at(scope)
-            .is_some_and(|disk| disk > fetched_at)
+            .disk_stamp(scope)
+            .is_some_and(|held| !fetched.replaces(&held))
         {
             tracing::debug!("models cache commit skipped: a newer fetch is already stored");
             return false;
         }
         let cache = ModelsCache {
-            fetched_at,
+            fetched_at: fetched.at,
             renewed_at: None,
             grok_version: Some(xai_grok_version::VERSION.to_string()),
             auth_method: Some(scope.auth_method.clone()),
             origin: Some(scope.origin.clone()),
             identity: Some(scope.identity.clone()),
             etag: etag.map(str::to_string),
+            fetch_order: fetched.order,
             models: models.clone(),
         };
         self.atomic_write(&cache);
         true
     }
 
-    fn disk_fetched_at(&self, scope: &ModelsCacheScope) -> Option<DateTime<Utc>> {
+    fn disk_stamp(&self, scope: &ModelsCacheScope) -> Option<FetchStamp> {
         let data = read_capped(&self.path, MODELS_CACHE_MAX_BYTES)?;
         let cache: ModelsCache<E> = serde_json::from_slice(&data).ok()?;
         if cache.auth_method.as_ref() != Some(&scope.auth_method)
@@ -153,7 +210,7 @@ where
         {
             return None;
         }
-        (cache.fetched_at <= Utc::now()).then_some(cache.fetched_at)
+        Some(cache.stamp())
     }
 
     /// Bump `renewed_at` when the on-disk catalog is unchanged, extending its TTL

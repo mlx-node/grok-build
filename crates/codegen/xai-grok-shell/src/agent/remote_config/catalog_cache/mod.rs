@@ -10,7 +10,7 @@ pub(crate) use backend::{
 };
 #[cfg(test)]
 pub(crate) use cache::{CACHE_TTL, MODELS_CACHE_FILE, ModelsCache};
-pub(crate) use cache::{CacheResult, ModelsCacheManager};
+pub(crate) use cache::{CacheResult, FetchStamp, ModelsCacheManager};
 pub(crate) use prefetch::{
     InitialModelsLoad, fetch_catalog_blocking, run_catalog_prefetch, start_catalog_load,
 };

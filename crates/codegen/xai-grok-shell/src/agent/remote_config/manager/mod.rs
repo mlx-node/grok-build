@@ -3,18 +3,17 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use parking_lot::RwLock;
 
 use xai_acp_lib::acp;
 
 use super::{
-    CacheResult, HttpModelsEndpoint, ModelFetchAuth, ModelsCacheManager, ModelsCacheScope,
-    ModelsEndpoint, ModelsPrefetch, allowlist_excludes_all_message, allowlist_matches_nothing,
-    available_models, is_campaign_only_flip, models_fetch_enabled, previous_models_cache_scope,
-    resolve_catalog_key, resolve_default_model, resolve_model_catalog, resolve_models_cache_scope,
-    task_model_error_for_catalog, validate_selectable,
+    CacheResult, FetchStamp, HttpModelsEndpoint, ModelFetchAuth, ModelsCacheManager,
+    ModelsCacheScope, ModelsEndpoint, ModelsPrefetch, allowlist_excludes_all_message,
+    allowlist_matches_nothing, available_models, is_campaign_only_flip, models_fetch_enabled,
+    previous_models_cache_scope, resolve_catalog_key, resolve_default_model, resolve_model_catalog,
+    resolve_models_cache_scope, task_model_error_for_catalog, validate_selectable,
 };
 use crate::agent::config::{self, ModelEntry, resolve_credentials, sampling_config_for_model};
 use crate::agent::remote_config::task_model_policy::{
@@ -58,7 +57,7 @@ struct CatalogState {
 #[derive(Clone)]
 struct CatalogStamp {
     scope: ModelsCacheScope,
-    fetched_at: DateTime<Utc>,
+    fetched: FetchStamp,
 }
 
 struct Inner {
@@ -286,7 +285,7 @@ impl ModelsManager {
                 cached_etag = cached.etag;
                 cached_stamp = Some(CatalogStamp {
                     scope: scope.clone(),
-                    fetched_at: cached.fetched_at,
+                    fetched: cached.fetched,
                 });
                 return Some(cached.models);
             }
@@ -831,13 +830,13 @@ impl ModelsManager {
         let Some(CacheResult {
             models,
             etag,
-            fetched_at,
+            fetched,
         }) = cached
         else {
             tracing::debug!("models cache changed on disk but is not loadable; ignoring");
             return;
         };
-        let stamp = CatalogStamp { scope, fetched_at };
+        let stamp = CatalogStamp { scope, fetched };
 
         let same_content = {
             let cat = self.inner.catalog.read();
@@ -1176,13 +1175,13 @@ impl ModelsManager {
                 return false;
             }
             ModelsPrefetch::Cached(rows) => {
-                if !self.fetch_is_current(scope, rows.fetched_at) {
+                if !self.fetch_is_current(scope, rows.fetched) {
                     return false;
                 }
                 rows
             }
             ModelsPrefetch::Fetched(write) => {
-                if !self.fetch_is_current(scope, write.fetched_at()) {
+                if !self.fetch_is_current(scope, write.fetched()) {
                     return false;
                 }
                 match tokio::task::spawn_blocking(move || write.store()).await {
@@ -1202,19 +1201,20 @@ impl ModelsManager {
         };
         let stamp = CatalogStamp {
             scope: scope.clone(),
-            fetched_at: rows.fetched_at,
+            fetched: rows.fetched,
         };
         let cfg = self.inner.cfg.read().clone();
         self.apply_catalog(&cfg, rows.models, rows.etag, Some(stamp));
         true
     }
 
-    /// Whether rows fetched under `scope` by a fetch sent at `fetched_at` may replace the rows in use: `scope` is still
+    /// Whether rows fetched under `scope` by the fetch stamped `fetched` may replace the rows in use: `scope` is still
     /// current, and the rows in use were fetched for another scope, or for `scope` before them.
-    fn fetch_is_current(&self, scope: &ModelsCacheScope, fetched_at: DateTime<Utc>) -> bool {
+    fn fetch_is_current(&self, scope: &ModelsCacheScope, fetched: FetchStamp) -> bool {
         let in_use = self.inner.catalog.read().stamp.clone();
         let current = self.cache_scope() == *scope
-            && in_use.is_none_or(|in_use| in_use.scope != *scope || in_use.fetched_at < fetched_at);
+            && in_use
+                .is_none_or(|in_use| in_use.scope != *scope || fetched.replaces(&in_use.fetched));
         if !current {
             tracing::info!(
                 "model catalog fetch dropped: the endpoint or login changed while it ran, or the catalog in use came from a later fetch"
