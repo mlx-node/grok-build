@@ -353,7 +353,10 @@ async fn first_catalog_wait_skips_when_remote_fetch_disabled_for_xai_endpoint() 
     assert!(!mgr.is_models_fetch_enabled());
     let start = tokio::time::Instant::now();
     mgr.spawn_fetch_inner(false);
-    assert!(!mgr.wait_for_first_catalog(mgr.is_models_fetch_enabled()).await);
+    assert!(
+        !mgr.wait_for_first_catalog(mgr.is_models_fetch_enabled())
+            .await
+    );
     assert_eq!(start.elapsed(), std::time::Duration::ZERO);
 }
 #[tokio::test(start_paused = true)]
@@ -1637,7 +1640,7 @@ async fn overlapping_fetches_end_on_the_one_sent_last_with_its_own_etag() {
     let ModelsPrefetch::Fetched(write) = race.fetched(&["grok-stored"]) else {
         unreachable!("a fresh fetch");
     };
-    assert!(write.store().is_some());
+    assert_eq!(write.store().0, Persisted::Written);
     let reread = super::super::catalog_cache::fetch_catalog(
         &race.cache,
         &race.mgr.cache_scope(),
@@ -1678,7 +1681,7 @@ async fn a_fetch_older_than_the_live_catalog_changes_neither_disk_nor_memory() {
     let ModelsPrefetch::Fetched(write) = race.fetched(&["grok-newer"]) else {
         unreachable!("a fresh fetch");
     };
-    assert!(write.store().is_some());
+    assert_eq!(write.store().0, Persisted::Written);
     race.mgr.reload_from_disk_cache().await;
     race.land(late).await;
     assert_eq!(race.disk(), catalog(&["grok-newer"]));
@@ -1700,6 +1703,41 @@ async fn a_fetch_older_than_the_live_catalog_changes_neither_disk_nor_memory() {
     assert_eq!(race.disk(), catalog(&["grok-elsewhere"]));
     assert_eq!(race.memory(), None, "the disk refused the rows");
     assert!(race.mgr.needs_fetch());
+}
+/// A fetch whose cache write fails still serves its rows, while the cache keeps the older entry it held: a disk reload
+/// never puts the older rows back, and a response whose ETag matches the new rows writes them again instead of renewing
+/// that entry.
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+async fn a_failed_cache_write_serves_its_rows_and_the_older_entry_never_comes_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let race = CatalogRace::new();
+    let old = race.fetched(&["grok-old"]);
+    let new = race.fetched(&["grok-new"]);
+    race.land(race.begin(true, old).await).await;
+    assert_eq!(race.disk(), catalog(&["grok-old"]));
+    let dir = race.cache.path.parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    race.land(race.begin(true, new).await).await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(race.disk(), catalog(&["grok-old"]), "the write failed");
+    assert_eq!(race.memory(), catalog(&["grok-new"]), "the fetch serves");
+
+    race.mgr.reload_from_disk_cache().await;
+    assert_eq!(
+        race.memory(),
+        catalog(&["grok-new"]),
+        "a disk reload of the older entry"
+    );
+
+    race.mgr.refresh_if_new_etag(etag_of(&["grok-new"])).await;
+    assert_eq!(
+        race.disk(),
+        catalog(&["grok-new"]),
+        "a response with the new rows' ETag"
+    );
+    assert_eq!(race.memory(), race.disk());
 }
 /// A disk-cache write the home volume holds up leaves the event loop free: another task on the same runtime runs while
 /// the write waits, and the fetch lands in disk and memory once the write ends.
@@ -1756,7 +1794,7 @@ async fn a_held_cache_read_leaves_the_event_loop_free() {
     let ModelsPrefetch::Fetched(write) = race.fetched(&["grok-held"]) else {
         unreachable!("a fresh fetch");
     };
-    assert!(write.store().is_some());
+    assert_eq!(write.store().0, Persisted::Written);
     let bytes = std::fs::read(&race.cache.path).unwrap();
     std::fs::remove_file(&race.cache.path).unwrap();
     // A FIFO holds the reload's read until its writer sends the rows and closes.
@@ -2074,14 +2112,14 @@ async fn renew_ttl_does_not_shadow_a_newer_content_write() {
     let tmp = tempfile::TempDir::new().unwrap();
     let cache = test_cache_manager(tmp.path());
     let scope = mgr.cache_scope();
-    let a_fetched = Utc::now() - ChronoDuration::seconds(60);
+    let a_fetched = FetchStamp::sent_at(Utc::now() - ChronoDuration::seconds(60));
     cache.persist(
         &make_prefetched(&["grok-a"]),
         Some("etag-a"),
         &scope,
-        FetchStamp::sent_at(a_fetched),
+        a_fetched,
     );
-    cache.renew_ttl(&scope).await;
+    assert!(cache.renew_ttl(&scope, a_fetched).await);
     let b_fetched = Utc::now() - ChronoDuration::seconds(30);
     cache.persist(
         &make_prefetched(&["grok-b"]),
@@ -2625,7 +2663,10 @@ fn external_provider_login_and_non_xai_hosts_fetch_models_with_remote_fetch_off(
         ..config::EndpointsConfig::default()
     };
     assert!(models_fetch_enabled(&lan_endpoints, None));
-    assert!(models_fetch_enabled(&config::EndpointsConfig::default(), None));
+    assert!(models_fetch_enabled(
+        &config::EndpointsConfig::default(),
+        None
+    ));
 }
 #[tokio::test]
 async fn fetch_and_apply_degrades_offline_when_remote_fetch_disabled() {

@@ -20,7 +20,7 @@ pub(crate) use catalog_cache::{
     ModelGlobSet, ModelsCacheScope, is_campaign_only_flip, resolve_deployment_id,
 };
 pub(in crate::agent::remote_config) use catalog_cache::{
-    FetchStamp, ModelsPrefetch, resolve_disk_auth, settings_cache_identity,
+    FetchStamp, ModelsPrefetch, Persisted, resolve_disk_auth, settings_cache_identity,
 };
 
 pub(in crate::agent::remote_config) type ModelsCacheManager =

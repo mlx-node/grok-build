@@ -10,7 +10,7 @@ use xai_acp_lib::acp;
 
 use super::{
     CacheResult, FetchStamp, HttpModelsEndpoint, ModelFetchAuth, ModelsCacheManager,
-    ModelsCacheScope, ModelsEndpoint, ModelsPrefetch, allowlist_excludes_all_message,
+    ModelsCacheScope, ModelsEndpoint, ModelsPrefetch, Persisted, allowlist_excludes_all_message,
     allowlist_matches_nothing, available_models, is_campaign_only_flip, models_fetch_enabled,
     previous_models_cache_scope, resolve_catalog_key, resolve_default_model, resolve_model_catalog,
     resolve_models_cache_scope, task_model_error_for_catalog, validate_selectable,
@@ -782,11 +782,57 @@ impl ModelsManager {
             cat.etag.as_deref() == Some(etag.as_str())
         };
         if same_etag {
-            self.inner.cache.renew_ttl(&self.cache_scope()).await;
+            self.renew_cached_rows().await;
             return;
         }
         tracing::info!(etag = %etag, "models etag changed, refreshing");
         self.spawn_fetch();
+    }
+
+    /// The endpoint still serves the rows in use: renew their cache entry, or write them again when the cache does not
+    /// hold them (their write failed, or another process wrote after them). Rows of another scope, or of no known
+    /// fetch, leave the cache alone.
+    async fn renew_cached_rows(&self) {
+        let scope = self.cache_scope();
+        let Some(fetched) = self
+            .inner
+            .catalog
+            .read()
+            .stamp
+            .as_ref()
+            .filter(|stamp| stamp.scope == scope)
+            .map(|stamp| stamp.fetched)
+        else {
+            return;
+        };
+        if self.inner.cache.renew_ttl(&scope, fetched).await {
+            return;
+        }
+        let (rows, etag) = {
+            let cat = self.inner.catalog.read();
+            if cat.stamp.as_ref().map(|stamp| stamp.fetched) != Some(fetched) {
+                return;
+            }
+            (cat.prefetched.clone(), cat.etag.clone())
+        };
+        let Some(rows) = rows else {
+            return;
+        };
+        let cache = self.inner.cache.clone();
+        match tokio::task::spawn_blocking(move || {
+            cache.persist(&rows, etag.as_deref(), &scope, fetched)
+        })
+        .await
+        {
+            Ok(Persisted::Written) => {
+                tracing::info!("model catalog in use written to the disk cache again")
+            }
+            Ok(persisted) => tracing::debug!(
+                ?persisted,
+                "model catalog in use not written to the disk cache"
+            ),
+            Err(error) => tracing::warn!(%error, "models cache write did not finish"),
+        }
     }
 
     fn notify_models_updated(&self) {
@@ -837,6 +883,16 @@ impl ModelsManager {
             return;
         };
         let stamp = CatalogStamp { scope, fetched };
+        let in_use = self.inner.catalog.read().stamp.clone();
+        // A failed write, or another process's late one, can leave the cache older than the rows in use.
+        if in_use.is_some_and(|in_use| {
+            in_use.scope == stamp.scope
+                && in_use.fetched != fetched
+                && !fetched.replaces(&in_use.fetched)
+        }) {
+            tracing::debug!("models cache on disk is older than the catalog in use; ignoring");
+            return;
+        }
 
         let same_content = {
             let cat = self.inner.catalog.read();
@@ -1162,7 +1218,9 @@ impl ModelsManager {
     /// Writes rows fetched under `scope` to the disk cache, then publishes them with the ETag their response carried,
     /// against the config current now. Rows are dropped before either write when a reload left their endpoint or login,
     /// or the rows in use for `scope` come from a fetch sent after theirs; rows the disk refuses as older than its own
-    /// never reach memory. A dropped fetch leaves the catalog needing the next one.
+    /// never reach memory. Rows whose write failed are published all the same; the cache keeps its older entry, which
+    /// [`Self::renew_cached_rows`] does not renew and a disk reload does not apply. A dropped fetch leaves the catalog
+    /// needing the next one.
     async fn commit_fetch(
         &self,
         scope: &ModelsCacheScope,
@@ -1185,8 +1243,14 @@ impl ModelsManager {
                     return false;
                 }
                 match tokio::task::spawn_blocking(move || write.store()).await {
-                    Ok(Some(rows)) => rows,
-                    Ok(None) => {
+                    Ok((Persisted::Written, rows)) => rows,
+                    Ok((Persisted::IoFailed, rows)) => {
+                        tracing::warn!(
+                            "model catalog fetch kept in memory only: its disk cache write failed"
+                        );
+                        rows
+                    }
+                    Ok((Persisted::NewerOnDisk, _)) => {
                         tracing::info!(
                             "model catalog fetch dropped: the disk cache holds a newer one"
                         );

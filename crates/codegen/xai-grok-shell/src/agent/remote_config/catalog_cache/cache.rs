@@ -54,6 +54,16 @@ pub(crate) struct CacheResult<E> {
     pub(crate) fetched: FetchStamp,
 }
 
+/// What a cache write did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Persisted {
+    Written,
+    /// The cache holds a fetch for the scope that this one does not replace; nothing was written.
+    NewerOnDisk,
+    /// The cache keeps what it held.
+    IoFailed,
+}
+
 /// When a fetch was sent. `at` is the wall clock, which the TTL counts from; `order` places the fetch among those of
 /// the process that sent it, which keep the order they were sent in when the clock steps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,14 +178,13 @@ where
         })
     }
 
-    /// False, with nothing written, when the cache holds a fetch for `scope` that `fetched` does not replace.
     pub(crate) fn persist(
         &self,
         models: &IndexMap<String, E>,
         etag: Option<&str>,
         scope: &ModelsCacheScope,
         fetched: FetchStamp,
-    ) -> bool {
+    ) -> Persisted {
         let _guard = WRITE_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
@@ -184,7 +193,7 @@ where
             .is_some_and(|held| !fetched.replaces(&held))
         {
             tracing::debug!("models cache commit skipped: a newer fetch is already stored");
-            return false;
+            return Persisted::NewerOnDisk;
         }
         let cache = ModelsCache {
             fetched_at: fetched.at,
@@ -197,8 +206,11 @@ where
             fetch_order: fetched.order,
             models: models.clone(),
         };
-        self.atomic_write(&cache);
-        true
+        if self.atomic_write(&cache) {
+            Persisted::Written
+        } else {
+            Persisted::IoFailed
+        }
     }
 
     fn disk_stamp(&self, scope: &ModelsCacheScope) -> Option<FetchStamp> {
@@ -213,50 +225,58 @@ where
         Some(cache.stamp())
     }
 
-    /// Bump `renewed_at` when the on-disk catalog is unchanged, extending its TTL
-    /// without touching the `fetched_at` content key. The read-modify-write holds
-    /// `WRITE_LOCK` and re-reads inside it, so a concurrent in-process commit is
-    /// never clobbered. `WRITE_LOCK` is process-local, so a cross-process commit
-    /// can still race; that self-heals on the next etag-driven refresh.
-    pub(crate) async fn renew_ttl(&self, scope: &ModelsCacheScope) {
+    /// Bump `renewed_at` on the entry the fetch stamped `held` wrote for `scope`, extending its TTL without touching
+    /// the `fetched_at` content key. False, with nothing written, when the cache holds another entry. The
+    /// read-modify-write holds `WRITE_LOCK` and re-reads inside it, so a concurrent in-process commit is never
+    /// clobbered.
+    pub(crate) async fn renew_ttl(&self, scope: &ModelsCacheScope, held: FetchStamp) -> bool {
         let path = self.path.clone();
         let ttl = self.ttl;
         let scope = scope.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let _guard = WRITE_LOCK
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             let Some(data) = read_capped(&path, MODELS_CACHE_MAX_BYTES) else {
-                return;
+                return false;
             };
             let Ok(mut cache) = serde_json::from_slice::<ModelsCache<E>>(&data) else {
-                return;
+                return false;
             };
             if cache.auth_method.as_ref() != Some(&scope.auth_method)
                 || cache.origin.as_deref() != Some(scope.origin.as_str())
                 || cache.identity.as_deref() != Some(scope.identity.as_str())
+                || cache.stamp() != held
             {
-                tracing::debug!("models cache TTL renewal skipped: scope mismatch");
-                return;
+                tracing::debug!("models cache TTL renewal skipped: the cache holds another fetch");
+                return false;
             }
             cache.renewed_at = Some(Utc::now());
-            ModelsCacheManager {
+            let renewed = ModelsCacheManager {
                 path,
                 ttl,
                 entry: std::marker::PhantomData,
             }
             .atomic_write(&cache);
-            tracing::debug!("models cache TTL renewed");
+            if renewed {
+                tracing::debug!("models cache TTL renewed");
+            }
+            true
         })
-        .await;
+        .await
+        .unwrap_or(false)
     }
 
-    fn atomic_write(&self, cache: &ModelsCache<E>) {
+    fn atomic_write(&self, cache: &ModelsCache<E>) -> bool {
         let Ok(json) = serde_json::to_vec_pretty(cache) else {
-            return;
+            return false;
         };
-        if let Err(error) = write_atomic(&self.path, self.ttl, &json, CacheFileMode::Default) {
-            tracing::debug!(%error, path = %self.path.display(), "models cache write failed");
+        match write_atomic(&self.path, self.ttl, &json, CacheFileMode::Default) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::debug!(%error, path = %self.path.display(), "models cache write failed");
+                false
+            }
         }
     }
 }

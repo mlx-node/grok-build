@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::Commit;
-use super::cache::{CacheResult, FetchStamp, ModelsCacheManager};
+use super::cache::{CacheResult, FetchStamp, ModelsCacheManager, Persisted};
 use super::validation::{ModelsCacheScope, evaluate_models_commit};
 
 pub(crate) enum ModelsPrefetch<E> {
@@ -60,21 +60,20 @@ where
         self.models
     }
 
-    /// The rows, their ETag and their fetch time once written to the cache; `None`, with nothing written, when the
-    /// cache holds a newer fetch.
-    pub(crate) fn store(self) -> Option<CacheResult<E>> {
-        self.cache
-            .persist(
-                &self.models,
-                self.etag.as_deref(),
-                &self.scope,
-                self.fetched,
-            )
-            .then_some(CacheResult {
-                models: self.models,
-                etag: self.etag,
-                fetched: self.fetched,
-            })
+    /// Writes the rows, their ETag and their fetch time to the cache, and hands them back with what the write did.
+    pub(crate) fn store(self) -> (Persisted, CacheResult<E>) {
+        let persisted = self.cache.persist(
+            &self.models,
+            self.etag.as_deref(),
+            &self.scope,
+            self.fetched,
+        );
+        let rows = CacheResult {
+            models: self.models,
+            etag: self.etag,
+            fetched: self.fetched,
+        };
+        (persisted, rows)
     }
 }
 
