@@ -1574,6 +1574,14 @@ impl CatalogRace {
         Some(cached.models.into_keys().collect())
     }
 }
+/// A disk-cache reload from `cache`, read in place.
+fn reload_from(mgr: &ModelsManager, cache: &ModelsCacheManager) {
+    mgr.apply_disk_cache(
+        cache
+            .load_fresh(&mgr.cache_scope())
+            .map(|cached| (cached.models, cached.etag)),
+    );
+}
 fn ids(ids: &[&str]) -> Option<BTreeSet<String>> {
     Some(ids.iter().map(|id| id.to_string()).collect())
 }
@@ -1679,6 +1687,58 @@ async fn a_held_cache_write_leaves_the_event_loop_free() {
     assert!(ran_while_held, "a task waited on the cache write");
     assert_eq!(race.disk(), ids(&["grok-held"]));
     assert_eq!(race.memory(), race.disk());
+}
+/// A disk-cache reload the home volume holds up leaves the event loop free too: another task runs while the read
+/// waits, and the rows land in memory once the read ends.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+#[serial]
+async fn a_held_cache_read_leaves_the_event_loop_free() {
+    let race = CatalogRace::new();
+    let ModelsPrefetch::Fetched(write) = race.fetched(&["grok-held"]) else {
+        unreachable!("a fresh fetch");
+    };
+    assert!(write.store().is_some());
+    let bytes = std::fs::read(&race.cache.path).unwrap();
+    std::fs::remove_file(&race.cache.path).unwrap();
+    // A FIFO holds the reload's read until its writer sends the rows and closes.
+    nix::unistd::mkfifo(&race.cache.path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let released = Arc::new(AtomicBool::new(false));
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn({
+        let path = race.cache.path.clone();
+        let released = released.clone();
+        move || {
+            use std::io::Write;
+            let mut fifo = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            let _ = held_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+            released.store(true, Ordering::SeqCst);
+            fifo.write_all(&bytes).unwrap();
+        }
+    });
+
+    let reload = tokio::spawn({
+        let mgr = race.mgr.clone();
+        async move { mgr.reload_from_disk_cache().await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), held_rx)
+        .await
+        .expect("the reload never reached the cache file")
+        .unwrap();
+    let ran_while_held = tokio::spawn({
+        let released = released.clone();
+        async move { !released.load(Ordering::SeqCst) }
+    })
+    .await
+    .unwrap();
+    let _ = release_tx.send(());
+    reload.await.unwrap();
+    holder.join().unwrap();
+
+    assert!(ran_while_held, "a task waited on the cache read");
+    assert_eq!(race.memory(), ids(&["grok-held"]));
 }
 #[test]
 fn first_apply_refresh_reselects_default_model() {
@@ -1844,7 +1904,7 @@ fn reload_from_disk_cache_applies_external_catalog() {
         &mgr.cache_scope(),
         Utc::now(),
     );
-    mgr.reload_from_cache_manager(&cache);
+    reload_from(&mgr, &cache);
     assert!(mgr.has_fetched_real_catalog());
     assert!(mgr.models().contains_key("grok-4.5"));
     assert!(mgr.models().contains_key("grok-4.3"));
@@ -1869,7 +1929,7 @@ fn reload_from_disk_cache_recomputes_allowlist_excludes_all() {
         &mgr.cache_scope(),
         Utc::now(),
     );
-    mgr.reload_from_cache_manager(&cache);
+    reload_from(&mgr, &cache);
     assert!(mgr.models().contains_key("keep-1"));
     assert!(
         !mgr.allowlist_excludes_all(),
@@ -1891,7 +1951,7 @@ fn reload_from_disk_cache_resolves_default_on_first_catalog() {
         &mgr.cache_scope(),
         Utc::now(),
     );
-    mgr.reload_from_cache_manager(&cache);
+    reload_from(&mgr, &cache);
     assert!(mgr.has_fetched_real_catalog());
     assert_eq!(
         mgr.current_model_id().0.as_ref(),
@@ -1910,7 +1970,7 @@ fn reload_from_disk_cache_skips_identical_catalog_and_adopts_etag() {
     let tmp = tempfile::TempDir::new().unwrap();
     let cache = test_cache_manager(tmp.path());
     cache.persist(&prefetched, Some("etag-b"), &mgr.cache_scope(), Utc::now());
-    mgr.reload_from_cache_manager(&cache);
+    reload_from(&mgr, &cache);
     assert_eq!(
         mgr.current_model_id().0.as_ref(),
         "grok-4",
@@ -1940,7 +2000,7 @@ fn reload_from_disk_cache_ignores_stale_cache() {
         models: make_prefetched(&["grok-stale"]),
     };
     std::fs::write(&cache.path, serde_json::to_vec_pretty(&stale).unwrap()).unwrap();
-    mgr.reload_from_cache_manager(&cache);
+    reload_from(&mgr, &cache);
     assert!(!mgr.models().contains_key("grok-stale"));
     assert!(mgr.inner.catalog.read().etag.is_none());
 }
@@ -1995,7 +2055,7 @@ fn reload_from_disk_cache_ignores_auth_method_mismatch() {
         &other,
         Utc::now(),
     );
-    mgr.reload_from_cache_manager(&cache);
+    reload_from(&mgr, &cache);
     assert!(!mgr.models().contains_key("grok-other-auth"));
 }
 #[test]
@@ -2014,7 +2074,7 @@ fn reload_from_disk_cache_ignores_origin_mismatch() {
         &other,
         Utc::now(),
     );
-    mgr.reload_from_cache_manager(&cache);
+    reload_from(&mgr, &cache);
     assert!(!mgr.models().contains_key("grok-other-origin"));
     assert!(mgr.inner.catalog.read().etag.is_none());
 }
@@ -2267,7 +2327,7 @@ fn reload_from_disk_cache_ignores_legacy_cache_without_origin() {
         models: make_prefetched(&["grok-legacy"]),
     };
     std::fs::write(&cache.path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
-    mgr.reload_from_cache_manager(&cache);
+    reload_from(&mgr, &cache);
     assert!(!mgr.models().contains_key("grok-legacy"));
 }
 #[tokio::test]

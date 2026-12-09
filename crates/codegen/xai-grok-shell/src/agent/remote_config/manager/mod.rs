@@ -804,11 +804,22 @@ impl ModelsManager {
     /// The update lock is fair, so a config reload that asked for it first still lands first.
     pub(crate) async fn reload_from_disk_cache(&self) {
         let _update = self.inner.catalog_update.lock().await;
-        self.reload_from_cache_manager(&self.inner.cache);
+        let cache = self.inner.cache.clone();
+        let scope = self.cache_scope();
+        match tokio::task::spawn_blocking(move || {
+            cache
+                .load_fresh(&scope)
+                .map(|cached| (cached.models, cached.etag))
+        })
+        .await
+        {
+            Ok(cached) => self.apply_disk_cache(cached),
+            Err(error) => tracing::warn!(%error, "models cache reload did not finish"),
+        }
     }
 
-    fn reload_from_cache_manager(&self, cache: &ModelsCacheManager) {
-        let Some(cached) = cache.load_fresh(&self.cache_scope()) else {
+    fn apply_disk_cache(&self, cached: Option<(IndexMap<String, ModelEntry>, Option<String>)>) {
+        let Some((models, etag)) = cached else {
             tracing::debug!("models cache changed on disk but is not loadable; ignoring");
             return;
         };
@@ -816,20 +827,20 @@ impl ModelsManager {
         let same_content = {
             let cat = self.inner.catalog.read();
             cat.prefetched.as_ref().is_some_and(|current| {
-                serde_json::to_string(current).ok() == serde_json::to_string(&cached.models).ok()
+                serde_json::to_string(current).ok() == serde_json::to_string(&models).ok()
             })
         };
         if same_content {
-            if cached.etag.is_some() {
-                self.inner.catalog.write().etag = cached.etag;
+            if etag.is_some() {
+                self.inner.catalog.write().etag = etag;
             }
             tracing::debug!("models cache changed on disk but catalog is identical; skipping");
             return;
         }
 
         let cfg = self.inner.cfg.read().clone();
-        let count = cached.models.len();
-        self.apply_catalog(&cfg, cached.models, cached.etag);
+        let count = models.len();
+        self.apply_catalog(&cfg, models, etag);
         tracing::info!(count, "model catalog hot-reloaded from disk cache");
         xai_grok_telemetry::unified_log::info(
             "model catalog: reloaded from external disk-cache write",
