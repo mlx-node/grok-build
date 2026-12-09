@@ -753,9 +753,8 @@ pub(crate) async fn spawn_session_actor(
             },
         ))
     });
-    let (mcp_state, admitted_mcp_servers) = {
+    let mcp_state = {
         let mut state = McpState::new_with_meta(mcp_servers.clone(), mcp_meta_config_map);
-        let admitted_mcp_servers = state.admitted_servers();
         if let Some(ref pool) = parent_mcp_pool {
             state.import_shared_clients(pool);
             tracing::info!(
@@ -776,7 +775,7 @@ pub(crate) async fn spawn_session_actor(
                 "Registered in-process SDK MCP servers (x.ai/mcp/sdk_call)"
             );
         }
-        (Arc::new(TokioMutex::new(state)), admitted_mcp_servers)
+        Arc::new(TokioMutex::new(state))
     };
     let (plugin_registry_wait_timer, plugin_registry_wait_span) =
         spawn_await_step!("plugin_registry_wait");
@@ -1780,8 +1779,7 @@ pub(crate) async fn spawn_session_actor(
         gateway_enabled,
         emit_local_background_tasks,
         client_caps,
-        mcp_servers: admitted_mcp_servers,
-        initial_client_mcp_servers,
+        initial_client_mcp_servers: initial_client_mcp_servers.admitted,
         display_cwd: None,
         tool_context: tool_context_for_handle,
         model_id: session_model_id,

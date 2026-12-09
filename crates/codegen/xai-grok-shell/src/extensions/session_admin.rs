@@ -347,7 +347,7 @@ async fn handle_update_mcp_servers(agent: &MvpAgent, args: &acp::ExtRequest) -> 
     let (tx, rx) = tokio::sync::oneshot::channel();
     let enqueued = agent
         .with_resident_mut(&params.session_id, |handle| {
-            handle.initial_client_mcp_servers = seed.clone();
+            handle.initial_client_mcp_servers = seed.admitted.clone();
             handle
                 .cmd_tx
                 .send(SessionCommand::UpdateMcpServers {
@@ -449,7 +449,7 @@ async fn handle_reload_all_mcp_servers(agent: &MvpAgent) -> ExtResult {
         if crate::session::managed_mcp::merge_and_send_managed_mcp_update(
             &handle.cmd_tx,
             &cwd,
-            handle.initial_client_mcp_servers.admitted.clone(),
+            handle.initial_client_mcp_servers.clone(),
             agent.plugin_registry_handle().snapshot().as_deref(),
             &compat,
         ) {
@@ -502,7 +502,7 @@ async fn handle_reload_project_mcp_servers(agent: &MvpAgent, args: &acp::ExtRequ
         // See `handle_reload_all_mcp_servers`: seed with the session's client-provided servers, not `load_mcp_servers()`
         // The merge re-reads all disk sources itself, and client-provided servers (session bindings) must survive config hot-reloads
         let merged = crate::session::managed_mcp::merge_managed_mcp_servers(
-            handle.initial_client_mcp_servers.admitted.clone(),
+            handle.initial_client_mcp_servers.clone(),
             cwd,
             agent.plugin_registry_handle().snapshot().as_deref(),
             &agent.cfg.borrow().compat_resolved,

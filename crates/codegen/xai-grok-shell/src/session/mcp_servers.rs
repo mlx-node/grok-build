@@ -1,7 +1,7 @@
 //! MCP server re-exports and shell-side wrappers for timeout override resolution.
 
 pub use xai_grok_mcp::servers::{
-    AcpServerEntry, AdmittedMcpServers, CredentialFailure, Generation, HttpConfig, InitClaimGuard,
+    AcpServerEntry, CredentialFailure, Generation, HttpConfig, InitClaimGuard,
     MCP_TOOL_NAME_DELIMITER, McpClient, McpClientTimeoutOverrides, McpConfigChange, McpConfigDiff,
     McpError, McpInitStrategy, McpMetaConfigMap, McpOauthDiscovery, McpServerMetaConfig,
     McpServerName, McpService, McpSpawnCtx, McpState, McpTool, McpToolRegistration,

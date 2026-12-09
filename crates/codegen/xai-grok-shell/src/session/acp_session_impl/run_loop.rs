@@ -1278,6 +1278,10 @@ pub(super) async fn run_session(
                                 processed: Some(processed),
                             });
                         }
+                        #[cfg(test)]
+                        SessionCommand::HoldForTest { release } => {
+                            let _ = release.await;
+                        }
                         SessionCommand::UpdateAttachPolicy { startup_hints } => {
                             session.apply_attach_policy(&startup_hints);
                         }
@@ -1592,14 +1596,18 @@ pub(super) async fn run_session(
                                 let _ = respond_to.send(Ok(()));
                             });
                         }
-                        SessionCommand::SnapshotMcpPool { respond_to } => {
+                        SessionCommand::SnapshotParentMcp { respond_to } => {
                             let mcp_state = session.mcp_state.lock().await;
                             let pool = if mcp_state.owned_clients.is_empty() && mcp_state.shared_clients.is_empty() {
                                 None
                             } else {
                                 Some(crate::session::mcp_servers::SharedMcpPool::from_state(&mcp_state))
                             };
-                            let _ = respond_to.send(pool);
+                            let _ = respond_to.send(crate::session::commands::ParentMcpSnapshot {
+                                configs: mcp_state.configs.clone(),
+                                client_names: session.initial_client_mcp_servers.borrow().names.clone(),
+                                pool,
+                            });
                         }
                         SessionCommand::SnapshotClientHooks { respond_to } => {
                             let _ = respond_to.send(session.client_hooks.borrow().clone());

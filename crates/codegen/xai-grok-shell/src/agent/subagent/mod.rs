@@ -323,8 +323,8 @@ pub(crate) struct SubagentSpawnContext {
     /// `None` when the model is not in the catalog.
     pub parent_model_agent_type: Option<String>,
     pub allowed_subagent_types: Option<Vec<String>>,
-    /// Parent's MCP server configs for resolving named references in agent mcpServers. NOTE: This is a snapshot from `SessionHandle` (populated at spawn_session_actor time).
-    /// Servers added later via `UpdateMcpServers` (managed MCPs, plugin reload) will not appear here. Named references only resolve against the initial config.
+    /// Parent's MCP server configs for resolving named references in agent mcpServers, as its actor held them at spawn.
+    /// Set with `client_mcp_names` and `parent_mcp_pool` by [`Self::inherit_parent_mcp`].
     pub parent_mcp_configs: Vec<xai_acp_lib::acp::McpServer>,
     /// The server names the ACP client sent to the root session. The child's agent file cannot take them.
     pub client_mcp_names: Vec<String>,
@@ -364,6 +364,21 @@ const _: () = {
     assert_send::<SubagentSpawnContext>()
 };
 impl SubagentSpawnContext {
+    /// Fills the parent's MCP servers, client names and pool from one reply of the parent's actor.
+    /// A handle's own fields would not do: `x.ai/session/update_mcp_servers` sets them before the actor applies the update.
+    /// `false` when the actor is gone.
+    pub(crate) async fn inherit_parent_mcp(
+        &mut self,
+        parent: &crate::session::SessionHandle,
+    ) -> bool {
+        let Some(snapshot) = parent.snapshot_parent_mcp().await else {
+            return false;
+        };
+        self.parent_mcp_configs = snapshot.configs;
+        self.client_mcp_names = snapshot.client_names;
+        self.parent_mcp_pool = snapshot.pool;
+        true
+    }
     /// Resolve `auto_compact_threshold_percent` for the subagent's actual model id, picked by `resolve_subagent_sampling_config`, not the parent's.
     /// Walks the same precedence as the main session's resolver: env > user [model.<id>] > user [session] > GB per-model > GB global > 85.
     /// The GB per-model tier is read from `available_models` (the same catalog used to pick the subagent's `SamplerConfig`). User TOML and GB global tiers are sourced from the parent's snapshot captured at spawn-context build time.

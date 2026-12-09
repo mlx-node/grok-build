@@ -90,14 +90,6 @@ pub(crate) fn apply_agent_mcp_overlay(
     overlay_agent_mcp_servers(merged, overlay);
 }
 
-/// What a fork copies from the parent handle. A snapshot: a later seat switch
-/// on the parent does not rewrite a child that already inherited.
-pub(crate) fn mcp_servers_for_fork(
-    parent: &crate::session::mcp_servers::AdmittedMcpServers,
-) -> Vec<acp::McpServer> {
-    parent.snapshot()
-}
-
 /// Disk merge uses seat `cwd`. Kill-switch policy uses `parent_cwd` when the seat is a child.
 pub(crate) fn rematerialize_with_agent_overlay(
     params: RematerializeParams<'_>,

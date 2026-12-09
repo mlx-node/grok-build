@@ -631,7 +631,7 @@ fn live_rebuild_drops_omitted_seat_and_keeps_in_flight() {
 }
 
 #[test]
-fn seat_switch_handle_snapshot_drops_previous_seat_headers() {
+fn seat_switch_snapshot_drops_previous_seat_headers() {
     use crate::session::mcp_servers::McpState;
 
     let cwd = tempfile::tempdir().unwrap();
@@ -646,8 +646,7 @@ fn seat_switch_handle_snapshot_drops_previous_seat_headers() {
     let mut spawn = vec![];
     apply_agent_mcp_overlay(&mut spawn, &seat_a, &[], cwd.path());
     let mut state = McpState::new(spawn);
-    let handle_mcp = state.admitted_servers();
-    let inherited_at_spawn = super::mcp_servers_for_fork(&handle_mcp);
+    let inherited_at_spawn = state.configs.clone();
     assert_eq!(
         Some("from-a".to_owned()),
         header_value(named_server(&inherited_at_spawn, "seat-a-only"), "X-Token")
@@ -659,11 +658,7 @@ fn seat_switch_handle_snapshot_drops_previous_seat_headers() {
         "primary seat switch commits the new overlay through update_configs_diff"
     );
 
-    let inherited = super::mcp_servers_for_fork(&handle_mcp);
-    assert_eq!(
-        inherited, state.configs,
-        "handle.mcp_servers must match the actor's admitted list after A→B"
-    );
+    let inherited = state.configs.clone();
     assert!(
         !has_server(&inherited, "seat-a-only"),
         "fork after A→B must not keep seat A's server"

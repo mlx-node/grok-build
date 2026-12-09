@@ -1890,7 +1890,6 @@ pub(super) fn make_test_handle(model: &str, yolo: bool, client_id: Option<&str>)
         gateway_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         emit_local_background_tasks: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         client_caps: crate::session::notifications::SessionClientCaps::new(false, true),
-        mcp_servers: Default::default(),
         initial_client_mcp_servers: Default::default(),
         display_cwd: None,
         tool_context: crate::tools::ToolContext::new_local_context(

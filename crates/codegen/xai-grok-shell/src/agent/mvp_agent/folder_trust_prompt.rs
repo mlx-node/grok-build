@@ -103,7 +103,7 @@ impl MvpAgent {
             if xai_grok_workspace::trust::workspace_key(std::path::Path::new(&h.info.cwd)) == key {
                 targets.push(ReloadTarget {
                     cmd_tx: h.cmd_tx.clone(),
-                    initial_client_mcp_servers: h.initial_client_mcp_servers.admitted.clone(),
+                    initial_client_mcp_servers: h.initial_client_mcp_servers.clone(),
                     cwd: PathBuf::from(&h.info.cwd),
                 });
             }

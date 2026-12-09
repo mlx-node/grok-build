@@ -1167,7 +1167,7 @@ impl MvpAgent {
             );
             let attach_hints = explicit_startup_hints(request_meta.as_ref());
             self.with_resident_mut(&session_id, |handle| {
-                handle.initial_client_mcp_servers = initial_client_mcp_servers.clone();
+                handle.initial_client_mcp_servers = initial_client_mcp_servers.admitted.clone();
                 if let Some(hints) = attach_hints {
                     let _ =
                         handle

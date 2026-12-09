@@ -402,3 +402,148 @@ fn run_shell_child_passes_parent_compaction_pins_into_spawn() {
         "run_shell_child must not hard-pin two-pass off at the spawn site"
     );
 }
+/// The URL of every `mlx_browser` a helper whose agent file names `mlx_browser` would own.
+fn helper_browser_urls(
+    ctx: &crate::agent::subagent::SubagentSpawnContext,
+    cwd: &std::path::Path,
+) -> Vec<String> {
+    let helper = xai_grok_agent::AgentDefinition::from_json(&serde_json::json!({
+        "name": "browser-helper",
+        "description": "a helper that names the browser",
+        "mcpServers": ["mlx_browser"],
+    }))
+    .expect("helper definition");
+    crate::session::agent_mcp::materialize_agent_mcp_servers(
+        &helper,
+        &ctx.parent_mcp_configs,
+        &ctx.client_mcp_names,
+        cwd,
+    )
+    .iter()
+    .filter_map(|server| match server {
+        acp::McpServer::Http(http) if http.name == "mlx_browser" => Some(http.url.clone()),
+        _ => None,
+    })
+    .collect()
+}
+fn server_urls(servers: &[acp::McpServer]) -> Vec<String> {
+    servers
+        .iter()
+        .filter_map(|server| match server {
+            acp::McpServer::Http(http) => Some(http.url.clone()),
+            _ => None,
+        })
+        .collect()
+}
+/// The client claims `mlx_browser`, which the session's profile defined, while a helper spawns: the
+/// update RPC sets the handle's client names before the actor applies it. The helper's names, servers
+/// and pool all come from the actor after that update, so its named ref is the client's server.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::parallel]
+async fn a_helper_spawned_while_the_client_claims_a_profile_name_never_gets_the_profile_server() {
+    const PROFILE_URL: &str = "http://127.0.0.1:9/profile-browser";
+    const CLIENT_URL: &str = "http://127.0.0.1:9/client-browser";
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let agent = build_minimal_agent_for_tests();
+            agent.set_auth_method(acp::AuthMethodId::new(
+                crate::agent::auth_method::XAI_API_KEY_METHOD_ID,
+            ));
+            let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+                acp::ClientCapabilities::new()
+                    .fs(acp::FileSystemCapabilities::new())
+                    .terminal(false),
+            );
+            agent.initialize_request.set(init).unwrap();
+            let project = tempfile::tempdir().expect("project dir");
+            let meta = serde_json::json!({
+                "sessionId": uuid::Uuid::now_v7().to_string(),
+                "modelId": "test-model",
+                "agentProfile": {
+                    "name": "browser-work",
+                    "description": "a Work profile with its own browser",
+                    "mcpServers": [{"mlx_browser": {"type": "http", "url": PROFILE_URL}}],
+                },
+            });
+            let sid = agent
+                .new_session_inner(
+                    acp::NewSessionRequest::new(project.path().to_path_buf())
+                        .meta(meta.as_object().cloned()),
+                )
+                .await
+                .expect("session/new")
+                .session_id;
+            let parent = agent.resident_handle(&sid).expect("resident parent");
+
+            let mut before = agent.build_subagent_spawn_context(sid.0.as_ref());
+            assert!(before.inherit_parent_mcp(&parent).await);
+            assert_eq!(
+                helper_browser_urls(&before, project.path()),
+                [PROFILE_URL],
+                "before the claim the profile's server holds the name"
+            );
+
+            let (release, hold) = tokio::sync::oneshot::channel();
+            parent
+                .cmd_tx
+                .send(crate::session::SessionCommand::HoldForTest { release: hold })
+                .expect("actor alive");
+            let update = acp::ExtRequest::new(
+                "x.ai/session/update_mcp_servers",
+                serde_json::value::to_raw_value(&serde_json::json!({
+                    "sessionId": sid.0.as_ref(),
+                    "mcpServers": [acp::McpServer::Http(acp::McpServerHttp::new(
+                        "mlx_browser",
+                        CLIENT_URL,
+                    ))],
+                }))
+                .unwrap()
+                .into(),
+            );
+            let mut updated = Box::pin(crate::extensions::session_admin::handle(&agent, &update));
+            assert!(
+                futures::poll!(updated.as_mut()).is_pending(),
+                "the update waits behind the hold"
+            );
+            assert_eq!(
+                server_urls(
+                    &agent
+                        .resident_handle(&sid)
+                        .expect("resident parent")
+                        .initial_client_mcp_servers
+                ),
+                [CLIENT_URL],
+                "the RPC set the handle's client list before the actor applied the update"
+            );
+
+            let mut ctx = agent.build_subagent_spawn_context(sid.0.as_ref());
+            {
+                let mut inherit = Box::pin(ctx.inherit_parent_mcp(&parent));
+                assert!(futures::poll!(inherit.as_mut()).is_pending());
+                release.send(()).expect("actor holds");
+                assert!(inherit.await, "the parent's actor answers");
+            }
+            updated.await.expect("update_mcp_servers");
+
+            assert_eq!(helper_browser_urls(&ctx, project.path()), [CLIENT_URL]);
+            assert_eq!(ctx.client_mcp_names, ["mlx_browser"]);
+            assert!(
+                !server_urls(&ctx.parent_mcp_configs).contains(&PROFILE_URL.to_owned()),
+                "{:?}",
+                ctx.parent_mcp_configs
+            );
+            if let Some(pool) = &ctx.parent_mcp_pool {
+                assert!(
+                    !server_urls(pool.configs()).contains(&PROFILE_URL.to_owned()),
+                    "{:?}",
+                    pool.configs()
+                );
+            }
+            agent.remove_session(&sid);
+            let _ = std::fs::remove_dir_all(crate::util::grok_home::sessions_cwd_dir(
+                &project.path().to_string_lossy(),
+            ));
+        })
+        .await;
+}

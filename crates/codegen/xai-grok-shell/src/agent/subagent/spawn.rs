@@ -128,6 +128,25 @@ impl coordinator::ChildRunner for ShellChildRunner {
                 ));
                 this.try_build_subagent_spawn_context(&parent_sid)
             };
+            let parent_handle = this.resident_handle(&acp::SessionId::new(parent_sid.clone()));
+            let ctx = match (ctx, parent_handle) {
+                (Some(mut ctx), Some(handle)) => {
+                    let _region = Region::from_span(tracing::info_span!(
+                        parent: &root_parent,
+                        "subagent.parent_snapshot",
+                        parent_session_id = %parent_sid,
+                    ));
+                    let (inherited, hooks, definitions) = tokio::join!(
+                        ctx.inherit_parent_mcp(&handle),
+                        handle.snapshot_client_hooks(),
+                        handle.snapshot_tool_definitions()
+                    );
+                    ctx.client_hooks = hooks;
+                    ctx.parent_tool_definitions = definitions;
+                    inherited.then_some(ctx)
+                }
+                _ => None,
+            };
             let Some(mut ctx) = ctx else {
                 if spawner_session_id.is_some() {
                     claim_reporter.drop_spawner_claim();
@@ -147,22 +166,6 @@ impl coordinator::ChildRunner for ShellChildRunner {
                     snapshot_ref: None,
                 };
             };
-            let parent_handle = this.resident_handle(&acp::SessionId::new(parent_sid.clone()));
-            if let Some(handle) = parent_handle {
-                let _region = Region::from_span(tracing::info_span!(
-                    parent: &root_parent,
-                    "subagent.parent_snapshot",
-                    parent_session_id = %parent_sid,
-                ));
-                let (pool, hooks, definitions) = tokio::join!(
-                    handle.snapshot_mcp_pool(),
-                    handle.snapshot_client_hooks(),
-                    handle.snapshot_tool_definitions()
-                );
-                ctx.parent_mcp_pool = pool;
-                ctx.client_hooks = hooks;
-                ctx.parent_tool_definitions = definitions;
-            }
             if let Some(spawner) = spawner_session_id.as_deref() {
                 if this.is_resident(&acp::SessionId::new(spawner)) {
                     ctx.spawner_address_target = Some(super::SpawnerAddressTarget {

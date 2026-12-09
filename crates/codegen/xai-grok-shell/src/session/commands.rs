@@ -29,6 +29,13 @@ pub struct ForkedToolSnapshot {
     pub specs: Vec<xai_grok_sampling_types::ToolSpec>,
     pub task_model_selection: crate::agent::remote_config::task_model_policy::TaskModelSelection,
 }
+/// What a helper inherits from its parent's MCP state, read in one actor step so the client's
+/// names always match the servers and pool they came with.
+pub struct ParentMcpSnapshot {
+    pub configs: Vec<acp::McpServer>,
+    pub client_names: Vec<String>,
+    pub pool: Option<crate::session::mcp_servers::SharedMcpPool>,
+}
 /// The ways a `/btw` side question can fail.
 /// Kept typed until the ACP boundary so model errors keep their typed rate-limit and auth codes instead of flattening to a string.
 /// `handle_btw` maps them with [`map_sampling_err_to_acp`](crate::sampling::error::map_sampling_err_to_acp).
@@ -619,6 +626,11 @@ pub enum SessionCommand {
         elapsed_ms: Option<u64>,
         processed: oneshot::Sender<()>,
     },
+    /// Parks the run loop until `release` fires, so a test can queue commands behind it.
+    #[cfg(test)]
+    HoldForTest {
+        release: oneshot::Receiver<()>,
+    },
     /// Update MCP servers for an existing session (used during reconnect or mid-session via the `x.ai/session/update_mcp_servers` extension method).
     /// This replaces the current MCP server configuration and triggers re-initialization.
     /// The caller is notified via `respond_to` once MCP re-initialization completes (or immediately if configs are unchanged).
@@ -664,9 +676,9 @@ pub enum SessionCommand {
         respond_to:
             oneshot::Sender<std::collections::HashMap<String, std::collections::HashSet<String>>>,
     },
-    /// Snapshot the session's live MCP client pool for subagent inheritance.
-    SnapshotMcpPool {
-        respond_to: oneshot::Sender<Option<crate::session::mcp_servers::SharedMcpPool>>,
+    /// Snapshot the session's MCP servers, client names and live client pool for subagent inheritance.
+    SnapshotParentMcp {
+        respond_to: oneshot::Sender<ParentMcpSnapshot>,
     },
     /// Snapshot the session's client-registered hooks so a subagent inherits the same PreToolUse gate and observe hooks over the parent's connection.
     SnapshotClientHooks {
