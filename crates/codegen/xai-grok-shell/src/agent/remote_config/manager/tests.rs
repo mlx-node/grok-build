@@ -1279,6 +1279,147 @@ async fn rows_the_previous_build_cached_latch_the_task_schema_a_fresh_catalog_la
         "a later fetch fills the flag"
     );
 }
+/// Notifies `started` as each fetch begins, then answers it with `reply` once `release` is notified.
+struct GatedEndpoint {
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    reply: IndexMap<String, ModelEntry>,
+}
+impl ModelsEndpoint for GatedEndpoint {
+    fn fetch_models(
+        &self,
+        _endpoints: config::EndpointsConfig,
+        _auth: Option<GrokAuth>,
+        _fetch_auth: ModelFetchAuth,
+    ) -> ModelsFetchFuture {
+        self.started.notify_one();
+        let release = self.release.clone();
+        let reply = self.reply.clone();
+        Box::pin(async move {
+            release.notified().await;
+            Some(reply)
+        })
+    }
+}
+/// A manager on the rows the previous build cached for `cfg`, whose fetches answer the same rows listed text-only
+/// through a [`GatedEndpoint`] on `started` and `release`.
+fn upgrading_previous_cache(
+    cfg: &config::Config,
+    started: &Arc<tokio::sync::Notify>,
+    release: &Arc<tokio::sync::Notify>,
+) -> (ModelsManager, tempfile::TempDir) {
+    let scope = resolve_models_cache_scope(
+        &cfg.endpoints,
+        ModelFetchAuth::resolve(&cfg.endpoints, false),
+        None,
+    );
+    let rows = make_prefetched(&["grok-cached", "grok-other"]);
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cache = test_cache_manager(tmp.path());
+    cache.persist(
+        &rows,
+        Some("etag-previous"),
+        &previous_models_cache_scope(&scope).expect("this build's mark"),
+        Utc::now(),
+    );
+    let mut listed = rows;
+    listed["grok-cached"].info.supports_images = Some(false);
+    let endpoint = GatedEndpoint {
+        started: started.clone(),
+        release: release.clone(),
+        reply: listed,
+    };
+    let auth_manager = Arc::new(AuthManager::new(GrokComConfig::default()));
+    let mgr = ModelsManager::from_config_with(cfg, None, auth_manager, cache, Arc::new(endpoint))
+        .unwrap();
+    (mgr, tmp)
+}
+/// A model config reload that lands while the fetch for the previous build's rows runs still holds once the fetch
+/// lands: the fetched rows resolve against the config of that moment, not the one the fetch began under.
+#[tokio::test]
+#[serial]
+async fn a_config_reload_during_the_cache_upgrade_fetch_holds_after_it() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (mgr, _tmp) = upgrading_previous_cache(&config::Config::default(), &started, &release);
+    let policy = |mgr: &ModelsManager| {
+        let models = mgr.models();
+        (
+            models["grok-cached"].info.name.clone(),
+            models["grok-other"].info.user_selectable,
+        )
+    };
+    assert_eq!(policy(&mgr), (None, true));
+
+    mgr.spawn_background_refresh_inner(true);
+    started.notified().await;
+    mgr.apply_config(config_from_toml(
+        r#"
+            [models]
+            allowed_models = ["grok-cached"]
+            [model.grok-cached]
+            name = "Reloaded"
+            "#,
+    ));
+    let reloaded = (Some("Reloaded".to_owned()), false);
+    assert_eq!(policy(&mgr), reloaded, "the reload applies at once");
+
+    release.notify_one();
+    for _ in 0..500 {
+        if !mgr.needs_fetch() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        mgr.models()["grok-cached"].info.supports_images,
+        Some(false),
+        "the fetch landed"
+    );
+    assert_eq!(
+        policy(&mgr),
+        reloaded,
+        "the override and the allowlist hold after the fetch"
+    );
+}
+/// A fetch begun for one models endpoint is dropped when a reload moves the list elsewhere while it runs; the next
+/// fetch, for the new endpoint, lands.
+#[tokio::test]
+#[serial]
+async fn a_fetch_begun_for_an_endpoint_a_reload_left_is_dropped() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (mgr, _tmp) = upgrading_previous_cache(&config::Config::default(), &started, &release);
+
+    let fetch = tokio::spawn({
+        let mgr = mgr.clone();
+        async move { mgr.fetch_and_apply_inner(true).await }
+    });
+    started.notified().await;
+    mgr.apply_config(config_from_toml(
+        r#"
+            [endpoints]
+            models_list_url = "http://127.0.0.1:9/v1/models"
+            "#,
+    ));
+    release.notify_one();
+    fetch.await.unwrap();
+    assert_eq!(
+        mgr.models()["grok-cached"].info.supports_images,
+        None,
+        "rows listed for the endpoint the reload left"
+    );
+    assert!(mgr.needs_fetch(), "the next refresh still runs");
+
+    release.notify_one();
+    mgr.fetch_and_apply_inner(true).await;
+    assert_eq!(
+        mgr.models()["grok-cached"].info.supports_images,
+        Some(false),
+        "a fetch for the current endpoint lands"
+    );
+    assert!(!mgr.needs_fetch());
+}
 #[test]
 fn first_apply_refresh_reselects_default_model() {
     let mgr = test_manager();

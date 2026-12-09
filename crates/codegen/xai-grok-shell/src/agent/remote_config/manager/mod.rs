@@ -53,6 +53,8 @@ struct CatalogState {
 
 struct Inner {
     catalog: RwLock<CatalogState>,
+    /// Held by a config reload and by a fetch commit: each reads the config and the rows and writes the catalog as one.
+    catalog_update: parking_lot::Mutex<()>,
     current_model_id: RwLock<acp::ModelId>,
     current_reasoning_effort: RwLock<Option<ReasoningEffort>>,
     auth_manager: Arc<AuthManager>,
@@ -193,6 +195,7 @@ impl ModelsManagerBuilder {
                     models: self.models,
                     ..Default::default()
                 }),
+                catalog_update: parking_lot::Mutex::new(()),
                 current_model_id: RwLock::new(self.current_model_id),
                 current_reasoning_effort: RwLock::new(current_reasoning_effort),
                 auth_manager: self.auth_manager,
@@ -335,6 +338,7 @@ impl ModelsManager {
             tracing::error!(error = %e, "ignoring config reload: invalid model filters");
             return;
         }
+        let _update = self.inner.catalog_update.lock();
         let prefetched = self.inner.catalog.read().prefetched.clone();
         let new_catalog = resolve_model_catalog(&new_config, prefetched);
         let has_real_catalog = self.inner.catalog.read().has_fetched_real_catalog;
@@ -1072,7 +1076,12 @@ impl ModelsManager {
         let auth = Self::bounded_startup_auth(&self.inner.auth_manager).await;
         let has_auth = auth.is_some();
         let fetch_auth = *self.inner.fetch_auth.read();
-        let cfg = self.inner.cfg.read().clone();
+        let endpoints = self.inner.cfg.read().endpoints.clone();
+        let scope = resolve_models_cache_scope(
+            &endpoints,
+            fetch_auth,
+            self.inner.auth_manager.current_or_expired().as_ref(),
+        );
         xai_grok_telemetry::unified_log::info(
             "model catalog: fetching",
             None,
@@ -1084,7 +1093,7 @@ impl ModelsManager {
         let endpoint = self.inner.endpoint.clone();
         let new_prefetched = match tokio::time::timeout(
             crate::http::STARTUP_FETCH_TIMEOUT,
-            endpoint.fetch_models(cfg.endpoints.clone(), auth, fetch_auth),
+            endpoint.fetch_models(endpoints, auth, fetch_auth),
         )
         .await
         {
@@ -1097,7 +1106,7 @@ impl ModelsManager {
                 None
             }
         };
-        let success = self.apply_refresh_result(&cfg, new_prefetched, None);
+        let success = self.commit_fetch(&scope, new_prefetched);
         if success {
             xai_grok_telemetry::unified_log::info(
                 "model catalog: fetch succeeded",
@@ -1107,6 +1116,24 @@ impl ModelsManager {
                 })),
             );
         }
+    }
+
+    /// [`Self::apply_refresh_result`] for rows fetched under `scope`, resolved against the config current now. Rows
+    /// fetched for an endpoint or login a reload left are dropped, so the catalog still needs the next fetch.
+    fn commit_fetch(
+        &self,
+        scope: &ModelsCacheScope,
+        new_prefetched: Option<IndexMap<String, ModelEntry>>,
+    ) -> bool {
+        let _update = self.inner.catalog_update.lock();
+        if new_prefetched.is_some() && self.cache_scope() != *scope {
+            tracing::info!(
+                "model catalog fetch dropped: the endpoint or login changed while it ran"
+            );
+            return false;
+        }
+        let cfg = self.inner.cfg.read().clone();
+        self.apply_refresh_result(&cfg, new_prefetched, None)
     }
 
     /// Publish a resolved catalog under one atomic write, then reselect the model (default on first real catalog, else keep current if present).
