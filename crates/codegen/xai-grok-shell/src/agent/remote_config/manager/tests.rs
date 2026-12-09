@@ -1739,6 +1739,41 @@ async fn a_failed_cache_write_serves_its_rows_and_the_older_entry_never_comes_ba
     );
     assert_eq!(race.memory(), race.disk());
 }
+/// When the cache file was last renewed, if ever.
+fn renewed_at(cache: &ModelsCacheManager) -> Option<chrono::DateTime<Utc>> {
+    let bytes = std::fs::read(&cache.path).expect("a cache file");
+    serde_json::from_slice::<ModelsCache>(&bytes)
+        .expect("a cache entry")
+        .renewed_at
+}
+/// A reply whose ETag names the rows in use renews only their cache entry: rows a disk reload installs after the ETag
+/// matched, before the renewal, keep their entry as it was written.
+#[tokio::test]
+#[serial]
+async fn an_etag_match_renews_only_the_rows_it_matched() {
+    let race = CatalogRace::new();
+    let a = race.fetched(&["grok-a"]);
+    let ModelsPrefetch::Fetched(b) = race.fetched(&["grok-b"]) else {
+        unreachable!("a fresh fetch");
+    };
+    race.land(race.begin(true, a).await).await;
+    *race.mgr.inner.etag_matched.lock() = Some(Box::new({
+        let mgr = race.mgr.clone();
+        let cache = race.cache.clone();
+        move || {
+            assert_eq!(b.store().0, Persisted::Written);
+            reload_from(&mgr, &cache);
+        }
+    }));
+    race.mgr.refresh_if_new_etag(etag_of(&["grok-a"])).await;
+    assert_eq!(race.memory(), catalog(&["grok-b"]), "the reload landed");
+    assert_eq!(race.disk(), race.memory());
+    assert_eq!(
+        renewed_at(&race.cache),
+        None,
+        "a reply naming grok-a renewed grok-b"
+    );
+}
 /// A disk-cache write the home volume holds up leaves the event loop free: another task on the same runtime runs while
 /// the write waits, and the fetch lands in disk and memory once the write ends.
 #[cfg(unix)]

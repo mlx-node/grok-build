@@ -54,7 +54,7 @@ struct CatalogState {
 }
 
 /// The login and endpoint rows were fetched for, and when that fetch was sent.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct CatalogStamp {
     scope: ModelsCacheScope,
     fetched: FetchStamp,
@@ -84,6 +84,9 @@ struct Inner {
     catalog_progress: tokio::sync::watch::Sender<CatalogProgress>,
     /// Set once the user explicitly picks a model (`/model`); guards the first-catalog reselect from clobbering that choice.
     user_selected_model: AtomicBool,
+    /// Runs once after [`ModelsManager::refresh_if_new_etag`] matched the ETag, before it renews anything.
+    #[cfg(test)]
+    etag_matched: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Clears an in-flight flag on drop so a panicking task can't wedge future refreshes.
@@ -220,6 +223,8 @@ impl ModelsManagerBuilder {
                 model_switch_watch: tokio::sync::watch::channel(0u64).0,
                 catalog_progress: tokio::sync::watch::channel(CatalogProgress::Pending).0,
                 user_selected_model: AtomicBool::new(false),
+                #[cfg(test)]
+                etag_matched: Default::default(),
             }),
         }
     }
@@ -777,50 +782,46 @@ impl ModelsManager {
     }
 
     pub(crate) async fn refresh_if_new_etag(&self, etag: String) {
-        let same_etag = {
+        let matched = {
             let cat = self.inner.catalog.read();
-            cat.etag.as_deref() == Some(etag.as_str())
+            (cat.etag.as_deref() == Some(etag.as_str())).then(|| cat.stamp.clone())
         };
-        if same_etag {
-            self.renew_cached_rows().await;
+        let Some(stamp) = matched else {
+            tracing::info!(etag = %etag, "models etag changed, refreshing");
+            self.spawn_fetch();
             return;
+        };
+        #[cfg(test)]
+        if let Some(hook) = self.inner.etag_matched.lock().take() {
+            hook();
         }
-        tracing::info!(etag = %etag, "models etag changed, refreshing");
-        self.spawn_fetch();
+        self.renew_cached_rows(&etag, stamp).await;
     }
 
-    /// The endpoint still serves the rows in use: renew their cache entry, or write them again when the cache does not
-    /// hold them (their write failed, or another process wrote after them). Rows of another scope, or of no known
-    /// fetch, leave the cache alone.
-    async fn renew_cached_rows(&self) {
-        let scope = self.cache_scope();
-        let Some(fetched) = self
-            .inner
-            .catalog
-            .read()
-            .stamp
-            .as_ref()
-            .filter(|stamp| stamp.scope == scope)
-            .map(|stamp| stamp.fetched)
-        else {
+    /// The endpoint still serves the rows that were in use with `etag` and `stamp`: renew their cache entry, or write
+    /// them again when the cache does not hold them (their write failed, or another process wrote after them). Rows of
+    /// another scope, of no known fetch, or no longer in use leave the cache alone.
+    async fn renew_cached_rows(&self, etag: &str, stamp: Option<CatalogStamp>) {
+        let Some(stamp) = stamp.filter(|stamp| stamp.scope == self.cache_scope()) else {
             return;
         };
-        if self.inner.cache.renew_ttl(&scope, fetched).await {
+        if self.inner.cache.renew_ttl(&stamp.scope, stamp.fetched).await {
             return;
         }
-        let (rows, etag) = {
+        let rows = {
             let cat = self.inner.catalog.read();
-            if cat.stamp.as_ref().map(|stamp| stamp.fetched) != Some(fetched) {
+            if cat.etag.as_deref() != Some(etag) || cat.stamp.as_ref() != Some(&stamp) {
                 return;
             }
-            (cat.prefetched.clone(), cat.etag.clone())
+            cat.prefetched.clone()
         };
-        let Some(rows) = rows else {
+        let Some(rows) = rows.filter(|_| stamp.scope == self.cache_scope()) else {
             return;
         };
         let cache = self.inner.cache.clone();
+        let etag = etag.to_owned();
         match tokio::task::spawn_blocking(move || {
-            cache.persist(&rows, etag.as_deref(), &scope, fetched)
+            cache.persist(&rows, Some(&etag), &stamp.scope, stamp.fetched)
         })
         .await
         {
