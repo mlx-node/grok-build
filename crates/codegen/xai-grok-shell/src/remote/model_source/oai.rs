@@ -5,7 +5,6 @@ use crate::remote::client::{
     BackendError, FetchModelsResult, parse_remote_model_value, row_base_url,
 };
 use crate::remote::model_source::ModelSource;
-use indexmap::IndexMap;
 use serde::Deserialize;
 use xai_grok_login::GrokAuth;
 use xai_grok_login::backend::{ActiveAuthBackend, AuthBackend};
@@ -134,8 +133,8 @@ fn list_fetch_api_key(auth: Option<&GrokAuth>) -> Result<String, BackendError> {
             BackendError::Auth("No API key for custom models endpoint. Set XAI_API_KEY.".into())
         })
 }
-/// `url` without the `/models` its path ends in, query kept, as [`xai_grok_sampler::request_base_url`] spells it;
-/// else `None`. The rest stays as written, as the sampler sends a configured URL.
+/// `url` without the `/models` its path ends in, its query kept as served; else `None`. Compared by
+/// [`crate::agent::config::route_key`].
 fn list_base_url(url: &str) -> Option<String> {
     let url = url.split_once('#').map_or(url, |(url, _fragment)| url);
     let (path, query) = match url.split_once('?') {
@@ -149,11 +148,10 @@ fn list_base_url(url: &str) -> Option<String> {
     if base.is_empty() {
         return None;
     }
-    let base = match query {
+    Some(match query {
         Some(query) => format!("{base}?{query}"),
         None => base.to_owned(),
-    };
-    Some(xai_grok_sampler::request_base_url(&base, &IndexMap::new()))
+    })
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EndpointAuth {
@@ -241,6 +239,10 @@ mod tests {
             (
                 "http://127.0.0.1:8080/v1/models/?route=text#top",
                 Some("http://127.0.0.1:8080/v1?route=text"),
+            ),
+            (
+                "http://127.0.0.1:8080/v1/models?route=text/",
+                Some("http://127.0.0.1:8080/v1?route=text/"),
             ),
             (
                 "http://LOCALHOST:8080/v1/models",

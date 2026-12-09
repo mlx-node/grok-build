@@ -3414,13 +3414,22 @@ impl ConfigModelOverride {
         entry
     }
 }
-/// `url`, a URL before its path ([`xai_grok_sampler::request_base_url`]), as the request line spells it: a list URL the
-/// client read after redirects is parsed (host case, default port) and a configured one is not.
+/// `url`, a URL before its path ([`xai_grok_sampler::request_base_url`]), as the request line spells it: parsed (host
+/// case, default port), no slash at the end of its path, its query pairs in order and form-encoded as the sampler
+/// sends them. Only the path loses a slash: `?route=text/` and `?route=text` are two routes.
 pub(crate) fn route_key(url: &str) -> String {
-    let url = xai_grok_sampler::request_base_url(url, &IndexMap::new());
-    reqwest::Url::parse(&url).map_or(url, |parsed| {
-        parsed.as_str().trim_end_matches('/').to_owned()
-    })
+    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+        return url.to_owned();
+    };
+    let pairs: Vec<(String, String)> = parsed.query_pairs().into_owned().collect();
+    parsed.set_fragment(None);
+    parsed.set_query(None);
+    let path = parsed.path().trim_end_matches('/').to_owned();
+    parsed.set_path(&path);
+    if !pairs.is_empty() {
+        parsed.query_pairs_mut().extend_pairs(pairs);
+    }
+    parsed.into()
 }
 /// Shared model metadata: the common fields across all model sources.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

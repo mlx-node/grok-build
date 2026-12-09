@@ -348,6 +348,31 @@ async fn routed_turn(
     base_url: String,
     query: &[(&str, &str)],
 ) -> (Option<String>, String) {
+    routed_turn_on(
+        actor,
+        server,
+        xai_grok_sampling_types::ApiBackend::Responses,
+        model,
+        base_url,
+        query,
+    )
+    .await
+}
+
+/// [`routed_turn`] on the `backend` wire.
+async fn routed_turn_on(
+    actor: &Arc<SessionActor>,
+    server: &MockInferenceServer,
+    backend: xai_grok_sampling_types::ApiBackend,
+    model: &str,
+    base_url: String,
+    query: &[(&str, &str)],
+) -> (Option<String>, String) {
+    let path = match backend {
+        xai_grok_sampling_types::ApiBackend::ChatCompletions => "/v1/chat/completions",
+        xai_grok_sampling_types::ApiBackend::Responses => "/v1/responses",
+        xai_grok_sampling_types::ApiBackend::Messages => "/v1/messages",
+    };
     actor
         .selected_model_key
         .replace(Some(acp::ModelId::new(model)));
@@ -362,13 +387,13 @@ async fn routed_turn(
         .iter()
         .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
         .collect();
-    cfg.api_backend = xai_grok_sampling_types::ApiBackend::Responses;
+    cfg.api_backend = backend;
     actor.chat_state_handle.update_sampling_config(cfg);
     let before = server.requests().len();
     send(actor, build(actor, &format!("req-{before}")).await).await;
     let turns: Vec<_> = server.requests()[before..]
         .iter()
-        .filter(|r| r.path == "/v1/responses")
+        .filter(|r| r.path == path)
         .cloned()
         .collect();
     assert_eq!(turns.len(), 1, "one request: {turns:?}");
@@ -1176,6 +1201,109 @@ async fn a_listing_read_with_a_query_holds_when_settings_add_that_query() {
                 } else {
                     assert_no_image(&body, settings);
                 }
+            }
+        })
+        .await;
+}
+
+/// A list read at a query value that ends in a slash speaks for that value whole. A request to the value without the
+/// slash, also one whose base URL spells the slash (the sampler sends it without), goes to another route, so it sends
+/// its images and no `extra_body` effort. A request that sends the value with its slash, and a list read without the
+/// slash, match their route.
+#[tokio::test(flavor = "current_thread")]
+async fn a_listing_read_at_a_query_value_ending_in_a_slash_speaks_only_for_that_value() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let server = MockInferenceServer::start_with_models(vec![
+                xai_grok_test_support::MockModelEntry::new(LISTED)
+                    .with_supports_images(false)
+                    .with_owned_by("mlx-node")
+                    .with_reasoning_efforts(vec![
+                        serde_json::json!({ "value": "high", "label": "High", "default": true }),
+                    ]),
+            ])
+            .await
+            .expect("mock inference server");
+            let (actor, _) = actor_on(&server).await;
+            seed_history(&actor, &[USER_IMAGE]);
+            let mut cfg = actor
+                .chat_state_handle
+                .get_sampling_config()
+                .await
+                .expect("test actor has sampling config");
+            cfg.reasoning_effort = Some(xai_grok_sampling_types::ReasoningEffort::High);
+            actor.chat_state_handle.update_sampling_config(cfg);
+            let image_marks = [USER_IMAGE, TOOL_IMAGE]
+                .map(|url| url.split_once(";base64,").expect("a data URL").1.to_owned());
+
+            for (listed_at, base_url, query, sent, listed_route) in [
+                (
+                    "route=text/",
+                    format!("{}?route=text", server.url()),
+                    &[][..],
+                    "route=text",
+                    false,
+                ),
+                (
+                    "route=text/",
+                    format!("{}?route=text/", server.url()),
+                    &[][..],
+                    "route=text",
+                    false,
+                ),
+                (
+                    "route=text/",
+                    server.url(),
+                    &[("route", "text/")][..],
+                    "route=text%2F",
+                    true,
+                ),
+                (
+                    "route=text",
+                    format!("{}?route=text", server.url()),
+                    &[][..],
+                    "route=text",
+                    true,
+                ),
+            ] {
+                let what = format!("list at ?{listed_at}, request at {base_url} {query:?}");
+                load_rows(
+                    &actor,
+                    format!("{}/models?{listed_at}", server.url()),
+                    server.url(),
+                )
+                .await;
+                let (sent_query, body) = routed_turn_on(
+                    &actor,
+                    &server,
+                    xai_grok_sampling_types::ApiBackend::Messages,
+                    LISTED,
+                    base_url.clone(),
+                    query,
+                )
+                .await;
+                assert_eq!(sent_query.as_deref(), Some(sent), "{what}");
+                for mark in &image_marks {
+                    assert_eq!(
+                        body.contains(mark.as_str()),
+                        !listed_route,
+                        "{what}: {body}"
+                    );
+                }
+                assert_eq!(
+                    body.contains(IMAGE_OMITTED_NO_VISION),
+                    listed_route,
+                    "{what}: {body}"
+                );
+                let body: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
+                assert_eq!(
+                    body.get("extra_body"),
+                    listed_route
+                        .then(|| serde_json::json!({ "reasoning_effort": "high" }))
+                        .as_ref(),
+                    "{what}: {body:#}"
+                );
             }
         })
         .await;
