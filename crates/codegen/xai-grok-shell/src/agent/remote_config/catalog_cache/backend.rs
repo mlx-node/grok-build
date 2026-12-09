@@ -4,11 +4,11 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::Commit;
-use super::cache::{CacheResult, FetchStamp, ModelsCacheManager, Persisted};
+use super::cache::ModelsCacheManager;
 use super::validation::{ModelsCacheScope, evaluate_models_commit};
 
 pub(crate) enum ModelsPrefetch<E> {
-    Cached(CacheResult<E>),
+    Cached(IndexMap<String, E>),
     Fetched(ModelsCacheWrite<E>),
     Unavailable,
 }
@@ -19,7 +19,7 @@ where
 {
     fn commit(self) -> Option<IndexMap<String, E>> {
         match self {
-            Self::Cached(cached) => Some(cached.models),
+            Self::Cached(models) => Some(models),
             Self::Fetched(write) => Some(write.commit()),
             Self::Unavailable => None,
         }
@@ -30,20 +30,11 @@ pub(crate) struct ModelsCacheWrite<E> {
     models: IndexMap<String, E>,
     etag: Option<String>,
     scope: ModelsCacheScope,
-    fetched: FetchStamp,
+    fetched_at: DateTime<Utc>,
     cache: ModelsCacheManager<E>,
 }
 
-impl<E: Clone> ModelsCacheWrite<E> {
-    /// The fetched rows, their ETag and stamp, as a read of the entry this write stores would give them.
-    pub(crate) fn rows(&self) -> CacheResult<E> {
-        CacheResult {
-            models: self.models.clone(),
-            etag: self.etag.clone(),
-            fetched: self.fetched,
-        }
-    }
-
+impl<E> ModelsCacheWrite<E> {
     /// The fetched catalog without persisting it.
     #[cfg(test)]
     pub(crate) fn into_models(self) -> IndexMap<String, E> {
@@ -60,19 +51,9 @@ where
             &self.models,
             self.etag.as_deref(),
             &self.scope,
-            self.fetched,
+            self.fetched_at,
         );
         self.models
-    }
-
-    /// Writes the rows, their ETag and their fetch time to the cache.
-    pub(crate) fn store(self) -> Persisted {
-        self.cache.persist(
-            &self.models,
-            self.etag.as_deref(),
-            &self.scope,
-            self.fetched,
-        )
     }
 }
 
@@ -85,22 +66,8 @@ pub(crate) fn fetch_catalog<E>(
 where
     E: Serialize + DeserializeOwned + Clone,
 {
-    fetch_catalog_with_clock(cache, scope, remote_fetch_enabled, Utc::now, fetch)
-}
-
-/// [`fetch_catalog`] reading the wall clock from `clock`.
-fn fetch_catalog_with_clock<E>(
-    cache: &ModelsCacheManager<E>,
-    scope: &ModelsCacheScope,
-    remote_fetch_enabled: bool,
-    clock: impl FnOnce() -> DateTime<Utc>,
-    fetch: impl FnOnce() -> Option<(IndexMap<String, E>, Option<String>)>,
-) -> ModelsPrefetch<E>
-where
-    E: Serialize + DeserializeOwned + Clone,
-{
     if let Some(cached) = cache.load_fresh(scope) {
-        return ModelsPrefetch::Cached(cached);
+        return ModelsPrefetch::Cached(cached.models);
     }
 
     if !remote_fetch_enabled {
@@ -108,13 +75,13 @@ where
         return ModelsPrefetch::Unavailable;
     }
 
-    let fetched = FetchStamp::sent_at(clock());
+    let fetched_at = Utc::now();
     match fetch() {
         Some((models, etag)) => ModelsPrefetch::Fetched(ModelsCacheWrite {
             models,
             etag,
             scope: scope.clone(),
-            fetched,
+            fetched_at,
             cache: cache.clone(),
         }),
         None => ModelsPrefetch::Unavailable,
@@ -146,7 +113,7 @@ where
     E: Serialize + DeserializeOwned + Clone,
 {
     match fetched {
-        ModelsPrefetch::Cached(cached) => Some(cached.models),
+        ModelsPrefetch::Cached(models) => Some(models),
         ModelsPrefetch::Fetched(write) => {
             let (live_scope, fetch_enabled) = live();
             apply_models_commit(
@@ -208,49 +175,6 @@ mod tests {
                 panic!("expected a fetched catalog")
             }
         }
-    }
-
-    /// A fetch sent while the clock ran an hour ahead, then a refetch once it stepped back: the refetch reads back at
-    /// once, and a fetch sent before it never replaces it, whatever the clock said when each was sent.
-    #[test]
-    fn a_refetch_after_the_clock_steps_back_reads_back_at_once() {
-        let hour_ahead = || Utc::now() + chrono::TimeDelta::hours(1);
-        let scope = scope("https://origin.example/v1/models", "account-a");
-        let fetched =
-            |cache: &ModelsCacheManager<String>, clock: &dyn Fn() -> DateTime<Utc>, id: &str| {
-                let rows = IndexMap::from([(id.to_string(), "model".to_string())]);
-                match fetch_catalog_with_clock(cache, &scope, true, clock, || Some((rows, None))) {
-                    ModelsPrefetch::Fetched(write) => write,
-                    ModelsPrefetch::Cached(_) | ModelsPrefetch::Unavailable => {
-                        panic!("expected a fetched catalog")
-                    }
-                }
-            };
-        let stored = |cache: &ModelsCacheManager<String>| {
-            cache
-                .load_fresh(&scope)
-                .map(|read| read.models.into_keys().collect::<Vec<_>>())
-        };
-
-        let dir = tempfile::tempdir().unwrap();
-        let cache = ModelsCacheManager::at(
-            dir.path().join("models.json"),
-            std::time::Duration::from_secs(300),
-        );
-        let _ = fetched(&cache, &hour_ahead, "grok-ahead").store();
-        let _ = fetched(&cache, &Utc::now, "grok-after").store();
-        assert_eq!(stored(&cache), Some(vec!["grok-after".to_string()]));
-
-        let dir = tempfile::tempdir().unwrap();
-        let cache = ModelsCacheManager::at(
-            dir.path().join("models.json"),
-            std::time::Duration::from_secs(300),
-        );
-        let sent_first = fetched(&cache, &hour_ahead, "grok-sent-first");
-        let sent_last = fetched(&cache, &Utc::now, "grok-sent-last");
-        let _ = sent_last.store();
-        let _ = sent_first.store();
-        assert_eq!(stored(&cache), Some(vec!["grok-sent-last".to_string()]));
     }
 
     #[test]

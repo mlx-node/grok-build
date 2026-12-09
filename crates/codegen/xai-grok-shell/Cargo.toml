@@ -306,10 +306,6 @@ name = "client_mcp_server_keeps_its_name"
 required-features = ["test-support"]
 
 [[test]]
-name = "supports_images_cache_fallback"
-required-features = ["test-support"]
-
-[[test]]
 name = "helper_keeps_the_clients_server_while_the_parent_reconnects"
 required-features = ["test-support"]
 

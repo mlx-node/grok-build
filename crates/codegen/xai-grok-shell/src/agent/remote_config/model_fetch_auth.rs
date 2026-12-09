@@ -87,20 +87,6 @@ impl ModelFetchAuth {
 /// version, so without this mark a catalog cached before them loads as fresh rows that lack them.
 const MODELS_CACHE_ROWS: &str = "rows=discovery-base,supports-images";
 
-/// The mark of the build before rows carried `supportsImages`.
-const PREVIOUS_MODELS_CACHE_ROWS: &str = "rows=discovery-base";
-
-/// `scope` as the previous build wrote it: same origin and login, that build's mark.
-pub(in crate::agent::remote_config) fn previous_models_cache_scope(
-    scope: &ModelsCacheScope,
-) -> Option<ModelsCacheScope> {
-    let origin = scope.origin.strip_suffix(MODELS_CACHE_ROWS)?;
-    Some(ModelsCacheScope {
-        origin: format!("{origin}{PREVIOUS_MODELS_CACHE_ROWS}"),
-        ..scope.clone()
-    })
-}
-
 pub(in crate::agent::remote_config) fn resolve_models_cache_scope(
     endpoints: &config::EndpointsConfig,
     fetch_auth: ModelFetchAuth,

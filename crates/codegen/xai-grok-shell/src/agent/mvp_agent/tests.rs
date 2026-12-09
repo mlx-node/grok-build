@@ -7092,7 +7092,7 @@ async fn settings_apply_keys_the_advertisement_under_the_configured_proxy() {
             ..Default::default()
         });
     }
-    agent.on_remote_settings_changed().await;
+    agent.on_remote_settings_changed();
     assert_eq!(
         crate::util::config::request_compression_for_url(flag_proxy),
         RequestCompression::Zstd,

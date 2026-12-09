@@ -14,19 +14,17 @@ pub use catalog_cache::scope_hash;
 pub(in crate::agent::remote_config) use catalog_cache::Commit;
 #[cfg(test)]
 pub(in crate::agent::remote_config) use catalog_cache::{
-    CACHE_TTL, CacheAuthMethod, MODELS_CACHE_FILE, evaluate_models_commit,
-};
-pub(in crate::agent::remote_config) use catalog_cache::{
-    FetchStamp, ModelsPrefetch, Persisted, resolve_disk_auth, settings_cache_identity,
+    CACHE_TTL, CacheAuthMethod, MODELS_CACHE_FILE, ModelsPrefetch, evaluate_models_commit,
 };
 pub(crate) use catalog_cache::{
     ModelGlobSet, ModelsCacheScope, is_campaign_only_flip, resolve_deployment_id,
 };
+pub(in crate::agent::remote_config) use catalog_cache::{
+    resolve_disk_auth, settings_cache_identity,
+};
 
 pub(in crate::agent::remote_config) type ModelsCacheManager =
     catalog_cache::ModelsCacheManager<crate::agent::config::ModelEntry>;
-pub(in crate::agent::remote_config) type CacheResult =
-    catalog_cache::CacheResult<crate::agent::config::ModelEntry>;
 
 pub(crate) use endpoint::{HttpModelsEndpoint, ModelsEndpoint};
 pub(in crate::agent::remote_config) use fetch::fetch_models_uncommitted;
@@ -37,7 +35,7 @@ pub(crate) use model_fetch_auth::{
     task_model_error_for_catalog,
 };
 pub(in crate::agent::remote_config) use model_fetch_auth::{
-    previous_models_cache_scope, resolve_live_models_cache_scope, resolve_models_cache_scope,
+    resolve_live_models_cache_scope, resolve_models_cache_scope,
 };
 pub(in crate::agent::remote_config) use prefetch::resolve_startup_endpoints;
 pub(crate) use prefetch::{

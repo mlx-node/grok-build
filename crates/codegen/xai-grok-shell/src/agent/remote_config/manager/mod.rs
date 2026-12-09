@@ -9,11 +9,11 @@ use parking_lot::RwLock;
 use xai_acp_lib::acp;
 
 use super::{
-    CacheResult, FetchStamp, HttpModelsEndpoint, ModelFetchAuth, ModelsCacheManager,
-    ModelsCacheScope, ModelsEndpoint, ModelsPrefetch, Persisted, allowlist_excludes_all_message,
-    allowlist_matches_nothing, available_models, is_campaign_only_flip, models_fetch_enabled,
-    previous_models_cache_scope, resolve_catalog_key, resolve_default_model, resolve_model_catalog,
-    resolve_models_cache_scope, task_model_error_for_catalog, validate_selectable,
+    HttpModelsEndpoint, ModelFetchAuth, ModelsCacheManager, ModelsCacheScope, ModelsEndpoint,
+    allowlist_excludes_all_message, allowlist_matches_nothing, available_models,
+    is_campaign_only_flip, models_fetch_enabled, resolve_catalog_key, resolve_default_model,
+    resolve_model_catalog, resolve_models_cache_scope, task_model_error_for_catalog,
+    validate_selectable,
 };
 use crate::agent::config::{self, ModelEntry, resolve_credentials, sampling_config_for_model};
 use crate::agent::remote_config::task_model_policy::{
@@ -44,28 +44,12 @@ struct CatalogState {
     etag: Option<String>,
     /// Gates whether the apply path reselects the default (first real catalog)
     has_fetched_real_catalog: bool,
-    /// The rows are the previous build's: they rule model policy as a fetched catalog does, but their image flags and
-    /// `extra_body` effort wait for a fetch.
-    route_capabilities_pending: bool,
     /// `allowed_models` matched nothing; the prompt path blocks instead.
     allowlist_excludes_all: bool,
-    /// Where and when the rows were fetched; `None` when not known.
-    stamp: Option<CatalogStamp>,
-}
-
-/// The login and endpoint rows were fetched for, and when that fetch was sent.
-#[derive(Clone, PartialEq)]
-struct CatalogStamp {
-    scope: ModelsCacheScope,
-    fetched: FetchStamp,
 }
 
 struct Inner {
     catalog: RwLock<CatalogState>,
-    /// Held by a config reload, a disk-cache reload and a fetch commit while each reads the config and the rows and
-    /// writes the catalog as one. Never held across disk I/O: cache reads and writes run outside it, and what they
-    /// found is checked against the rows in use once they end.
-    catalog_update: tokio::sync::Mutex<()>,
     current_model_id: RwLock<acp::ModelId>,
     current_reasoning_effort: RwLock<Option<ReasoningEffort>>,
     auth_manager: Arc<AuthManager>,
@@ -85,9 +69,6 @@ struct Inner {
     catalog_progress: tokio::sync::watch::Sender<CatalogProgress>,
     /// Set once the user explicitly picks a model (`/model`); guards the first-catalog reselect from clobbering that choice.
     user_selected_model: AtomicBool,
-    /// Runs once after [`ModelsManager::refresh_if_new_etag`] matched the ETag, before it renews anything.
-    #[cfg(test)]
-    etag_matched: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Clears an in-flight flag on drop so a panicking task can't wedge future refreshes.
@@ -187,11 +168,13 @@ impl ModelsManagerBuilder {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn endpoint(mut self, endpoint: Arc<dyn ModelsEndpoint>) -> Self {
         self.endpoint = endpoint;
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn cache(mut self, cache: ModelsCacheManager) -> Self {
         self.cache = cache;
         self
@@ -209,7 +192,6 @@ impl ModelsManagerBuilder {
                     models: self.models,
                     ..Default::default()
                 }),
-                catalog_update: tokio::sync::Mutex::new(()),
                 current_model_id: RwLock::new(self.current_model_id),
                 current_reasoning_effort: RwLock::new(current_reasoning_effort),
                 auth_manager: self.auth_manager,
@@ -224,8 +206,6 @@ impl ModelsManagerBuilder {
                 model_switch_watch: tokio::sync::watch::channel(0u64).0,
                 catalog_progress: tokio::sync::watch::channel(CatalogProgress::Pending).0,
                 user_selected_model: AtomicBool::new(false),
-                #[cfg(test)]
-                etag_matched: Default::default(),
             }),
         }
     }
@@ -257,22 +237,6 @@ impl ModelsManager {
         prefetched_models: Option<IndexMap<String, ModelEntry>>,
         auth_manager: Arc<AuthManager>,
     ) -> Result<Self, String> {
-        Self::from_config_with(
-            cfg,
-            prefetched_models,
-            auth_manager,
-            ModelsCacheManager::new(),
-            Arc::new(HttpModelsEndpoint),
-        )
-    }
-
-    fn from_config_with(
-        cfg: &config::Config,
-        prefetched_models: Option<IndexMap<String, ModelEntry>>,
-        auth_manager: Arc<AuthManager>,
-        cache: ModelsCacheManager,
-        endpoint: Arc<dyn ModelsEndpoint>,
-    ) -> Result<Self, String> {
         let has_session = auth_manager.current_or_expired().is_some();
         let is_session_auth = auth_manager
             .current_or_expired()
@@ -284,28 +248,12 @@ impl ModelsManager {
             auth_manager.current_or_expired().as_ref(),
         );
         let mut cached_etag = None;
-        let mut cached_stamp = None;
-        let mut route_capabilities_pending = false;
         let prefetched_models = prefetched_models.or_else(|| {
-            if let Some(cached) = cache.load_fresh(&scope) {
-                cached_etag = cached.etag;
-                cached_stamp = Some(CatalogStamp {
-                    scope: scope.clone(),
-                    fetched: cached.fetched,
-                });
-                return Some(cached.models);
-            }
-            // The previous build's rows never carried `supportsImages` and bound the `extra_body` effort to the list
-            // URL it asked, not the one that served the list. They serve with both unknown until a fetch replaces them.
-            let mut models = cache
-                .load_fresh(&previous_models_cache_scope(&scope)?)?
-                .models;
-            for entry in models.values_mut() {
-                entry.info.supports_images = None;
-                entry.info.discovery_base_url = None;
-            }
-            route_capabilities_pending = true;
-            Some(models)
+            let cache = ModelsCacheManager::new();
+            cache.load_fresh(&scope).map(|c| {
+                cached_etag = c.etag;
+                c.models
+            })
         });
         let has_prefetched = prefetched_models.is_some();
         let catalog = resolve_model_catalog(cfg, prefetched_models.clone());
@@ -326,23 +274,18 @@ impl ModelsManager {
 
         let current_model_id = acp::ModelId::new(Arc::from(current_model_key));
 
-        let mgr = ModelsManagerBuilder::new(
+        let mgr = Self::new(
             prefetched_models,
             catalog,
             current_model_id,
             auth_manager,
             cfg.clone(),
-        )
-        .cache(cache)
-        .endpoint(endpoint)
-        .build();
+        );
         if has_prefetched {
             let mut cat = mgr.inner.catalog.write();
             cat.has_fetched_real_catalog = true;
-            cat.route_capabilities_pending = route_capabilities_pending;
             // With the etag, the first check renews instead of refetching.
             cat.etag = cached_etag;
-            cat.stamp = cached_stamp;
             mgr.inner
                 .catalog_progress
                 .send_replace(CatalogProgress::Ready);
@@ -355,12 +298,11 @@ impl ModelsManager {
     }
 
     /// Swap config, rebuild catalog, and reselect the model.
-    pub(crate) async fn apply_config(&self, new_config: config::Config) {
+    pub(crate) fn apply_config(&self, new_config: config::Config) {
         if let Err(e) = new_config.validate_model_filters() {
             tracing::error!(error = %e, "ignoring config reload: invalid model filters");
             return;
         }
-        let _update = self.inner.catalog_update.lock().await;
         let prefetched = self.inner.catalog.read().prefetched.clone();
         let new_catalog = resolve_model_catalog(&new_config, prefetched);
         let has_real_catalog = self.inner.catalog.read().has_fetched_real_catalog;
@@ -419,8 +361,8 @@ impl ModelsManager {
     }
 
     /// [`Self::apply_config`] plus an unconditional default re-resolve, for remote-settings arrival while no session exists.
-    pub(crate) async fn apply_config_reselecting_default(&self, new_config: config::Config) {
-        self.apply_config(new_config.clone()).await;
+    pub(crate) fn apply_config_reselecting_default(&self, new_config: config::Config) {
+        self.apply_config(new_config.clone());
         self.reselect_default_model(&new_config);
         self.notify_models_updated();
     }
@@ -783,63 +725,16 @@ impl ModelsManager {
     }
 
     pub(crate) async fn refresh_if_new_etag(&self, etag: String) {
-        let matched = {
+        let same_etag = {
             let cat = self.inner.catalog.read();
-            (cat.etag.as_deref() == Some(etag.as_str())).then(|| cat.stamp.clone())
+            cat.etag.as_deref() == Some(etag.as_str())
         };
-        let Some(stamp) = matched else {
-            tracing::info!(etag = %etag, "models etag changed, refreshing");
-            self.spawn_fetch();
-            return;
-        };
-        #[cfg(test)]
-        if let Some(hook) = self.inner.etag_matched.lock().take() {
-            hook();
-        }
-        self.renew_cached_rows(&etag, stamp).await;
-    }
-
-    /// The endpoint still serves the rows that were in use with `etag` and `stamp`: renew their cache entry, or write
-    /// them again when the cache does not hold them (their write failed, or another process wrote after them). Rows of
-    /// another scope, of no known fetch, or no longer in use leave the cache alone.
-    async fn renew_cached_rows(&self, etag: &str, stamp: Option<CatalogStamp>) {
-        let Some(stamp) = stamp.filter(|stamp| stamp.scope == self.cache_scope()) else {
-            return;
-        };
-        if self
-            .inner
-            .cache
-            .renew_ttl(&stamp.scope, stamp.fetched)
-            .await
-        {
+        if same_etag {
+            self.inner.cache.renew_ttl(&self.cache_scope()).await;
             return;
         }
-        let rows = {
-            let cat = self.inner.catalog.read();
-            if cat.etag.as_deref() != Some(etag) || cat.stamp.as_ref() != Some(&stamp) {
-                return;
-            }
-            cat.prefetched.clone()
-        };
-        let Some(rows) = rows.filter(|_| stamp.scope == self.cache_scope()) else {
-            return;
-        };
-        let cache = self.inner.cache.clone();
-        let etag = etag.to_owned();
-        match tokio::task::spawn_blocking(move || {
-            cache.persist_confirmed(&rows, Some(&etag), &stamp.scope, stamp.fetched)
-        })
-        .await
-        {
-            Ok(Persisted::Written) => {
-                tracing::info!("model catalog in use written to the disk cache again")
-            }
-            Ok(persisted) => tracing::debug!(
-                ?persisted,
-                "model catalog in use not written to the disk cache"
-            ),
-            Err(error) => tracing::warn!(%error, "models cache write did not finish"),
-        }
+        tracing::info!(etag = %etag, "models etag changed, refreshing");
+        self.spawn_fetch(Some(etag));
     }
 
     fn notify_models_updated(&self) {
@@ -867,71 +762,33 @@ impl ModelsManager {
     }
 
     /// Hot-reload the catalog from `~/.grok/models_cache.json` after an external write (config-watcher detected).
-    /// The file is read before the update lock is taken; the rows apply only if the endpoint and login they were read
-    /// for are still current, and only over rows in use that are not newer.
-    pub(crate) async fn reload_from_disk_cache(&self) {
-        let cache = self.inner.cache.clone();
-        let scope = self.cache_scope();
-        let read_scope = scope.clone();
-        let cached = match tokio::task::spawn_blocking(move || cache.load_fresh(&read_scope)).await
-        {
-            Ok(cached) => cached,
-            Err(error) => {
-                tracing::warn!(%error, "models cache reload did not finish");
-                return;
-            }
-        };
-        let _update = self.inner.catalog_update.lock().await;
-        if self.cache_scope() != scope {
-            tracing::debug!(
-                "models cache reload dropped: the endpoint or login changed while it read"
-            );
-            return;
-        }
-        self.apply_disk_cache(scope, cached);
+    pub(crate) fn reload_from_disk_cache(&self) {
+        self.reload_from_cache_manager(&self.inner.cache);
     }
 
-    fn apply_disk_cache(&self, scope: ModelsCacheScope, cached: Option<CacheResult>) {
-        let Some(CacheResult {
-            models,
-            etag,
-            fetched,
-        }) = cached
-        else {
+    fn reload_from_cache_manager(&self, cache: &ModelsCacheManager) {
+        let Some(cached) = cache.load_fresh(&self.cache_scope()) else {
             tracing::debug!("models cache changed on disk but is not loadable; ignoring");
             return;
         };
-        let stamp = CatalogStamp { scope, fetched };
-        let in_use = self.inner.catalog.read().stamp.clone();
-        // A failed write, or another process's late one, can leave the cache older than the rows in use.
-        if in_use.is_some_and(|in_use| {
-            in_use.scope == stamp.scope
-                && in_use.fetched != fetched
-                && !fetched.replaces(&in_use.fetched)
-        }) {
-            tracing::debug!("models cache on disk is older than the catalog in use; ignoring");
-            return;
-        }
 
         let same_content = {
             let cat = self.inner.catalog.read();
             cat.prefetched.as_ref().is_some_and(|current| {
-                serde_json::to_string(current).ok() == serde_json::to_string(&models).ok()
+                serde_json::to_string(current).ok() == serde_json::to_string(&cached.models).ok()
             })
         };
         if same_content {
-            if etag.is_some() {
-                let mut cat = self.inner.catalog.write();
-                cat.etag = etag;
-                cat.stamp = Some(stamp);
+            if cached.etag.is_some() {
+                self.inner.catalog.write().etag = cached.etag;
             }
             tracing::debug!("models cache changed on disk but catalog is identical; skipping");
             return;
         }
 
         let cfg = self.inner.cfg.read().clone();
-        let count = models.len();
-        self.apply_catalog(&cfg, models, etag, Some(stamp));
+        let count = cached.models.len();
+        self.apply_catalog(&cfg, cached.models, cached.etag);
         tracing::info!(count, "model catalog hot-reloaded from disk cache");
         xai_grok_telemetry::unified_log::info(
             "model catalog: reloaded from external disk-cache write",
@@ -978,13 +835,13 @@ impl ModelsManager {
                 || {
                     let mgr = mgr.clone();
                     async move {
-                        if !mgr.needs_fetch() {
+                        if mgr.inner.catalog.read().has_fetched_real_catalog {
                             return Ok(());
                         }
 
                         mgr.fetch_and_apply().await;
 
-                        if !mgr.needs_fetch() {
+                        if mgr.inner.catalog.read().has_fetched_real_catalog {
                             Ok(())
                         } else {
                             Err("model catalog fetch returned no models")
@@ -1026,19 +883,13 @@ impl ModelsManager {
         });
     }
 
-    /// Whether the catalog still waits for a fetch: none has given one yet, or its rows' route capabilities are pending.
-    fn needs_fetch(&self) -> bool {
-        let cat = self.inner.catalog.read();
-        !cat.has_fetched_real_catalog || cat.route_capabilities_pending
-    }
-
     /// One-shot background catalog refresh after readiness; no-op when a fresh disk cache already loaded a real catalog.
     pub fn spawn_background_refresh(&self) {
         self.spawn_background_refresh_inner(self.is_models_fetch_enabled());
     }
 
     fn spawn_background_refresh_inner(&self, remote_fetch_enabled: bool) {
-        if !self.needs_fetch() {
+        if self.inner.catalog.read().has_fetched_real_catalog {
             tracing::debug!(
                 "skipping startup background model refresh: fresh cache already loaded"
             );
@@ -1119,11 +970,11 @@ impl ModelsManager {
         }
     }
 
-    fn spawn_fetch(&self) {
-        self.spawn_fetch_inner(self.is_models_fetch_enabled());
+    fn spawn_fetch(&self, new_etag: Option<String>) {
+        self.spawn_fetch_inner(new_etag, self.is_models_fetch_enabled());
     }
 
-    fn spawn_fetch_inner(&self, remote_fetch_enabled: bool) {
+    fn spawn_fetch_inner(&self, new_etag: Option<String>, remote_fetch_enabled: bool) {
         if !remote_fetch_enabled {
             tracing::info!("model catalog refresh skipped: remote_fetch disabled");
             return;
@@ -1138,7 +989,8 @@ impl ModelsManager {
             return;
         }
         let attempt = FetchAttemptGuard::begin(&self.inner);
-        let endpoints = self.inner.cfg.read().endpoints.clone();
+        let cfg = self.inner.cfg.read().clone();
+        let endpoints = cfg.endpoints.clone();
         let fetch_auth = *self.inner.fetch_auth.read();
         let auth_manager = self.inner.auth_manager.clone();
         let endpoint = self.inner.endpoint.clone();
@@ -1148,20 +1000,19 @@ impl ModelsManager {
             let _attempt = attempt;
             let _refresh_guard = RefreshInFlightGuard(mgr.inner.clone());
             let auth = Self::bounded_startup_auth(&auth_manager).await;
-            let scope = mgr.fetch_scope(&endpoints, fetch_auth);
-            let fetched = match tokio::time::timeout(
+            let new_prefetched = match tokio::time::timeout(
                 crate::http::STARTUP_FETCH_TIMEOUT,
                 endpoint.fetch_models(endpoints, auth, fetch_auth),
             )
             .await
             {
-                Ok(fetched) => fetched,
+                Ok(models) => models,
                 Err(_) => {
                     tracing::warn!("etag-triggered model refresh timed out");
-                    ModelsPrefetch::Unavailable
+                    None
                 }
             };
-            if !mgr.commit_fetch(&scope, fetched).await {
+            if !mgr.apply_refresh_result(&cfg, new_prefetched, new_etag) {
                 return;
             }
             tracing::info!("models manager refreshed");
@@ -1183,8 +1034,7 @@ impl ModelsManager {
         let auth = Self::bounded_startup_auth(&self.inner.auth_manager).await;
         let has_auth = auth.is_some();
         let fetch_auth = *self.inner.fetch_auth.read();
-        let endpoints = self.inner.cfg.read().endpoints.clone();
-        let scope = self.fetch_scope(&endpoints, fetch_auth);
+        let cfg = self.inner.cfg.read().clone();
         xai_grok_telemetry::unified_log::info(
             "model catalog: fetching",
             None,
@@ -1194,22 +1044,22 @@ impl ModelsManager {
             })),
         );
         let endpoint = self.inner.endpoint.clone();
-        let fetched = match tokio::time::timeout(
+        let new_prefetched = match tokio::time::timeout(
             crate::http::STARTUP_FETCH_TIMEOUT,
-            endpoint.fetch_models(endpoints, auth, fetch_auth),
+            endpoint.fetch_models(cfg.endpoints.clone(), auth, fetch_auth),
         )
         .await
         {
-            Ok(fetched) => fetched,
+            Ok(res) => res,
             Err(_elapsed) => {
                 tracing::warn!(
                     timeout_secs = crate::http::STARTUP_FETCH_TIMEOUT.as_secs(),
                     "model catalog fetch timed out"
                 );
-                ModelsPrefetch::Unavailable
+                None
             }
         };
-        let success = self.commit_fetch(&scope, fetched).await;
+        let success = self.apply_refresh_result(&cfg, new_prefetched, None);
         if success {
             xai_grok_telemetry::unified_log::info(
                 "model catalog: fetch succeeded",
@@ -1221,111 +1071,21 @@ impl ModelsManager {
         }
     }
 
-    /// The scope a fetch of `endpoints` with `fetch_auth` writes under.
-    fn fetch_scope(
-        &self,
-        endpoints: &config::EndpointsConfig,
-        fetch_auth: ModelFetchAuth,
-    ) -> ModelsCacheScope {
-        resolve_models_cache_scope(
-            endpoints,
-            fetch_auth,
-            self.inner.auth_manager.current_or_expired().as_ref(),
-        )
-    }
-
-    /// Publishes rows fetched under `scope` with the ETag their response carried, against the config current now, then
-    /// writes them to the disk cache. Rows are dropped before either when a reload left their endpoint or login, or the
-    /// rows in use for `scope` come from a fetch sent after theirs; a dropped fetch leaves the catalog needing the next
-    /// one. The write runs after the update lock is released, so a slow disk holds up only other cache writes; what it
-    /// did counts only while these rows are still in use. Rows whose write failed keep serving while the cache keeps its
-    /// older entry, which [`Self::renew_cached_rows`] does not renew and a disk reload does not apply; rows the disk
-    /// refuses for a newer entry give way to that entry.
-    async fn commit_fetch(
-        &self,
-        scope: &ModelsCacheScope,
-        fetched: ModelsPrefetch<ModelEntry>,
-    ) -> bool {
-        let (rows, write) = match fetched {
-            ModelsPrefetch::Unavailable => {
-                self.note_failed_fetch();
-                return false;
-            }
-            ModelsPrefetch::Cached(rows) => (rows, None),
-            ModelsPrefetch::Fetched(write) => (write.rows(), Some(write)),
-        };
-        let stamp = CatalogStamp {
-            scope: scope.clone(),
-            fetched: rows.fetched,
-        };
-        {
-            let _update = self.inner.catalog_update.lock().await;
-            if !self.fetch_is_current(scope, rows.fetched) {
-                return false;
-            }
-            let cfg = self.inner.cfg.read().clone();
-            self.apply_catalog(&cfg, rows.models, rows.etag, Some(stamp.clone()));
-        }
-        let Some(write) = write else {
-            return true;
-        };
-        let persisted = tokio::task::spawn_blocking(move || write.store())
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "models cache write did not finish");
-                Persisted::IoFailed
-            });
-        if self.inner.catalog.read().stamp.as_ref() != Some(&stamp) {
-            return true;
-        }
-        match persisted {
-            Persisted::Written => {}
-            Persisted::IoFailed => {
-                tracing::warn!(
-                    "model catalog fetch kept in memory only: its disk cache write failed"
-                )
-            }
-            Persisted::NewerOnDisk => {
-                tracing::info!("model catalog fetch gives way to the newer one in the disk cache");
-                self.reload_from_disk_cache().await;
-            }
-        }
-        true
-    }
-
-    /// Whether rows fetched under `scope` by the fetch stamped `fetched` may replace the rows in use: `scope` is still
-    /// current, and the rows in use were fetched for another scope, or for `scope` before them.
-    fn fetch_is_current(&self, scope: &ModelsCacheScope, fetched: FetchStamp) -> bool {
-        let in_use = self.inner.catalog.read().stamp.clone();
-        let current = self.cache_scope() == *scope
-            && in_use
-                .is_none_or(|in_use| in_use.scope != *scope || fetched.replaces(&in_use.fetched));
-        if !current {
-            tracing::info!(
-                "model catalog fetch dropped: the endpoint or login changed while it ran, or the catalog in use came from a later fetch"
-            );
-        }
-        current
-    }
-
     /// Publish a resolved catalog under one atomic write, then reselect the model (default on first real catalog, else keep current if present).
     fn apply_catalog(
         &self,
         cfg: &config::Config,
         models: IndexMap<String, ModelEntry>,
         new_etag: Option<String>,
-        stamp: Option<CatalogStamp>,
     ) {
         let (first_real_catalog, excludes_all) = {
             let mut cat = self.inner.catalog.write();
             let first_real_catalog = !cat.has_fetched_real_catalog;
             cat.has_fetched_real_catalog = true;
-            cat.route_capabilities_pending = false;
             cat.prefetched = Some(models);
             cat.models = resolve_model_catalog(cfg, cat.prefetched.clone());
             cat.etag = new_etag;
             cat.allowlist_excludes_all = allowlist_matches_nothing(cfg, &cat.models);
-            cat.stamp = stamp;
             self.inner
                 .catalog_progress
                 .send_replace(CatalogProgress::Ready);
@@ -1345,7 +1105,6 @@ impl ModelsManager {
     }
 
     /// Applies a fetched catalog; `None` (a failed fetch) keeps the current models and returns false.
-    #[cfg(test)]
     fn apply_refresh_result(
         &self,
         config: &config::Config,
@@ -1353,30 +1112,25 @@ impl ModelsManager {
         new_etag: Option<String>,
     ) -> bool {
         let Some(new_prefetched) = new_prefetched else {
-            self.note_failed_fetch();
+            tracing::warn!("model refresh failed, leaving existing models unchanged");
+            self.inner.catalog_progress.send_if_modified(|p| {
+                let first_failure = *p == CatalogProgress::Pending;
+                if first_failure {
+                    *p = CatalogProgress::Failed;
+                }
+                first_failure
+            });
+            xai_grok_telemetry::unified_log::warn(
+                "model catalog refresh failed",
+                None,
+                Some(serde_json::json!({
+                    "had_real_catalog": self.inner.catalog.read().has_fetched_real_catalog,
+                })),
+            );
             return false;
         };
-        self.apply_catalog(config, new_prefetched, new_etag, None);
+        self.apply_catalog(config, new_prefetched, new_etag);
         true
-    }
-
-    /// A fetch gave no rows: the current models stay.
-    fn note_failed_fetch(&self) {
-        tracing::warn!("model refresh failed, leaving existing models unchanged");
-        self.inner.catalog_progress.send_if_modified(|p| {
-            let first_failure = *p == CatalogProgress::Pending;
-            if first_failure {
-                *p = CatalogProgress::Failed;
-            }
-            first_failure
-        });
-        xai_grok_telemetry::unified_log::warn(
-            "model catalog refresh failed",
-            None,
-            Some(serde_json::json!({
-                "had_real_catalog": self.inner.catalog.read().has_fetched_real_catalog,
-            })),
-        );
     }
 
     pub fn allowlist_excludes_all(&self) -> bool {

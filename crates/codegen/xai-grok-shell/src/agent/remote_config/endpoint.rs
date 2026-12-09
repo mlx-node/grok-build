@@ -3,16 +3,17 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use super::{ModelFetchAuth, ModelsPrefetch, fetch_models_uncommitted, models_fetch_enabled};
+use indexmap::IndexMap;
+
+use super::{ModelFetchAuth, prefetch_models_blocking};
 use crate::agent::config::{self, ModelEntry};
 use xai_grok_login::GrokAuth;
 
 /// Boxed future returned by [`ModelsEndpoint::fetch_models`].
 pub(crate) type ModelsFetchFuture =
-    Pin<Box<dyn Future<Output = ModelsPrefetch<ModelEntry>> + Send>>;
+    Pin<Box<dyn Future<Output = Option<IndexMap<String, ModelEntry>>> + Send>>;
 
-/// The `/v1/models` fetch behind a trait so tests can inject a fake. A fetch writes nothing to the disk cache: the
-/// caller commits it once it knows the rows are still for its endpoint and login.
+/// The `/v1/models` fetch behind a trait so tests can inject a fake.
 pub(crate) trait ModelsEndpoint: Send + Sync {
     fn fetch_models(
         &self,
@@ -36,15 +37,14 @@ impl ModelsEndpoint for HttpModelsEndpoint {
     }
 }
 
-async fn fetch_models_async(
+pub(crate) async fn fetch_models_async(
     endpoints: config::EndpointsConfig,
     auth: Option<GrokAuth>,
     fetch_auth: ModelFetchAuth,
-) -> ModelsPrefetch<ModelEntry> {
+) -> Option<IndexMap<String, ModelEntry>> {
     tokio::task::spawn_blocking(move || {
-        let remote_fetch_enabled = models_fetch_enabled(&endpoints, auth.as_ref());
-        fetch_models_uncommitted(&endpoints, auth.as_ref(), fetch_auth, remote_fetch_enabled)
+        prefetch_models_blocking(&endpoints, auth.as_ref(), fetch_auth)
     })
     .await
-    .unwrap_or(ModelsPrefetch::Unavailable)
+    .unwrap_or(None)
 }
