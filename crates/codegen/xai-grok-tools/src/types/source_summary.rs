@@ -259,7 +259,7 @@ impl Default for SourceSummarySlot {
     }
 }
 
-/// Copies the attempt slot and origin. Does not copy host resources or inner dispatch.
+/// Copies the attempt slot, origin, and model call id. Does not copy host resources or inner dispatch.
 pub fn copy_call_facts(
     from: &xai_tool_runtime::ToolCallContext,
     to: &mut xai_tool_runtime::ToolCallContext,
@@ -269,6 +269,9 @@ pub fn copy_call_facts(
     }
     if let Some(origin) = from.get::<crate::types::tool_call_origin::ToolCallOrigin>() {
         to.extensions.insert((*origin).clone());
+    }
+    if let Some(id) = from.get::<crate::types::tool_call_origin::ModelCallId>() {
+        to.extensions.insert((*id).clone());
     }
 }
 
