@@ -186,7 +186,7 @@ pub(crate) struct SessionSpawnOptions<'a> {
     pub session_info: SessionInfo,
     pub cwd: AbsPathBuf,
     pub mcp_servers: Vec<acp::McpServer>,
-    pub initial_client_mcp_servers: Vec<acp::McpServer>,
+    pub initial_client_mcp_servers: crate::session::managed_mcp::ClientMcpSeed,
     pub mcp_meta_config_map: McpMetaConfigMap,
     pub persistence: PersistenceHandle,
     pub(super) root_identity: Option<agent_directory::PendingRootIdentity>,
@@ -337,7 +337,7 @@ pub(crate) fn chat_session_spawn_options<'a>(
         session_info,
         cwd,
         mcp_servers: Vec::new(),
-        initial_client_mcp_servers: Vec::new(),
+        initial_client_mcp_servers: Default::default(),
         mcp_meta_config_map: Default::default(),
         persistence: crate::session::persistence::PersistenceHandle::noop(),
         root_identity: None,
@@ -656,6 +656,8 @@ pub struct MvpAgent {
     pub(crate) restore_code: bool,
     /// Managed MCP configs and gateway tool catalog; lazily fetched.
     managed_mcp_cache: crate::session::managed_mcp::ManagedMcpStateHandle,
+    /// The ACP ids of every session's live tool calls, helpers included.
+    pub(crate) live_tool_call_ids: crate::session::live_tool_call_ids::LiveToolCallIds,
     /// Agent-level MCP server state. LEADER-SAFE(shared): MCP servers are agent-scoped, not per-client.
     agent_mcp_state: std::sync::Arc<
         tokio::sync::Mutex<crate::session::mcp_servers::McpState>,

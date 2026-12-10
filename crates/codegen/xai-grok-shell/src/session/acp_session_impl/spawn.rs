@@ -182,7 +182,7 @@ pub(crate) async fn spawn_session_actor(
     auth_manager: Option<Arc<AuthManager>>,
     mut tool_context: ToolContext,
     mcp_servers: Vec<acp::McpServer>,
-    initial_client_mcp_servers: Vec<acp::McpServer>,
+    initial_client_mcp_servers: crate::session::managed_mcp::ClientMcpSeed,
     mcp_meta_config_map: McpMetaConfigMap,
     parent_mcp_pool: Option<crate::session::mcp_servers::SharedMcpPool>,
     acp_mcp_servers: Vec<crate::session::mcp_servers::AcpServerEntry>,
@@ -285,6 +285,7 @@ pub(crate) async fn spawn_session_actor(
     is_chat_kind: bool,
     spawn_ctx: Option<xai_grok_telemetry::subagent_spawn::SpawnPhaseContext>,
     sampling_gate: Option<Arc<tokio::sync::Semaphore>>,
+    live_tool_call_ids: crate::session::live_tool_call_ids::LiveToolCallIds,
 ) -> Result<(SessionInitResult, tokio::sync::oneshot::Receiver<()>), xai_grok_agent::AgentBuildError>
 {
     if max_turns == Some(0) {
@@ -305,6 +306,7 @@ pub(crate) async fn spawn_session_actor(
         crate::session::agent_mcp::apply_agent_mcp_overlay(
             &mut mcp_servers,
             &agent_definition,
+            &initial_client_mcp_servers.names,
             tool_context.cwd.as_path(),
         );
     }
@@ -751,9 +753,8 @@ pub(crate) async fn spawn_session_actor(
             },
         ))
     });
-    let (mcp_state, admitted_mcp_servers) = {
+    let mcp_state = {
         let mut state = McpState::new_with_meta(mcp_servers.clone(), mcp_meta_config_map);
-        let admitted_mcp_servers = state.admitted_servers();
         if let Some(ref pool) = parent_mcp_pool {
             state.import_shared_clients(pool);
             tracing::info!(
@@ -774,7 +775,7 @@ pub(crate) async fn spawn_session_actor(
                 "Registered in-process SDK MCP servers (x.ai/mcp/sdk_call)"
             );
         }
-        (Arc::new(TokioMutex::new(state)), admitted_mcp_servers)
+        Arc::new(TokioMutex::new(state))
     };
     let (plugin_registry_wait_timer, plugin_registry_wait_span) =
         spawn_await_step!("plugin_registry_wait");
@@ -930,23 +931,36 @@ pub(crate) async fn spawn_session_actor(
     let prefix_build = spawn_step!("prefix_build");
     let base_system_prompt = agent.system_prompt().to_string();
     let effective_human_rules = startup_hints.human_rules.clone().or_else(|| {
-        if startup_hints.preserve_inherited_system {
+        if startup_hints.preserve_inherited_system || startup_hints.system_head_is_override {
             return None;
         }
         match conversation.first() {
             Some(ConversationItem::System(sys)) => {
+                // Only the plan agents' primary prompt ended with the retired block
+                let prompt = agent.prompt_context();
+                let retired_plan_base = (prompt.agents_md_in_rules
+                    && prompt.audience == xai_grok_agent::prompt::context::PromptAudience::Primary)
+                    .then(|| {
+                        format!(
+                            "{base_system_prompt}{}",
+                            xai_grok_agent::prompt::template::RETIRED_PLAN_BROWSER_BLOCK
+                        )
+                    });
+                let mut generated_bases = vec![
+                    base_system_prompt.as_str(),
+                    xai_grok_agent::prompt::template::COMPACT_SYSTEM_PROMPT,
+                ];
+                generated_bases.extend(retired_plan_base.as_deref());
                 crate::agent::mvp_agent::system_prompt::extract_verified_human_rules(
                     &sys.content,
-                    &[
-                        base_system_prompt.as_str(),
-                        xai_grok_agent::prompt::template::COMPACT_SYSTEM_PROMPT,
-                    ],
+                    &generated_bases,
                 )
                 .map(std::sync::Arc::<str>::from)
             }
             _ => None,
         }
     });
+    let effective_human_rules = effective_human_rules.or_else(|| startup_hints.load_rules.clone());
     let system_prompt = match effective_human_rules.as_deref() {
         Some(rules) => {
             crate::agent::mvp_agent::system_prompt::append_human_rules(&base_system_prompt, rules)
@@ -1496,6 +1510,7 @@ pub(crate) async fn spawn_session_actor(
         image_strip_rewrite_barrier: ImageStripRewriteBarrier::new(),
         sampler_handle,
         sampling_gate,
+        live_tool_call_ids,
         rebuild_spec: rebuild_spec.clone(),
         image_description_model,
         image_describe_cache: Arc::new(crate::session::image_describe::ImageDescribeCache::new()),
@@ -1764,8 +1779,7 @@ pub(crate) async fn spawn_session_actor(
         gateway_enabled,
         emit_local_background_tasks,
         client_caps,
-        mcp_servers: admitted_mcp_servers,
-        initial_client_mcp_servers,
+        initial_client_mcp_servers: initial_client_mcp_servers.admitted,
         display_cwd: None,
         tool_context: tool_context_for_handle,
         model_id: session_model_id,
@@ -1867,7 +1881,7 @@ pub(crate) async fn spawn_session_on_thread(
     auth_manager: Option<Arc<AuthManager>>,
     tool_context: ToolContext,
     mcp_servers: Vec<acp::McpServer>,
-    initial_client_mcp_servers: Vec<acp::McpServer>,
+    initial_client_mcp_servers: crate::session::managed_mcp::ClientMcpSeed,
     mcp_meta_config_map: McpMetaConfigMap,
     parent_mcp_pool: Option<crate::session::mcp_servers::SharedMcpPool>,
     acp_mcp_servers: Vec<crate::session::mcp_servers::AcpServerEntry>,
@@ -1969,6 +1983,7 @@ pub(crate) async fn spawn_session_on_thread(
     is_chat_kind: bool,
     spawn_ctx: Option<xai_grok_telemetry::subagent_spawn::SpawnPhaseContext>,
     sampling_gate: Option<Arc<tokio::sync::Semaphore>>,
+    live_tool_call_ids: crate::session::live_tool_call_ids::LiveToolCallIds,
     spawn_trace: Option<xai_grok_telemetry::startup::SpawnTraceContext>,
 ) -> Result<(SessionInitResult, SessionThread), acp::Error> {
     let (init_tx, init_rx) = tokio::sync::oneshot::channel::<
@@ -2156,6 +2171,7 @@ pub(crate) async fn spawn_session_on_thread(
                     is_chat_kind,
                     spawn_ctx,
                     sampling_gate,
+                    live_tool_call_ids,
                 );
                 let actor_result = actor_fut.instrument(session_spawn_span).await;
                 let (init, session_done_rx) = match actor_result {

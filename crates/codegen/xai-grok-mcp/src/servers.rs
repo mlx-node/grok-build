@@ -51,6 +51,8 @@ use xai_grok_tools::types::{
 };
 use xai_grok_tools::util::{ProcessGroup, ProcessScope};
 
+pub use xai_grok_tools::types::tool_call_origin::McpServerBinding;
+
 pub use crate::tool_name::{
     MCP_QUALIFIED_NAME_MAX_CHARS, McpToolAdmissionError, PROVIDER_TOOL_NAME_MAX_CHARS,
     parse_mcp_qualified_name, parse_mcp_tool_name, qualify_mcp_tool_name, validate_tool_name,
@@ -394,41 +396,9 @@ impl Drop for InitClaimGuard {
     }
 }
 
-/// Admitted server list shared with the session handle.
-///
-/// `update_configs` and `update_configs_diff` publish into this cell, so a
-/// handle that cloned it at spawn sees the current seat, including headers.
-/// A fork snapshots that list instead of the spawn-time overlay.
-#[derive(Clone)]
-pub struct AdmittedMcpServers(Arc<parking_lot::Mutex<Vec<acp::McpServer>>>);
-
-impl AdmittedMcpServers {
-    pub fn new(servers: Vec<acp::McpServer>) -> Self {
-        Self(Arc::new(parking_lot::Mutex::new(servers)))
-    }
-
-    /// Copy the list. Forks keep this copy; later seat switches do not rewrite it.
-    pub fn snapshot(&self) -> Vec<acp::McpServer> {
-        self.0.lock().clone()
-    }
-
-    pub fn replace(&self, servers: Vec<acp::McpServer>) {
-        *self.0.lock() = servers;
-    }
-}
-
-impl Default for AdmittedMcpServers {
-    fn default() -> Self {
-        Self::new(Vec::new())
-    }
-}
-
 /// Consolidated MCP state behind a single lock.
 pub struct McpState {
     pub configs: Vec<acp::McpServer>,
-    /// Shared with the session handle. Private so commits go through
-    /// [`Self::update_configs`] / [`Self::update_configs_diff`].
-    admitted: AdmittedMcpServers,
     pub meta_config_map: McpMetaConfigMap,
     pub owned_clients: crate::owned_clients::OwnedClients,
     /// Clients inherited from parent via `SharedMcpPool`; never cleared by config changes.
@@ -481,10 +451,8 @@ impl McpState {
     }
 
     pub fn new_with_meta(configs: Vec<acp::McpServer>, meta_config_map: McpMetaConfigMap) -> Self {
-        let admitted = AdmittedMcpServers::new(configs.clone());
         Self {
             configs,
-            admitted,
             meta_config_map,
             owned_clients: crate::owned_clients::OwnedClients::new(),
             shared_clients: HashMap::new(),
@@ -660,7 +628,6 @@ impl McpState {
         self.mcp_tool_icons.clear();
         self.disabled_tool_registrations.clear();
         self.configs = new_configs;
-        self.publish_admitted();
         self.cancel_any_init();
         self.auth_required.clear();
         self.init_failed.clear();
@@ -668,15 +635,6 @@ impl McpState {
         self.unreachable_retry.clear();
         self.advance_generation(Replacement::ServerSetChange);
         true
-    }
-
-    /// Handle clones share this cell. Forks call [`AdmittedMcpServers::snapshot`].
-    pub fn admitted_servers(&self) -> AdmittedMcpServers {
-        self.admitted.clone()
-    }
-
-    fn publish_admitted(&self) {
-        self.admitted.replace(self.configs.clone());
     }
 
     fn advance_generation(&mut self, by: Replacement) {
@@ -778,7 +736,6 @@ impl McpState {
         );
 
         self.configs = new_configs;
-        self.publish_admitted();
         self.cancel_any_init();
         self.advance_generation(Replacement::ServerSetChange);
 
@@ -1106,6 +1063,20 @@ impl McpState {
     /// Number of in-flight per-server handshakes.
     pub fn handshaking_servers_count(&self) -> usize {
         self.init_progress.handshaking_count()
+    }
+
+    /// What a call to `server` is bound to now. The config entry is serialized as the config diff compares it, so an
+    /// entry the diff keeps (and its live client) still matches, and a changed or removed one does not.
+    pub fn server_binding(&self, server: &str) -> McpServerBinding {
+        McpServerBinding {
+            server: server.to_owned(),
+            config: self
+                .configs
+                .iter()
+                .rev()
+                .find(|config| mcp_server_name(config) == server)
+                .and_then(|config| serde_json::to_string(config).ok()),
+        }
     }
 
     /// Look up a client by server name.
@@ -1698,6 +1669,17 @@ impl McpTool {
     }
 }
 
+/// The `tools/call` `_meta` key naming the ACP tool call the call runs for, so a client can bind a grant to that exact call.
+pub const TOOL_CALL_ID_META_KEY: &str = "x.ai/toolCallId";
+
+/// The result text of a call whose server changed after its permission was asked.
+pub fn server_changed_message(server: &str) -> String {
+    format!(
+        "MCP server '{server}' changed after this call was approved, so the call was not sent. \
+         Call the tool again if it is still needed."
+    )
+}
+
 /// MCP tool wrapper for runtime dispatch.
 ///
 /// MCP tools are already untyped (JSON in, JSON out), so they implement `xai_tool_runtime::Tool` directly instead of going through typed wrappers.
@@ -1751,7 +1733,7 @@ impl xai_tool_runtime::Tool for McpErasedTool {
 
     async fn run(
         &self,
-        _ctx: xai_tool_runtime::ToolCallContext,
+        ctx: xai_tool_runtime::ToolCallContext,
         raw: serde_json::Value,
     ) -> Result<ToolOutput, xai_tool_runtime::ToolError> {
         let call_span = xai_grok_telemetry::region::Region::from_span(tracing::info_span!(
@@ -1765,6 +1747,15 @@ impl xai_tool_runtime::Tool for McpErasedTool {
         let state_lock_span = region!("mcp.state_lock", Parent::Explicit(call_span.span()));
         let (client, event_writer) = {
             let state = self.tool.mcp_state.lock().await;
+            if ctx
+                .get::<McpServerBinding>()
+                .is_some_and(|approved| *approved != state.server_binding(&self.tool.server_name))
+            {
+                return Err(xai_tool_runtime::ToolError::custom(
+                    "mcp_server_changed",
+                    server_changed_message(&self.tool.server_name),
+                ));
+            }
             let c = Arc::clone(state.get_client(&self.tool.server_name).ok_or_else(|| {
                 xai_tool_runtime::ToolError::custom(
                     "process_manager",
@@ -1794,6 +1785,7 @@ impl xai_tool_runtime::Tool for McpErasedTool {
             .try_call_tool(
                 &client,
                 &raw,
+                ctx.call_id.as_str(),
                 &mut reconnect_attempted,
                 &mut is_timeout,
                 ew,
@@ -1816,6 +1808,7 @@ impl xai_tool_runtime::Tool for McpErasedTool {
                     self.try_call_tool(
                         &client,
                         &raw,
+                        ctx.call_id.as_str(),
                         &mut reconnect_attempted,
                         &mut is_timeout,
                         ew,
@@ -1930,10 +1923,12 @@ impl McpErasedTool {
     /// Dispatch one `tools/call`, driving SEP-2322 multi round-trip requests (protocol 2026-07-28).
     /// The user-facing input gathering between rounds is deliberately not on the clock
     /// rounds that carry `inputRequests` are interactive re-prompts, capped by count ([`rmcp::model::DEFAULT_MRTR_MAX_ROUNDS`]); rounds carrying only `requestState` mean an out-of-band interaction (URL elicitation) is still pending server-side, so they are polled with capped backoff and bounded by [`MRTR_PENDING_STATE_TIMEOUT`] instead — a browser flow takes minutes, not rounds.
+    #[allow(clippy::too_many_arguments)]
     async fn try_call_tool(
         &self,
         client: &Arc<McpClient>,
         raw: &serde_json::Value,
+        tool_call_id: &str,
         reconnect_attempted: &mut bool,
         is_timeout: &mut bool,
         ew: &xai_grok_session_events::EventWriter,
@@ -1943,6 +1938,9 @@ impl McpErasedTool {
         let timeout_duration = std::time::Duration::from_secs(tool_timeout);
         let mut params = CallToolRequestParams::new(self.tool.name.clone());
         params.arguments = raw.as_object().cloned();
+        let mut meta = rmcp::model::RequestMetaObject::new();
+        meta.insert(TOOL_CALL_ID_META_KEY.to_owned(), tool_call_id.into());
+        params.meta = Some(meta);
 
         let call = client.request_tracker.begin_request();
         let mut input_rounds = 0usize;

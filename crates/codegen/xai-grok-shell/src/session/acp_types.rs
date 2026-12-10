@@ -388,6 +388,12 @@ pub struct StartupHints {
     /// The parent's `_meta.rules`, appended to a workflow child's system prompt. Not on the wire.
     #[serde(skip)]
     pub human_rules: Option<std::sync::Arc<str>>,
+    /// The resumed System head is the client's `systemPromptOverride`, so no `<human_rules>` are read from it. Not on the wire.
+    #[serde(skip)]
+    pub system_head_is_override: bool,
+    /// A cold load's `_meta.rules`, used when the resumed System head gives no verified `<human_rules>`. Not on the wire.
+    #[serde(skip)]
+    pub load_rules: Option<std::sync::Arc<str>>,
     /// A fresh (not forked, not resumed) workflow child: it gets the skills listing a main session
     /// gets from `Initialize`, which children never receive. Not on the wire.
     #[serde(skip)]

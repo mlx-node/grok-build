@@ -41,8 +41,25 @@ impl SessionActor {
     pub(super) fn is_cursor_harness(&self) -> bool {
         false
     }
-    pub(super) async fn handle_session_mode(&self, session_mode_id: acp::SessionModeId) {
+    pub(super) async fn handle_session_mode(
+        &self,
+        session_mode_id: acp::SessionModeId,
+    ) -> Result<(), acp::Error> {
         use xai_grok_tools::types::SessionMode;
+        // A retired id with no custom definition loads no agent; reject it before the prompt or Plan state moves.
+        // A retired browser id is refused even then: an untrusted project's same-name file must not stand in for it.
+        if let Some(retired) =
+            xai_grok_agent::config::retired_builtin_agent_name(session_mode_id.0.as_ref())
+            && (matches!(retired, "browser-use" | "browser_use")
+                || xai_grok_agent::discovery::by_name_in_cwd(
+                    session_mode_id.0.as_ref(),
+                    self.tool_context.cwd.as_path(),
+                )
+                .is_none())
+        {
+            return Err(acp::Error::invalid_params()
+                .data(crate::agent::mvp_agent::MvpAgent::retired_builtin_agent_error(retired)));
+        }
         let prompt_mode = prompt_mode_from_session_mode_id(&session_mode_id);
         *self.current_prompt_mode.lock() = prompt_mode;
         let mode = SessionMode::from_id(session_mode_id.0.as_ref());
@@ -73,7 +90,7 @@ impl SessionActor {
                     enabled = true,
                 );
             }
-            return;
+            return Ok(());
         }
         let was_plan = {
             let tracker = self.plan_mode.lock();
@@ -98,13 +115,10 @@ impl SessionActor {
                 enabled = false,
             );
         }
-        let agent_def = match session_mode_id.0.as_ref() {
-            "browser_use" => Some(AgentDefinition::browser_use()),
-            name => {
-                let cwd = self.tool_context.cwd.as_path();
-                xai_grok_agent::discovery::by_name_in_cwd(name, cwd)
-            }
-        };
+        let agent_def = xai_grok_agent::discovery::by_name_in_cwd(
+            session_mode_id.0.as_ref(),
+            self.tool_context.cwd.as_path(),
+        );
         if let Some(ref def) = agent_def {
             tracing::info!(
                 session_id = %self.session_info.id.0,
@@ -132,6 +146,7 @@ impl SessionActor {
             }
             self.chat_state_handle.replace_conversation(conversation);
         }
+        Ok(())
     }
     /// Only a real user turn declares a mode.
     /// Reconciling one would end plan mode just by waking the session.

@@ -58,6 +58,9 @@ pub struct MockModelEntry {
     system_prompt_label: Option<String>,
     /// `owned_by` of the row; `test` when unset.
     owned_by: Option<String>,
+    supports_images: Option<bool>,
+    base_url: Option<String>,
+    api_base_url: Option<String>,
 }
 
 impl MockModelEntry {
@@ -72,6 +75,9 @@ impl MockModelEntry {
             reasoning_efforts: Vec::new(),
             system_prompt_label: None,
             owned_by: None,
+            supports_images: None,
+            base_url: None,
+            api_base_url: None,
         }
     }
 
@@ -117,6 +123,21 @@ impl MockModelEntry {
         self
     }
 
+    pub fn with_supports_images(mut self, supports: bool) -> Self {
+        self.supports_images = Some(supports);
+        self
+    }
+
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = Some(base_url.into());
+        self
+    }
+
+    pub fn with_api_base_url(mut self, api_base_url: impl Into<String>) -> Self {
+        self.api_base_url = Some(api_base_url.into());
+        self
+    }
+
     fn to_json(&self) -> Value {
         let mut obj = json!({
             "id": self.id,
@@ -146,6 +167,15 @@ impl MockModelEntry {
             }
             if let Some(label) = &self.system_prompt_label {
                 map.insert("systemPromptLabel".into(), json!(label));
+            }
+            if let Some(supports) = self.supports_images {
+                map.insert("supportsImages".into(), json!(supports));
+            }
+            if let Some(base_url) = &self.base_url {
+                map.insert("baseUrl".into(), json!(base_url));
+            }
+            if let Some(api_base_url) = &self.api_base_url {
+                map.insert("apiBaseUrl".into(), json!(api_base_url));
             }
         }
         obj
@@ -905,6 +935,9 @@ impl MockInferenceServer {
                                     .map(str::to_owned),
                             );
                             state.stall_startup_fetch().await;
+                            if let Some(s) = state.overrides.pop_scripted("/v1/models") {
+                                return s.into_response_paced(None, None).await;
+                            }
                             let models_json = match &*state.models.read().unwrap() {
                                 ModelCatalog::Boot(entries) | ModelCatalog::Installed(entries) => {
                                     entries.clone()
@@ -914,6 +947,7 @@ impl MockInferenceServer {
                                 "object": "list",
                                 "data": models_json,
                             }))
+                            .into_response()
                         }
                     }
                 }),

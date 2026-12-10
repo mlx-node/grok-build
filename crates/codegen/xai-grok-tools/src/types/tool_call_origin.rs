@@ -102,3 +102,25 @@ impl ToolCallOrigin {
         }
     }
 }
+
+/// The id the model gave a call. The transcript pairs the call's result by it. `ToolCallContext::call_id` is the
+/// id the client sees, which the host replaces when the model's is empty or names a call still live.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelCallId(pub String);
+
+impl ModelCallId {
+    /// The model's id, or the context's own when the host kept the model's.
+    pub fn of(ctx: &xai_tool_runtime::ToolCallContext) -> String {
+        ctx.get::<Self>()
+            .map_or_else(|| ctx.call_id.as_str().to_owned(), |id| id.0.clone())
+    }
+}
+
+/// The MCP server a call's permission was asked for, and the config entry the session held under its name then
+/// (`None` for an in-process SDK or an inherited client: both are fixed for the session's life). The MCP tool sends
+/// nothing once the name resolves to another entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpServerBinding {
+    pub server: String,
+    pub config: Option<String>,
+}

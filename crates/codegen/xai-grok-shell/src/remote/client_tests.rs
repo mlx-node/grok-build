@@ -555,6 +555,51 @@ fn parse_reads_show_model_fingerprint_field() {
     assert!(!result.show_model_fingerprint);
 }
 #[test]
+fn parse_reads_supports_images_field() {
+    let value = serde_json::json!({
+        "model": "text-model",
+        "context_window": 256_000,
+        "supports_images": false
+    });
+    let result = parse_remote_model_value(&value, "https://default.url").unwrap();
+    assert_eq!(result.supports_images, Some(false));
+    let value = serde_json::json!({
+        "model": "vision-model",
+        "contextWindow": 256_000,
+        "supportsImages": true
+    });
+    let result = parse_remote_model_value(&value, "https://default.url").unwrap();
+    assert_eq!(result.supports_images, Some(true));
+    let value = serde_json::json!({"model": "x", "context_window": 256_000});
+    let result = parse_remote_model_value(&value, "https://default.url").unwrap();
+    assert_eq!(
+        result.supports_images, None,
+        "a silent row keeps today's behaviour"
+    );
+    let value = serde_json::json!({
+        "model": "x",
+        "context_window": 256_000,
+        "supports_images": "no"
+    });
+    let result = parse_remote_model_value(&value, "https://default.url").unwrap();
+    assert_eq!(
+        result.supports_images, None,
+        "a non-bool value reads as unknown"
+    );
+    let info = crate::agent::config::ModelInfo::from_config(
+        &parse_remote_model_value(
+            &serde_json::json!({"model": "t", "context_window": 256_000, "supports_images": false}),
+            "https://default.url",
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        info.supports_images,
+        Some(false),
+        "the catalog row keeps the flag"
+    );
+}
+#[test]
 fn get_object_returns_none_for_non_object_values() {
     let value = serde_json::json!({
         "string": "hello",

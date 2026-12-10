@@ -477,7 +477,7 @@ pub(crate) async fn generate_session_compact(
             "Applied image budget to compaction request"
         );
     }
-    let chat_history = prepared_history.items;
+    let mut chat_history = prepared_history.items;
     let num_messages = chat_history.len();
     let wire_tool_choice = match tool_choice {
         crate::util::config::CompactionToolChoice::Auto => ToolChoice::auto(),
@@ -490,6 +490,7 @@ pub(crate) async fn generate_session_compact(
 
     let output = match sampling_config.api_backend {
         ApiBackend::ChatCompletions => {
+            client.omit_images_if_text_only(&sampling_config.model, &mut chat_history);
             // Fold `Reasoning` siblings into the following assistant via `conversation_to_chat_messages`.
             let chat_messages: Vec<ChatRequestMessage> =
                 conversation_to_chat_messages(chat_history);

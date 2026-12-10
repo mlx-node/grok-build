@@ -515,7 +515,7 @@ where
     Ok(opt)
 }
 /// Eliminates string matching in discovery and ensures built-in names are defined in exactly one place.
-/// `subagent_variants()` returns only the 3 exposed to the LLM. The remaining 6 are resolvable by name but not advertised.
+/// `subagent_variants()` returns only the 3 exposed to the LLM. The remaining 5 are resolvable by name but not advertised.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Display, EnumString, EnumIter, AsRefStr, IntoStaticStr,
 )]
@@ -528,7 +528,6 @@ pub enum BuiltinAgentName {
     GeneralPurpose,
     Explore,
     Plan,
-    BrowserUse,
     #[strum(serialize = "grok-build-orchestrator")]
     GrokBuildOrchestrator,
 }
@@ -538,6 +537,8 @@ pub const RETIRED_BUILTIN_AGENT_NAMES: &[&str] = &[
     "opencode",
     "grok-build-concise",
     "grok_build_concise",
+    "browser-use",
+    "browser_use",
 ];
 /// Returns the matching retired built-in agent name if `name` matches one (trimmed, ASCII case-insensitive).
 pub fn retired_builtin_agent_name(name: &str) -> Option<&'static str> {
@@ -566,7 +567,6 @@ impl BuiltinAgentName {
             Self::GeneralPurpose => AgentDefinition::general_purpose(),
             Self::Explore => AgentDefinition::explore(),
             Self::Plan => AgentDefinition::plan(),
-            Self::BrowserUse => AgentDefinition::browser_use(),
             Self::GrokBuildOrchestrator => AgentDefinition::grok_build_orchestrator(),
         }
     }
@@ -731,7 +731,7 @@ pub enum AgentScope {
     User,
     /// ~/.grok/bundled/agents/ (lowest-priority bundled cache)
     Bundled,
-    /// Built-in agent (e.g., default_grok_build(), browser_use()).
+    /// Built-in agent (e.g., `default_grok_build()`, `grok_build_plan()`).
     #[default]
     BuiltIn,
 }
@@ -1256,7 +1256,8 @@ impl AgentDefinition {
             && self.source_path.is_none()
             && self.scope == AgentScope::BuiltIn
     }
-    pub fn include_browser_verification(&self) -> bool {
+    /// Plan agents put AGENTS.md into `<rules>` of the first user message instead of a reminder.
+    pub fn agents_md_in_rules(&self) -> bool {
         matches!(
             self.builtin_name,
             Some(BuiltinAgentName::GrokBuildPlan | BuiltinAgentName::GrokBuildPlanNoSubagents)
@@ -1389,22 +1390,6 @@ impl AgentDefinition {
             prompt_body: Some(subagent_prompts::PLAN_PROMPT.to_string()),
             inherit_skills: false,
             ..Self::base(BuiltinAgentName::Plan, "")
-        }
-    }
-    pub fn browser_use() -> Self {
-        Self {
-            prompt_mode: PromptMode::Full,
-            agents_md: false,
-            prompt_body: Some(
-                "You are a web browsing agent. You can navigate, interact with, and \
-                 extract information from web pages. Use the available browsing tools \
-                 to complete the user's request."
-                    .to_string(),
-            ),
-            ..Self::base(
-                BuiltinAgentName::BrowserUse,
-                "Web browsing and interaction agent.",
-            )
         }
     }
     /// GBL model with full GrokBuild tools that delegates coding/exploration to subagents.
@@ -1610,8 +1595,7 @@ mod tests {
             | BuiltinAgentName::GrokBuildAskUser
             | BuiltinAgentName::GeneralPurpose
             | BuiltinAgentName::Explore
-            | BuiltinAgentName::Plan
-            | BuiltinAgentName::BrowserUse => false,
+            | BuiltinAgentName::Plan => false,
         }
     }
     /// Invariant: structural `is_strict_harness()` must match the hand-classified expectation for every built-in variant.
@@ -1641,7 +1625,6 @@ mod tests {
             "grok-build",
             "grok-build-plan",
             "grok-build-ask-user",
-            "browser-use",
             "custom-user-agent",
             "",
             "grok-build-totally-made-up",
@@ -2028,13 +2011,6 @@ completionRequirement:
         assert_eq!(recovery.max_delay_ms, 60000);
     }
     #[test]
-    fn test_builtin_browser_use() {
-        let def = AgentDefinition::browser_use();
-        assert_eq!(def.name, "browser-use");
-        assert_eq!(def.prompt_mode, PromptMode::Full);
-        assert!(!def.agents_md);
-    }
-    #[test]
     fn test_default_tool_config_has_grok_build_tools() {
         let content = r#"---
 name: default-tools
@@ -2116,15 +2092,15 @@ description: Test default tool config
         assert_eq!(def.scope, AgentScope::BuiltIn);
     }
     #[test]
-    fn same_name_acp_definition_does_not_enable_browser_verification() {
+    fn same_name_acp_definition_does_not_put_agents_md_in_rules() {
         let def = AgentDefinition::from_json(&serde_json::json!({
             "name": "grok-build-plan",
             "description": "Custom plan agent"
         }))
         .unwrap();
-        assert!(!def.include_browser_verification());
-        assert!(AgentDefinition::grok_build_plan().include_browser_verification());
-        assert!(AgentDefinition::grok_build_plan_no_subagents().include_browser_verification());
+        assert!(!def.agents_md_in_rules());
+        assert!(AgentDefinition::grok_build_plan().agents_md_in_rules());
+        assert!(AgentDefinition::grok_build_plan_no_subagents().agents_md_in_rules());
     }
     #[test]
     fn test_from_json_has_default_toolset_with_task_tool() {
@@ -2313,7 +2289,6 @@ description: Test default tool config
             ("general-purpose", BuiltinAgentName::GeneralPurpose),
             ("explore", BuiltinAgentName::Explore),
             ("plan", BuiltinAgentName::Plan),
-            ("browser-use", BuiltinAgentName::BrowserUse),
         ] {
             let parsed = BuiltinAgentName::from_str(s).unwrap();
             assert_eq!(parsed, expected, "from_str failed for: {s}");

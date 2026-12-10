@@ -534,9 +534,9 @@ fn resolve_agent_definition_agent_profile_with_model_override() {
         None => unsafe { std::env::remove_var("GROK_AGENT") },
     }
 }
-/// Explicitly configured retired built-in agent names (`opencode`, `codex`, `grok-build-concise`,
-/// `grok_build_concise`) must fail closed instead of silently falling back to `grok-build-plan`,
-/// while a custom agent file of the same name on disk still resolves.
+/// Explicitly configured retired built-in agent names (`RETIRED_BUILTIN_AGENT_NAMES`) must fail
+/// closed instead of silently falling back to `grok-build-plan`, while a custom agent file of the
+/// same name on disk still resolves.
 #[test]
 #[serial_test::serial]
 fn resolve_agent_definition_retired_builtin_fails_closed_unless_custom_file_exists() {
@@ -554,7 +554,14 @@ fn resolve_agent_definition_retired_builtin_fails_closed_unless_custom_file_exis
         std::env::remove_var("GROK_AGENT");
     }
 
-    for retired in ["opencode", "codex", "grok-build-concise", "grok_build_concise"] {
+    for retired in [
+        "opencode",
+        "codex",
+        "grok-build-concise",
+        "grok_build_concise",
+        "browser-use",
+        "browser_use",
+    ] {
         let tmp = tempfile::tempdir().unwrap();
         let agent_config = config::AgentSelectionConfig {
             name: Some(retired.to_string()),
@@ -622,10 +629,10 @@ fn resolve_agent_definition_retired_builtin_fails_closed_unless_custom_file_exis
     }
 }
 
-/// ACP `_meta.agentProfile` naming a retired built-in (`codex`, `opencode`, `grok-build-concise`,
-/// `grok_build_concise`) must fail closed at session spawn with `InvalidParams` instead of silently
-/// falling back to `grok-build-plan`, must ignore untrusted project `.mlx-agent/agents/` files,
-/// and must resolve a user-home `$GROK_HOME/agents/<name>.md` custom override.
+/// ACP `_meta.agentProfile` naming a retired built-in (`RETIRED_BUILTIN_AGENT_NAMES`) must fail
+/// closed at session spawn with `InvalidParams` instead of silently falling back to
+/// `grok-build-plan`, must ignore untrusted project `.mlx-agent/agents/` files, and must resolve
+/// a user-home `$GROK_HOME/agents/<name>.md` custom override.
 #[test]
 #[serial_test::serial]
 fn acp_meta_agent_profile_retired_builtin_fails_closed_unless_custom_file_exists() {
@@ -646,7 +653,14 @@ fn acp_meta_agent_profile_retired_builtin_fails_closed_unless_custom_file_exists
                 .terminal(false),
         );
 
-        for retired in ["codex", "opencode", "grok-build-concise", "grok_build_concise"] {
+        for retired in [
+            "codex",
+            "opencode",
+            "grok-build-concise",
+            "grok_build_concise",
+            "browser-use",
+            "browser_use",
+        ] {
             let grok_home = tempfile::tempdir().unwrap();
             let _grok_home_env = EnvGuard::set("GROK_HOME", grok_home.path());
             let _grok_agent_env = EnvGuard::unset("GROK_AGENT");
@@ -1840,11 +1854,7 @@ fn agent_name_unchanged_without_harness_rebuild() {
     );
 }
 /// Requires a tokio runtime for SessionSignalsHandle::new().
-pub(super) fn make_test_handle(
-    model: &str,
-    yolo: bool,
-    client_id: Option<&str>,
-) -> crate::session::SessionHandle {
+pub(super) fn make_test_handle(model: &str, yolo: bool, client_id: Option<&str>) -> SessionHandle {
     let (cmd_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let (persistence_tx, _persistence_rx) = tokio::sync::mpsc::unbounded_channel();
     let (hunk_event_tx, _hunk_event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1880,7 +1890,6 @@ pub(super) fn make_test_handle(
         gateway_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         emit_local_background_tasks: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         client_caps: crate::session::notifications::SessionClientCaps::new(false, true),
-        mcp_servers: Default::default(),
         initial_client_mcp_servers: Default::default(),
         display_cwd: None,
         tool_context: crate::tools::ToolContext::new_local_context(
@@ -4233,7 +4242,7 @@ fn chat_session_spawn_options_matches_thin_profile() {
         false,
     );
     assert!(opts.mcp_servers.is_empty());
-    assert!(opts.initial_client_mcp_servers.is_empty());
+    assert_eq!(opts.initial_client_mcp_servers, Default::default());
     assert!(!opts.client_terminal);
     assert!(!opts.client_fs_read);
     assert!(!opts.client_fs_write);
@@ -6040,6 +6049,41 @@ fn evict_sessions_refuses_the_next_prompt() {
         );
     });
 }
+/// A mode request for a session with no actor answers at once: a retired browser id is refused as such,
+/// any other id gets the unknown-session error.
+#[test]
+fn set_session_mode_without_an_actor_answers_at_once() {
+    use acp::Agent as _;
+    run_local_for_bridge_test(|| async {
+        let agent = build_minimal_agent_for_tests();
+        let sid = acp::SessionId::new("sess-no-actor-mode");
+        for (mode, error) in [
+            (
+                "browser-use",
+                MvpAgent::retired_builtin_agent_error("browser-use"),
+            ),
+            (
+                "browser_use",
+                MvpAgent::retired_builtin_agent_error("browser_use"),
+            ),
+            ("plan", "unknown session id".to_owned()),
+        ] {
+            let err = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                agent.set_session_mode(acp::SetSessionModeRequest::new(sid.clone(), mode)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{mode}: set_session_mode hung with no actor"))
+            .expect_err("no actor runs the mode");
+            assert_eq!(acp::Error::invalid_params().code, err.code, "{mode}");
+            assert_eq!(
+                Some(error.as_str()),
+                err.data.as_ref().and_then(|data| data.as_str()),
+                "{mode}"
+            );
+        }
+    });
+}
 /// The `IsBusy` keep-resident path. A between-turns session (`current_prompt_id = None`) whose actor answers `IsBusy = true` must be kept resident. True here means inputs are queued at the turn boundary.
 /// It must NOT be unloaded and must receive no `Shutdown`. This exercises the async round-trip that the sync fast-path tests skip.
 #[test]
@@ -7816,6 +7860,95 @@ async fn resumed_legacy_and_v2_memory_blocks_are_stripped_from_requests_and_comp
             }
 
             server_task.abort();
+        })
+        .await;
+}
+/// Spawns session `id` resumed from `history`, as a cold `session/load` with `meta` does, and returns its handle.
+async fn spawn_resumed(
+    agent: &MvpAgent,
+    cwd: &xai_grok_paths::AbsPathBuf,
+    id: &str,
+    meta: Option<&acp::Meta>,
+    history: Vec<xai_grok_sampling_types::conversation::ConversationItem>,
+) -> SessionHandle {
+    let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+        acp::ClientCapabilities::new()
+            .fs(acp::FileSystemCapabilities::new())
+            .terminal(false),
+    );
+    let session_info = SessionInfo {
+        id: acp::SessionId::new(id),
+        cwd: cwd.as_str().to_owned(),
+    };
+    let mut options = chat_session_spawn_options(
+        session_info,
+        cwd.clone(),
+        meta,
+        None,
+        agent.models_manager.current_model_id(),
+        false,
+    );
+    options.is_chat_kind = false;
+    options.chat_history = history;
+    agent
+        .spawn_and_register_session(&init, options, None)
+        .await
+        .expect("session spawns");
+    agent
+        .resident_handle(&acp::SessionId::new(id))
+        .expect("spawn registers the session")
+}
+/// A cold load that brings its own `systemPromptOverride` reads no `<human_rules>` from the head it sets,
+/// even when that head has the shape of a plan head this harness wrote before the browser block was removed.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::parallel]
+async fn a_cold_load_override_head_gives_no_rules() {
+    use xai_grok_sampling_types::conversation::ConversationItem;
+    const RULES: &str = "Name every file you change.";
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let agent = build_minimal_agent_for_tests();
+            agent.set_auth_method(acp::AuthMethodId::new(
+                crate::agent::auth_method::XAI_API_KEY_METHOD_ID,
+            ));
+            let temp_dir = tempfile::tempdir().expect("temp session cwd");
+            let cwd = xai_grok_paths::AbsPathBuf::new(temp_dir.path().to_path_buf())
+                .expect("absolute temp session cwd");
+
+            let fresh = spawn_resumed(&agent, &cwd, "override-head-fresh", None, Vec::new()).await;
+            let base = match fresh.chat_state_handle.get_conversation().await.first() {
+                Some(ConversationItem::System(sys)) => sys.content.to_string(),
+                other => panic!("a fresh session starts with its System head: {other:?}"),
+            };
+            agent.remove_session(&acp::SessionId::new("override-head-fresh"));
+            let head = append_human_rules(
+                &format!(
+                    "{base}{}",
+                    xai_grok_agent::prompt::template::RETIRED_PLAN_BROWSER_BLOCK
+                ),
+                RULES,
+            );
+            let override_meta = serde_json::json!({ "systemPromptOverride": head.clone() });
+
+            for (id, meta, expected) in [
+                ("override-head-resumed", None, Some(RULES)),
+                ("override-head-overridden", override_meta.as_object(), None),
+            ] {
+                let history = vec![
+                    ConversationItem::system(head.clone()),
+                    ConversationItem::user("hello"),
+                    ConversationItem::assistant("Hi."),
+                ];
+                let handle = spawn_resumed(&agent, &cwd, id, meta, history).await;
+                let rules = handle
+                    .human_rules
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                assert_eq!(rules.as_deref(), expected, "{id}");
+                agent.remove_session(&acp::SessionId::new(id));
+            }
         })
         .await;
 }

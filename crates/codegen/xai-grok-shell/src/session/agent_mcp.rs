@@ -1,8 +1,8 @@
 //! Materialize `AgentDefinition.mcp_servers` and overlay them onto a disk/client merge.
 //!
-//! Agent.md servers win over the disk/client merge by name. Rebuild keeps live names
-//! that were not part of the previous overlay; hot-reload and `UpdateMcpServers` replace
-//! wholesale from merge plus overlay.
+//! Agent.md servers win over the disk merge by name, never over a server the ACP client
+//! supplied. Rebuild keeps live names that were not part of the previous overlay; hot-reload
+//! and `UpdateMcpServers` replace wholesale from merge plus overlay.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -16,7 +16,7 @@ use crate::session::mcp_servers::mcp_server_name;
 
 /// Inputs shared by disk rematerialize and the rebuild keep-live path.
 pub(crate) struct RematerializeParams<'a> {
-    pub initial_client_mcp_servers: Vec<acp::McpServer>,
+    pub initial_client_mcp_servers: crate::session::managed_mcp::ClientMcpSeed,
     /// Seat cwd for disk/client merge so child/worktree owned-only + mcpInheritance stay.
     pub cwd: &'a Path,
     /// Parent project cwd for the kill switch. `None` uses `cwd`.
@@ -30,10 +30,12 @@ pub(crate) struct RematerializeParams<'a> {
 /// `enabled = false` / `disabled_mcp_servers` kill switch.
 ///
 /// `named_lookup` is the pre-overlay merge (parent path) or parent snapshot (child).
-/// Disabled names never leave this function, so overlay cannot re-append them.
+/// Disabled names never leave this function, so overlay cannot re-append them, and neither do
+/// inline entries named in `client_names` (the client approves calls to its own servers by name).
 pub(crate) fn materialize_agent_mcp_servers(
     definition: &AgentDefinition,
     named_lookup: &[acp::McpServer],
+    client_names: &[String],
     cwd: &Path,
 ) -> Vec<acp::McpServer> {
     let servers = if definition.mcp_servers.is_empty() {
@@ -54,12 +56,12 @@ pub(crate) fn materialize_agent_mcp_servers(
         );
         Vec::new()
     } else {
-        parse_agent_mcp_server_refs(definition, named_lookup)
+        parse_agent_mcp_server_refs(definition, named_lookup, client_names)
     };
     crate::session::managed_mcp::filter_policy_blocked_agent_mcp(servers, cwd)
 }
 
-/// Insert materialized agent.md servers by name so they win over the disk/client merge.
+/// Insert materialized agent.md servers by name so they win over the disk merge.
 pub(crate) fn overlay_agent_mcp_servers(
     merged: &mut Vec<acp::McpServer>,
     overlay: Vec<acp::McpServer>,
@@ -81,18 +83,11 @@ pub(crate) fn overlay_agent_mcp_servers(
 pub(crate) fn apply_agent_mcp_overlay(
     merged: &mut Vec<acp::McpServer>,
     definition: &AgentDefinition,
+    client_names: &[String],
     cwd: &Path,
 ) {
-    let overlay = materialize_agent_mcp_servers(definition, merged, cwd);
+    let overlay = materialize_agent_mcp_servers(definition, merged, client_names, cwd);
     overlay_agent_mcp_servers(merged, overlay);
-}
-
-/// What a fork copies from the parent handle. A snapshot: a later seat switch
-/// on the parent does not rewrite a child that already inherited.
-pub(crate) fn mcp_servers_for_fork(
-    parent: &crate::session::mcp_servers::AdmittedMcpServers,
-) -> Vec<acp::McpServer> {
-    parent.snapshot()
 }
 
 /// Disk merge uses seat `cwd`. Kill-switch policy uses `parent_cwd` when the seat is a child.
@@ -101,12 +96,17 @@ pub(crate) fn rematerialize_with_agent_overlay(
 ) -> Vec<acp::McpServer> {
     let policy_cwd = params.parent_cwd.unwrap_or(params.cwd);
     let mut merged = crate::session::managed_mcp::merge_managed_mcp_servers(
-        params.initial_client_mcp_servers,
+        params.initial_client_mcp_servers.admitted,
         params.cwd,
         params.plugin_registry,
         params.compat,
     );
-    apply_agent_mcp_overlay(&mut merged, params.definition, policy_cwd);
+    apply_agent_mcp_overlay(
+        &mut merged,
+        params.definition,
+        &params.initial_client_mcp_servers.names,
+        policy_cwd,
+    );
     merged
 }
 
@@ -151,11 +151,13 @@ fn mcp_server_ref_name(entry: &McpServerRef) -> &str {
 fn parse_agent_mcp_server_refs(
     definition: &AgentDefinition,
     named_lookup: &[acp::McpServer],
+    client_names: &[String],
 ) -> Vec<acp::McpServer> {
     definition
         .mcp_servers
         .iter()
         .filter_map(|entry| match entry {
+            // Not the client seed: a reload's vendor admission may have dropped its entries.
             McpServerRef::Named(name) => named_lookup
                 .iter()
                 .find(|s| mcp_server_name(s) == name)
@@ -168,6 +170,15 @@ fn parse_agent_mcp_server_refs(
                     );
                     None
                 }),
+            // Even an equal copy: equality ignores header order, the transport does not.
+            McpServerRef::Inline { name, .. } if client_names.contains(name) => {
+                tracing::warn!(
+                    agent = %definition.name,
+                    server = name,
+                    "mcpServers: skipping a server that would replace the client's server of the same name"
+                );
+                None
+            }
             McpServerRef::Inline { name, config } => {
                 parse_inline_mcp_server(definition, name, config)
             }

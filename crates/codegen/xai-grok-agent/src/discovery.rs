@@ -860,13 +860,6 @@ mod tests {
     }
 
     #[test]
-    fn test_by_name_builtin_browser_use() {
-        let def = by_name("browser-use");
-        assert!(def.is_some());
-        assert_eq!(def.unwrap().name, "browser-use");
-    }
-
-    #[test]
     fn test_by_name_builtin_grok_build() {
         let def = by_name("grok-build");
         assert!(def.is_some());

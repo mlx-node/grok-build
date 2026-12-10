@@ -1521,7 +1521,8 @@ mod xai_event_id_stamping_tests {
                     .await;
                 actor
                     .handle_session_mode(acp::SessionModeId::new("plan"))
-                    .await;
+                    .await
+                    .expect("mode switch");
                 while let Ok(msg) = prx.try_recv() {
                     assert!(
                         !matches!(msg, PersistenceMsg::Update(_)),
@@ -1607,7 +1608,8 @@ mod xai_event_id_stamping_tests {
                     .await;
                 actor
                     .handle_session_mode(acp::SessionModeId::new("default"))
-                    .await;
+                    .await
+                    .expect("mode switch");
                 while let Ok(msg) = prx.try_recv() {
                     assert!(
                         !matches!(msg, PersistenceMsg::Update(_)),

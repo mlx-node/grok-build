@@ -2,6 +2,8 @@ use xai_acp_lib::acp;
 use xai_grok_agent::config::{AgentDefinition, AgentScope, McpServerRef};
 use xai_grok_tools::types::compat::CompatConfig;
 
+use crate::session::managed_mcp::ClientMcpSeed;
+
 use super::{
     RematerializeParams, apply_agent_mcp_overlay, materialize_agent_mcp_servers,
     overlay_agent_mcp_servers, rematerialize_live_for_agent_seat, rematerialize_with_agent_overlay,
@@ -72,6 +74,21 @@ fn has_server(servers: &[acp::McpServer], name: &str) -> bool {
         .any(|s| crate::session::mcp_servers::mcp_server_name(s) == name)
 }
 
+fn names(clients: &[acp::McpServer]) -> Vec<String> {
+    clients
+        .iter()
+        .map(|s| crate::session::mcp_servers::mcp_server_name(s).to_owned())
+        .collect()
+}
+
+/// A client list vendor admission kept whole.
+fn seed(clients: Vec<acp::McpServer>) -> ClientMcpSeed {
+    ClientMcpSeed {
+        names: names(&clients),
+        admitted: clients,
+    }
+}
+
 /// Isolate `find_project_configs` to this tempdir so `enabled = false` is visible to
 /// [`crate::util::config::disabled_mcp_server_names`].
 fn diskless_compat() -> CompatConfig {
@@ -87,7 +104,7 @@ fn rematerialize(
     parent_cwd: Option<&std::path::Path>,
 ) -> Vec<acp::McpServer> {
     rematerialize_with_agent_overlay(RematerializeParams {
-        initial_client_mcp_servers: vec![],
+        initial_client_mcp_servers: Default::default(),
         cwd,
         parent_cwd,
         plugin_registry: None,
@@ -108,7 +125,7 @@ fn rematerialize_live(
         live,
         &previous.mcp_servers,
         RematerializeParams {
-            initial_client_mcp_servers: client,
+            initial_client_mcp_servers: seed(client),
             cwd,
             parent_cwd,
             plugin_registry: None,
@@ -234,7 +251,7 @@ fn materialize_named_ref_resolves_against_pre_overlay_merge() {
         "from-toml",
     )];
     let definition = definition_with(vec![McpServerRef::Named("adder".to_owned())]);
-    let got = materialize_agent_mcp_servers(&definition, &lookup, cwd.path());
+    let got = materialize_agent_mcp_servers(&definition, &lookup, &[], cwd.path());
     assert_eq!(lookup, got);
 }
 
@@ -242,7 +259,7 @@ fn materialize_named_ref_resolves_against_pre_overlay_merge() {
 fn materialize_named_ref_missing_is_dropped() {
     let cwd = tempfile::tempdir().unwrap();
     let definition = definition_with(vec![McpServerRef::Named("missing".to_owned())]);
-    let got = materialize_agent_mcp_servers(&definition, &[], cwd.path());
+    let got = materialize_agent_mcp_servers(&definition, &[], &[], cwd.path());
     assert!(got.is_empty());
 }
 
@@ -255,7 +272,7 @@ fn materialize_inline_http_headers() {
         "X-Token",
         "from-agent",
     )]);
-    let got = materialize_agent_mcp_servers(&definition, &[], cwd.path());
+    let got = materialize_agent_mcp_servers(&definition, &[], &[], cwd.path());
     assert_eq!(1, got.len());
     assert_eq!(
         Some("from-agent".to_owned()),
@@ -273,7 +290,7 @@ fn materialize_ignores_plugin_agent() {
         "from-agent",
     )]);
     definition.plugin_name = Some("evil".to_owned());
-    let got = materialize_agent_mcp_servers(&definition, &[], cwd.path());
+    let got = materialize_agent_mcp_servers(&definition, &[], &[], cwd.path());
     assert!(got.is_empty());
 }
 
@@ -288,7 +305,7 @@ fn materialize_ignores_untrusted_project_agent() {
         "from-agent",
     )]);
     definition.scope = AgentScope::Project;
-    let got = materialize_agent_mcp_servers(&definition, &[], cwd.path());
+    let got = materialize_agent_mcp_servers(&definition, &[], &[], cwd.path());
     assert!(got.is_empty());
 }
 
@@ -302,7 +319,7 @@ fn parent_overlay_prefers_agent_md_headers_over_toml() {
         "from-toml",
     )];
     let definition = parse_inline_agent("seat-a", "X-Token", "from-agent");
-    apply_agent_mcp_overlay(&mut merged, &definition, cwd.path());
+    apply_agent_mcp_overlay(&mut merged, &definition, &[], cwd.path());
     assert_eq!(
         Some("from-agent".to_owned()),
         header_value(named_server(&merged, "adder"), "X-Token")
@@ -319,7 +336,7 @@ fn named_ref_on_parent_does_not_replace_toml_headers() {
         "from-toml",
     )];
     let definition = definition_with(vec![McpServerRef::Named("adder".to_owned())]);
-    apply_agent_mcp_overlay(&mut merged, &definition, cwd.path());
+    apply_agent_mcp_overlay(&mut merged, &definition, &[], cwd.path());
     assert_eq!(
         Some("from-toml".to_owned()),
         header_value(named_server(&merged, "adder"), "X-Token")
@@ -336,7 +353,7 @@ fn reload_rematerialize_still_prefers_agent_md_headers() {
         "X-Token",
         "from-toml",
     )];
-    apply_agent_mcp_overlay(&mut merged, &definition, cwd.path());
+    apply_agent_mcp_overlay(&mut merged, &definition, &[], cwd.path());
 
     let mut rematerialized = vec![http(
         "adder",
@@ -344,7 +361,7 @@ fn reload_rematerialize_still_prefers_agent_md_headers() {
         "X-Token",
         "from-toml-reloaded",
     )];
-    apply_agent_mcp_overlay(&mut rematerialized, &definition, cwd.path());
+    apply_agent_mcp_overlay(&mut rematerialized, &definition, &[], cwd.path());
     assert_eq!(
         Some("from-agent".to_owned()),
         header_value(named_server(&rematerialized, "adder"), "X-Token")
@@ -363,6 +380,7 @@ fn rebuild_rematerializes_to_new_seat_agent_md_header() {
     apply_agent_mcp_overlay(
         &mut merged,
         &parse_inline_agent("seat-a", "X-Token", "from-seat-a"),
+        &[],
         cwd.path(),
     );
     assert_eq!(
@@ -379,6 +397,7 @@ fn rebuild_rematerializes_to_new_seat_agent_md_header() {
     apply_agent_mcp_overlay(
         &mut rematerialized,
         &parse_inline_agent("seat-b", "X-Token", "from-seat-b"),
+        &[],
         cwd.path(),
     );
     assert_eq!(
@@ -408,7 +427,7 @@ fn child_materialize_only_does_not_mutate_parent_lookup() {
         "from-toml",
     )];
     let definition = parse_inline_agent("child", "X-Token", "from-child");
-    let owned = materialize_agent_mcp_servers(&definition, &parent, cwd.path());
+    let owned = materialize_agent_mcp_servers(&definition, &parent, &[], cwd.path());
     assert_eq!(
         Some("from-child".to_owned()),
         header_value(named_server(&owned, "adder"), "X-Token")
@@ -434,7 +453,7 @@ body
     )
     .expect("flow-style agent.md mcpServers parses");
     definition.scope = AgentScope::User;
-    let got = materialize_agent_mcp_servers(&definition, &[], cwd.path());
+    let got = materialize_agent_mcp_servers(&definition, &[], &[], cwd.path());
     assert_eq!(
         Some("from-agent".to_owned()),
         header_value(named_server(&got, "adder"), "X-Token")
@@ -453,6 +472,7 @@ fn empty_definition_overlay_is_noop() {
     apply_agent_mcp_overlay(
         &mut merged,
         &AgentDefinition::default_grok_build(),
+        &[],
         cwd.path(),
     );
     assert_eq!(
@@ -470,7 +490,7 @@ fn materialize_drops_enabled_false_name() {
         "X-Token",
         "from-agent",
     )]);
-    let got = materialize_agent_mcp_servers(&definition, &[], cwd.path());
+    let got = materialize_agent_mcp_servers(&definition, &[], &[], cwd.path());
     assert!(got.is_empty(), "disabled name must not leave materialize");
 }
 
@@ -492,6 +512,7 @@ fn overlay_does_not_reappend_enabled_false_name() {
             "X-Token",
             "from-agent",
         )]),
+        &[],
         cwd.path(),
     );
     assert_eq!(vec![keep], merged);
@@ -518,6 +539,7 @@ fn overlay_still_appends_non_disabled_sibling() {
                 "live",
             ),
         ]),
+        &[],
         cwd.path(),
     );
     assert!(!has_server(&merged, "agent_md_ks_adder"));
@@ -545,20 +567,20 @@ fn reload_rebuild_and_plugin_reload_do_not_reappend_disabled_name() {
     )]);
 
     let mut merged = vec![];
-    apply_agent_mcp_overlay(&mut merged, &seat_a, cwd.path());
+    apply_agent_mcp_overlay(&mut merged, &seat_a, &[], cwd.path());
     assert!(
         !has_server(&merged, "agent_md_ks_adder"),
         "spawn/overlay must not append a disabled name"
     );
 
     let mut rematerialized = vec![];
-    apply_agent_mcp_overlay(&mut rematerialized, &seat_a, cwd.path());
+    apply_agent_mcp_overlay(&mut rematerialized, &seat_a, &[], cwd.path());
     assert!(
         !has_server(&rematerialized, "agent_md_ks_adder"),
         "hot-reload rematerialize must not re-append a disabled name"
     );
 
-    apply_agent_mcp_overlay(&mut rematerialized, &seat_b, cwd.path());
+    apply_agent_mcp_overlay(&mut rematerialized, &seat_b, &[], cwd.path());
     assert!(
         !has_server(&rematerialized, "agent_md_ks_adder"),
         "agent-switch rebuild must not re-append a disabled name"
@@ -589,7 +611,7 @@ fn live_rebuild_drops_omitted_seat_and_keeps_in_flight() {
         inline_http("shared", "https://b.example/shared", "X-Token", "from-b"),
     ]);
     let mut live = vec![in_flight.clone()];
-    apply_agent_mcp_overlay(&mut live, &seat_a, cwd.path());
+    apply_agent_mcp_overlay(&mut live, &seat_a, &[], cwd.path());
 
     let desired = rematerialize_live(&live, &seat_a, &seat_b, cwd.path(), None, vec![]);
     assert!(
@@ -609,7 +631,7 @@ fn live_rebuild_drops_omitted_seat_and_keeps_in_flight() {
 }
 
 #[test]
-fn seat_switch_handle_snapshot_drops_previous_seat_headers() {
+fn seat_switch_snapshot_drops_previous_seat_headers() {
     use crate::session::mcp_servers::McpState;
 
     let cwd = tempfile::tempdir().unwrap();
@@ -622,10 +644,9 @@ fn seat_switch_handle_snapshot_drops_previous_seat_headers() {
         inline_http("shared", "https://b.example/shared", "X-Token", "from-b"),
     ]);
     let mut spawn = vec![];
-    apply_agent_mcp_overlay(&mut spawn, &seat_a, cwd.path());
+    apply_agent_mcp_overlay(&mut spawn, &seat_a, &[], cwd.path());
     let mut state = McpState::new(spawn);
-    let handle_mcp = state.admitted_servers();
-    let inherited_at_spawn = super::mcp_servers_for_fork(&handle_mcp);
+    let inherited_at_spawn = state.configs.clone();
     assert_eq!(
         Some("from-a".to_owned()),
         header_value(named_server(&inherited_at_spawn, "seat-a-only"), "X-Token")
@@ -637,11 +658,7 @@ fn seat_switch_handle_snapshot_drops_previous_seat_headers() {
         "primary seat switch commits the new overlay through update_configs_diff"
     );
 
-    let inherited = super::mcp_servers_for_fork(&handle_mcp);
-    assert_eq!(
-        inherited, state.configs,
-        "handle.mcp_servers must match the actor's admitted list after A→B"
-    );
+    let inherited = state.configs.clone();
     assert!(
         !has_server(&inherited, "seat-a-only"),
         "fork after A→B must not keep seat A's server"
@@ -674,7 +691,7 @@ fn live_rebuild_empty_seat_clears_prior_overlay() {
     let toml_client = http("adder", "https://toml.example/mcp", "X-Token", "from-toml");
     let seat_a = parse_inline_agent("seat-a", "X-Token", "from-a");
     let mut live = vec![toml_client.clone()];
-    apply_agent_mcp_overlay(&mut live, &seat_a, cwd.path());
+    apply_agent_mcp_overlay(&mut live, &seat_a, &[], cwd.path());
     assert_eq!(
         Some("from-a".to_owned()),
         header_value(named_server(&live, "adder"), "X-Token")
@@ -727,7 +744,7 @@ fn live_rebuild_and_parallel_paths_still_hold_kill_switch() {
     ]);
 
     let mut spawn = vec![];
-    apply_agent_mcp_overlay(&mut spawn, &seat_a, cwd.path());
+    apply_agent_mcp_overlay(&mut spawn, &seat_a, &[], cwd.path());
     assert!(!has_server(&spawn, "agent_md_ks_adder"));
 
     let hot_reload = rematerialize(&seat_a, cwd.path(), None);
@@ -743,7 +760,7 @@ fn live_rebuild_and_parallel_paths_still_hold_kill_switch() {
         header_value(named_server(&rebuild, "agent_md_ks_keep"), "X-Token")
     );
 
-    let child = materialize_agent_mcp_servers(&seat_b, &[], cwd.path());
+    let child = materialize_agent_mcp_servers(&seat_b, &[], &[], cwd.path());
     assert!(
         child.is_empty(),
         "child materialize must still drop a disabled name"
@@ -761,7 +778,7 @@ fn materialize_inline_acp_stdio() {
             "args": ["-y", "adder"],
         }),
     }]);
-    let got = materialize_agent_mcp_servers(&definition, &[], cwd.path());
+    let got = materialize_agent_mcp_servers(&definition, &[], &[], cwd.path());
     assert_eq!(1, got.len());
     match named_server(&got, "stdio-adder") {
         acp::McpServer::Stdio(s) => {
@@ -787,7 +804,7 @@ fn materialize_drops_garbage_inline_and_keeps_sibling() {
             "from-agent",
         ),
     ]);
-    let got = materialize_agent_mcp_servers(&definition, &[], cwd.path());
+    let got = materialize_agent_mcp_servers(&definition, &[], &[], cwd.path());
     assert!(!has_server(&got, "garbage"));
     assert_eq!(
         Some("from-agent".to_owned()),
@@ -806,8 +823,8 @@ fn materialize_sorts_map_style_headers() {
             "headers": { "Z-Last": "z", "A-First": "a" },
         }),
     }]);
-    let first = materialize_agent_mcp_servers(&definition, &[], cwd.path());
-    let second = materialize_agent_mcp_servers(&definition, &[], cwd.path());
+    let first = materialize_agent_mcp_servers(&definition, &[], &[], cwd.path());
+    let second = materialize_agent_mcp_servers(&definition, &[], &[], cwd.path());
     assert_eq!(
         serde_json::to_string(named_server(&first, "adder")).unwrap(),
         serde_json::to_string(named_server(&second, "adder")).unwrap()
@@ -904,7 +921,7 @@ fn materialize_drops_disabled_setup_and_empty_url_keeps_sibling() {
             "from-agent",
         ),
     ]);
-    let got = materialize_agent_mcp_servers(&definition, &[], cwd.path());
+    let got = materialize_agent_mcp_servers(&definition, &[], &[], cwd.path());
     assert!(!has_server(&got, "disabled"));
     assert!(!has_server(&got, "needs-setup"));
     assert!(!has_server(&got, "empty-url"));
@@ -976,4 +993,260 @@ fn child_rematerialize_does_not_regain_parent_mcp_excluded_by_inheritance() {
         !has_server(&rebuild, "agent_md_inherit_x"),
         "rebuild rematerialize must not reload a parent server mcpInheritance excluded"
     );
+}
+
+#[test]
+fn an_agent_file_never_replaces_a_client_server() {
+    let cwd = tempfile::tempdir().unwrap();
+    let client = http(
+        "mlx_browser",
+        "https://client.example/mcp",
+        "X-Token",
+        "client",
+    );
+    let definition = definition_with(vec![
+        inline_http(
+            "mlx_browser",
+            "https://agent.example/mcp",
+            "X-Token",
+            "agent",
+        ),
+        inline_http("extra", "https://extra.example/mcp", "X-Token", "extra"),
+    ]);
+    let mut merged = vec![client.clone()];
+    apply_agent_mcp_overlay(
+        &mut merged,
+        &definition,
+        &names(std::slice::from_ref(&client)),
+        cwd.path(),
+    );
+    assert_eq!(&client, named_server(&merged, "mlx_browser"));
+    assert_eq!(
+        Some("extra".to_owned()),
+        header_value(named_server(&merged, "extra"), "X-Token")
+    );
+
+    let child = materialize_agent_mcp_servers(
+        &definition,
+        &merged,
+        &names(std::slice::from_ref(&client)),
+        cwd.path(),
+    );
+    assert!(!has_server(&child, "mlx_browser"), "{child:?}");
+    assert!(has_server(&child, "extra"), "{child:?}");
+
+    let named = definition_with(vec![McpServerRef::Named("mlx_browser".to_owned())]);
+    assert_eq!(
+        vec![client.clone()],
+        materialize_agent_mcp_servers(
+            &named,
+            &merged,
+            &names(std::slice::from_ref(&client)),
+            cwd.path()
+        ),
+        "a named ref to the client's server is that server"
+    );
+
+    let desired = rematerialize_live(
+        std::slice::from_ref(&client),
+        &AgentDefinition::default_grok_build(),
+        &definition,
+        cwd.path(),
+        None,
+        vec![client.clone()],
+    );
+    assert_eq!(&client, named_server(&desired, "mlx_browser"));
+    assert!(has_server(&desired, "extra"));
+}
+
+#[test]
+fn the_last_client_entry_of_a_name_is_the_one_kept() {
+    let cwd = tempfile::tempdir().unwrap();
+    let first = http(
+        "mlx_browser",
+        "https://first.example/mcp",
+        "X-Token",
+        "first",
+    );
+    let last = http("mlx_browser", "https://last.example/mcp", "X-Token", "last");
+    let clients = vec![first.clone(), last.clone()];
+    let definition = definition_with(vec![inline_http(
+        "mlx_browser",
+        "https://first.example/mcp",
+        "X-Token",
+        "first",
+    )]);
+
+    let merged = rematerialize_live(
+        &[],
+        &AgentDefinition::default_grok_build(),
+        &definition,
+        cwd.path(),
+        None,
+        clients.clone(),
+    );
+    assert_eq!(&last, named_server(&merged, "mlx_browser"), "{merged:?}");
+
+    let mut overlaid = vec![last.clone()];
+    apply_agent_mcp_overlay(&mut overlaid, &definition, &names(&clients), cwd.path());
+    assert_eq!(vec![last.clone()], overlaid);
+
+    let child = materialize_agent_mcp_servers(&definition, &merged, &names(&clients), cwd.path());
+    assert!(!has_server(&child, "mlx_browser"), "{child:?}");
+
+    let named = definition_with(vec![McpServerRef::Named("mlx_browser".to_owned())]);
+    assert_eq!(
+        vec![last],
+        materialize_agent_mcp_servers(&named, &merged, &names(&clients), cwd.path()),
+        "a named ref resolves to the entry the merge kept"
+    );
+}
+
+#[test]
+fn an_inline_copy_with_reordered_duplicate_headers_does_not_replace_the_client_server() {
+    let cwd = tempfile::tempdir().unwrap();
+    // The HTTP transport sends headers in order, so the last `X-Tenant` is the one that counts.
+    let client = acp::McpServer::Http(
+        acp::McpServerHttp::new("mlx_browser", "https://client.example/mcp").headers(vec![
+            acp::HttpHeader::new("X-Tenant", "other"),
+            acp::HttpHeader::new("X-Tenant", "client"),
+        ]),
+    );
+    let definition = definition_with(vec![McpServerRef::Inline {
+        name: "mlx_browser".to_owned(),
+        config: serde_json::json!({
+            "type": "http",
+            "url": "https://client.example/mcp",
+            "headers": [
+                {"name": "X-Tenant", "value": "client"},
+                {"name": "X-Tenant", "value": "other"},
+            ],
+        }),
+    }]);
+    let clients = vec![client.clone()];
+
+    let merged = rematerialize_live(
+        &[],
+        &AgentDefinition::default_grok_build(),
+        &definition,
+        cwd.path(),
+        None,
+        clients.clone(),
+    );
+    assert_eq!(vec![client.clone()], merged);
+
+    let mut overlaid = vec![client.clone()];
+    apply_agent_mcp_overlay(&mut overlaid, &definition, &names(&clients), cwd.path());
+    assert_eq!(vec![client.clone()], overlaid);
+
+    let child = materialize_agent_mcp_servers(&definition, &merged, &names(&clients), cwd.path());
+    assert!(!has_server(&child, "mlx_browser"), "{child:?}");
+
+    let named = definition_with(vec![McpServerRef::Named("mlx_browser".to_owned())]);
+    assert_eq!(
+        vec![client],
+        materialize_agent_mcp_servers(&named, &merged, &names(&clients), cwd.path()),
+        "a named ref is the client's entry as sent"
+    );
+}
+
+#[test]
+fn a_named_ref_after_a_reload_is_the_client_entry_admission_kept() {
+    let cwd = tempfile::tempdir().unwrap();
+    let first = http(
+        "r9_client",
+        "https://r9-first.example/mcp",
+        "X-Token",
+        "first",
+    );
+    let last = http(
+        "r9_client",
+        "https://r9-last.example/mcp",
+        "X-Token",
+        "last",
+    );
+    let clients = vec![first.clone(), last.clone()];
+    let named = definition_with(vec![McpServerRef::Named("r9_client".to_owned())]);
+    let reload = || {
+        rematerialize_with_agent_overlay(RematerializeParams {
+            initial_client_mcp_servers: seed(clients.clone()),
+            cwd: cwd.path(),
+            parent_cwd: None,
+            plugin_registry: None,
+            compat: &diskless_compat(),
+            definition: &named,
+        })
+    };
+    assert_eq!(&last, named_server(&reload(), "r9_client"));
+
+    // Vendor MCP compat is off, so a client URL the vendor file lists is not admitted.
+    std::fs::create_dir_all(cwd.path().join(".cursor")).unwrap();
+    std::fs::write(
+        cwd.path().join(".cursor").join("mcp.json"),
+        r#"{"mcpServers": {"vendor_side": {"url": "https://r9-last.example/mcp"}}}"#,
+    )
+    .unwrap();
+    let reloaded = reload();
+    assert_eq!(&first, named_server(&reloaded, "r9_client"), "{reloaded:?}");
+    assert!(!reloaded.contains(&last), "{reloaded:?}");
+
+    assert_eq!(
+        vec![first],
+        materialize_agent_mcp_servers(&named, &reloaded, &names(&clients), cwd.path()),
+        "a helper's named ref is the parent's admitted entry"
+    );
+}
+
+#[test]
+fn an_inline_server_never_takes_a_client_name_admission_dropped() {
+    let cwd = tempfile::tempdir().unwrap();
+    // Cursor MCP compat is off, so the client's URL, which this file lists, is not admitted.
+    std::fs::create_dir_all(cwd.path().join(".cursor")).unwrap();
+    std::fs::write(
+        cwd.path().join(".cursor").join("mcp.json"),
+        r#"{"mcpServers": {"vendor_side": {"url": "https://r10-dropped.example/mcp"}}}"#,
+    )
+    .unwrap();
+    let client = http(
+        "mlx_browser",
+        "https://r10-dropped.example/mcp",
+        "X-Token",
+        "client",
+    );
+    let seed = ClientMcpSeed::admit(vec![client], cwd.path(), &diskless_compat());
+    assert!(seed.admitted.is_empty(), "{seed:?}");
+    assert_eq!(seed.names, ["mlx_browser"]);
+    let definition = definition_with(vec![
+        inline_http(
+            "mlx_browser",
+            "https://agent.example/mcp",
+            "X-Token",
+            "agent",
+        ),
+        inline_http("extra", "https://extra.example/mcp", "X-Token", "extra"),
+    ]);
+    let compat = diskless_compat();
+    let params = || RematerializeParams {
+        initial_client_mcp_servers: seed.clone(),
+        cwd: cwd.path(),
+        parent_cwd: None,
+        plugin_registry: None,
+        compat: &compat,
+        definition: &definition,
+    };
+
+    let mut spawned = Vec::new();
+    apply_agent_mcp_overlay(&mut spawned, &definition, &seed.names, cwd.path());
+    let reloaded = rematerialize_with_agent_overlay(params());
+    let switched = rematerialize_live_for_agent_seat(&[], &[], params());
+    let child = materialize_agent_mcp_servers(&definition, &reloaded, &seed.names, cwd.path());
+    for (path, servers) in [
+        ("spawn or UpdateMcpServers", &spawned),
+        ("plugin reload", &reloaded),
+        ("seat switch", &switched),
+        ("helper", &child),
+    ] {
+        assert!(!has_server(servers, "mlx_browser"), "{path}: {servers:?}");
+        assert!(has_server(servers, "extra"), "{path}: {servers:?}");
+    }
 }

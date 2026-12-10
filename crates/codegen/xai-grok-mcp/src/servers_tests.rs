@@ -2269,6 +2269,121 @@ async fn http_transport_sends_default_user_agent_on_initialize() {
     );
 }
 
+/// A call bound to the server entry its permission was asked for goes out only while the session holds that entry
+/// under the name: another entry sends nothing, even with the old client still installed, and a new client for the
+/// same entry still serves it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bound_call_runs_only_on_the_entry_it_was_approved_for() {
+    let (url, handles) = spawn_fake_mcp(CallToolBehavior::HangThenOk { hang_ms: 0 }).await;
+    let mut state = McpState::new(vec![make_http_server("fake", &url)]);
+    state
+        .owned_clients
+        .insert("fake".to_string(), fake_http_client(&url, 5));
+    let approved = state.server_binding("fake");
+    let state = Arc::new(Mutex::new(state));
+    let tool = McpErasedTool {
+        tool: McpTool::new(
+            "echo".to_string(),
+            "echo desc".to_string(),
+            "fake".to_string(),
+            Arc::clone(&state),
+            serde_json::json!({"type": "object"}),
+            None,
+        ),
+    };
+    let run = |q: i64| {
+        let mut ctx = xai_tool_runtime::ToolCallContext::new(
+            xai_tool_protocol::ToolCallId::new("toolu_bound").expect("call id"),
+        );
+        ctx.insert(approved.clone());
+        xai_tool_runtime::Tool::run(&tool, ctx, serde_json::json!({"q": q}))
+    };
+
+    run(1).await.expect("the approved entry serves the call");
+    state.lock().await.configs = vec![make_http_server("fake", "http://127.0.0.1:9/mcp")];
+    let refused = run(2).await.expect_err("another entry under the name");
+    assert_eq!(refused.detail, server_changed_message("fake"));
+    let mut held = state.lock().await;
+    held.configs = vec![make_http_server("fake", &url)];
+    held.owned_clients
+        .insert("fake".to_string(), fake_http_client(&url, 5));
+    drop(held);
+    run(3)
+        .await
+        .expect("a new client for the approved entry serves the call");
+
+    let queries: Vec<_> = handles
+        .call_bodies
+        .lock()
+        .iter()
+        .map(|body| body.pointer("/params/arguments/q").cloned())
+        .collect();
+    assert_eq!(
+        queries,
+        [Some(serde_json::json!(1)), Some(serde_json::json!(3))]
+    );
+}
+
+/// Each `tools/call`, retries included, names in `_meta` the ACP tool call it runs for, beside the keys rmcp sets.
+/// A helper that shares the client through `shared_clients` sends its own call's id.
+#[tokio::test(flavor = "multi_thread")]
+async fn tools_call_meta_names_the_tool_call_it_runs_for() {
+    let (url, handles) = spawn_fake_mcp(CallToolBehavior::ErrorThenOk { code: -32603 }).await;
+    let client = fake_http_client(&url, 5);
+    let mut owner = McpState::new(vec![]);
+    owner
+        .owned_clients
+        .insert("fake".to_string(), Arc::clone(&client));
+    let mut helper = McpState::new(vec![]);
+    helper.shared_clients.insert("fake".to_string(), client);
+    let echo_in = |state: McpState| McpErasedTool {
+        tool: McpTool::new(
+            "echo".to_string(),
+            "echo desc".to_string(),
+            "fake".to_string(),
+            Arc::new(Mutex::new(state)),
+            serde_json::json!({"type": "object"}),
+            None,
+        ),
+    };
+    for (tool, call_id) in [
+        (echo_in(owner), "toolu_owner_1"),
+        (echo_in(helper), "toolu_helper_1"),
+    ] {
+        let ctx = xai_tool_runtime::ToolCallContext::new(
+            xai_tool_protocol::ToolCallId::new(call_id).expect("call id"),
+        );
+        xai_tool_runtime::Tool::run(&tool, ctx, serde_json::json!({"q": 1}))
+            .await
+            .expect("the call succeeds");
+    }
+
+    let bodies = handles.call_bodies.lock().clone();
+    let ids: Vec<_> = bodies
+        .iter()
+        .map(|body| body.pointer("/params/_meta/x.ai~1toolCallId").cloned())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            Some(serde_json::json!("toolu_owner_1")),
+            Some(serde_json::json!("toolu_owner_1")),
+            Some(serde_json::json!("toolu_helper_1")),
+        ],
+        "a failed try, its retry, then the helper's call: {bodies:?}"
+    );
+    for body in &bodies {
+        assert!(
+            body.pointer("/params/_meta/progressToken").is_some(),
+            "rmcp's own _meta keys stay: {body}"
+        );
+        assert_eq!(
+            body.pointer("/params/arguments/q"),
+            Some(&serde_json::json!(1))
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn try_call_tool_http_mcperror_recovers_then_retry_succeeds() {
     let (url, handles) = spawn_fake_mcp(CallToolBehavior::ErrorThenOk { code: -32603 }).await;
@@ -2284,6 +2399,7 @@ async fn try_call_tool_http_mcperror_recovers_then_retry_succeeds() {
         .try_call_tool(
             &client,
             &raw,
+            "toolu_test",
             &mut reconnect,
             &mut is_timeout,
             &ew,
@@ -2345,6 +2461,7 @@ async fn try_call_tool_http_retry_failure_surfaces_retry_error() {
         .try_call_tool(
             &client,
             &raw,
+            "toolu_test",
             &mut reconnect,
             &mut is_timeout,
             &ew,
@@ -2382,6 +2499,7 @@ async fn try_call_tool_http_invalid_params_not_recovered() {
         .try_call_tool(
             &client,
             &raw,
+            "toolu_test",
             &mut reconnect,
             &mut is_timeout,
             &ew,
@@ -2587,6 +2705,7 @@ async fn handshake_negotiates_modern_discover_without_initialize() {
         .try_call_tool(
             &client,
             &serde_json::json!({}),
+            "toolu_test",
             &mut reconnect,
             &mut is_timeout,
             &ew,
@@ -2662,6 +2781,7 @@ async fn bearer_token_file_is_reread_on_every_request() {
             .try_call_tool(
                 &client,
                 &serde_json::json!({}),
+                "toolu_test",
                 &mut reconnect,
                 &mut is_timeout,
                 &ew,
@@ -2798,6 +2918,7 @@ async fn legacy_tools_call_never_carries_reserved_meta_keys() {
         tool.try_call_tool(
             &client,
             &serde_json::json!({}),
+            "toolu_test",
             &mut reconnect,
             &mut is_timeout,
             &ew,
@@ -2846,6 +2967,7 @@ async fn legacy_session_rejected_by_modern_server_upgrades_via_recovery() {
             .try_call_tool(
                 &client,
                 &serde_json::json!({}),
+                "toolu_test",
                 &mut reconnect,
                 &mut is_timeout,
                 &ew,
@@ -2910,6 +3032,7 @@ async fn modern_server_requiring_per_request_capabilities_works_first_try() {
     tool.try_call_tool(
         &client,
         &serde_json::json!({}),
+        "toolu_test",
         &mut reconnect,
         &mut is_timeout,
         &ew,
@@ -2941,6 +3064,7 @@ async fn recovery_onto_modern_session_adopts_modern_client_context() {
     tool.try_call_tool(
         &client,
         &serde_json::json!({}),
+        "toolu_test",
         &mut reconnect,
         &mut is_timeout,
         &ew,
@@ -3074,6 +3198,7 @@ async fn mrtr_declined_elicitation_is_noted_ahead_of_the_call_result() {
         .try_call_tool(
             &client,
             &serde_json::json!({"q": 1}),
+            "toolu_test",
             &mut reconnect,
             &mut is_timeout,
             &ew,
@@ -3130,6 +3255,7 @@ async fn try_call_tool_mrtr_form_elicitation_round_trip() {
         .try_call_tool(
             &client,
             &serde_json::json!({"q": 1}),
+            "toolu_test",
             &mut reconnect,
             &mut is_timeout,
             &ew,
@@ -3244,6 +3370,7 @@ async fn mrtr_declined_elicitation_is_noted_after_transport_recovery() {
         .try_call_tool(
             &client,
             &serde_json::json!({}),
+            "toolu_test",
             &mut reconnect,
             &mut is_timeout,
             &ew,
@@ -3291,6 +3418,7 @@ async fn try_call_tool_mrtr_round_survives_transport_recovery() {
         .try_call_tool(
             &client,
             &serde_json::json!({}),
+            "toolu_test",
             &mut reconnect,
             &mut is_timeout,
             &ew,
@@ -3375,6 +3503,7 @@ async fn try_call_tool_mrtr_url_elicitation_with_state_only_round() {
         .try_call_tool(
             &client,
             &serde_json::json!({}),
+            "toolu_test",
             &mut reconnect,
             &mut is_timeout,
             &ew,
@@ -3479,6 +3608,7 @@ async fn try_call_tool_http_outer_timeout_resets_transport_no_retry() {
         .try_call_tool(
             &client,
             &raw,
+            "toolu_test",
             &mut reconnect,
             &mut is_timeout,
             &ew,
@@ -3511,6 +3641,7 @@ async fn try_call_tool_http_outer_timeout_resets_transport_no_retry() {
         .try_call_tool(
             &client,
             &raw,
+            "toolu_test",
             &mut reconnect2,
             &mut is_timeout,
             &ew,
@@ -3548,6 +3679,7 @@ async fn try_call_tool_http_retry_timeout_surfaces_timeout() {
         .try_call_tool(
             &client,
             &raw,
+            "toolu_test",
             &mut reconnect,
             &mut is_timeout,
             &ew,
@@ -3821,6 +3953,7 @@ async fn try_call_tool_reconnects_then_succeeds_after_retriable_transport_error(
         .try_call_tool(
             &client,
             &raw,
+            "toolu_test",
             &mut reconnect_attempted,
             &mut is_timeout,
             &ew,
@@ -4087,6 +4220,7 @@ async fn try_call_tool_http_structured_content_reaches_the_result() {
         .try_call_tool(
             &client,
             &serde_json::json!({}),
+            "toolu_test",
             &mut reconnect,
             &mut is_timeout,
             &ew,

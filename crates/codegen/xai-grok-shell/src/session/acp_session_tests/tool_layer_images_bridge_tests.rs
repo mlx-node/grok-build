@@ -181,6 +181,9 @@ fn prepared_post_tool_use_call(id: &str, tool_name: &str) -> PreparedToolCall {
     PreparedToolCall {
         call_id: id.to_string(),
         tool_call_id: acp::ToolCallId::new(id),
+        _live_tool_call_id: std::sync::Arc::new(
+            crate::session::live_tool_call_ids::LiveToolCallIds::default().claim(id),
+        ),
         tool_name: tool_name.to_string(),
         raw_arguments: "{}".to_string(),
         mcp_file: None,
@@ -195,6 +198,7 @@ fn prepared_post_tool_use_call(id: &str, tool_name: &str) -> PreparedToolCall {
         is_read_only: false,
         rewriting_hook: None,
         additional_context: Vec::new(),
+        mcp_binding: None,
     }
 }
 fn mcp_text_result(marker: &str) -> ToolRunResult {

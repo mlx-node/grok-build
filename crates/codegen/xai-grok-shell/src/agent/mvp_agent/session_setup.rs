@@ -129,7 +129,7 @@ struct ReplayRouting<'a> {
 struct SessionWorkspace {
     cwd: AbsPathBuf,
     remote_settings: Option<crate::util::config::RemoteSettings>,
-    initial_client_mcp_servers: Vec<acp::McpServer>,
+    initial_client_mcp_servers: crate::session::managed_mcp::ClientMcpSeed,
     mcp_servers: Vec<acp::McpServer>,
     mcp_meta_config_map: McpMetaConfigMap,
     project_trusted: bool,
@@ -1167,7 +1167,7 @@ impl MvpAgent {
             );
             let attach_hints = explicit_startup_hints(request_meta.as_ref());
             self.with_resident_mut(&session_id, |handle| {
-                handle.initial_client_mcp_servers = initial_client_mcp_servers.clone();
+                handle.initial_client_mcp_servers = initial_client_mcp_servers.admitted.clone();
                 if let Some(hints) = attach_hints {
                     let _ =
                         handle

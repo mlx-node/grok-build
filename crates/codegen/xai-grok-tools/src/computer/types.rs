@@ -120,6 +120,8 @@ pub struct TerminalRunRequest {
     /// Flows from `ToolContext::tool_call_id()` through the actor to
     /// `BashOutputChunk.base.tool_call_id`.
     pub tool_call_id: String,
+    /// The id the model gave the call, when the host gave it another `tool_call_id`.
+    pub model_call_id: Option<String>,
 
     /// Original user command before isolation wrapping. When set, the terminal actor stores this on the `ProcessEntry` so
     /// `get_task()` returns it in `TaskSnapshot.display_command`. This ensures model-facing `get_task_output` shows the
@@ -332,6 +334,8 @@ impl KillSource {
 #[derive(Debug, Clone)]
 pub struct BackgroundedForeground {
     pub tool_call_id: String,
+    /// The id the model gave the call: the transcript pairs the command's answer by it.
+    pub model_call_id: String,
 }
 
 // ============================================================================

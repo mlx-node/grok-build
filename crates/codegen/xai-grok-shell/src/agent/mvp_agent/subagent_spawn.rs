@@ -317,11 +317,10 @@ impl MvpAgent {
             allowed_subagent_types: parent_handle
                 .as_ref()
                 .and_then(|h| h.allowed_subagent_types.clone()),
-            parent_mcp_configs: parent_handle
-                .as_ref()
-                .map(|h| crate::session::agent_mcp::mcp_servers_for_fork(&h.mcp_servers))
-                .unwrap_or_default(),
+            parent_mcp_configs: Vec::new(),
+            client_mcp_names: Vec::new(),
             managed_mcp_state: self.managed_mcp_cache.clone(),
+            live_tool_call_ids: self.live_tool_call_ids.clone(),
             parent_mcp_pool: None,
             parent_tool_definitions: None,
             parent_skills: None,

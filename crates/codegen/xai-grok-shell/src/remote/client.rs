@@ -43,9 +43,7 @@ pub(crate) fn parse_remote_model_value(
         .or_else(|| get_string(obj, "model_family"))
         .or_else(|| meta.and_then(|m| get_string(m, "modelFamily")))
         .or_else(|| meta.and_then(|m| get_string(m, "model_family")));
-    let base_url = get_string(obj, "baseUrl")
-        .or_else(|| get_string(obj, "base_url"))
-        .unwrap_or_else(|| default_base_url.to_owned());
+    let base_url = row_base_url(obj).unwrap_or_else(|| default_base_url.to_owned());
     let name = get_string(obj, "name").or_else(|| Some(model.clone()));
     let listed: Vec<std::num::NonZeroU64> = get_u64_array(obj, "contextWindows")
         .or_else(|| get_u64_array(obj, "context_windows"))
@@ -233,6 +231,11 @@ pub(crate) fn parse_remote_model_value(
             .or_else(|| meta.and_then(|m| m.get("showModelFingerprint")))
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
+        supports_images: obj
+            .get("supportsImages")
+            .or_else(|| obj.get("supports_images"))
+            .and_then(|v| v.as_bool()),
+        supports_images_route: None,
         stream_tool_calls: obj
             .get("streamToolCalls")
             .or_else(|| obj.get("stream_tool_calls"))
@@ -261,6 +264,11 @@ pub(crate) fn parse_remote_model_value(
             })
             .unwrap_or_default(),
     })
+}
+
+/// The `baseUrl` a catalog row names for itself.
+pub(crate) fn row_base_url(obj: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    get_string(obj, "baseUrl").or_else(|| get_string(obj, "base_url"))
 }
 
 fn get_string(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<String> {

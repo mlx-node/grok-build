@@ -438,23 +438,23 @@ impl MvpAgent {
         &self,
         client_servers: Vec<acp::McpServer>,
         cwd: &std::path::Path,
-    ) -> (Vec<acp::McpServer>, Vec<acp::McpServer>) {
+    ) -> (
+        crate::session::managed_mcp::ClientMcpSeed,
+        Vec<acp::McpServer>,
+    ) {
         self.report_setup_phase(super::session_setup::SessionSetupPhase::PluginRegistry);
         self.ensure_plugin_registry();
         let compat = self.cfg.borrow().compat_resolved;
-        let admitted = crate::session::managed_mcp::admit_client_mcp_servers(
-            client_servers,
-            cwd,
-            &compat,
-        );
+        let seed =
+            crate::session::managed_mcp::ClientMcpSeed::admit(client_servers, cwd, &compat);
         self.report_setup_phase(super::session_setup::SessionSetupPhase::McpMerge);
         let merged = crate::session::managed_mcp::merge_managed_mcp_servers(
-            admitted.clone(),
+            seed.admitted.clone(),
             cwd,
             self.plugin_registry_handle.snapshot().as_deref(),
             &compat,
         );
-        (admitted, merged)
+        (seed, merged)
     }
     /// Adopt the leader's [`AgentActivity`].
     /// The auto-update checker then sees the agent's live view of running turns/subagents and can flush sessions at shutdown.
@@ -1532,6 +1532,7 @@ impl MvpAgent {
             worktree_type,
             restore_code,
             managed_mcp_cache: Default::default(),
+            live_tool_call_ids: Default::default(),
             agent_mcp_state: std::sync::Arc::new(
                 tokio::sync::Mutex::new(
                     crate::session::mcp_servers::McpState::new(vec![]),
@@ -2337,7 +2338,7 @@ impl MvpAgent {
         "[toolset] file_toolset = \"hashline\" is not supported in mlx-agent. \
          Remove it or set file_toolset = \"standard\" in config.toml \
          (and update any hooks matching hashline_* tool names).";
-    fn retired_builtin_agent_error(name: &str) -> String {
+    pub(crate) fn retired_builtin_agent_error(name: &str) -> String {
         format!(
             "Built-in agent profile '{}' is not available in mlx-agent. \
              Choose 'grok-build-plan' or 'grok-build' (or define a custom agent).",
@@ -2613,7 +2614,6 @@ impl MvpAgent {
         }
         let agent_name = std::env::var("GROK_AGENT").ok();
         let resolved = match agent_name.as_deref() {
-            Some("browser-use") | Some("browser_use") => AgentDefinition::browser_use(),
             Some(path) if std::path::Path::new(path).is_absolute() => {
                 match AgentDefinition::from_file(path) {
                     Ok(def) => def,
@@ -3270,6 +3270,7 @@ impl MvpAgent {
                 &mut chat_history,
                 override_prompt,
             );
+            startup_hints.system_head_is_override = true;
             if changed {
                 tracing::info!(
                     session_id = %session_info.id.0,
@@ -3286,13 +3287,7 @@ impl MvpAgent {
             && let Some(RequestedSystemPrompt::Rules(rules)) =
                 requested_system_prompt(session_meta, None)
         {
-            let persisted_rules = chat_history.first().and_then(|item| match item {
-                xai_grok_sampling_types::ConversationItem::System(sys) => {
-                    crate::agent::mvp_agent::system_prompt::extract_human_rules(&sys.content)
-                }
-                _ => None,
-            });
-            startup_hints.human_rules = Some(std::sync::Arc::from(persisted_rules.unwrap_or(rules)));
+            startup_hints.load_rules = Some(std::sync::Arc::from(rules));
         }
         let (init, session_thread) = {
             let _timer = crate::instrumentation_timer!("session.spawn_actor_call");
@@ -3510,6 +3505,7 @@ impl MvpAgent {
                     is_chat_kind,
                     None,
                     None,
+                    self.live_tool_call_ids.clone(),
                     spawn_trace,
                 )
                 .await?

@@ -513,6 +513,7 @@ pub mod helpers;
 pub(crate) mod image_describe;
 pub(crate) mod image_normalize;
 pub(crate) mod inference_metrics;
+pub(crate) mod live_tool_call_ids;
 pub(crate) mod long_reasoning_reminder;
 pub use xai_grok_shared::session::info;
 pub mod interrupted_turn;

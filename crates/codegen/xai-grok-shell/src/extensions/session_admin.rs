@@ -334,10 +334,9 @@ async fn handle_update_mcp_servers(agent: &MvpAgent, args: &acp::ExtRequest) -> 
     };
 
     let compat = agent.cfg.borrow().compat_resolved;
-    let admitted =
-        crate::session::managed_mcp::admit_client_mcp_servers(params.mcp_servers, &cwd, &compat);
+    let seed = crate::session::managed_mcp::ClientMcpSeed::admit(params.mcp_servers, &cwd, &compat);
     let merged = crate::session::managed_mcp::merge_managed_mcp_servers(
-        admitted.clone(),
+        seed.admitted.clone(),
         &cwd,
         agent.plugin_registry_handle().snapshot().as_deref(),
         &compat,
@@ -348,12 +347,12 @@ async fn handle_update_mcp_servers(agent: &MvpAgent, args: &acp::ExtRequest) -> 
     let (tx, rx) = tokio::sync::oneshot::channel();
     let enqueued = agent
         .with_resident_mut(&params.session_id, |handle| {
-            handle.initial_client_mcp_servers = admitted.clone();
+            handle.initial_client_mcp_servers = seed.admitted.clone();
             handle
                 .cmd_tx
                 .send(SessionCommand::UpdateMcpServers {
                     mcp_servers: merged,
-                    client_seed: Some(admitted),
+                    client_seed: Some(seed),
                     respond_to: tx,
                 })
                 .is_ok()

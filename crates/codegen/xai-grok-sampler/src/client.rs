@@ -28,7 +28,8 @@ use xai_grok_sampling_types::error::{
     parse_error_code, try_parse_stream_error, user_facing_api_error_message,
 };
 use xai_grok_sampling_types::{
-    ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ConversationRequest,
+    BackendToolCallItem, BackendToolKind, ChatCompletionChunk, ChatCompletionRequest,
+    ChatCompletionResponse, ContentPart, ConversationItem, ConversationRequest,
     ConversationResponse, CreateResponseWrapper, DEFAULT_EXACT_REPETITION_MIN_TOKENS,
     DOOM_LOOP_CHECK_HEADER, EXACT_REPETITION_CHECK_HEADER, MessagesRequestWrapper,
     ResponseModelMetadata, Result, SamplingError, SentCredential, build_messages_request,
@@ -46,6 +47,86 @@ pub use xai_grok_sampling_types::ApiBackend;
 
 /// Process-level fallback for the `x-grok-client-identifier` header.
 const DEFAULT_CLIENT_IDENTIFIER: &str = "grok-shell";
+
+/// Stands in for each image left out of a request to a model that takes no images.
+pub const IMAGE_OMITTED_NO_VISION: &str =
+    "[image omitted: the current model does not take images; its contents are unavailable]";
+
+/// Puts [`IMAGE_OMITTED_NO_VISION`] in place of every image in `items`.
+/// A tool result gets the note in its text: the wire formats read only images from its image list.
+/// A hosted code-interpreter call gets it as a `logs` output.
+fn omit_images(items: &mut [ConversationItem]) {
+    for item in items {
+        match item {
+            ConversationItem::User(user) => {
+                for part in &mut user.content {
+                    if matches!(part, ContentPart::Image { .. }) {
+                        *part = ContentPart::Text {
+                            text: Arc::<str>::from(IMAGE_OMITTED_NO_VISION),
+                        };
+                    }
+                }
+            }
+            ConversationItem::ToolResult(result) => {
+                let before = result.images.len();
+                result
+                    .images
+                    .retain(|part| !matches!(part, ContentPart::Image { .. }));
+                let omitted = before - result.images.len();
+                if omitted > 0 {
+                    let mut content = result.content.to_string();
+                    for _ in 0..omitted {
+                        content.push('\n');
+                        content.push_str(IMAGE_OMITTED_NO_VISION);
+                    }
+                    result.content = Arc::from(content);
+                }
+            }
+            ConversationItem::BackendToolCall(call) => {
+                replace_code_interpreter_images(call, IMAGE_OMITTED_NO_VISION, |_| true);
+            }
+            // A new image-bearing variant must choose here, not keep its images
+            ConversationItem::System(_)
+            | ConversationItem::Assistant(_)
+            | ConversationItem::Reasoning(_) => {}
+        }
+    }
+}
+
+/// The image URLs of a hosted code-interpreter call; the Responses wire format replays its outputs as saved.
+pub(crate) fn code_interpreter_image_urls(call: &BackendToolCallItem) -> Vec<Arc<str>> {
+    let outputs = match &call.kind {
+        BackendToolKind::CodeInterpreter(ci) => ci.outputs.iter().flatten(),
+        BackendToolKind::WebSearch(_) | BackendToolKind::XSearch(_) => return Vec::new(),
+    };
+    outputs
+        .filter_map(|output| match output {
+            rs::CodeInterpreterToolCallOutput::Image(image) => Some(Arc::from(image.url.as_str())),
+            rs::CodeInterpreterToolCallOutput::Logs(_) => None,
+        })
+        .collect()
+}
+
+/// Puts a `logs` output holding `note` in place of each code-interpreter image output whose URL `pick` takes.
+pub(crate) fn replace_code_interpreter_images(
+    call: &mut BackendToolCallItem,
+    note: &str,
+    mut pick: impl FnMut(&str) -> bool,
+) {
+    let outputs = match &mut call.kind {
+        BackendToolKind::CodeInterpreter(ci) => ci.outputs.iter_mut().flatten(),
+        BackendToolKind::WebSearch(_) | BackendToolKind::XSearch(_) => return,
+    };
+    for output in outputs {
+        if let rs::CodeInterpreterToolCallOutput::Image(image) = output
+            && pick(&image.url)
+        {
+            *output = rs::CodeInterpreterToolCallOutput::Logs(rs::CodeInterpreterOutputLogs {
+                logs: note.to_owned(),
+            });
+        }
+    }
+}
 
 /// Product identifier baked into User-Agent strings.
 const AGENT_PRODUCT: &str = "grok-shell";
@@ -364,6 +445,8 @@ pub struct SamplingClient {
     header_injector: Option<crate::config::SharedHeaderInjector>,
     /// See `SamplerConfig::extra_body_effort_gate`.
     extra_body_effort_gate: Option<crate::config::SharedExtraBodyEffortGate>,
+    /// See `SamplerConfig::image_gate`.
+    image_gate: Option<crate::config::SharedImageGate>,
     /// Endpoint URL builder, resolved once from `base_url` and `query_params`.
     endpoint: EndpointTemplate,
     first_use_noted: Arc<AtomicBool>,
@@ -457,6 +540,20 @@ impl EndpointTemplate {
             Self::WithQuery { prefix, suffix } => format!("{prefix}/{path}{suffix}"),
         }
     }
+
+    /// The URL without a path, its query included.
+    fn base(&self) -> String {
+        match self {
+            Self::Plain(base) => base.clone(),
+            Self::WithQuery { prefix, suffix } => format!("{prefix}{suffix}"),
+        }
+    }
+}
+
+/// The URL every request to `base_url` with `query_params` goes to before its path, query included, spelled as
+/// [`SamplingClient`] builds it, so one URL reads the same whether its query rides in `base_url` or in `query_params`.
+pub fn request_base_url(base_url: &str, query_params: &IndexMap<String, String>) -> String {
+    EndpointTemplate::new(base_url, query_params).base()
 }
 
 // =============================================================================
@@ -703,6 +800,7 @@ impl SamplingClient {
             bearer_resolver: config.bearer_resolver,
             header_injector: config.header_injector,
             extra_body_effort_gate: config.extra_body_effort_gate,
+            image_gate: config.image_gate,
             endpoint,
             first_use_noted: Arc::new(AtomicBool::new(false)),
         })
@@ -712,8 +810,24 @@ impl SamplingClient {
     fn reads_extra_body_effort(&self, request: &ConversationRequest) -> bool {
         request.reasoning_effort.is_some()
             && self.extra_body_effort_gate.as_ref().is_some_and(|gate| {
-                gate.reads_extra_body_effort(request.model.as_deref().unwrap_or(""), &self.base_url)
+                gate.reads_extra_body_effort(
+                    request.model.as_deref().unwrap_or(""),
+                    &self.endpoint.base(),
+                )
             })
+    }
+
+    /// Puts [`IMAGE_OMITTED_NO_VISION`] in place of each image in `items` when the image gate says `model` at the
+    /// URL this client's requests go to, query included, takes no images.
+    /// The conversation methods call it on their own copy; a caller that builds the wire request itself calls it first.
+    pub fn omit_images_if_text_only(&self, model: &str, items: &mut [ConversationItem]) {
+        if self
+            .image_gate
+            .as_ref()
+            .is_some_and(|gate| gate.takes_no_images(model, &self.endpoint.base()))
+        {
+            omit_images(items);
+        }
     }
 
     pub fn api_backend(&self) -> ApiBackend {
@@ -1960,10 +2074,19 @@ impl SamplingClient {
     // Unified Conversation API
     // =========================================================================
 
-    fn apply_conversation_defaults(&self, request: &mut ConversationRequest) -> Result<()> {
+    /// Makes the image verdict. The actor's attempt calls it once, reads the images it left, and sends through a
+    /// `send_*` method, so the images it reads are the images sent.
+    pub(crate) fn apply_conversation_defaults(
+        &self,
+        request: &mut ConversationRequest,
+    ) -> Result<()> {
         if request.model.is_none() {
             request.model = Some(self.defaults.model.clone());
         }
+        self.omit_images_if_text_only(
+            request.model.as_deref().unwrap_or_default(),
+            &mut request.items,
+        );
 
         if request.temperature.is_none() {
             request.temperature = self.defaults.temperature;
@@ -1989,7 +2112,17 @@ impl SamplingClient {
         Option<ResponseModelMetadata>,
     )> {
         self.apply_conversation_defaults(&mut request)?;
+        self.send_conversation_stream(request).await
+    }
 
+    /// [`Self::conversation_stream`] for a request [`Self::apply_conversation_defaults`] already prepared.
+    pub(crate) async fn send_conversation_stream(
+        &self,
+        mut request: ConversationRequest,
+    ) -> Result<(
+        BoxStream<'static, Result<ChatCompletionChunk>>,
+        Option<ResponseModelMetadata>,
+    )> {
         let trace = request.trace.take();
         let mut chat_request: ChatCompletionRequest = request.into();
         if let Some(trace) = trace {
@@ -2028,7 +2161,19 @@ impl SamplingClient {
         Option<crate::doom_loop::DoomLoopSignalCollector>,
     )> {
         self.apply_conversation_defaults(&mut request)?;
+        self.send_conversation_stream_responses(request).await
+    }
 
+    /// [`Self::conversation_stream_responses`] for a request [`Self::apply_conversation_defaults`] already prepared.
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn send_conversation_stream_responses(
+        &self,
+        mut request: ConversationRequest,
+    ) -> Result<(
+        BoxStream<'static, Result<rs::ResponseStreamEvent>>,
+        Option<ResponseModelMetadata>,
+        Option<crate::doom_loop::DoomLoopSignalCollector>,
+    )> {
         let trace = request.trace.take();
         let x_grok_conv_id = request.x_grok_conv_id.clone();
         let x_grok_req_id = request.x_grok_req_id.clone();
@@ -2104,7 +2249,17 @@ impl SamplingClient {
         Option<ResponseModelMetadata>,
     )> {
         self.apply_conversation_defaults(&mut request)?;
+        self.send_conversation_stream_messages(request).await
+    }
 
+    /// [`Self::conversation_stream_messages`] for a request [`Self::apply_conversation_defaults`] already prepared.
+    pub(crate) async fn send_conversation_stream_messages(
+        &self,
+        mut request: ConversationRequest,
+    ) -> Result<(
+        BoxStream<'static, Result<messages::MessageStreamEvent>>,
+        Option<ResponseModelMetadata>,
+    )> {
         let trace = request.trace.take();
         let x_grok_conv_id = request.x_grok_conv_id.clone();
         let x_grok_req_id = request.x_grok_req_id.clone();
@@ -2699,7 +2854,7 @@ mod tests {
         assert!(std::str::from_utf8(&body).unwrap().contains(&input));
     }
 
-    /// Says yes for one model at any base URL, and records every `(model, base_url)` it was asked about.
+    /// Says yes for one model at any URL, and records every `(model, url)` it was asked about.
     #[derive(Debug)]
     struct OneModelGate {
         model: &'static str,
@@ -2707,11 +2862,11 @@ mod tests {
     }
 
     impl crate::config::ExtraBodyEffortGate for OneModelGate {
-        fn reads_extra_body_effort(&self, model: &str, base_url: &str) -> bool {
+        fn reads_extra_body_effort(&self, model: &str, url: &str) -> bool {
             self.asked
                 .lock()
                 .unwrap()
-                .push((model.to_owned(), base_url.to_owned()));
+                .push((model.to_owned(), url.to_owned()));
             model == self.model
         }
     }
@@ -2827,6 +2982,24 @@ mod tests {
                     "streaming={streaming} {effort:?}: only extra_body differs"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_extra_body_gate_is_asked_with_the_url_requests_go_to() {
+        use xai_grok_sampling_types::ReasoningEffort as E;
+        for streaming in [false, true] {
+            let (config, gate) = gated("test-model");
+            let config = SamplerConfig {
+                query_params: IndexMap::from([("route".to_owned(), "text".to_owned())]),
+                ..config
+            };
+            let (_, base_url) = capture_messages_body(config, streaming, None, Some(E::Low)).await;
+            assert_eq!(
+                *gate.asked.lock().unwrap(),
+                [("test-model".to_owned(), format!("{base_url}?route=text"))],
+                "streaming={streaming}: the query rides in query_params"
+            );
         }
     }
 
@@ -3030,6 +3203,22 @@ mod tests {
         );
         assert!(url.contains("api-version=x"), "url: {url}");
         assert!(!url.contains("x/responses"), "url: {url}");
+    }
+
+    #[test]
+    fn request_base_url_reads_one_url_the_same_in_either_spelling() {
+        let in_base = request_base_url("https://gateway.example/v1/?route=x", &IndexMap::new());
+        let in_params = request_base_url(
+            "https://gateway.example/v1",
+            &IndexMap::from([("route".to_owned(), "x".to_owned())]),
+        );
+        assert_eq!(in_base, "https://gateway.example/v1?route=x");
+        assert_eq!(in_params, in_base);
+        assert_eq!(request_base_url(&in_base, &IndexMap::new()), in_base);
+        assert_eq!(
+            request_base_url("https://gateway.example/v1/", &IndexMap::new()),
+            "https://gateway.example/v1"
+        );
     }
 
     #[test]

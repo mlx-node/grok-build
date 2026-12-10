@@ -1959,6 +1959,10 @@ mod tests {
             }
         }
         const SENTINEL: &str = "sk-hooks-sentinel-3e57";
+        // While the scoped subscriber below is the only one, tracing-core caches a callsite's
+        // interest from the thread that hits it first: another test's thread with no default
+        // caches `never`. A global default gives every such thread a subscriber.
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
 
         let message =
             HooksMap::from_toml_value(toml::Value::String(SENTINEL.to_owned())).unwrap_err();

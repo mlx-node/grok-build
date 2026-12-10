@@ -176,6 +176,8 @@ mod length_salvage;
 #[path = "acp_session_impl/sampler_turn.rs"]
 mod sampler_turn;
 use sampler_turn::*;
+#[path = "acp_session_impl/mcp_call_binding.rs"]
+mod mcp_call_binding;
 #[path = "acp_session_impl/mcp_file_input.rs"]
 mod mcp_file_input;
 #[path = "acp_session_impl/tool_dispatch.rs"]
@@ -608,6 +610,8 @@ pub(crate) struct PreparedToolCall {
     call_id: String,
     /// ACP-internal tool call ID.
     tool_call_id: acp::ToolCallId,
+    /// Holds `tool_call_id` live until the last copy of this call drops.
+    _live_tool_call_id: Arc<crate::session::live_tool_call_ids::LiveToolCallId>,
     /// The tool name as requested by the model.
     tool_name: String,
     /// Authored arguments; file references never expand into conversation payloads.
@@ -634,6 +638,8 @@ pub(crate) struct PreparedToolCall {
     is_read_only: bool,
     rewriting_hook: Option<String>,
     additional_context: Vec<xai_grok_hooks::dispatcher::AdditionalContext>,
+    /// The MCP server the permission was asked for; `None` for a call that names none.
+    mcp_binding: Option<mcp_call_binding::McpCallBinding>,
 }
 impl PreparedToolCall {
     /// The tool name hooks see: the resolved dispatch target, else the wire name.
@@ -998,7 +1004,8 @@ pub(crate) struct SessionActor {
     pub(crate) managed_mcp_handle: crate::session::managed_mcp::ManagedMcpStateHandle,
     /// Admitted client MCP seed. Set from `UpdateMcpServers.client_seed` on this actor.
     /// `RefCell` matches `agent` and `plugin_registry`: the session task is single-threaded.
-    pub(crate) initial_client_mcp_servers: std::cell::RefCell<Vec<acp::McpServer>>,
+    pub(crate) initial_client_mcp_servers:
+        std::cell::RefCell<crate::session::managed_mcp::ClientMcpSeed>,
     /// Shared MCP tool metadata for the BM25 search index. Updated after MCP init.
     pub(crate) tool_metadata_snapshot:
         Arc<std::sync::Mutex<crate::session::tool_index::ToolMetadataSnapshot>>,
@@ -1136,6 +1143,8 @@ pub(crate) struct SessionActor {
     /// Turn-sampling gate: `None` is the main session (ungated), `Some` is the process tree's shared sampling semaphore.
     /// See `acquire_subagent_sampling_permit`.
     pub(crate) sampling_gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// The agent's live tool call ids, shared with every session it spawns.
+    pub(crate) live_tool_call_ids: crate::session::live_tool_call_ids::LiveToolCallIds,
     /// Cached recipe for constructing this session's [`xai_grok_agent::Agent`].
     /// Reused by `handle_rebuild_agent_for_definition` to build a fresh `Agent`.
     /// A fresh `Agent` covers the system prompt, the [`xai_grok_tools::bridge::ToolBridge`], and the tool registry.
@@ -1993,6 +2002,9 @@ mod session_thread_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/status_line_payload_tests.rs"]
 mod status_line_payload_tests;
+#[cfg(test)]
+#[path = "acp_session_tests/text_only_route_tests.rs"]
+mod text_only_route_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/tool_call_telemetry_tests.rs"]
 mod tool_call_telemetry_tests;

@@ -46,7 +46,7 @@ mod tests {
 
     #[test]
     fn unknown_id_falls_back_to_default() {
-        assert_eq!(SessionMode::from_id("browser_use"), SessionMode::Default);
+        assert_eq!(SessionMode::from_id("custom_mode"), SessionMode::Default);
         assert_eq!(SessionMode::from_id(""), SessionMode::Default);
         assert_eq!(SessionMode::from_id("PLAN"), SessionMode::Default); // case-sensitive
     }

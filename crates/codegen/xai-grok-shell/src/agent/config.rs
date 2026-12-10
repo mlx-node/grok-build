@@ -998,13 +998,13 @@ pub use xai_grok_agent::config::PermissionMode;
 pub use xai_grok_shared::ui_config::{ContextualHints, UiConfig};
 /// Set in `config.toml` under `[agent]`: Priority (highest to lowest): ACP session-level `_meta.agentProfile`
 /// CLI `--agent-profile` flag `[agent]` config.toml section (this config) `GROK_AGENT` env var
-/// Default `grok-build` agent
+/// Default `grok-build-plan` agent
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentSelectionConfig {
     /// Name of a built-in or discovered agent definition.
     /// Looked up via `xai_grok_agent::discovery::by_name_in_cwd()`.
-    /// Examples: "grok-build", "browser-use", or a custom agent name.
+    /// Examples: "grok-build", "grok-build-plan", or a custom agent name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Path to an agent definition file (.md with YAML frontmatter).
@@ -2967,6 +2967,8 @@ fn default_models(endpoints: &EndpointsConfig) -> IndexMap<String, ModelEntryCon
                 discovery_base_url: None,
                 variants: m.variants,
                 supports_backend_search: m.supports_backend_search,
+                supports_images: None,
+                supports_images_route: None,
                 compactions_remaining: m.compactions_remaining,
                 compaction_at_tokens: m.compaction_at_tokens,
                 show_model_fingerprint: m.show_model_fingerprint,
@@ -3034,7 +3036,8 @@ pub struct ModelEntryConfig {
     /// mlx-node fork: the row is an mlx-node engine's and lists `reasoningEfforts`, so that engine reads the effort from `extra_body.reasoning_effort`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub extra_body_reasoning_effort: bool,
-    /// The base URL whose `/models` listed this row; `None` for rows from anywhere else.
+    /// The base URL whose `/models` listed this row, query included: the one that served the list after redirects.
+    /// `None` for rows from anywhere else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery_base_url: Option<String>,
     /// The id to send for each effort, empty unless the backend spells the effort into the model id.
@@ -3095,6 +3098,13 @@ pub struct ModelEntryConfig {
     pub supported_in_api: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub supports_backend_search: bool,
+    /// Whether the model takes images, as the catalog says; `None` when it does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_images: Option<bool>,
+    /// The URL `supports_images` speaks for, before the path, query included: the `baseUrl` the row names, else the URL
+    /// that served its list after redirects. A request to any other URL reads the flag as unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_images_route: Option<String>,
     /// Per-model config for the `x-compactions-remaining` header; `None` disables it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compactions_remaining: Option<CompactionsRemaining>,
@@ -3160,6 +3170,8 @@ impl Default for ModelEntryConfig {
             hidden: false,
             supported_in_api: true,
             supports_backend_search: false,
+            supports_images: None,
+            supports_images_route: None,
             compactions_remaining: None,
             compaction_at_tokens: None,
             show_model_fingerprint: false,
@@ -3258,6 +3270,7 @@ impl ConfigModelOverride {
         endpoints: &EndpointsConfig,
     ) -> ModelEntry {
         let mut entry = base.unwrap_or_else(|| ModelEntry::fallback(key, endpoints));
+        let old_model = entry.info.model.clone();
         if let Some(ref v) = self.model {
             entry.info.model = v.clone();
         }
@@ -3389,6 +3402,10 @@ impl ConfigModelOverride {
         if self.api_base_url.is_some() {
             entry.api_base_url.clone_from(&self.api_base_url);
         }
+        // The fetched image flag describes one wire model at its route; a request is judged by the URL it goes to.
+        if entry.info.model != old_model {
+            entry.info.supports_images = None;
+        }
         if self.supported_in_api.is_none()
             && (self.api_key.is_some() || self.env_key.is_some() || self.auth_provider.is_some())
         {
@@ -3396,6 +3413,23 @@ impl ConfigModelOverride {
         }
         entry
     }
+}
+/// `url`, a URL before its path ([`xai_grok_sampler::request_base_url`]), as the request line spells it: parsed (host
+/// case, default port), no slash at the end of its path, its query pairs in order and form-encoded as the sampler
+/// sends them. Only the path loses a slash: `?route=text/` and `?route=text` are two routes.
+pub(crate) fn route_key(url: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+        return url.to_owned();
+    };
+    let pairs: Vec<(String, String)> = parsed.query_pairs().into_owned().collect();
+    parsed.set_fragment(None);
+    parsed.set_query(None);
+    let path = parsed.path().trim_end_matches('/').to_owned();
+    parsed.set_path(&path);
+    if !pairs.is_empty() {
+        parsed.query_pairs_mut().extend_pairs(pairs);
+    }
+    parsed.into()
 }
 /// Shared model metadata: the common fields across all model sources.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -3480,6 +3514,12 @@ pub struct ModelInfo {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variants: Vec<ModelVariant>,
     pub supports_backend_search: bool,
+    /// See [`ModelEntryConfig::supports_images`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_images: Option<bool>,
+    /// See [`ModelEntryConfig::supports_images_route`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_images_route: Option<String>,
     /// Per-model config for the `x-compactions-remaining` header; `None` disables it.
     pub compactions_remaining: Option<CompactionsRemaining>,
     /// Per-model config for the `x-compaction-at` header; `None` disables it.
@@ -3545,6 +3585,8 @@ impl ModelInfo {
             discovery_base_url: None,
             variants: Vec::new(),
             supports_backend_search: false,
+            supports_images: None,
+            supports_images_route: None,
             compactions_remaining: None,
             compaction_at_tokens: None,
             show_model_fingerprint: false,
@@ -3592,6 +3634,8 @@ impl ModelInfo {
             discovery_base_url: entry.discovery_base_url.clone(),
             variants: entry.variants.clone(),
             supports_backend_search: entry.supports_backend_search,
+            supports_images: entry.supports_images,
+            supports_images_route: entry.supports_images_route.clone(),
             compactions_remaining: entry.compactions_remaining,
             compaction_at_tokens: entry.compaction_at_tokens,
             show_model_fingerprint: entry.show_model_fingerprint,
@@ -4340,6 +4384,8 @@ pub(crate) fn resolve_aux_model_sampling_config(
                 discovery_base_url: None,
                 variants: Vec::new(),
                 supports_backend_search: false,
+                supports_images: None,
+                supports_images_route: None,
                 compactions_remaining: None,
                 compaction_at_tokens: None,
                 show_model_fingerprint: false,
@@ -4506,6 +4552,7 @@ pub(crate) fn sampling_config_for_model(
         compaction_at_tokens: info.compaction_at_tokens,
         doom_loop_recovery: None,
         extra_body_effort_gate: None,
+        image_gate: None,
         header_injector: None,
     }
 }
@@ -4578,6 +4625,8 @@ fn resolve_hidden_default_web_search_sampling_config(
             discovery_base_url: None,
             variants: Vec::new(),
             supports_backend_search: false,
+            supports_images: None,
+            supports_images_route: None,
             compactions_remaining: None,
             compaction_at_tokens: None,
             show_model_fingerprint: false,

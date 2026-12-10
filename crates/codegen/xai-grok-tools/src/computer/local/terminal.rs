@@ -344,6 +344,7 @@ struct ProcessState {
 
     notification_handle: ToolNotificationHandle,
     tool_call_id: String,
+    model_call_id: Option<String>,
     kind: crate::computer::types::TaskKind,
     /// Chunk gate keyed off monotonic `total_bytes`, not `output_buffer.len()`:
     /// the truncated tail shrinks, so a length gate would go (and stay) false.
@@ -1223,6 +1224,7 @@ impl LocalTerminalActor {
             end_wall_time: None,
             notification_handle: request.notification_handle.clone(),
             tool_call_id: request.tool_call_id.clone(),
+            model_call_id: request.model_call_id.clone(),
             kind: request.kind,
             last_notified_total: 0,
             block_waited: false,
@@ -1371,6 +1373,7 @@ impl LocalTerminalActor {
             end_wall_time: None,
             notification_handle: request.notification_handle.clone(),
             tool_call_id: request.tool_call_id.clone(),
+            model_call_id: request.model_call_id.clone(),
             kind: request.kind,
             last_notified_total: 0,
             block_waited: false,
@@ -2054,6 +2057,10 @@ impl LocalTerminalActor {
                     id.clone(),
                     BackgroundedForeground {
                         tool_call_id: p.tool_call_id.clone(),
+                        model_call_id: p
+                            .model_call_id
+                            .clone()
+                            .unwrap_or_else(|| p.tool_call_id.clone()),
                     },
                 )
             })
@@ -3421,6 +3428,7 @@ mod tests {
             output_file,
             notification_handle: ToolNotificationHandle::noop(),
             tool_call_id: "test".to_string(),
+            model_call_id: None,
             display_command: None,
             auto_background_on_timeout: false,
             foreground_block_budget: None,
@@ -3579,6 +3587,7 @@ mod tests {
             output_file: output_file.clone(),
             notification_handle: ToolNotificationHandle::noop(),
             tool_call_id: "test-timeout".to_string(),
+            model_call_id: None,
             display_command: None,
             auto_background_on_timeout: false,
             foreground_block_budget: None,
@@ -3610,6 +3619,7 @@ mod tests {
             output_file: output_file.clone(),
             notification_handle: ToolNotificationHandle::noop(),
             tool_call_id: tool_call_id.to_string(),
+            model_call_id: None,
             display_command: None,
             auto_background_on_timeout: true,
             foreground_block_budget: None,
@@ -3652,19 +3662,24 @@ mod tests {
     async fn test_background_foreground_commands_keeps_process_alive() {
         let backend = std::sync::Arc::new(LocalTerminalBackend::new());
 
-        let output_file =
-            std::env::temp_dir().join(format!("terminal-test-bg-all-{}.out", std::process::id()));
+        let output_file = |tool_call_id: &str| {
+            std::env::temp_dir().join(format!(
+                "terminal-{tool_call_id}-{}.out",
+                std::process::id()
+            ))
+        };
         let tool_call_id = "test-bg-all";
-
-        let request = TerminalRunRequest {
+        let kept_id = "test-bg-all-kept";
+        let request = |tool_call_id: &str, model_call_id: Option<&str>| TerminalRunRequest {
             command: "sleep 60".to_string(),
             working_directory: PathBuf::from("/tmp"),
             env: HashMap::new(),
             timeout: Duration::from_secs(60),
             output_byte_limit: 10000,
-            output_file: output_file.clone(),
+            output_file: output_file(tool_call_id),
             notification_handle: ToolNotificationHandle::noop(),
             tool_call_id: tool_call_id.to_string(),
+            model_call_id: model_call_id.map(str::to_owned),
             display_command: None,
             // Not auto-backgroundable: must be backgrounded on demand, never killed.
             auto_background_on_timeout: false,
@@ -3674,30 +3689,42 @@ mod tests {
             description: None,
         };
 
-        let run_backend = backend.clone();
-        let run = tokio::spawn(async move { run_backend.run(request).await });
+        let runs = [
+            request(tool_call_id, Some("call_0")),
+            request(kept_id, None),
+        ]
+        .map(|request| {
+            let run_backend = backend.clone();
+            tokio::spawn(async move { run_backend.run(request).await })
+        });
 
         tokio::time::sleep(Duration::from_millis(500)).await;
 
-        let backgrounded = backend.background_foreground_commands(None).await;
+        let mut backgrounded: Vec<(String, String)> = backend
+            .background_foreground_commands(None)
+            .await
+            .into_iter()
+            .map(|task| (task.tool_call_id, task.model_call_id))
+            .collect();
+        backgrounded.sort();
+        assert_eq!(
+            vec![
+                (tool_call_id.to_owned(), "call_0".to_owned()),
+                (kept_id.to_owned(), kept_id.to_owned()),
+            ],
+            backgrounded,
+            "each running command was backgrounded, under the model's call id or its own"
+        );
 
-        assert_eq!(
-            backgrounded.len(),
-            1,
-            "the running command was backgrounded"
-        );
-        assert_eq!(
-            backgrounded.first().map(|t| t.tool_call_id.as_str()),
-            Some(tool_call_id)
-        );
-
-        let result = run.await.unwrap().unwrap();
-        assert_eq!(
-            result.signal.as_deref(),
-            Some("backgrounded"),
-            "run must return a backgrounded signal, got {:?}",
-            result.signal
-        );
+        for run in runs {
+            let result = run.await.unwrap().unwrap();
+            assert_eq!(
+                result.signal.as_deref(),
+                Some("backgrounded"),
+                "run must return a backgrounded signal, got {:?}",
+                result.signal
+            );
+        }
 
         let snapshot = backend
             .get_task(tool_call_id)
@@ -3716,8 +3743,10 @@ mod tests {
             "no foreground commands remain after backgrounding"
         );
 
-        let _ = backend.kill_task(tool_call_id).await;
-        let _ = tokio::fs::remove_file(&output_file).await;
+        for id in [tool_call_id, kept_id] {
+            let _ = backend.kill_task(id).await;
+            let _ = tokio::fs::remove_file(output_file(id)).await;
+        }
     }
 
     #[tokio::test]
@@ -3739,6 +3768,7 @@ mod tests {
             output_file: output_file.clone(),
             notification_handle: ToolNotificationHandle::noop(),
             tool_call_id: tool_call_id.to_string(),
+            model_call_id: None,
             display_command: None,
             auto_background_on_timeout: true,
             foreground_block_budget: None,
@@ -3801,6 +3831,7 @@ mod tests {
             output_file: output_file.clone(),
             notification_handle: ToolNotificationHandle::noop(),
             tool_call_id: "test-fg-budget-skip".to_string(),
+            model_call_id: None,
             display_command: None,
             auto_background_on_timeout: false,
             foreground_block_budget: None,
@@ -3843,6 +3874,7 @@ mod tests {
             output_file: output_file.clone(),
             notification_handle: ToolNotificationHandle::noop(),
             tool_call_id: tool_call_id.to_string(),
+            model_call_id: None,
             display_command: None,
             auto_background_on_timeout: true,
             foreground_block_budget: Some(Duration::from_millis(300)),
@@ -3892,6 +3924,7 @@ mod tests {
             output_file: output_file.clone(),
             notification_handle: ToolNotificationHandle::noop(),
             tool_call_id: tool_call_id.to_string(),
+            model_call_id: None,
             display_command: None,
             auto_background_on_timeout: true,
             foreground_block_budget: Some(Duration::MAX),
@@ -3939,6 +3972,7 @@ mod tests {
             output_file: output_file.clone(),
             notification_handle: ToolNotificationHandle::noop(),
             tool_call_id: "test-size".to_string(),
+            model_call_id: None,
             display_command: None,
             auto_background_on_timeout: false,
             foreground_block_budget: None,
@@ -3985,6 +4019,7 @@ mod tests {
             output_file: output_file.clone(),
             notification_handle: ToolNotificationHandle::noop(),
             tool_call_id: "test-bg".to_string(),
+            model_call_id: None,
             display_command: None,
             auto_background_on_timeout: false,
             foreground_block_budget: None,
@@ -4023,6 +4058,7 @@ mod tests {
             output_file: output_file.clone(),
             notification_handle: ToolNotificationHandle::noop(),
             tool_call_id: "test-kill".to_string(),
+            model_call_id: None,
             display_command: None,
             auto_background_on_timeout: false,
             foreground_block_budget: None,
@@ -4056,6 +4092,7 @@ mod tests {
             output_file: tmp.path().join("output.log"),
             notification_handle: handle,
             tool_call_id: "test-call-123".to_string(),
+            model_call_id: None,
             display_command: None,
             auto_background_on_timeout: false,
             foreground_block_budget: None,
@@ -4124,6 +4161,7 @@ mod tests {
             output_file: tmp.path().join("output.log"),
             notification_handle: handle,
             tool_call_id: "trunc-call".to_string(),
+            model_call_id: None,
             display_command: None,
             auto_background_on_timeout: false,
             foreground_block_budget: None,
@@ -4187,6 +4225,7 @@ mod tests {
             output_file: output_file.clone(),
             notification_handle: ToolNotificationHandle::noop(),
             tool_call_id: "cap-test".to_string(),
+            model_call_id: None,
             display_command: None,
             auto_background_on_timeout: false,
             foreground_block_budget: None,
@@ -4221,6 +4260,7 @@ mod tests {
             output_file: output_file.clone(),
             notification_handle: ToolNotificationHandle::noop(),
             tool_call_id: "trunc-exit-test".to_string(),
+            model_call_id: None,
             display_command: None,
             auto_background_on_timeout: false,
             foreground_block_budget: None,
@@ -4254,6 +4294,7 @@ mod tests {
             output_file: tmp.path().join("output.log"),
             notification_handle: ToolNotificationHandle::noop(),
             tool_call_id: "test-call".to_string(),
+            model_call_id: None,
             display_command: None,
             auto_background_on_timeout: false,
             foreground_block_budget: None,
@@ -4284,6 +4325,7 @@ mod tests {
             output_file: tmp.path().join("output.log"),
             notification_handle: handle,
             tool_call_id: "unique-id-abc".to_string(),
+            model_call_id: None,
             display_command: None,
             auto_background_on_timeout: false,
             foreground_block_budget: None,
@@ -4323,6 +4365,7 @@ mod tests {
             output_file: tmp.path().join("output.log"),
             notification_handle: handle,
             tool_call_id: "test-idle".to_string(),
+            model_call_id: None,
             display_command: None,
             auto_background_on_timeout: false,
             foreground_block_budget: None,
@@ -4363,6 +4406,7 @@ mod tests {
             output_file: tmp.path().join("timeout-test.out"),
             notification_handle: ToolNotificationHandle::noop(),
             tool_call_id: "test-timeout-graceful".to_string(),
+            model_call_id: None,
             display_command: None,
             auto_background_on_timeout: false,
             foreground_block_budget: None,
@@ -4392,6 +4436,7 @@ mod tests {
             output_file: tmp.path().join("timeout-output.out"),
             notification_handle: ToolNotificationHandle::noop(),
             tool_call_id: "test-timeout-output".to_string(),
+            model_call_id: None,
             display_command: None,
             auto_background_on_timeout: false,
             foreground_block_budget: None,
@@ -4425,6 +4470,7 @@ mod tests {
             )),
             notification_handle: ToolNotificationHandle::noop(),
             tool_call_id: "test-drain-timeout".to_string(),
+            model_call_id: None,
             display_command: None,
             auto_background_on_timeout: false,
             foreground_block_budget: None,

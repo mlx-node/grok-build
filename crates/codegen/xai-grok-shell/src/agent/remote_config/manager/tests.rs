@@ -424,6 +424,168 @@ fn model_show_model_fingerprint_reads_catalog_flag() {
     assert!(mgr.model_show_model_fingerprint("enterprise-key"));
 }
 #[test]
+fn route_takes_no_images_reads_rows_for_the_wire_model_and_base_url() {
+    let mgr = test_manager();
+    let row = |model: &str, base_url: &str, supports_images: Option<bool>| {
+        let mut entry = make_model_entry(model);
+        entry.info.base_url = base_url.to_string();
+        entry.info.supports_images = supports_images;
+        entry.info.supports_images_route = Some(base_url.to_string());
+        entry
+    };
+    mgr.insert_test_entry("text-key", row("text-slug", "http://a/v1", Some(false)));
+    mgr.insert_test_entry(
+        "vision-model",
+        row("vision-model", "http://a/v1", Some(true)),
+    );
+    mgr.insert_test_entry("silent-model", row("silent-model", "http://a/v1", None));
+    mgr.insert_test_entry("shared-a", row("shared", "http://a/v1", Some(false)));
+    mgr.insert_test_entry("shared-b", row("shared", "http://b/v1", Some(true)));
+    assert!(
+        mgr.route_takes_no_images("text-slug", "http://a/v1/"),
+        "the wire name on its own base URL reads the row's flag"
+    );
+    assert!(
+        !mgr.route_takes_no_images("text-key", "http://a/v1"),
+        "a catalog key is not a wire name"
+    );
+    assert!(!mgr.route_takes_no_images("vision-model", "http://a/v1"));
+    assert!(!mgr.route_takes_no_images("silent-model", "http://a/v1"));
+    assert!(!mgr.route_takes_no_images("missing-model", "http://a/v1"));
+    assert!(
+        !mgr.route_takes_no_images("text-slug", "http://b/v1"),
+        "another endpoint is another route"
+    );
+    assert!(mgr.route_takes_no_images("shared", "http://a/v1"));
+    assert!(!mgr.route_takes_no_images("shared", "http://b/v1"));
+}
+#[test]
+#[serial]
+fn an_api_base_url_override_keeps_the_text_only_flag_where_requests_still_go_to_base_url() {
+    let mgr = test_manager();
+    let mut listed = make_model_entry("text-slug");
+    listed.info.base_url = "http://listed/v1".to_owned();
+    listed.info.supports_images = Some(false);
+    listed.info.supports_images_route = Some("http://listed/v1".to_owned());
+    listed.env_key = Some(config::EnvKeys::single("R9_TEXT_MODEL_KEY"));
+    let entry = config::ConfigModelOverride {
+        api_base_url: Some("http://api-key/v1".to_owned()),
+        ..Default::default()
+    }
+    .apply(
+        "text-key",
+        Some(listed),
+        &config::EndpointsConfig::default(),
+    );
+    mgr.insert_test_entry("text-key", entry.clone());
+    let _xai_key = EnvGuard::set("XAI_API_KEY", "env-key");
+
+    let model_key = EnvGuard::set("R9_TEXT_MODEL_KEY", "model-key");
+    let to_base_url = resolve_credentials(&entry, None).base_url;
+    assert_eq!(
+        "http://listed/v1", to_base_url,
+        "a per-model key sends to base_url"
+    );
+    assert!(
+        mgr.route_takes_no_images("text-slug", &to_base_url),
+        "the listed route keeps its text-only flag"
+    );
+    drop(model_key);
+
+    let to_api_base_url = resolve_credentials(&entry, None).base_url;
+    assert_eq!(
+        "http://api-key/v1", to_api_base_url,
+        "the API-key fallback sends to api_base_url"
+    );
+    assert!(
+        !mgr.route_takes_no_images("text-slug", &to_api_base_url),
+        "no row lists that URL, so it is unknown"
+    );
+}
+/// A `[model.<key>]` override keeps the listed text-only flag on its listed route: the request the row sends reads it
+/// when it goes to that route, in either query spelling, and reads unknown anywhere else.
+#[test]
+fn a_same_route_override_keeps_the_text_only_flag_in_either_query_spelling() {
+    let listed = || {
+        let mut row = make_model_entry("text-slug");
+        row.info.base_url = "http://gw/v1?route=text".to_owned();
+        row.info.supports_images = Some(false);
+        row.info.supports_images_route = Some("http://gw/v1?route=text".to_owned());
+        row.api_key = Some("model-key".to_owned());
+        IndexMap::from([("text-key".to_owned(), row)])
+    };
+    for (spelling, table, keeps) in [
+        (
+            "query in query_params",
+            "base_url = \"http://gw/v1\"\nquery_params = { route = \"text\" }",
+            true,
+        ),
+        (
+            "query in base_url",
+            "base_url = \"http://gw/v1/?route=text\"",
+            true,
+        ),
+        ("no query", "base_url = \"http://gw/v1\"", false),
+        (
+            "another query",
+            "base_url = \"http://gw/v1\"\nquery_params = { route = \"vision\" }",
+            false,
+        ),
+    ] {
+        let cfg = config_from_toml(&format!("[model.\"text-key\"]\n{table}"));
+        let row = resolve_model_catalog(&cfg, Some(listed()))["text-key"].clone();
+        assert_eq!(
+            (
+                row.info.supports_images,
+                row.info.supports_images_route.as_deref()
+            ),
+            (Some(false), Some("http://gw/v1?route=text")),
+            "{spelling}: the flag stays with the route it was listed for"
+        );
+        let mgr = test_manager();
+        mgr.insert_test_entry("text-key", row.clone());
+        let sampling = sampling_config_for_model(
+            &row,
+            resolve_credentials(&row, None),
+            None,
+            None,
+            None,
+            None,
+        );
+        let sends_to =
+            xai_grok_sampler::request_base_url(&sampling.base_url, &sampling.query_params);
+        assert_eq!(
+            mgr.route_takes_no_images("text-slug", &sends_to),
+            keeps,
+            "{spelling}: {sends_to}"
+        );
+    }
+}
+/// An mlx-node row's `extra_body` effort speaks for the URL whose list it came from, query included, in any spelling.
+#[test]
+fn the_extra_body_effort_reads_the_listed_url_query_included() {
+    let mgr = test_manager();
+    let row = |listed_at: &str| {
+        let mut entry = make_model_entry("mlx-row");
+        entry.info.extra_body_reasoning_effort = true;
+        entry.info.discovery_base_url = Some(listed_at.to_owned());
+        entry
+    };
+    mgr.insert_test_entry("mlx-row", row("http://gw/v1?route=text"));
+    assert!(mgr.reads_extra_body_effort("mlx-row", "http://gw/v1?route=text"));
+    assert!(
+        mgr.reads_extra_body_effort("mlx-row", "http://gw/v1/?route=text"),
+        "the same URL with a slash before its query"
+    );
+    assert!(!mgr.reads_extra_body_effort("mlx-row", "http://gw/v1"));
+    mgr.insert_test_entry("mlx-row", row("http://gw/v1/"));
+    assert!(mgr.reads_extra_body_effort("mlx-row", "http://gw/v1"));
+    assert!(
+        !mgr.reads_extra_body_effort("mlx-row", "http://gw/v1?route=text"),
+        "a list read without the query says nothing of the query's route"
+    );
+}
+#[test]
 fn reasoning_effort_helpers_resolve_wire_name_to_catalog_key() {
     let mgr = test_manager();
     let mut custom = make_model_entry("enterprise-slug");

@@ -55,6 +55,12 @@ pub(super) async fn dispatch_observed(
     );
     ctx.insert(origin);
     ctx.insert(slot);
+    ctx.insert(xai_grok_tools::types::tool_call_origin::ModelCallId(
+        prepared.call_id.clone(),
+    ));
+    if let Some(binding) = &prepared.mcp_binding {
+        ctx.insert(binding.registration.clone());
+    }
     workspace_ops
         .call_tool_with_context(
             &prepared.tool_name,

@@ -1292,6 +1292,9 @@ async fn resumed_child_reports_only_its_own_counts() {
             let workdir = tempfile::TempDir::new().expect("workdir");
             std::fs::write(workdir.path().join("AGENTS.md"), "Keep answers short.\n")
                 .expect("project instructions");
+            // AGENTS.md loads only in a trusted folder. A #[serial] trust test that sets
+            // GROK_TEST_VERSION turns the gate on for the whole process, so pin the verdict.
+            crate::agent::folder_trust::record_for_test(workdir.path(), true);
             let notes = workdir.path().join("notes.txt");
             std::fs::write(&notes, "probe notes\n").expect("notes");
             let read_notes = || {

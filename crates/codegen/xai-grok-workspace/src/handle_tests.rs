@@ -111,6 +111,7 @@ pub(crate) fn terminal_run_request(
         output_file: out_dir.join(format!("{tool_call_id}.out")),
         notification_handle: xai_grok_tools::notification::ToolNotificationHandle::noop(),
         tool_call_id: tool_call_id.to_string(),
+        model_call_id: None,
         display_command: None,
         auto_background_on_timeout: false,
         foreground_block_budget: None,

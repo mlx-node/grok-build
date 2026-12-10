@@ -41,7 +41,7 @@ fn prompt_mode_from_session_mode_id_uses_acp_session_mode() {
     );
     assert_eq!(
         PromptMode::Agent,
-        prompt_mode_from_session_mode_id(&acp::SessionModeId::new("browser_use"))
+        prompt_mode_from_session_mode_id(&acp::SessionModeId::new("custom_mode"))
     );
 }
 fn fn_def(name: &str) -> ToolDefinition {

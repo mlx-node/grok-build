@@ -640,7 +640,7 @@ impl xai_tool_runtime::Tool for TaskTool {
             owner: SubagentOwner::Task,
             cancel_token: child_cancellation,
             spawn_root: SpawnRootSpan::new(spawn_root_span),
-            tool_call_id: Some(ctx.call_id.as_str().to_owned()),
+            tool_call_id: Some(crate::types::tool_call_origin::ModelCallId::of(&ctx)),
         };
 
         // 4. Background mode: await registration (pending/queued), not the

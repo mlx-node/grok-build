@@ -622,6 +622,7 @@ impl SessionActor {
             // The sampler sends the opt-in header itself when this is set.
             doom_loop_recovery: self.doom_loop_recovery,
             extra_body_effort_gate: Some(self.models_manager.extra_body_effort_gate()),
+            image_gate: Some(self.models_manager.image_gate()),
             header_injector: Some(std::sync::Arc::new(TraceContextInjector)),
         }
     }

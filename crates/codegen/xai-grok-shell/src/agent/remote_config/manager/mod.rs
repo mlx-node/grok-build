@@ -528,17 +528,18 @@ impl ModelsManager {
         .unwrap_or(false)
     }
 
-    /// mlx-node fork: whether `base_url` reads the effort of a Messages request for `model` from `extra_body.reasoning_effort`.
-    /// Only when `base_url` itself listed `model` as an mlx-node engine row with levels; any other endpoint answers 400 to the field.
-    pub(crate) fn reads_extra_body_effort(&self, model: &str, base_url: &str) -> bool {
-        let base_url = base_url.trim_end_matches('/');
+    /// mlx-node fork: whether `url` reads the effort of a Messages request for `model` from `extra_body.reasoning_effort`.
+    /// Only when `url` itself, query included, served the list (after redirects) that names `model` as an mlx-node
+    /// engine row with levels; any other endpoint answers 400 to the field.
+    pub(crate) fn reads_extra_body_effort(&self, model: &str, url: &str) -> bool {
+        let url = config::route_key(url);
         self.inner.catalog.read().models.values().any(|e| {
             e.info.extra_body_reasoning_effort
                 && e.info.has_model_id(model)
                 && e.info
                     .discovery_base_url
                     .as_deref()
-                    .is_some_and(|listed_at| listed_at.trim_end_matches('/') == base_url)
+                    .is_some_and(|listed_at| config::route_key(listed_at) == url)
         })
     }
 
@@ -638,6 +639,32 @@ impl ModelsManager {
     pub(crate) fn model_show_model_fingerprint(&self, model_id: &str) -> bool {
         self.with_catalog_entry(model_id, |e| e.info().show_model_fingerprint)
             .unwrap_or(false)
+    }
+
+    /// Whether every catalog row whose image flag speaks for `model` (a wire name) at `url`, the URL the request goes
+    /// to with every override applied, says it takes no images. No such row, or a silent one, keeps images flowing.
+    /// A flag speaks only for its [`config::ModelInfo::supports_images_route`], so a row's `api_base_url`, or a query
+    /// its settings add or change, reads unknown unless that URL is the one the list spoke for.
+    pub(crate) fn route_takes_no_images(&self, model: &str, url: &str) -> bool {
+        let url = config::route_key(url);
+        let cat = self.inner.catalog.read();
+        let mut rows = cat
+            .models
+            .values()
+            .filter(|e| {
+                e.info().has_model_id(model)
+                    && e.info()
+                        .supports_images_route
+                        .as_deref()
+                        .is_some_and(|listed_for| config::route_key(listed_for) == url)
+            })
+            .peekable();
+        rows.peek().is_some() && rows.all(|e| e.info().supports_images == Some(false))
+    }
+
+    /// [`Self::route_takes_no_images`] against this catalog as it is when each request leaves.
+    pub(crate) fn image_gate(&self) -> xai_grok_sampler::SharedImageGate {
+        Arc::new(CatalogImageGate(self.clone()))
     }
 
     pub(crate) fn prompt_suggest_model_pin(&self) -> crate::config::PromptSuggestModelPin {
@@ -1174,8 +1201,22 @@ impl std::fmt::Debug for CatalogExtraBodyEffortGate {
 }
 
 impl xai_grok_sampler::ExtraBodyEffortGate for CatalogExtraBodyEffortGate {
-    fn reads_extra_body_effort(&self, model: &str, base_url: &str) -> bool {
-        self.0.reads_extra_body_effort(model, base_url)
+    fn reads_extra_body_effort(&self, model: &str, url: &str) -> bool {
+        self.0.reads_extra_body_effort(model, url)
+    }
+}
+
+struct CatalogImageGate(ModelsManager);
+
+impl std::fmt::Debug for CatalogImageGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CatalogImageGate")
+    }
+}
+
+impl xai_grok_sampler::ImageGate for CatalogImageGate {
+    fn takes_no_images(&self, model: &str, url: &str) -> bool {
+        self.0.route_takes_no_images(model, url)
     }
 }
 

@@ -1046,21 +1046,28 @@ impl acp::Agent for MvpAgent {
         args: acp::SetSessionModeRequest,
     ) -> Result<acp::SetSessionModeResponse, acp::Error> {
         tracing::info!("Received set session mode request {args:?}");
-        let handle = self.session_handle_waiting_for_load(&args.session_id).await;
-        let (tx, rx) = oneshot::channel();
-        if let Some(handle) = handle {
-            let _ = handle
-                .cmd_tx
-                .send(SessionCommand::SessionMode {
-                    session_mode: args.mode_id,
-                    responds_to: tx,
-                });
+        if let Some(retired) = xai_grok_agent::config::retired_builtin_agent_name(
+            args.mode_id.0.as_ref(),
+        ) && matches!(retired, "browser-use" | "browser_use")
+        {
+            return Err(
+                acp::Error::invalid_params().data(Self::retired_builtin_agent_error(retired)),
+            );
         }
-        let _ = rx
+        let handle = self
+            .session_handle_waiting_for_load(&args.session_id)
             .await
-            .map_err(|_| {
-                acp::Error::internal_error().data("response to set session failed")
-            })?;
+            .ok_or_else(|| acp::Error::invalid_params().data("unknown session id"))?;
+        let (tx, rx) = oneshot::channel();
+        let _ = handle
+            .cmd_tx
+            .send(SessionCommand::SessionMode {
+                session_mode: args.mode_id,
+                responds_to: tx,
+            });
+        rx.await.map_err(|_| {
+            acp::Error::internal_error().data("response to set session failed")
+        })??;
         Ok(acp::SetSessionModeResponse::new())
     }
     async fn set_session_model(

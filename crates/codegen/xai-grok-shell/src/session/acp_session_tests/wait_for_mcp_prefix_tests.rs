@@ -498,6 +498,54 @@ async fn absent_inputs_omit_the_status_block() {
         .await;
 }
 
+/// A plan agent puts AGENTS.md into `<rules>` of the first message, and no browser rule rides along.
+#[tokio::test(flavor = "current_thread")]
+async fn plan_agent_prefix_has_agents_md_rules_and_no_browser_rule() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gw_tx, _gw_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (persist_tx, _persist_rx) = tokio::sync::mpsc::unbounded_channel();
+            let actor = create_test_actor(100, 256_000, 80, gw_tx, persist_tx).await;
+            let tool_bridge = actor.agent.borrow().tool_bridge().clone();
+            let prompt_context = xai_grok_agent::PromptContext {
+                agents_md_files: vec![xai_grok_agent::prompt::agents_md::AgentConfigFile {
+                    file_name: "AGENTS.md".to_string(),
+                    file_path: "/repo/AGENTS.md".to_string(),
+                    content: "# XYZZY_AGENTS_MD_MARKER".to_string(),
+                    source: Default::default(),
+                }],
+                ..Default::default()
+            };
+            actor.agent.replace(xai_grok_agent::Agent::new(
+                xai_grok_agent::AgentDefinition::grok_build_plan(),
+                prompt_context,
+                String::new(),
+                tool_bridge,
+                xai_grok_agent::ReminderPolicy::default(),
+                xai_grok_agent::CompactionPolicy::default(),
+                vec![],
+                false,
+            ));
+
+            let prefix = actor.build_user_message_prefix().await;
+
+            let rules = prefix
+                .find("<rules>")
+                .map(|start| &prefix[start..])
+                .unwrap_or_else(|| panic!("plan agent prefix must carry <rules>, got: {prefix}"));
+            assert!(
+                rules.contains("XYZZY_AGENTS_MD_MARKER"),
+                "AGENTS.md must be in <rules>, got: {prefix}"
+            );
+            assert!(
+                !prefix.contains("verify your work in the browser"),
+                "the browser rule is the app's to send, got: {prefix}"
+            );
+        })
+        .await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn discovered_repo_root_omits_the_status_block() {
     use crate::session::repo_status_prefix::discover_vcs_root;

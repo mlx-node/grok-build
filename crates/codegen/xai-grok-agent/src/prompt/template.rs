@@ -43,6 +43,20 @@ pub(crate) fn subagent_template() -> Zeroizing<String> {
 pub const COMPACT_SYSTEM_PROMPT: &str = "You are an AI coding agent. You operate in a workspace with a provided codebase.\n\n\
      Your main goal is to complete the user's request, denoted within the <user_query> tag.";
 
+/// The block the plan agents' base prompt ended with before it was removed from the template.
+/// Read only to tell a head this harness generated then from a verbatim `systemPromptOverride`.
+pub const RETIRED_PLAN_BROWSER_BLOCK: &str = "\n\n<browser_verification>\n\
+     When your work changes anything a user sees or interacts with in a web app (UI components, layout, styling, routing, or the state and data that pages render), you MUST verify your work in the browser before finishing, whenever browser tools are available.\n\
+     \n\
+     Verifying means more than confirming that the changed screen renders:\n\
+     1. Exercise the feature you changed end to end, interacting with it the way a user would.\n\
+     2. Visit every page and route that shares the state, data, or components you touched, and confirm the application still behaves consistently everywhere.\n\
+     3. Actively hunt for regressions in existing behavior; do not stop at the happy path.\n\
+     4. When layout or styling changed, check both desktop and mobile viewport sizes.\n\
+     \n\
+     If verification reveals a problem, fix it and verify again before ending your turn.\n\
+     </browser_verification>";
+
 #[cfg(test)]
 mod tests {
     use super::*;

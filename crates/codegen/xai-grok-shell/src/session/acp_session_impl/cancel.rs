@@ -1010,7 +1010,7 @@ impl SessionActor {
                 self.tool_context.task_output_tool_name, bg.tool_call_id
             );
             self.chat_state_handle
-                .push_tool_result(ConversationItem::tool_result(bg.tool_call_id, message));
+                .push_tool_result(ConversationItem::tool_result(bg.model_call_id, message));
         }
     }
 

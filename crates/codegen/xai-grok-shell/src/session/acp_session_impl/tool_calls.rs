@@ -29,6 +29,22 @@ struct ValidatedRewrite {
     updated_json: serde_json::Value,
     hook_name: String,
 }
+/// An ask on the arguments before MCP coercion still counts: its askers come first, the last ask leads.
+fn join_hook_asks(before: Option<HookAsk>, after: Option<HookAsk>) -> Option<HookAsk> {
+    let Some(before) = before else {
+        return after;
+    };
+    let Some(after) = after else {
+        return Some(before);
+    };
+    let mut earlier_askers = before.earlier_askers;
+    earlier_askers.push(before.hook_name);
+    earlier_askers.extend(after.earlier_askers);
+    Some(HookAsk {
+        earlier_askers,
+        ..after
+    })
+}
 /// Whether a tool name is an MCP `create_pull_request` (qualified `server__create_pull_request` or bare).
 fn is_mcp_create_pull_request(tool_name: &str) -> bool {
     match crate::session::mcp_servers::parse_mcp_tool_name(tool_name) {
@@ -530,6 +546,26 @@ impl SessionActor {
         if mcp_surface_requested {
             self.retry_unreachable_servers().await;
         }
+        // The MCP tool rechecks the entry when it runs; an owner change that keeps the entry keeps its client.
+        let mut bound = Vec::with_capacity(approved.len());
+        for prepared in approved {
+            if let Some(binding) = &prepared.mcp_binding
+                && !self.mcp_binding_holds(binding).await
+            {
+                self.handle_tool_not_executed(
+                    &prepared.call_id,
+                    &prepared.tool_call_id,
+                    crate::session::mcp_servers::server_changed_message(
+                        &binding.registration.server,
+                    ),
+                )
+                .await?;
+                self.events.tool_finished();
+                continue;
+            }
+            bound.push(prepared);
+        }
+        let approved = bound;
         let dispatch_cwd = self.tool_context.cwd.to_path_buf();
         let lock_args: Vec<_> = {
             let toolset = self.agent.borrow().tool_bridge().toolset();
@@ -1169,8 +1205,16 @@ impl SessionActor {
                         )
                         .await?));
                 }
-                HookDecision::Ask { reason, hook_name } => {
-                    gate.hook_ask = Some(HookAsk { hook_name, reason });
+                HookDecision::Ask {
+                    reason,
+                    hook_name,
+                    earlier_askers,
+                } => {
+                    gate.hook_ask = Some(HookAsk {
+                        hook_name,
+                        reason,
+                        earlier_askers,
+                    });
                 }
                 HookDecision::Defer { hook_name } => {
                     tracing::warn!(
@@ -1283,7 +1327,11 @@ impl SessionActor {
         deferred_followups: &mut Vec<ConversationItem>,
         requested_model: Option<&str>,
     ) -> Result<Result<PreparedToolCall, ToolLoop>, acp::Error> {
-        let tool_call_id = acp::ToolCallId::new(Arc::from(call.id.clone()));
+        // The client binds a grant to this id, and dispatch sends it on. The tool result and every hook
+        // payload keep `call.id`: the next model request pairs the call as the provider sent it, and a
+        // hook pairs one call's events by it.
+        let live_tool_call_id = Arc::new(self.live_tool_call_ids.claim(&call.id));
+        let tool_call_id = live_tool_call_id.tool_call_id();
         let model_id = crate::session::telemetry::requested_model_snapshot(requested_model);
         let model_id_str = model_id.as_deref().unwrap_or("");
         tracing::info!(
@@ -1531,7 +1579,7 @@ impl SessionActor {
                 Ok(gate) => gate,
                 Err(blocked) => return Ok(Err(blocked)),
             };
-            hook_ask = gate.hook_ask;
+            hook_ask = join_hook_asks(hook_ask, gate.hook_ask);
             hook_additional_context = gate.additional_context;
             if let Some(rewrite) = gate.rewrite {
                 let sent_coerced_value = rewrite.raw_input == raw_input;
@@ -1572,6 +1620,13 @@ impl SessionActor {
                 .await?;
             return Ok(Err(ToolLoop::Continue));
         }
+        let mcp_binding = self
+            .mcp_call_binding(
+                &tool_input
+                    .dispatch_target_name()
+                    .unwrap_or_else(|| call.function.name.clone()),
+            )
+            .await;
         let plan_file_auto_approve = match &access_kind {
             AccessKind::Edit(path) if hook_ask.is_none() => self
                 .plan_mode
@@ -1699,7 +1754,7 @@ impl SessionActor {
                         xai_grok_hooks::event::HookEventName::PermissionDenied,
                         xai_grok_hooks::event::HookPayload::PermissionDenied {
                             tool_name: resolved_tool_name.clone(),
-                            tool_use_id: tool_call_id.to_string(),
+                            tool_use_id: call.id.clone(),
                             tool_input: tool_input_value,
                             tool_input_truncated,
                         },
@@ -1905,6 +1960,7 @@ impl SessionActor {
         let prepared = PreparedToolCall {
             call_id: call.id.clone(),
             tool_call_id,
+            _live_tool_call_id: live_tool_call_id,
             tool_name: call.function.name.clone(),
             raw_arguments: arguments.authored_json,
             mcp_file: arguments.file,
@@ -1919,6 +1975,7 @@ impl SessionActor {
             is_read_only,
             rewriting_hook,
             additional_context: hook_additional_context,
+            mcp_binding,
         };
         Ok(Ok(prepared))
     }

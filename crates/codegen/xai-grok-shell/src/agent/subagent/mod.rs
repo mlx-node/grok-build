@@ -323,11 +323,14 @@ pub(crate) struct SubagentSpawnContext {
     /// `None` when the model is not in the catalog.
     pub parent_model_agent_type: Option<String>,
     pub allowed_subagent_types: Option<Vec<String>>,
-    /// Parent's MCP server configs for resolving named references in agent mcpServers. NOTE: This is a snapshot from `SessionHandle` (populated at spawn_session_actor time).
-    /// Servers added later via `UpdateMcpServers` (managed MCPs, plugin reload) will not appear here. Named references only resolve against the initial config.
+    /// Parent's MCP server configs for resolving named references in agent mcpServers, as its actor held them at spawn.
+    /// Set with `client_mcp_names` and `parent_mcp_pool` by [`Self::inherit_parent_mcp`].
     pub parent_mcp_configs: Vec<xai_acp_lib::acp::McpServer>,
+    /// The server names the ACP client sent to the root session. The child's agent file cannot take them.
+    pub client_mcp_names: Vec<String>,
     /// Parent's managed MCP state handle (Arc-shared, no re-fetch).
     pub managed_mcp_state: crate::session::managed_mcp::ManagedMcpStateHandle,
+    pub live_tool_call_ids: crate::session::live_tool_call_ids::LiveToolCallIds,
     /// Snapshot of the parent session's MCP client pool at spawn time.
     pub parent_mcp_pool: Option<crate::session::mcp_servers::SharedMcpPool>,
     /// Exact parent tool schema, paired with its selection mode, for verbatim non-workflow forks.
@@ -361,6 +364,21 @@ const _: () = {
     assert_send::<SubagentSpawnContext>()
 };
 impl SubagentSpawnContext {
+    /// Fills the parent's MCP servers, client names and pool from one reply of the parent's actor.
+    /// A handle's own fields would not do: `x.ai/session/update_mcp_servers` sets them before the actor applies the update.
+    /// `false` when the actor is gone.
+    pub(crate) async fn inherit_parent_mcp(
+        &mut self,
+        parent: &crate::session::SessionHandle,
+    ) -> bool {
+        let Some(snapshot) = parent.snapshot_parent_mcp().await else {
+            return false;
+        };
+        self.parent_mcp_configs = snapshot.configs;
+        self.client_mcp_names = snapshot.client_names;
+        self.parent_mcp_pool = snapshot.pool;
+        true
+    }
     /// Resolve `auto_compact_threshold_percent` for the subagent's actual model id, picked by `resolve_subagent_sampling_config`, not the parent's.
     /// Walks the same precedence as the main session's resolver: env > user [model.<id>] > user [session] > GB per-model > GB global > 85.
     /// The GB per-model tier is read from `available_models` (the same catalog used to pick the subagent's `SamplerConfig`). User TOML and GB global tiers are sourced from the parent's snapshot captured at spawn-context build time.
@@ -774,6 +792,7 @@ async fn read_parent_sampling_config(
                     .model_compaction_at_tokens(catalog_model_id.0.as_ref()),
                 doom_loop_recovery: ctx.sampling_config.doom_loop_recovery,
                 extra_body_effort_gate: Some(ctx.models_manager.extra_body_effort_gate()),
+                image_gate: None,
                 header_injector: ctx.sampling_config.header_injector.clone(),
             };
             let model_id = ctx.model_id.clone();

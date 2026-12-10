@@ -278,19 +278,25 @@ async fn dispatch_sequential_gate(
 struct PendingAsk {
     hook_name: String,
     reason: Option<String>,
+    earlier_askers: Vec<String>,
 }
 
 fn record_ask(pending: &mut Option<PendingAsk>, hook_name: &str, reason: Option<String>) {
-    if let Some(replaced) = pending.replace(PendingAsk {
-        hook_name: hook_name.to_string(),
-        reason,
-    }) {
+    let mut earlier_askers = Vec::new();
+    if let Some(replaced) = pending.take() {
         tracing::warn!(
             hook_name,
             replaced_hook = %replaced.hook_name,
             "a later ask replaced an earlier one"
         );
+        earlier_askers = replaced.earlier_askers;
+        earlier_askers.push(replaced.hook_name);
     }
+    *pending = Some(PendingAsk {
+        hook_name: hook_name.to_string(),
+        reason,
+        earlier_askers,
+    });
 }
 
 fn record_additional_context(context: &mut Vec<AdditionalContext>, hook_name: &str, text: String) {
@@ -337,6 +343,7 @@ pub async fn dispatch_pre_tool_use(
             (Some(ask), _) => HookDecision::Ask {
                 hook_name: ask.hook_name,
                 reason: ask.reason,
+                earlier_askers: ask.earlier_askers,
             },
             (None, Some(hook_name)) => HookDecision::Defer { hook_name },
             (None, None) => HookDecision::Allow,
@@ -1370,6 +1377,41 @@ mod tests {
                 result.decision
             );
         }
+    }
+
+    #[tokio::test]
+    async fn every_ask_is_named_in_order_and_the_last_one_leads() {
+        let ask = |name: &str, reason: &str| {
+            make_command_spec(
+                name,
+                None,
+                true,
+                &format!(
+                    r#"echo '{{"hookSpecificOutput":{{"permissionDecision":"ask","permissionDecisionReason":"{reason}"}}}}'"#
+                ),
+            )
+        };
+        let allow = make_command_spec("allower", None, true, "echo '{\"decision\":\"allow\"}'");
+        let registry = registry_from_specs(vec![
+            ask("first", "one"),
+            allow,
+            ask("second", "two"),
+            ask("third", "three"),
+        ]);
+        let result = dispatch_pre_tool_use(
+            &registry,
+            &pre_tool_use_envelope("run_terminal_cmd"),
+            &run_ctx(),
+        )
+        .await;
+        assert_eq!(
+            result.decision,
+            HookDecision::Ask {
+                hook_name: "third".to_owned(),
+                reason: Some("three".to_owned()),
+                earlier_askers: vec!["first".to_owned(), "second".to_owned()],
+            }
+        );
     }
 
     #[tokio::test]

@@ -72,10 +72,6 @@ pub struct SessionHandle {
     pub emit_local_background_tasks: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Status-line and live user-echo gates. Shared with [`super::notifications::NotificationSender`].
     pub(crate) client_caps: super::notifications::SessionClientCaps,
-    /// Admitted MCP servers (disk, client, and the current agent.md overlay).
-    /// Shared with the actor's `McpState`: config commits publish here, and forks
-    /// snapshot the cell so they see the current seat's servers and headers.
-    pub mcp_servers: super::mcp_servers::AdmittedMcpServers,
     /// Client-provided MCP servers as admitted by the vendor `mcps` kill-switch, before merging with disk/plugin/managed servers.
     /// Writers assign this through `with_resident_mut` before enqueue. The actor keeps its own copy, updated from `UpdateMcpServers.client_seed`.
     pub initial_client_mcp_servers: Vec<acp::McpServer>,
@@ -315,15 +311,15 @@ impl SessionHandle {
         }
         rx.await.ok().flatten()
     }
-    /// Snapshot the session's live MCP client pool for subagent inheritance.
-    pub(crate) async fn snapshot_mcp_pool(
+    /// `None` when the actor is gone.
+    pub(crate) async fn snapshot_parent_mcp(
         &self,
-    ) -> Option<crate::session::mcp_servers::SharedMcpPool> {
+    ) -> Option<crate::session::commands::ParentMcpSnapshot> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
-            .send(SessionCommand::SnapshotMcpPool { respond_to: tx })
+            .send(SessionCommand::SnapshotParentMcp { respond_to: tx })
             .ok()?;
-        rx.await.ok().flatten()
+        rx.await.ok()
     }
     /// Snapshot the session's client-registered hooks for subagent inheritance.
     /// A dead actor or dropped reply fails open to no hooks, warned since it drops the inherited deny gate.

@@ -117,6 +117,11 @@ pub struct SamplerConfig {
     #[serde(skip)]
     pub extra_body_effort_gate: Option<SharedExtraBodyEffortGate>,
 
+    /// mlx-node fork: asked as each request leaves, with its model and the URL it goes to.
+    /// `None` sends images as they are.
+    #[serde(skip)]
+    pub image_gate: Option<SharedImageGate>,
+
     /// Per-request header injector (e.g. OTel traceparent). Called in `post()`.
     #[serde(skip)]
     pub header_injector: Option<SharedHeaderInjector>,
@@ -161,6 +166,7 @@ impl Default for SamplerConfig {
             compaction_at_tokens: None,
             doom_loop_recovery: None,
             extra_body_effort_gate: None,
+            image_gate: None,
             header_injector: None,
         }
     }
@@ -201,13 +207,23 @@ pub trait HeaderInjector: Send + Sync + std::fmt::Debug {
 
 pub type SharedHeaderInjector = std::sync::Arc<dyn HeaderInjector>;
 
-/// mlx-node fork: whether the endpoint at `base_url` reads the effort of a Messages request for `model` from `extra_body.reasoning_effort`.
+/// mlx-node fork: whether the endpoint at `url`, the URL requests go to before their path, query included
+/// ([`crate::client::request_base_url`]), reads the effort of a Messages request for `model` from
+/// `extra_body.reasoning_effort`.
 /// A strict Messages endpoint answers 400 to that field, so the answer must come from the endpoint's own model listing.
 pub trait ExtraBodyEffortGate: Send + Sync + std::fmt::Debug {
-    fn reads_extra_body_effort(&self, model: &str, base_url: &str) -> bool;
+    fn reads_extra_body_effort(&self, model: &str, url: &str) -> bool;
 }
 
 pub type SharedExtraBodyEffortGate = std::sync::Arc<dyn ExtraBodyEffortGate>;
+
+/// mlx-node fork: whether the model listing says `model` takes no images at `url`, the URL requests go to before
+/// their path, query included ([`crate::client::request_base_url`]).
+pub trait ImageGate: Send + Sync + std::fmt::Debug {
+    fn takes_no_images(&self, model: &str, url: &str) -> bool;
+}
+
+pub type SharedImageGate = std::sync::Arc<dyn ImageGate>;
 
 /// Retry knobs for the sampler's internal transport-error retry loop.
 #[derive(Debug, Clone, Serialize, Deserialize)]

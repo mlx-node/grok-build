@@ -262,6 +262,7 @@ enum PromptAnswer {
 
 #[derive(Default)]
 struct CapturedPrompt {
+    tool_call_id: Option<String>,
     title: Option<String>,
     raw_input: Option<serde_json::Value>,
     meta: Option<serde_json::Map<String, serde_json::Value>>,
@@ -289,6 +290,7 @@ impl RecordingGateway {
                     xai_acp_lib::AcpClientMessage::RequestPermission(args) => {
                         prompts.fetch_add(1, Ordering::SeqCst);
                         *captured.lock().unwrap() = CapturedPrompt {
+                            tool_call_id: Some(args.request.tool_call.tool_call_id.0.to_string()),
                             title: args.request.tool_call.fields.title.clone(),
                             raw_input: args.request.tool_call.fields.raw_input.clone(),
                             meta: args.request.meta.clone(),
@@ -321,6 +323,15 @@ impl RecordingGateway {
         self.prompts.load(Ordering::SeqCst)
     }
 
+    fn tool_call_id(&self) -> String {
+        self.captured
+            .lock()
+            .unwrap()
+            .tool_call_id
+            .clone()
+            .expect("the prompt must carry a tool call id")
+    }
+
     fn title(&self) -> String {
         self.captured
             .lock()
@@ -337,6 +348,16 @@ impl RecordingGateway {
             .meta
             .as_ref()?
             .get(xai_grok_workspace::permission::HOOK_ASK_META_KEY)
+            .cloned()
+    }
+
+    fn hook_asks(&self) -> Option<serde_json::Value> {
+        self.captured
+            .lock()
+            .unwrap()
+            .meta
+            .as_ref()?
+            .get("x.ai/hookAsks")
             .cloned()
     }
 
@@ -383,6 +404,238 @@ async fn pre_tool_use_ask_hook_forces_prompt_under_yolo_and_runs_on_approve() {
                     "reason": "Confirm this run",
                 })),
                 "the ask must also be carried in the request meta"
+            );
+        })
+        .await;
+}
+
+/// The prompt a call of `call` gets with `settings` hooks plus `plugin` hooks, layered as a session builds them.
+async fn prompt_for(
+    settings: Vec<xai_grok_hooks::config::HookSpec>,
+    plugin: Vec<xai_grok_hooks::config::HookSpec>,
+    call: crate::sampling::types::ToolCallResponse,
+) -> RecordingGateway {
+    let (gateway_tx, gateway_rx) =
+        tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+    let actor = actor_with_hooks(read_and_edit_toolset(), settings, false, gateway_tx).await;
+    let base = actor.hook_registry.borrow().clone();
+    *actor.hook_registry.borrow_mut() =
+        xai_grok_agent::plugins::hooks_adapter::replace_plugin_hooks(base, plugin);
+    let gateway = RecordingGateway::spawn(gateway_rx, PromptAnswer::Select("allow-once"));
+    let result = prepare_call(&Arc::new(actor), call).await;
+    assert!(result.is_ok(), "{:?}", result.err());
+    assert_eq!(gateway.prompts(), 1);
+    gateway
+}
+
+fn plugin_spec(name: &str, script: &str) -> xai_grok_hooks::config::HookSpec {
+    xai_grok_hooks::config::HookSpec {
+        layer: xai_grok_hooks::config::HookProvenance::Plugin,
+        ..pre_tool_use_spec(
+            &format!(
+                "{}work-guard/{name}",
+                xai_grok_hooks::config::PLUGIN_HOOK_PREFIX
+            ),
+            None,
+            script,
+        )
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pre_tool_use_request_names_every_hook_that_asked_in_order() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let both = prompt_for(
+                vec![pre_tool_use_spec("settings/confirm", None, ASK_HOOK)],
+                vec![plugin_spec("browser", ASK_HOOK)],
+                search_replace_call("call_two_asks"),
+            )
+            .await;
+            assert_eq!(
+                both.hook_asks(),
+                Some(serde_json::json!([
+                    "settings/confirm",
+                    "plugin/work-guard/browser"
+                ]))
+            );
+            assert_eq!(
+                both.hook_ask(),
+                Some(serde_json::json!({
+                    "hookName": "plugin/work-guard/browser",
+                    "reason": "Confirm this run",
+                })),
+                "hookAsk keeps the last ask"
+            );
+            assert!(
+                both.title()
+                    .ends_with("hook 'plugin/work-guard/browser' asks: Confirm this run"),
+                "{}",
+                both.title()
+            );
+
+            let one = prompt_for(
+                vec![pre_tool_use_spec("settings/allow", None, ALLOW_HOOK)],
+                vec![plugin_spec("browser", ASK_HOOK)],
+                search_replace_call("call_one_ask"),
+            )
+            .await;
+            assert_eq!(
+                one.hook_asks(),
+                Some(serde_json::json!(["plugin/work-guard/browser"]))
+            );
+
+            let none = prompt_for(
+                vec![pre_tool_use_spec("settings/allow", None, ALLOW_HOOK)],
+                vec![],
+                search_replace_call("call_no_ask"),
+            )
+            .await;
+            assert_eq!(none.hook_asks(), None);
+            assert_eq!(none.hook_ask(), None);
+        })
+        .await;
+}
+
+/// Asks only while `tool_input.input` is still the object the model sent.
+const ASK_ON_OBJECT_INPUT: &str = r#"case "$(cat)" in *'"input":{'*) echo '{"hookSpecificOutput":{"permissionDecision":"ask","permissionDecisionReason":"Confirm this run"}}';; esac"#;
+
+/// Asks only once coercion has made `tool_input.input` a string.
+const ASK_ON_STRING_INPUT: &str = r#"case "$(cat)" in *'"input":"'*) echo '{"hookSpecificOutput":{"permissionDecision":"ask","permissionDecisionReason":"Browser call"}}';; esac"#;
+
+/// The prompt a yolo session gives a `use_tool` call whose object `input` MCP coercion turns into a string,
+/// so `PreToolUse` runs once on the model's arguments and once on the coerced ones.
+async fn coerced_use_tool_prompt(
+    settings: Vec<xai_grok_hooks::config::HookSpec>,
+    plugin: Vec<xai_grok_hooks::config::HookSpec>,
+) -> RecordingGateway {
+    let (gateway_tx, gateway_rx) =
+        tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+    let actor = actor_with_hooks(
+        vec![ToolConfig::for_tool::<
+            xai_grok_tools::implementations::use_tool::UseTool,
+        >()],
+        settings,
+        /*yolo=*/ true,
+        gateway_tx,
+    )
+    .await;
+    let base = actor.hook_registry.borrow().clone();
+    *actor.hook_registry.borrow_mut() =
+        xai_grok_agent::plugins::hooks_adapter::replace_plugin_hooks(base, plugin);
+    actor.tool_metadata_snapshot.lock().unwrap().tools.push(
+        crate::session::tool_index::ToolMetadata {
+            qualified_name: "splunk__RunSearch".to_owned(),
+            server_name: "splunk".to_owned(),
+            tool_name: "RunSearch".to_owned(),
+            description: String::new(),
+            parameters: vec!["input".to_owned()],
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"input": {"type": "string"}},
+            }),
+        },
+    );
+    let gateway = RecordingGateway::spawn(gateway_rx, PromptAnswer::Select("allow-once"));
+    let call = ToolCallResponse {
+        id: "call_coerced".to_string(),
+        kind: "function".to_string(),
+        function: crate::sampling::types::ToolCallFunction::new(
+            "use_tool",
+            r#"{"tool_name":"splunk__RunSearch","tool_input":{"input":{"SPL":"index=main"}}}"#,
+        ),
+    };
+    let prepared = prepare_call(&Arc::new(actor), call)
+        .await
+        .unwrap_or_else(|blocked| panic!("the approved call must prepare, got {blocked:?}"));
+    assert_eq!(
+        prepared
+            .parsed_args
+            .pointer("/tool_input/input")
+            .and_then(|v| v.as_str()),
+        Some(r#"{"SPL":"index=main"}"#),
+        "the second pass must see the coerced input"
+    );
+    gateway
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_ask_before_coercion_comes_first_in_the_asks_after_it() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let both = coerced_use_tool_prompt(
+                vec![pre_tool_use_spec(
+                    "settings/confirm",
+                    None,
+                    ASK_ON_OBJECT_INPUT,
+                )],
+                vec![plugin_spec("browser", ASK_ON_STRING_INPUT)],
+            )
+            .await;
+            assert_eq!(both.prompts(), 1);
+            assert_eq!(
+                both.hook_asks(),
+                Some(serde_json::json!([
+                    "settings/confirm",
+                    "plugin/work-guard/browser"
+                ]))
+            );
+            assert_eq!(
+                both.hook_ask(),
+                Some(serde_json::json!({
+                    "hookName": "plugin/work-guard/browser",
+                    "reason": "Browser call",
+                })),
+                "hookAsk keeps the last ask"
+            );
+            assert!(
+                both.title()
+                    .ends_with("hook 'plugin/work-guard/browser' asks: Browser call"),
+                "{}",
+                both.title()
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_ask_before_coercion_forces_the_prompt_when_the_coerced_pass_asks_nothing() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let first_only = coerced_use_tool_prompt(
+                vec![pre_tool_use_spec(
+                    "settings/confirm",
+                    None,
+                    ASK_ON_OBJECT_INPUT,
+                )],
+                vec![],
+            )
+            .await;
+            assert_eq!(
+                first_only.prompts(),
+                1,
+                "an ask on the model's arguments forces the prompt under yolo"
+            );
+            assert_eq!(
+                first_only.hook_asks(),
+                Some(serde_json::json!(["settings/confirm"]))
+            );
+            assert_eq!(
+                first_only.hook_ask(),
+                Some(serde_json::json!({
+                    "hookName": "settings/confirm",
+                    "reason": "Confirm this run",
+                }))
+            );
+            assert!(
+                first_only
+                    .title()
+                    .ends_with("hook 'settings/confirm' asks: Confirm this run"),
+                "{}",
+                first_only.title()
             );
         })
         .await;
@@ -495,6 +748,61 @@ async fn pre_tool_use_ask_hook_reject_blocks_the_call() {
                 "a rejected hook ask must block as a normal permission rejection, got {result:?}"
             );
             assert_eq!(gateway.prompts(), 1);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_denied_call_with_a_fresh_acp_id_names_the_provider_id_in_every_hook() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let record = |file: &str| format!("cat > '{}'", dir.path().join(file).display());
+            let specs = vec![
+                pre_tool_use_spec(
+                    "test/pretooluse",
+                    None,
+                    &format!("{}; {ASK_HOOK}", record("pre.json")),
+                ),
+                xai_grok_hooks::config::HookSpec {
+                    event: xai_grok_hooks::event::HookEventName::PermissionDenied,
+                    ..pre_tool_use_spec("test/denied", None, &record("denied.json"))
+                },
+            ];
+            let (gateway_tx, gateway_rx) =
+                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+            let actor = Arc::new(
+                actor_with_hooks(
+                    read_and_edit_toolset(),
+                    specs,
+                    /*yolo=*/ true,
+                    gateway_tx,
+                )
+                .await,
+            );
+            let gateway = RecordingGateway::spawn(gateway_rx, PromptAnswer::Select("reject-once"));
+            let _live = actor.live_tool_call_ids.claim("call_live");
+
+            let result = prepare_call(&actor, read_file_call("call_live")).await;
+            assert!(
+                matches!(result, Err(ToolLoop::PermissionReject { .. })),
+                "{result:?}"
+            );
+            assert_ne!(
+                "call_live",
+                gateway.tool_call_id(),
+                "the prompt names a fresh ACP id"
+            );
+            let tool_use_id = |file: &str| {
+                let payload: serde_json::Value = serde_json::from_str(
+                    &std::fs::read_to_string(dir.path().join(file)).expect(file),
+                )
+                .expect(file);
+                j(&payload, "toolUseId").clone()
+            };
+            assert_eq!("call_live", tool_use_id("pre.json"));
+            assert_eq!("call_live", tool_use_id("denied.json"));
         })
         .await;
 }

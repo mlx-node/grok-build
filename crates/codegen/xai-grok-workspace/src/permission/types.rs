@@ -127,9 +127,15 @@ pub struct HookAsk {
     pub hook_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The hooks that asked before `hook_name`, in order. Sent in [`HOOK_ASKS_META_KEY`], not in `hookAsk`.
+    #[serde(skip)]
+    pub earlier_askers: Vec<String>,
 }
 
 pub const HOOK_ASK_META_KEY: &str = "hookAsk";
+
+/// The name of every hook that asked, in order; `hookAsk` and the title name only the last.
+pub const HOOK_ASKS_META_KEY: &str = "x.ai/hookAsks";
 
 /// The child session that made an ask on the shared session-tree manager; the prompt still carries the parent's sessionId.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -146,6 +152,14 @@ pub const REQUESTER_META_KEY: &str = "x.ai/requester";
 const HOOK_ASK_SEPARATOR: &str = " — ";
 
 impl HookAsk {
+    pub fn askers(&self) -> Vec<&str> {
+        self.earlier_askers
+            .iter()
+            .map(String::as_str)
+            .chain([self.hook_name.as_str()])
+            .collect()
+    }
+
     pub fn ask_line(&self) -> String {
         let hook_name = &self.hook_name;
         let reason = self.reason.as_deref().unwrap_or_default();
@@ -220,6 +234,7 @@ mod tests {
         let with_reason = HookAsk {
             hook_name: "guard".to_owned(),
             reason: Some("confirm this".to_owned()),
+            earlier_askers: Vec::new(),
         };
         let header = with_reason.prompt_header("Run `deploy`");
         assert_eq!(header, "Run `deploy` — hook 'guard' asks: confirm this");
@@ -227,6 +242,7 @@ mod tests {
         let bare = HookAsk {
             hook_name: "guard".to_owned(),
             reason: None,
+            earlier_askers: Vec::new(),
         };
         assert_eq!(
             bare.prompt_header("Run `deploy`"),
@@ -235,11 +251,13 @@ mod tests {
         let blank = HookAsk {
             hook_name: "guard".to_owned(),
             reason: Some("  \n".to_owned()),
+            earlier_askers: Vec::new(),
         };
         assert_eq!(blank.ask_line(), bare.ask_line());
         let multiline = HookAsk {
             hook_name: "guard".to_owned(),
             reason: Some("confirm\nthis".to_owned()),
+            earlier_askers: Vec::new(),
         };
         assert_eq!(multiline.ask_line(), with_reason.ask_line());
     }
