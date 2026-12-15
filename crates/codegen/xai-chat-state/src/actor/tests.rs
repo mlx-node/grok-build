@@ -4008,8 +4008,8 @@ async fn prune_retained_no_op_when_session_is_young() {
     }
 }
 
-/// After `hard_clear_age_turns + 1` turns, tool results from the oldest
-/// turns must be hard-cleared in the in-memory conversation.
+/// After `hard_clear_age_turns + 1` turns above half context window, tool results
+/// from the oldest turns must be hard-cleared in the in-memory conversation.
 #[tokio::test]
 async fn prune_retained_hard_clears_old_tool_results() {
     use crate::actor::ChatStateActor;
@@ -4024,9 +4024,10 @@ async fn prune_retained_hard_clears_old_tool_results() {
         keep_last_n_turns: 2,
         ..Default::default()
     };
+    // 8 turns × 5,000 bytes = 10,000 est tokens > 50% of 10,000 context window.
     let handle = ChatStateActor::spawn_with_pruning(
         vec![],
-        test_config(),
+        test_config_with_window(10_000),
         config,
         Box::new(mock),
         event_tx,
@@ -4059,6 +4060,52 @@ async fn prune_retained_hard_clears_old_tool_results() {
         5_000,
         "recent tool result must NOT be pruned"
     );
+}
+
+/// Below 50% context window, `prune_retained_conversation` must NOT mutate history
+/// even after exceeding `hard_clear_age_turns`, preserving the KV prefix cache.
+#[tokio::test]
+async fn prune_retained_preserves_prefix_cache_under_half_window() {
+    use crate::actor::ChatStateActor;
+    use crate::persistence::MockChatPersistence;
+    use crate::types::PruningConfig;
+
+    let (mock, mut rx) = MockChatPersistence::new();
+    let (event_tx, _) = tokio::sync::mpsc::unbounded_channel();
+    let token = tokio_util::sync::CancellationToken::new();
+    let config = PruningConfig {
+        hard_clear_age_turns: 5,
+        keep_last_n_turns: 2,
+        ..Default::default()
+    };
+    // Default 128k context window: 8 turns × 5,000 bytes = 10k est tokens << 64k half-window.
+    let handle = ChatStateActor::spawn_with_pruning(
+        vec![],
+        test_config(),
+        config,
+        Box::new(mock),
+        event_tx,
+        token,
+    );
+
+    push_turns(&handle, 8, 5_000).await;
+
+    let conv = handle.get_conversation().await;
+    for item in &conv {
+        if let ConversationItem::ToolResult(tr) = item {
+            assert_eq!(
+                tr.content.len(),
+                5_000,
+                "under half context window, retained pruning must not bust KV prefix cache"
+            );
+        }
+    }
+    let rewrites = rx
+        .drain()
+        .into_iter()
+        .filter(|r| matches!(r, PersistenceRecord::ReplaceHistory(_)))
+        .count();
+    assert_eq!(rewrites, 0, "no history rewrite expected under half window");
 }
 
 /// Pruning is a no-op when `enabled = false`.
@@ -5142,6 +5189,483 @@ async fn build_request_budgets_tool_images_on_request_copy_only() {
     };
     assert_eq!(canonical_result.images.len(), 1);
     assert_eq!(canonical_result.content.as_ref(), "tool text");
+}
+
+/// Regression: if a small high-pressure prune sets `next_prune_tokens` above `context_window`
+/// (e.g. pruning at 99k in a 100k window), reaching the usable context limit (101k) must
+/// bypass the watermark so newly-eligible tool results are still pruned.
+#[tokio::test]
+async fn tool_result_pruning_bypasses_watermark_at_usable_context_limit() {
+    use crate::types::PruningConfig;
+
+    let (mock, _persistence_rx) = MockChatPersistence::new();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let token = tokio_util::sync::CancellationToken::new();
+    let config = PruningConfig {
+        keep_last_n_turns: 2,
+        soft_trim_threshold: 4_000,
+        soft_trim_head: 20,
+        soft_trim_tail: 20,
+        hard_clear_age_turns: 20,
+        ..Default::default()
+    };
+    let handle = ChatStateActor::spawn_with_pruning(
+        vec![],
+        test_config_with_window(100_000),
+        config,
+        Box::new(mock),
+        event_tx,
+        token,
+    );
+
+    // 4 turns with 6k-byte tool results: only turn 0 has turn_from_end=2 >= 2.
+    push_turns(&handle, 4, 6_000).await;
+
+    // Small prune at 99k reclaims ~1,486 tokens -> post_prune ~= 97.5k,
+    // advancing next_prune_tokens to ~107.5k (> 100k context window!).
+    handle.record_token_usage(99_000);
+    let _ = handle.get_total_tokens().await;
+    let req1 = handle
+        .build_request(vec![], None, "c".into(), "r1".into())
+        .await
+        .unwrap();
+    let Some(ConversationItem::ToolResult(tr0)) = req1.items.get(2) else {
+        panic!("expected ToolResult at index 2");
+    };
+    assert!(
+        tr0.content.contains("[…trimmed…]"),
+        "first high-pressure prune must soft-trim turn 0"
+    );
+
+    // Push a new turn so turn 1 becomes newly eligible (turn_from_end=2) and push usage to 101k
+    // (above usable_context_limit=100k, yet still below the ~107.5k watermark).
+    handle.push_user_message(ConversationItem::user("q4"));
+    handle.increment_prompt_index();
+    handle.record_token_usage(101_000);
+    let _ = handle.get_total_tokens().await;
+
+    // Read-only preview (`apply_turn_request_pruning`) must also bypass the watermark.
+    let preview = handle
+        .apply_turn_request_pruning(handle.get_conversation().await)
+        .await;
+    let Some(ConversationItem::ToolResult(preview_tr1)) = preview.get(3 + 2) else {
+        panic!("expected ToolResult for turn 1 in preview");
+    };
+    assert!(
+        preview_tr1.content.contains("[…trimmed…]"),
+        "apply_turn_request_pruning must bypass watermark at usable context limit"
+    );
+
+    // Live `build_request` must prune turn 1 rather than being blocked by next_prune_tokens > 100k.
+    let req2 = handle
+        .build_request(vec![], None, "c".into(), "r2".into())
+        .await
+        .unwrap();
+    let Some(ConversationItem::ToolResult(tr1)) = req2.items.get(3 + 2) else {
+        panic!("expected ToolResult for turn 1");
+    };
+    assert!(
+        tr1.content.contains("[…trimmed…]"),
+        "usable context limit must bypass next_prune_tokens watermark"
+    );
+}
+
+/// Regression: when a committed batch prune reclaims more tokens than
+/// `estimated_tokens_since_model`, the leftover must be tracked in
+/// `pruned_tokens_since_model` so `get_estimated_total_tokens()` reflects the
+/// reduction until the next `record_token_usage` resets it.
+#[tokio::test]
+async fn committed_prune_reduces_estimated_total_and_resets_on_usage() {
+    use crate::types::PruningConfig;
+
+    let (mock, _persistence_rx) = MockChatPersistence::new();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let token = tokio_util::sync::CancellationToken::new();
+    let config = PruningConfig {
+        keep_last_n_turns: 2,
+        soft_trim_threshold: 4_000,
+        soft_trim_head: 20,
+        soft_trim_tail: 20,
+        hard_clear_age_turns: 20,
+        ..Default::default()
+    };
+    let handle = ChatStateActor::spawn_with_pruning(
+        vec![],
+        test_config_with_window(100_000),
+        config,
+        Box::new(mock),
+        event_tx,
+        token,
+    );
+
+    // 5 turns: turns 0..=1 have 24k-byte (6k-token) tool results -> ~11.97k tokens reclaimable.
+    for (i, len) in [24_000usize, 24_000, 1_000, 1_000, 1_000]
+        .into_iter()
+        .enumerate()
+    {
+        handle.push_user_message(ConversationItem::user(format!("q{i}")));
+        handle.increment_prompt_index();
+        handle.push_assistant_response(ConversationItem::assistant(format!("a{i}")));
+        handle.push_tool_result(ConversationItem::tool_result(
+            format!("call_{i}"),
+            "x".repeat(len),
+        ));
+    }
+
+    // Record provider total_tokens = 90k, then push a small ~1k-token user message.
+    handle.record_token_usage(90_000);
+    handle.push_user_message(ConversationItem::user("u".repeat(4_000)));
+    assert_eq!(handle.get_total_tokens().await, 90_000);
+    assert_eq!(handle.get_estimated_total_tokens().await, 91_000);
+
+    // Batch prune reclaims ~11.97k tokens (> 1k added since model):
+    // provider-reported total_tokens stays 90k, while estimated total drops below 85k (~79k).
+    let req = handle
+        .build_request(vec![], None, "c".into(), "r1".into())
+        .await
+        .unwrap();
+    let Some(ConversationItem::ToolResult(tr0)) = req.items.get(2) else {
+        panic!("expected ToolResult at index 2");
+    };
+    assert!(tr0.content.contains("[…trimmed…]"));
+    assert_eq!(
+        handle.get_total_tokens().await,
+        90_000,
+        "provider-reported total_tokens must remain untouched"
+    );
+    let est_after_prune = handle.get_estimated_total_tokens().await;
+    assert!(
+        est_after_prune < 85_000,
+        "estimated total must drop below 85k after reclaiming >= 10k tokens, got {est_after_prune}"
+    );
+
+    // Next provider response resets pruned_tokens_since_model cleanly (no double subtraction).
+    handle.record_token_usage(80_000);
+    assert_eq!(handle.get_total_tokens().await, 80_000);
+    assert_eq!(handle.get_estimated_total_tokens().await, 80_000);
+}
+
+/// Regression: once a batch prune drops context back below 50%, the next turn must NOT
+/// flip back to unpruned history (no 50% boundary oscillation).
+#[tokio::test]
+async fn tool_result_pruning_does_not_oscillate_across_half_window() {
+    use crate::types::PruningConfig;
+
+    let (mock, mut persistence_rx) = MockChatPersistence::new();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let token = tokio_util::sync::CancellationToken::new();
+    let config = PruningConfig {
+        keep_last_n_turns: 2,
+        soft_trim_threshold: 4_000,
+        soft_trim_head: 20,
+        soft_trim_tail: 20,
+        hard_clear_age_turns: 20,
+        ..Default::default()
+    };
+    let handle = ChatStateActor::spawn_with_pruning(
+        vec![],
+        test_config_with_window(20_000),
+        config,
+        Box::new(mock),
+        event_tx,
+        token,
+    );
+
+    push_turns(&handle, 5, 8_000).await;
+    handle.record_token_usage(12_000); // > 50% of 20k
+    let _ = handle.get_total_tokens().await;
+    let _ = persistence_rx.drain();
+
+    let req1 = handle
+        .build_request(vec![], None, "c".into(), "r1".into())
+        .await
+        .unwrap();
+    let Some(ConversationItem::ToolResult(tr0_req1)) = req1.items.get(2) else {
+        panic!("expected ToolResult at index 2");
+    };
+    assert!(
+        tr0_req1.content.contains("[…trimmed…]"),
+        "req1 must soft-trim old tool results"
+    );
+    assert!(
+        persistence_rx
+            .drain()
+            .iter()
+            .any(|r| matches!(r, PersistenceRecord::ReplaceHistory(_))),
+        "committed batch prune must persist in place"
+    );
+
+    // Provider reports post-pruned usage below 50% of context_window.
+    handle.record_token_usage(6_500);
+    handle.push_assistant_response(ConversationItem::assistant("next step"));
+    handle.push_user_message(ConversationItem::user("continue"));
+
+    let req2 = handle
+        .build_request(vec![], None, "c".into(), "r2".into())
+        .await
+        .unwrap();
+    assert_prefix_stable_pair(&req1, &req2, "no oscillation across 50% boundary");
+}
+
+/// Regression: after a batch prune commits, subsequent turns keep a byte-stable KV prefix
+/// until the +10% hysteresis watermark is crossed AND savings meet the 5% gate (or >= 75%).
+#[tokio::test]
+async fn tool_result_pruning_batches_with_hysteresis_and_savings_gate() {
+    use crate::types::PruningConfig;
+
+    let (mock, _persistence_rx) = MockChatPersistence::new();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let token = tokio_util::sync::CancellationToken::new();
+    let config = PruningConfig {
+        keep_last_n_turns: 2,
+        soft_trim_threshold: 4_000,
+        soft_trim_head: 20,
+        soft_trim_tail: 20,
+        hard_clear_age_turns: 20,
+        ..Default::default()
+    };
+    // 100k context: 50% = 50k, step = 10k, min_savings = 5k, high_pressure = 75k.
+    let handle = ChatStateActor::spawn_with_pruning(
+        vec![],
+        test_config_with_window(100_000),
+        config,
+        Box::new(mock),
+        event_tx,
+        token,
+    );
+
+    // Turns 0..=1 have 16k-byte (4k-token) tool results (turn_from_end >= 2 at 5 turns);
+    // turns 2..=4 have 6k-byte (1.5k-token) tool results (below the 5k min savings gate).
+    for (i, len) in [16_000usize, 16_000, 6_000, 6_000, 6_000]
+        .into_iter()
+        .enumerate()
+    {
+        handle.push_user_message(ConversationItem::user(format!("q{i}")));
+        handle.increment_prompt_index();
+        handle.push_assistant_response(ConversationItem::assistant(format!("a{i}")));
+        handle.push_tool_result(ConversationItem::tool_result(
+            format!("call_{i}"),
+            "x".repeat(len),
+        ));
+    }
+
+    // Cross 50% (62k): turns 0..=1 reclaim ~7.97k tokens >= 5k -> commits.
+    // post_prune ~= 54.0k -> next_prune_tokens ~= 64.0k.
+    handle.record_token_usage(62_000);
+    let _ = handle.get_total_tokens().await;
+    let req1 = handle
+        .build_request(vec![], None, "c".into(), "r1".into())
+        .await
+        .unwrap();
+    let Some(ConversationItem::ToolResult(tr0)) = req1.items.get(2) else {
+        panic!("expected ToolResult at index 2");
+    };
+    assert!(tr0.content.contains("[…trimmed…]"));
+
+    // Provider reports 60k (> 50%, but below ~64.0k hysteresis watermark).
+    // Adding q5 ages turn 2 to turn_from_end=2, yet hysteresis must keep turn 2 untouched.
+    handle.record_token_usage(60_000);
+    handle.push_user_message(ConversationItem::user("q5"));
+    handle.increment_prompt_index();
+    let req2 = handle
+        .build_request(vec![], None, "c".into(), "r2".into())
+        .await
+        .unwrap();
+    assert_prefix_stable_pair(&req1, &req2, "hysteresis holds until +10% step");
+
+    // Now cross watermark (66k > ~64.0k, still < 75k high pressure).
+    // Only turn 2 (6,000 bytes -> ~1,486 tokens saved < 5,000 min_savings) is newly eligible:
+    // savings gate must skip pruning so the KV prefix stays byte-stable!
+    handle.record_token_usage(66_000);
+    let _ = handle.get_total_tokens().await;
+    let req3 = handle
+        .build_request(vec![], None, "c".into(), "r3".into())
+        .await
+        .unwrap();
+    assert_prefix_stable_pair(&req2, &req3, "small savings below 5% must not bust cache");
+
+    // At high pressure (>= 75k), even small savings commit and re-arm the +10% watermark.
+    handle.record_token_usage(76_000);
+    let _ = handle.get_total_tokens().await;
+    let req4 = handle
+        .build_request(vec![], None, "c".into(), "r4".into())
+        .await
+        .unwrap();
+    let Some(ConversationItem::ToolResult(tr2)) = req4.items.get(2 * 3 + 2) else {
+        panic!("expected ToolResult for turn 2");
+    };
+    assert!(
+        tr2.content.contains("[…trimmed…]"),
+        "high pressure (>= 75%) must reclaim even below 5% min savings"
+    );
+
+    // Next turn right after high-pressure commit ages turn 3 (6k bytes) while staying
+    // below ~84.5k watermark -> cache-warm.
+    handle.record_token_usage(75_500);
+    handle.push_assistant_response(ConversationItem::assistant("a5"));
+    handle.push_tool_result(ConversationItem::tool_result("call_5", "x".repeat(6_000)));
+    handle.push_user_message(ConversationItem::user("q6"));
+    handle.increment_prompt_index();
+    let req5 = handle
+        .build_request(vec![], None, "c".into(), "r5".into())
+        .await
+        .unwrap();
+    assert_prefix_stable_pair(
+        &req4,
+        &req5,
+        "post high-pressure hysteresis stays cache-warm",
+    );
+}
+
+/// Regression: committed batch pruning persists via `ReplaceHistory`, so reloading the
+/// session preserves the exact pruned prefix and does not bust cache for tiny new savings.
+#[tokio::test]
+async fn tool_result_pruning_persists_across_session_reload() {
+    use crate::types::PruningConfig;
+
+    let config = PruningConfig {
+        keep_last_n_turns: 2,
+        soft_trim_threshold: 4_000,
+        soft_trim_head: 20,
+        soft_trim_tail: 20,
+        hard_clear_age_turns: 20,
+        ..Default::default()
+    };
+
+    let (mock1, mut persistence_rx1) = MockChatPersistence::new();
+    let (event_tx1, _event_rx1) = mpsc::unbounded_channel();
+    let token1 = tokio_util::sync::CancellationToken::new();
+    let handle1 = ChatStateActor::spawn_with_pruning(
+        vec![],
+        test_config_with_window(100_000),
+        config.clone(),
+        Box::new(mock1),
+        event_tx1,
+        token1,
+    );
+
+    for (i, len) in [16_000usize, 16_000, 6_000, 6_000, 6_000]
+        .into_iter()
+        .enumerate()
+    {
+        handle1.push_user_message(ConversationItem::user(format!("q{i}")));
+        handle1.increment_prompt_index();
+        handle1.push_assistant_response(ConversationItem::assistant(format!("a{i}")));
+        handle1.push_tool_result(ConversationItem::tool_result(
+            format!("call_{i}"),
+            "x".repeat(len),
+        ));
+    }
+
+    handle1.record_token_usage(60_000);
+    let _ = handle1.get_total_tokens().await;
+    let _ = persistence_rx1.drain();
+
+    let req1 = handle1
+        .build_request(vec![], None, "c".into(), "r1".into())
+        .await
+        .unwrap();
+    let persisted = persistence_rx1
+        .drain()
+        .into_iter()
+        .rev()
+        .find_map(|r| match r {
+            PersistenceRecord::ReplaceHistory(items) => Some(items),
+            _ => None,
+        })
+        .expect("committed prune must emit ReplaceHistory");
+
+    // Simulate session/load into a fresh actor with the persisted history.
+    let (mock2, _persistence_rx2) = MockChatPersistence::new();
+    let (event_tx2, _event_rx2) = mpsc::unbounded_channel();
+    let token2 = tokio_util::sync::CancellationToken::new();
+    let handle2 = ChatStateActor::spawn_with_pruning(
+        persisted,
+        test_config_with_window(100_000),
+        config,
+        Box::new(mock2),
+        event_tx2,
+        token2,
+    );
+
+    // Even above 50% with a new user turn aging turn 3 (small savings < 5k),
+    // the reloaded session keeps the exact same prefix as req1.
+    handle2.record_token_usage(55_000);
+    handle2.push_user_message(ConversationItem::user("q5 after reload"));
+    let req_reloaded = handle2
+        .build_request(vec![], None, "c".into(), "r2".into())
+        .await
+        .unwrap();
+    assert_prefix_stable_pair(&req1, &req_reloaded, "session reload keeps pruned prefix");
+}
+
+/// Regression: synthetic mid-turn `User` items (`prompt_index: None`) must not shift
+/// `turn_from_end` and bust the prefix cache during `build_request`.
+#[tokio::test]
+async fn build_request_pruning_ignores_synthetic_mid_turn_users() {
+    use crate::types::PruningConfig;
+    use xai_grok_sampling_types::{ContentPart, UserItem};
+
+    let make_synthetic = |reason: SyntheticReason| {
+        ConversationItem::User(UserItem {
+            content: vec![ContentPart::Text {
+                text: "mid-turn reminder".into(),
+            }],
+            synthetic_reason: reason,
+            prompt_index: None,
+            ..Default::default()
+        })
+    };
+
+    let (mock, _persistence_rx) = MockChatPersistence::new();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let token = tokio_util::sync::CancellationToken::new();
+    let config = PruningConfig {
+        keep_last_n_turns: 3,
+        soft_trim_threshold: 4_000,
+        soft_trim_head: 20,
+        soft_trim_tail: 20,
+        hard_clear_age_turns: 5,
+        ..Default::default()
+    };
+    let handle = ChatStateActor::spawn_with_pruning(
+        vec![],
+        test_config_with_window(10_000),
+        config,
+        Box::new(mock),
+        event_tx,
+        token,
+    );
+
+    handle.push_user_message(ConversationItem::user("q0"));
+    handle.increment_prompt_index();
+    handle.push_assistant_response(ConversationItem::assistant("a0"));
+    handle.push_tool_result(ConversationItem::tool_result("c0", "x".repeat(8_000)));
+    handle.push_user_message(make_synthetic(SyntheticReason::SystemReminder));
+    handle.push_user_message(make_synthetic(SyntheticReason::Interjection));
+    handle.push_user_message(make_synthetic(SyntheticReason::StopHookFeedback));
+    handle.push_user_message(make_synthetic(SyntheticReason::WorkingDirectorySwitch));
+    handle.push_user_message(ConversationItem::user("q1"));
+    handle.increment_prompt_index();
+    handle.push_assistant_response(ConversationItem::assistant("a1"));
+    handle.push_tool_result(ConversationItem::tool_result("c1", "y".repeat(8_000)));
+
+    handle.record_token_usage(8_000); // 80% (high pressure)
+    let _ = handle.get_total_tokens().await;
+
+    let req = handle
+        .build_request(vec![], None, "c".into(), "r1".into())
+        .await
+        .unwrap();
+    // Only 2 real turns exist (< keep_last_n_turns = 3): c0 must stay intact.
+    let Some(ConversationItem::ToolResult(tr0)) = req.items.get(2) else {
+        panic!("expected ToolResult at index 2");
+    };
+    assert_eq!(
+        tr0.content.len(),
+        8_000,
+        "synthetic mid-turn User items must not shift turn_from_end"
+    );
 }
 
 /// Prefix stability after tool result pruning above 50% utilization.

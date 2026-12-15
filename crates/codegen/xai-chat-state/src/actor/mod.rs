@@ -228,6 +228,9 @@ impl ChatStateActor {
                 self.increment_prompt_index();
             }
             ChatStateCommand::UpdateSamplingConfig { config } => {
+                if self.state.sampling_config.context_window != config.context_window {
+                    self.state.next_prune_tokens = None;
+                }
                 self.state.sampling_config = *config;
             }
             ChatStateCommand::RecordAgentEditedPath { path } => {
@@ -394,8 +397,7 @@ impl ChatStateActor {
                 let _ = reply.send(self.state.session_usage.clone());
             }
             ChatStateCommand::GetEstimatedTotalTokens { reply } => {
-                let _ =
-                    reply.send(self.state.total_tokens + self.state.estimated_tokens_since_model);
+                let _ = reply.send(self.state.estimated_total_tokens());
             }
             ChatStateCommand::GetSamplingConfig { reply } => {
                 let _ = reply.send(self.state.sampling_config.clone());

@@ -138,10 +138,17 @@ pub(crate) struct ChatState {
     /// Used by `check_preflight_overflow` to detect context window overflows
     /// between model responses.
     pub estimated_tokens_since_model: u64,
+    /// Bytes/4 estimate of tokens reclaimed by in-place pruning beyond
+    /// `estimated_tokens_since_model` since the last `record_token_usage`.
+    pub pruned_tokens_since_model: u64,
     /// Bytes/4 estimate of the conversation as of the last `record_token_usage`
     /// (or last reseed). `total_tokens − estimate_at_last_response` is the
     /// provider-side overhead carried across compaction.
     pub estimate_at_last_response: u64,
+    /// Next effective-token watermark above which a tool-result batch prune may run.
+    /// `None` uses the 50% base trigger; after a committed batch prune it advances by
+    /// +10% of `context_window` (clamped at >= 50%) so subsequent turns keep a warm KV prefix.
+    pub next_prune_tokens: Option<u64>,
     /// Per-turn token usage from the most recent model response, for `PromptResponse` `_meta`.
     /// `None` means no model turn has completed (or a restore that did not persist it).
     /// Always overwritten by the most recent turn — historical turns are not retained here.
@@ -213,7 +220,9 @@ impl ChatState {
             last_compaction_prompt_index: None,
             credentials: Credentials::default(),
             estimated_tokens_since_model: 0,
+            pruned_tokens_since_model: 0,
             estimate_at_last_response: initial_tokens,
+            next_prune_tokens: None,
             last_turn_usage: None,
             prompt_usage: None,
             session_usage: UsageLedger::default(),
@@ -221,6 +230,14 @@ impl ChatState {
             harness_trace_buffer: Vec::new(),
             harness_trace_turns: Vec::new(),
         }
+    }
+
+    /// Current estimated total tokens: last provider-reported total plus unmeasured
+    /// pushes minus in-place prunes committed since the last model response.
+    pub(super) fn estimated_total_tokens(&self) -> u64 {
+        self.total_tokens
+            .saturating_add(self.estimated_tokens_since_model)
+            .saturating_sub(self.pruned_tokens_since_model)
     }
 
     /// Seal items accumulated since the last flush into one harness trace turn.

@@ -8,7 +8,7 @@ use xai_grok_sampling_types::{
 };
 
 use super::ChatStateActor;
-use super::request_builder::HARD_CLEAR_PLACEHOLDER;
+use super::request_builder::{HARD_CLEAR_PLACEHOLDER, is_turn_boundary_user};
 use crate::events::ChatStateEvent;
 use crate::types::ChatStateSnapshot;
 
@@ -34,8 +34,8 @@ pub(super) enum HistoryRewrite {
     /// an active capture's boundary → snapshot + rebase. Token totals
     /// untouched.
     IntegrityRepair,
-    /// Old tool-result hard-clear: content shrinks, item count and ordering
-    /// unchanged → capture offsets stay valid. Token totals untouched.
+    /// In-place tool-result pruning: content shrinks, item count and ordering
+    /// unchanged → capture offsets stay valid. Provider-reported `total_tokens` stays untouched.
     RetainedPrune,
     /// Server-confirmed image strip: parts replaced in place
     /// (`strip_images_by_url`'s invariant), token totals untouched so the
@@ -260,7 +260,7 @@ impl ChatStateActor {
             tracing::debug!(
                 item_kind = item_kind_str(&item),
                 estimated_tokens_delta = estimated_tokens,
-                estimated_total = self.state.total_tokens + self.state.estimated_tokens_since_model,
+                estimated_total = self.state.estimated_total_tokens(),
                 model_reported_total = self.state.total_tokens,
                 "ChatState: push_message updated estimated_tokens_since_model"
             );
@@ -323,7 +323,7 @@ impl ChatStateActor {
         tracing::debug!(
             item_kind = item_kind_str(&item),
             estimated_tokens_delta = estimated_tokens,
-            estimated_total = self.state.total_tokens + self.state.estimated_tokens_since_model,
+            estimated_total = self.state.estimated_total_tokens(),
             model_reported_total = self.state.total_tokens,
             "ChatState: push_user_message updated estimated_tokens_since_model"
         );
@@ -350,9 +350,10 @@ impl ChatStateActor {
         self.persistence.replace_history(&self.state.conversation);
     }
 
-    /// Eagerly hard-clear tool results from very old turns in the retained conversation.
-    /// Unlike API-copy pruning, this mutates `self.state.conversation` after every user turn.
-    /// `updates.jsonl` is never touched, so replay stays intact; synthetic User items raise the age threshold.
+    /// Batch hard-clear tool results from very old turns in the retained conversation
+    /// when context pressure exceeds the active pruning watermark and savings justify
+    /// busting the KV prefix cache.
+    /// `updates.jsonl` is never touched, so replay stays intact; synthetic User items do not advance turn age.
     pub(super) fn prune_retained_conversation(&mut self) -> usize {
         if !self.pruning_config.enabled {
             return 0;
@@ -362,20 +363,56 @@ impl ChatStateActor {
             return 0;
         }
 
-        // Synthetic User items are not real turns (they do not increment `prompt_index`).
-        // Raise the clearing threshold by their count so a result is never cleared before
-        // `hard_clear_age_turns` real turns have elapsed.
-        let total_user_items = self
+        let effective_tokens = self.effective_pruning_tokens();
+        if !self.should_check_pruning(effective_tokens) {
+            return 0;
+        }
+
+        // Real-turn boundaries exclude synthetic mid-turn User items (`prompt_index: None`).
+        // Any remaining unindexed human-reason User items beyond `prompt_index` raise the
+        // clearing threshold so a result is never cleared before `hard_clear_age_turns` real turns.
+        let total_turn_boundaries = self
             .state
             .conversation
             .iter()
-            .filter(|i| matches!(i, ConversationItem::User(_)))
+            .filter(|i| is_turn_boundary_user(i))
             .count();
-        let synthetic_count = total_user_items.saturating_sub(self.state.prompt_index);
+        let unindexed_count = total_turn_boundaries.saturating_sub(self.state.prompt_index);
         let effective_threshold = self
             .pruning_config
             .hard_clear_age_turns
-            .saturating_add(synthetic_count);
+            .saturating_add(unindexed_count);
+
+        // Measure net token savings before mutating so tiny reclaims never bust the KV prefix cache.
+        let placeholder_tokens = xai_token_estimation::estimate_tokens(HARD_CLEAR_PLACEHOLDER);
+        let mut eligible_before_tokens = 0u64;
+        let mut eligible_after_tokens = 0u64;
+        let mut turn_from_end: usize = 0;
+        let mut seen_first_user = false;
+        for item in self.state.conversation.iter().rev() {
+            if is_turn_boundary_user(item) {
+                if seen_first_user {
+                    turn_from_end += 1;
+                }
+                seen_first_user = true;
+                continue;
+            }
+            let ConversationItem::ToolResult(tr) = item else {
+                continue;
+            };
+            if turn_from_end < effective_threshold {
+                continue;
+            }
+            if tr.content.as_ref() != HARD_CLEAR_PLACEHOLDER {
+                eligible_before_tokens = eligible_before_tokens
+                    .saturating_add(xai_token_estimation::estimate_tokens(&tr.content));
+                eligible_after_tokens = eligible_after_tokens.saturating_add(placeholder_tokens);
+            }
+        }
+        let reclaimed_tokens = eligible_before_tokens.saturating_sub(eligible_after_tokens);
+        if !self.prune_savings_justify_commit(effective_tokens, reclaimed_tokens) {
+            return 0;
+        }
 
         let before_bytes = self.conversation_content_bytes();
         let (cleared, _) = self.rewrite_history(HistoryRewrite::RetainedPrune, |conversation| {
@@ -384,7 +421,7 @@ impl ChatStateActor {
             let mut seen_first_user = false;
 
             for item in conversation.iter_mut().rev() {
-                if matches!(item, ConversationItem::User(_)) {
+                if is_turn_boundary_user(item) {
                     if seen_first_user {
                         turn_from_end += 1;
                     }
@@ -409,10 +446,13 @@ impl ChatStateActor {
         });
 
         if cleared > 0 {
+            self.record_committed_prune(effective_tokens, reclaimed_tokens);
             let after_bytes = self.conversation_content_bytes();
             tracing::debug!(
                 hard_cleared = cleared,
                 bytes_freed = before_bytes.saturating_sub(after_bytes),
+                reclaimed_tokens,
+                next_prune_tokens = ?self.state.next_prune_tokens,
                 conversation_len = self.state.conversation.len(),
                 "ChatState: in-memory tool-result prune"
             );
@@ -451,6 +491,7 @@ impl ChatStateActor {
     /// Record accumulated token usage and emit an event.
     pub(super) fn record_token_usage(&mut self, total_tokens: u64) {
         self.state.estimated_tokens_since_model = 0;
+        self.state.pruned_tokens_since_model = 0;
         self.state.estimate_at_last_response =
             super::state::estimate_conversation_tokens(&self.state.conversation);
         self.state.total_tokens = total_tokens;
@@ -578,8 +619,10 @@ impl ChatStateActor {
         let estimated_tokens = self.reseed_total_tokens(base_estimate);
         self.state.conversation = items;
         self.state.estimated_tokens_since_model = 0;
+        self.state.pruned_tokens_since_model = 0;
         self.state.total_tokens = estimated_tokens;
         self.state.estimate_at_last_response = base_estimate;
+        self.state.next_prune_tokens = None;
         self.rebase_turn_capture_offset();
         self.send_event(ChatStateEvent::ConversationReset {
             new_len: self.state.conversation.len(),
@@ -617,6 +660,8 @@ impl ChatStateActor {
         self.state.prompt_index = snap.prompt_index;
         self.state.total_tokens = snap.total_tokens;
         self.state.estimated_tokens_since_model = 0;
+        self.state.pruned_tokens_since_model = 0;
+        self.state.next_prune_tokens = None;
         self.state.estimate_at_last_response = if snap.estimate_at_last_response > 0 {
             snap.estimate_at_last_response
         } else {
