@@ -256,6 +256,10 @@ impl WorkflowToolInput {
     }
 }
 
+/// Last text of a start result, so the parent does not redo the run's work.
+/// Headless runs may exit once the turn ends, so only an interactive session is told to end it.
+pub const WORKFLOW_RUNNING_GUIDANCE: &str = "This run will take a while. Do not repeat its work meanwhile, also not to cross-check it; other work the request needs is fine. If there is nothing else to do, wait for the report: in an interactive session, end your turn and the report starts your next one.";
+
 #[derive(Debug)]
 pub struct WorkflowLaunchRequest {
     pub input: WorkflowToolInput,
@@ -445,7 +449,8 @@ impl xai_tool_runtime::Tool for WorkflowTool {
                         "Workflow '{name}' started in the background. Progress appears in \
                          /workflow runs and completion is reported automatically. '{name}' is \
                          the session-unique display handle for user-facing status and /workflow \
-                         management; keep the structured run id internal.{iterate}"
+                         management; keep the structured run id internal.{iterate}\n\n\
+                         {WORKFLOW_RUNNING_GUIDANCE}"
                     )
                 },
                 run_id,
@@ -746,6 +751,47 @@ mod tests {
             };
             assert!(input.validate().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn start_result_ends_with_the_running_guidance() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WorkflowLaunchEnvelope>();
+        tokio::spawn(async move {
+            while let Some((_, ack)) = rx.recv().await {
+                let _ = ack.send(WorkflowLaunchAck::Started {
+                    run_id: "wf_1".into(),
+                    task_id: "wf_1".into(),
+                    name: "deep-research".into(),
+                    script_path: Some("/tmp/script.rhai".into()),
+                });
+            }
+        });
+        let mut resources = crate::types::resources::Resources::new();
+        resources.insert(WorkflowLaunchHandle(tx));
+
+        let output = xai_tool_runtime::Tool::run(
+            &WorkflowTool,
+            crate::types::tool_metadata::test_ctx(resources.into_shared()),
+            parse(serde_json::json!({ "source": { "type": "name", "name": "deep-research" } }))
+                .unwrap(),
+        )
+        .await
+        .expect("launch should succeed");
+
+        assert!(
+            output
+                .message
+                .starts_with("Workflow 'deep-research' started in the background."),
+            "{}",
+            output.message
+        );
+        assert!(
+            output
+                .message
+                .ends_with(&format!("\n\n{WORKFLOW_RUNNING_GUIDANCE}")),
+            "{}",
+            output.message
+        );
     }
 
     #[test]
